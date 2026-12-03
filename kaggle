@@ -2505,9 +2505,24 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 _p = subprocess.Popen([sys.executable, str(ROOT / "py" / "bootstrap.py")], stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, text=True, bufsize=1, env=os.environ.copy())
+_cuv_url = ""
 for _line in _p.stdout:
     print(_line.rstrip(), flush=True)
+    if _line.startswith("QTTS_READY url="):   # CUV-PAIR: remember the public URL for the PowerShell voice bridge
+        _cuv_url = _line.split("url=", 1)[1].strip()
 _rc = _p.wait()
+if _rc == 0 and _cuv_url:
+    try:
+        (ROOT / "state" / "cuv_pair.txt").write_text(_cuv_url)
+    except Exception:
+        pass
+    print("\n" + "=" * 70)
+    print("CUV-PAIR  (PowerShell voice bridge)")
+    print("CUV_URL=" + _cuv_url)
+    print("  1) Voice Lab (open the URL above): upload reference audio -> activate your cloned voice")
+    print("  2) PowerShell 7:   $env:CUV_URL = '" + _cuv_url + "'; pwsh -NoProfile -File $env:LOCALAPPDATA\\cu\\cuv.ps1")
+    print("     (or paste the URL when cuv.ps1 asks; it is remembered)")
+    print("=" * 70)
 print("\n" + ("✓ 启动完成: 打开上面的 URL(Open this URL)。自检: !python %s/tools/selftest.py" % ROOT if _rc == 0
               else f"✗ 启动失败(exit {_rc}) —— 把上面最后 40 行输出发给我"))
 
