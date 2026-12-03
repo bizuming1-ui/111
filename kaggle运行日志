@@ -1,0 +1,90 @@
+✓ 已写入 29 个文件 → /kaggle/working/qtts
+✓ secret DEEPSEEK_API_KEY 已加载
+QTTS bootstrap  root=/kaggle/working/qtts
+   ## 1. 已验证事实(来源:faster-qwen3-tts 仓库 README/源码,2026-07 读取)
+   - 官方 Qwen3-TTS 仓库**没有流式输出**;社区 `andimarafioti/faster-qwen3-tts`(MIT)用 CUDA Graph 加速并提供
+     `generate_voice_clone_streaming(chunk_size=…)`,每个 chunk(8 步≈0.67 s 音频)产出即可播放。
+   - 其公布的 **Tesla T4 16GB, 1.7B: RTF 0.925(<1,即单卡略慢于实时), 首包 TTFA 1.1 s**。
+     ⇒ 单卡**无法**保证“生成 1 秒音频 < 1 秒”;本系统靠**双卡按韵律段并行 + 有序重组**把聚合速度做到约 1.8× 实时(理论值,待 T4 实测)。
+   - 声音克隆 ICL 模式需要**与参考音频逐字一致的文本**;库在参考音频后追加 0.5 s 静音以防末音素泄漏;prompt 按 (音频路径, 文本) 缓存。
+   - 采样率 24 kHz;codec 12.5 帧/秒。需要 PyTorch ≥ 2.5.1(更低版本 CUDA Graph 捕获不可靠)。
+   - T4(sm75)**没有原生 BF16**,有 FP16 Tensor Core ⇒ Worker 默认 `fp16`;启动自检(有限性/能量)失败则自动降级 `bf16` → `fp32`(环境变量 `QTTS_DTYPE` 可强制)。
+   … (full text: /kaggle/working/qtts/MEMO.md)
+   ## 7. **尚未**在真实 T4×2 上验证(第一次运行必须看的点)
+   - faster-qwen3-tts 在 Kaggle 当前 torch/transformers 版本组合下的安装与 CUDA Graph 捕获(`pip install faster-qwen3-tts` 会升级 transformers≥5.15.1)。
+   - FP16 在该模型上的数值稳定性(Worker 有自检并自动降级)。
+   - 真实 RTF/首包:运行 `python tools/selftest.py --quality`,把结果发回即可据此调参(chunk_size、水位、temperature)。
+   - ECAPA/speechbrain 与 faster-whisper(ctranslate2 的 cuDNN)在 Kaggle 的兼容性(都有回退:MFCC 代理 / CPU 小模型,但回退会降低评测可信度)。
+   - cloudflared 隧道对长连接 POST 流的缓冲(网关已设置 `X-Accel-Buffering: no` 并逐帧 Flush)。
+
+━━ [   0.0s] 1/9 detect GPUs
+   GPU 0: Tesla T4 (UUID: GPU-2986161d-7413-19b9-e867-3559d4151004)
+   GPU 1: Tesla T4 (UUID: GPU-a42e8dbc-b660-daa1-ab78-aba1936afea7)
+   ↳ 1/9 detect GPUs: 0.0s
+
+━━ [   0.1s] 2/9 python dependencies
+   torch / cuda devices / gpu0: 2.11.0+cu130 2 Tesla T4
+   ↳ 2/9 python dependencies: 40.9s
+
+━━ [  41.0s] 3/9 start model download (background)
+   ↳ 3/9 start model download (background): 0.0s
+
+━━ [  41.0s] 4/9 build Go gateway
+   downloading https://go.dev/dl/go1.23.4.linux-amd64.tar.gz
+/kaggle/working/qtts/py/bootstrap.py:107: DeprecationWarning: Python 3.14 will, by default, filter extracted tar archives and reject files or modify their metadata. Use the filter argument to control this behavior.
+  tf.extractall(TOOLS)
+
+Fetching 13 files:   0%|          | 0/13 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+Fetching 13 files:   8%|▊         | 1/13 [00:00<00:01,  7.39it/s]
+Fetching 13 files:  38%|███▊      | 5/13 [00:00<00:00, 23.27it/s]
+Fetching 13 files:  85%|████████▍ | 11/13 [00:00<00:00, 29.40it/s]
+Fetching 13 files:  85%|████████▍ | 11/13 [00:20<00:00, 29.40it/s]
+Fetching 13 files:  92%|█████████▏| 12/13 [00:28<00:03,  3.75s/it]
+Fetching 13 files: 100%|██████████| 13/13 [00:28<00:00,  2.18s/it]
+   [bg] TTS model ready (29s)
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files:  14%|█▍        | 1/7 [00:00<00:00,  6.39it/s]
+Fetching 7 files:  71%|███████▏  | 5/7 [00:00<00:00, 22.00it/s]
+Fetching 7 files:  86%|████████▌ | 6/7 [00:11<00:00, 22.00it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:26<00:00,  4.90s/it]
+Fetching 7 files: 100%|██████████| 7/7 [00:26<00:00,  3.72s/it]
+   [bg] Whisper large-v3 ready
+
+Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]
+Fetching 10 files:  10%|█         | 1/10 [00:00<00:01,  5.93it/s]
+Fetching 10 files:  70%|███████   | 7/10 [00:00<00:00, 24.70it/s]   gateway binary: 6416 KB
+   ↳ 4/9 build Go gateway: 56.4s
+
+━━ [  97.4s] 5/9 build Rust audio runtime
+
+Fetching 10 files: 100%|██████████| 10/10 [00:01<00:00,  6.78it/s]
+Fetching 10 files: 100%|██████████| 10/10 [00:01<00:00,  7.89it/s]
+   rust runtime: /kaggle/working/qtts/rust/audio_rt/target/release/libaudio_rt.so 435 KB
+   ↳ 5/9 build Rust audio runtime: 12.9s
+
+━━ [ 110.3s] 6/9 restore voice profiles (Dataset)
+   restored: False
+   ↳ 6/9 restore voice profiles (Dataset): 0.0s
+
+━━ [ 110.3s]    wait for model download
+   ↳    wait for model download: 0.0s
+
+━━ [ 110.3s] 7/9 start supervisor (workers, analyst, gateway)
+   supervisor pid 1650 workers: 7001,7002
+   ↳ 7/9 start supervisor (workers, analyst, gateway): 0.0s
+
+━━ [ 110.3s] 8/9 wait for GPUs (model load + CUDA-graph capture)
+   [   110s] waiting for gateway…
+   [   125s] workers: [(0, 'loading'), (1, 'loading')]
+   [   140s] workers: [(0, 'loading'), (1, 'loading')]
+   [   155s] workers: [(0, 'loading'), (1, 'loading')]
+   [   170s] workers: [(0, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'"), (1, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'")]
+   [   185s] workers: [(0, 'health: Get "http://127.0.0.1:7001/health": dial tcp 127.0.0.1:7001: connect: connection refused'), (1, 'health: Get "http://127.0.0.1:7002/health": dial tcp 127.0.0.1:7002: connect: connection refused')]
+   [   200s] workers: [(0, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'"), (1, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'")]
+   [   215s] workers: [(0, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'"), (1, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'")]
+   [   230s] workers: [(0, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'"), (1, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'")]
+   [   245s] workers: [(0, 'health: Get "http://127.0.0.1:7001/health": dial tcp 127.0.0.1:7001: connect: connection refused'), (1, 'health: Get "http://127.0.0.1:7002/health": dial tcp 127.0.0.1:7002: connect: connection refused')]
+   [   260s] workers: [(0, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'"), (1, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'")]
+   [   275s] workers: [(0, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'"), (1, "AttributeError: 'MimiConfig' object has no attribute 'rope_theta'")]
