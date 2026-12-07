@@ -1,51 +1,54 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   —  multi-language voxel sandbox for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v2   -   infinite voxel world for a CPU-only Kaggle notebook
 # -------------------------------------------------------------------------------------
 #  Paste this WHOLE file into ONE Kaggle code cell and press Run (no GPU, no internet,
-#  no pip install needed).  What happens:
+#  no pip install needed).  Five languages cooperate:
 #
-#     Python  ─ orchestrates the pipeline, detects toolchains, verifies, analyses,
-#               compresses, renders the biome preview PNG and builds the page
-#     C       ─ terrain.c : continents, biomes, caves, ore veins   (gcc -O2 + ctypes)
-#     Rust    ─ decor.rs  : cave worms, forests, cabins, ruined towers (rustc -O)
-#     JS      ─ the game itself: WebGL voxel engine, smooth lighting + AO, fluids,
-#               survival, crafting, furnaces, mobs, TNT, day/night, saves
+#     Python  - orchestrates, detects toolchains, verifies, analyses, packs, shows the game
+#     C       - terrain.c : continents, biomes, caves, ores   (gcc -O2 -ffp-contract=off + ctypes)
+#     Rust    - decor.rs  : forests, cacti, cabins, ruined towers, cave worms   (rustc -O)
+#     C++     - relief.cpp: hill-shaded relief map of the spawn region          (g++ -O2 -std=c++17)
+#     JS      - the game: infinite chunk streaming (Web Workers), floating origin, WebGL2-grade
+#               lighting (sun shadow map, water fresnel, bloom, god rays, FXAA), dynamic
+#               resolution up to 4K, survival, crafting, furnaces, mobs, TNT, day/night, saves
 #
-#  Every native stage has a fallback (a JavaScript port of the same algorithm), so the
-#  game ALWAYS starts, even if gcc / rustc are missing.  Controls are shown in the menu.
+#  The world is INFINITE: every voxel is a pure function of (seed, x, y, z).  C and Rust bake the
+#  spawn region at build time; a bit-identical JavaScript twin (gen.js) streams everything else.
+#  The browser verifies "C/Rust == JS" byte for byte at start-up.  Every native stage has a
+#  fallback, so the game ALWAYS starts, even if gcc / rustc / g++ are missing.
 # =====================================================================================
-import os, sys, time, json, zlib, base64, struct, shutil, subprocess, platform, html as _html, collections
+import os, sys, time, json, zlib, base64, struct, shutil, subprocess, platform, html as _html
 
 CONFIG = {
     "SEED": 20240607,            # world seed (any integer)
-    "CHUNKS": 12,                # world size = CHUNKS x CHUNKS chunks of 16x16 blocks (8..16)
+    "BAKE_CHUNKS": 16,           # natively pre-baked square around the spawn, in chunks (8..24); the world is infinite anyway
+    "RELIEF_SCALE": 4,           # pixels per block of the C++ relief map
     "TRY_INSTALL_RUST": False,   # True: try to install rustc via rustup when it is missing (needs internet)
     "IFRAME_HEIGHT": 780,        # height of the game window inside the notebook
     "SHOW": True,                # display the game inside the notebook output
 }
 
-# ---------------------------------------------------------------------------- C source
 C_SOURCE = r'''/* ============================================================
- *  MineKaggle  -  terrain.c   (C99, no dependencies besides libm)
- *  Stage 1 of the world pipeline: continents, biomes, caves, ores.
- *  Built by Python with `gcc -O2 -shared -fPIC` and called via ctypes.
- *  Voxel layout: idx = (x*NZ + z)*NY + y   (y is the fastest axis)
+ *  MineKaggle v2  -  terrain.c   (C99, libm only)
+ *  Stage 1 of the world pipeline.  Chunk-addressable: every voxel is a pure
+ *  function of (seed, x, y, z) - it is bit-identical to gen.js (JavaScript).
+ *  Build:  gcc -O2 -ffp-contract=off -shared -fPIC terrain.c -lm
+ *  Chunk layout: idx = (lx*16 + lz)*NY + y
  * ============================================================ */
 #include <stdint.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 enum {
-  AIR=0, STONE=1, GRASS=2, DIRT=3, COBBLE=4, PLANKS=5, BEDROCK=6, WATER=7,
-  SAND=9, GRAVEL=10, COAL_ORE=13, IRON_ORE=14, GOLD_ORE=15, DIAMOND_ORE=16,
-  SNOW=17, ICE=18, LAVA=25, SANDSTONE=33
+  AIR=0, STONE=1, GRASS=2, DIRT=3, BEDROCK=6, WATER=7, SAND=9, GRAVEL=10,
+  COAL_ORE=13, IRON_ORE=14, GOLD_ORE=15, DIAMOND_ORE=16, SNOW=17, ICE=18, LAVA=25, SANDSTONE=33
 };
 enum { B_OCEAN=0, B_BEACH=1, B_PLAINS=2, B_FOREST=3, B_DESERT=4, B_TUNDRA=5, B_MOUNTAIN=6, B_TAIGA=7 };
-
+#define NY 64
 #define SEA 22
-
-static uint32_t g_seed;
+#define CS 16
 
 static inline uint32_t hash3(int x, int y, int z, uint32_t s) {
   uint32_t h = s ^ ((uint32_t)x * 374761393u) ^ ((uint32_t)y * 668265263u) ^ ((uint32_t)z * 2246822519u);
@@ -63,733 +66,706 @@ static inline double smooth(double a, double b, double v) { double t = clamp01((
 
 static double noise2(double x, double z, uint32_t s) {
   int xi = (int)floor(x), zi = (int)floor(z);
-  double xf = x - xi, zf = z - zi;
-  double u = fade(xf), v = fade(zf);
+  double xf = x - xi, zf = z - zi, u = fade(xf), v = fade(zf);
   double a = rnd(hash3(xi, 0, zi, s)), b = rnd(hash3(xi + 1, 0, zi, s));
   double c = rnd(hash3(xi, 0, zi + 1, s)), d = rnd(hash3(xi + 1, 0, zi + 1, s));
   return lerp(lerp(a, b, u), lerp(c, d, u), v);
 }
 static double noise3(double x, double y, double z, uint32_t s) {
   int xi = (int)floor(x), yi = (int)floor(y), zi = (int)floor(z);
-  double xf = x - xi, yf = y - yi, zf = z - zi;
-  double u = fade(xf), v = fade(yf), w = fade(zf);
+  double xf = x - xi, yf = y - yi, zf = z - zi, u = fade(xf), v = fade(yf), w = fade(zf);
   double c000 = rnd(hash3(xi, yi, zi, s)),         c100 = rnd(hash3(xi + 1, yi, zi, s));
   double c010 = rnd(hash3(xi, yi + 1, zi, s)),     c110 = rnd(hash3(xi + 1, yi + 1, zi, s));
   double c001 = rnd(hash3(xi, yi, zi + 1, s)),     c101 = rnd(hash3(xi + 1, yi, zi + 1, s));
   double c011 = rnd(hash3(xi, yi + 1, zi + 1, s)), c111 = rnd(hash3(xi + 1, yi + 1, zi + 1, s));
-  double x00 = lerp(c000, c100, u), x10 = lerp(c010, c110, u);
-  double x01 = lerp(c001, c101, u), x11 = lerp(c011, c111, u);
+  double x00 = lerp(c000, c100, u), x10 = lerp(c010, c110, u), x01 = lerp(c001, c101, u), x11 = lerp(c011, c111, u);
   return lerp(lerp(x00, x10, v), lerp(x01, x11, v), w);
 }
 static double fbm2(double x, double z, int oct, uint32_t s) {
   double sum = 0, amp = 1, norm = 0, f = 1;
-  for (int i = 0; i < oct; i++) {
-    sum += amp * noise2(x * f, z * f, s + (uint32_t)i * 101u);
-    norm += amp; amp *= 0.5; f *= 2.0;
-  }
+  for (int i = 0; i < oct; i++) { sum += amp * noise2(x * f, z * f, s + (uint32_t)i * 101u); norm += amp; amp *= 0.5; f *= 2.0; }
   return sum / norm;
 }
 static double fbm3(double x, double y, double z, int oct, uint32_t s) {
   double sum = 0, amp = 1, norm = 0, f = 1;
-  for (int i = 0; i < oct; i++) {
-    sum += amp * noise3(x * f, y * f, z * f, s + (uint32_t)i * 131u);
-    norm += amp; amp *= 0.5; f *= 2.0;
-  }
+  for (int i = 0; i < oct; i++) { sum += amp * noise3(x * f, y * f, z * f, s + (uint32_t)i * 131u); norm += amp; amp *= 0.5; f *= 2.0; }
   return sum / norm;
 }
 
-int abi_version(void) { return 3; }
+typedef struct { int ih, bio, top, fill, fdepth; double tempH, hills; } Col;
 
-/* Fills blocks[nx*nz*ny], biomes[nx*nz], heights[nx*nz]. */
-void gen_world(uint32_t seed, int nx, int ny, int nz,
-               uint8_t *blocks, uint8_t *biomes, uint8_t *heights) {
-  g_seed = seed;
-  memset(blocks, 0, (size_t)nx * nz * ny);
-  for (int x = 0; x < nx; x++) {
-    for (int z = 0; z < nz; z++) {
-      double fx = x, fz = z;
-      /* ---- large scale shape ---- */
-      double cont = fbm2(fx * 0.011, fz * 0.011, 4, seed + 11u);
-      double mount = fbm2(fx * 0.022 + 100.0, fz * 0.022 + 100.0, 4, seed + 23u);
-      double hills = fbm2(fx * 0.045, fz * 0.045, 3, seed + 37u);
-      double temp = fbm2(fx * 0.017 + 500.0, fz * 0.017 + 500.0, 3, seed + 51u);
-      double humid = fbm2(fx * 0.019 + 900.0, fz * 0.019 + 900.0, 3, seed + 67u);
-      double t = (cont - 0.5) * 3.2;
-      double h = SEA + 8.0 + t * 15.0 + (hills - 0.5) * 10.0;
-      double mf = smooth(0.52, 0.72, mount) * smooth(0.42, 0.58, cont);
-      h += mf * 30.0 * (0.55 + hills * 0.9);
-      /* the world is an island: edges sink into the sea */
-      int dEdge = x; if (z < dEdge) dEdge = z; if (nx - 1 - x < dEdge) dEdge = nx - 1 - x; if (nz - 1 - z < dEdge) dEdge = nz - 1 - z;
-      double ef = smooth(0.0, 12.0, (double)dEdge);
-      h = (SEA - 7.0) + (h - (SEA - 7.0)) * ef;
-      if (h > ny - 4) h = ny - 4;
-      if (h < 4) h = 4;
-      int ih = (int)h;
-      double tempH = temp - (h > 40 ? (h - 40) * 0.012 : 0.0);
+static void column_full(uint32_t seed, int x, int z, Col *o) {
+  double fx = x, fz = z;
+  double cont  = fbm2(fx * 0.011, fz * 0.011, 4, seed + 11u);
+  double mount = fbm2(fx * 0.022 + 100.0, fz * 0.022 + 100.0, 4, seed + 23u);
+  double hills = fbm2(fx * 0.045, fz * 0.045, 3, seed + 37u);
+  double temp  = fbm2(fx * 0.017 + 500.0, fz * 0.017 + 500.0, 3, seed + 51u);
+  double humid = fbm2(fx * 0.019 + 900.0, fz * 0.019 + 900.0, 3, seed + 67u);
+  double t = (cont - 0.5) * 3.2;
+  double h = SEA + 8.0 + t * 15.0 + (hills - 0.5) * 10.0;
+  double mf = smooth(0.52, 0.72, mount) * smooth(0.42, 0.58, cont);
+  h += mf * 30.0 * (0.55 + hills * 0.9);
+  if (h > NY - 4) h = NY - 4;
+  if (h < 4) h = 4;
+  int ih = (int)h;
+  double tempH = temp - (h > 40 ? (h - 40) * 0.012 : 0.0);
+  int bio;
+  if (ih < SEA - 1) bio = B_OCEAN;
+  else if (ih <= SEA + 1) bio = B_BEACH;
+  else if (ih >= SEA + 17) bio = B_MOUNTAIN;
+  else if (tempH < 0.42) bio = humid > 0.5 ? B_TAIGA : B_TUNDRA;
+  else if (tempH > 0.57 && humid < 0.50) bio = B_DESERT;
+  else if (humid > 0.5) bio = B_FOREST;
+  else bio = B_PLAINS;
+  int top = DIRT, fill = DIRT, fdepth = 3;
+  switch (bio) {
+    case B_OCEAN: { double gn = noise2(fx * 0.08, fz * 0.08, seed + 77u); top = gn > 0.62 ? GRAVEL : SAND; fill = top == GRAVEL ? GRAVEL : SAND; fdepth = 3; break; }
+    case B_BEACH: top = SAND; fill = SAND; fdepth = 3; break;
+    case B_DESERT: top = SAND; fill = SANDSTONE; fdepth = 4; break;
+    case B_TUNDRA: top = SNOW; fill = DIRT; fdepth = 3; break;
+    case B_TAIGA: top = GRASS; fill = DIRT; fdepth = 3; break;
+    case B_MOUNTAIN:
+      if (ih >= 46 || tempH < 0.36) { top = SNOW; fill = STONE; fdepth = 0; }
+      else if (noise2(fx * 0.12, fz * 0.12, seed + 79u) > 0.6) { top = GRAVEL; fill = STONE; fdepth = 0; }
+      else if (ih < 38) { top = GRASS; fill = DIRT; fdepth = 2; }
+      else { top = STONE; fill = STONE; fdepth = 0; }
+      break;
+    default: top = GRASS; fill = DIRT; fdepth = 3 + (int)(hills * 2); break;
+  }
+  o->ih = ih; o->bio = bio; o->top = top; o->fill = fill; o->fdepth = fdepth; o->tempH = tempH; o->hills = hills;
+}
 
-      int bio;
-      if (ih < SEA - 1) bio = B_OCEAN;
-      else if (ih <= SEA + 1) bio = B_BEACH;
-      else if (ih >= SEA + 17) bio = B_MOUNTAIN;
-      else if (tempH < 0.42) bio = humid > 0.5 ? B_TAIGA : B_TUNDRA;
-      else if (tempH > 0.57 && humid < 0.50) bio = B_DESERT;
-      else if (humid > 0.5) bio = B_FOREST;
-      else bio = B_PLAINS;
-      biomes[x * nz + z] = (uint8_t)bio;
-      heights[x * nz + z] = (uint8_t)ih;
+int abi_version(void) { return 4; }
 
-      uint8_t top = DIRT, fill = DIRT; int fdepth = 3;
-      switch (bio) {
-        case B_OCEAN: {
-          double gn = noise2(fx * 0.08, fz * 0.08, seed + 77u);
-          top = gn > 0.62 ? GRAVEL : SAND; fill = top == GRAVEL ? GRAVEL : SAND; fdepth = 3; break; }
-        case B_BEACH: top = SAND; fill = SAND; fdepth = 3; break;
-        case B_DESERT: top = SAND; fill = SANDSTONE; fdepth = 4; break;
-        case B_TUNDRA: top = SNOW; fill = DIRT; fdepth = 3; break;
-        case B_TAIGA: top = GRASS; fill = DIRT; fdepth = 3; break;
-        case B_MOUNTAIN:
-          if (ih >= 46 || tempH < 0.36) { top = SNOW; fill = STONE; fdepth = 0; }
-          else if (noise2(fx * 0.12, fz * 0.12, seed + 79u) > 0.6) { top = GRAVEL; fill = STONE; fdepth = 0; }
-          else if (ih < 38) { top = GRASS; fill = DIRT; fdepth = 2; }
-          else { top = STONE; fill = STONE; fdepth = 0; }
-          break;
-        default: top = GRASS; fill = DIRT; fdepth = 3 + (int)(hills * 2); break;
-      }
-      uint8_t *col = blocks + ((size_t)x * nz + z) * ny;
-      for (int y = 0; y < ny; y++) {
-        uint8_t b = AIR;
-        if (y == 0) b = BEDROCK;
-        else if (y <= 2 && rnd(hash3(x, y, z, seed + 5u)) < (y == 1 ? 0.7 : 0.3)) b = BEDROCK;
-        else if (y < ih) {
-          int depth = ih - y;
-          b = STONE;
-          if (depth <= fdepth) b = fill;
-          /* ---- ores and pockets (only inside stone) ---- */
-          if (b == STONE) {
-            if (y <= 11 && noise3(fx * 0.23, y * 0.23, fz * 0.23, seed + 201u) > 0.968) b = DIAMOND_ORE;
-            else if (y <= 18 && noise3(fx * 0.20, y * 0.20, fz * 0.20, seed + 211u) > 0.952) b = GOLD_ORE;
-            else if (y <= 36 && noise3(fx * 0.19, y * 0.19, fz * 0.19, seed + 221u) > 0.93) b = IRON_ORE;
-            else if (y <= 54 && noise3(fx * 0.17, y * 0.17, fz * 0.17, seed + 231u) > 0.905) b = COAL_ORE;
-            else if (noise3(fx * 0.11, y * 0.11, fz * 0.11, seed + 241u) > 0.935) b = GRAVEL;
-            else if (noise3(fx * 0.10, y * 0.10, fz * 0.10, seed + 251u) > 0.94) b = DIRT;
-          }
-          /* ---- caves: cheese + spaghetti ---- */
-          if (y >= 3 && y < ih - 2 && depth > fdepth) {
-            double a = fbm3(fx * 0.040, y * 0.062, fz * 0.040, 2, seed + 301u);
-            int carve = a > 0.69;
-            if (!carve) {
-              double p = noise3(fx * 0.028, y * 0.045, fz * 0.028, seed + 311u) - 0.5;
-              double q = noise3(fx * 0.028, y * 0.045 + 50.0, fz * 0.028, seed + 317u) - 0.5;
-              carve = (p * p + q * q) < 0.0007;
-            }
-            if (carve) b = (y <= 4) ? LAVA : AIR;
-          }
-        } else if (y == ih) {
-          b = top;
-        } else if (y <= SEA) {
-          b = WATER;
-          if (y == SEA && bio == B_OCEAN && tempH < 0.30) b = ICE;
+/* terrain of one chunk: blocks[16*16*64], biomes[256], heights[256] */
+void gen_chunk(uint32_t seed, int cx, int cz, uint8_t *blocks, uint8_t *biomes, uint8_t *heights) {
+  memset(blocks, 0, CS * CS * NY);
+  for (int lx = 0; lx < CS; lx++) for (int lz = 0; lz < CS; lz++) {
+    int x = cx * CS + lx, z = cz * CS + lz; double fx = x, fz = z;
+    Col c; column_full(seed, x, z, &c);
+    int ih = c.ih, bio = c.bio, fdepth = c.fdepth; double tempH = c.tempH;
+    biomes[lx * CS + lz] = (uint8_t)bio; heights[lx * CS + lz] = (uint8_t)ih;
+    uint8_t *col = blocks + (lx * CS + lz) * NY;
+    for (int y = 0; y < NY; y++) {
+      uint8_t b = AIR;
+      if (y == 0) b = BEDROCK;
+      else if (y <= 2 && rnd(hash3(x, y, z, seed + 5u)) < (y == 1 ? 0.7 : 0.3)) b = BEDROCK;
+      else if (y < ih) {
+        int depth = ih - y;
+        b = STONE;
+        if (depth <= fdepth) b = (uint8_t)c.fill;
+        if (b == STONE) {
+          if (y <= 11 && noise3(fx * 0.23, y * 0.23, fz * 0.23, seed + 201u) > 0.968) b = DIAMOND_ORE;
+          else if (y <= 18 && noise3(fx * 0.20, y * 0.20, fz * 0.20, seed + 211u) > 0.952) b = GOLD_ORE;
+          else if (y <= 36 && noise3(fx * 0.19, y * 0.19, fz * 0.19, seed + 221u) > 0.93) b = IRON_ORE;
+          else if (y <= 54 && noise3(fx * 0.17, y * 0.17, fz * 0.17, seed + 231u) > 0.905) b = COAL_ORE;
+          else if (noise3(fx * 0.11, y * 0.11, fz * 0.11, seed + 241u) > 0.935) b = GRAVEL;
+          else if (noise3(fx * 0.10, y * 0.10, fz * 0.10, seed + 251u) > 0.94) b = DIRT;
         }
-        col[y] = b;
-      }
-      /* the surface block of an underwater column must not be grass */
-      if (ih < SEA && col[ih] == GRASS) col[ih] = DIRT;
+        if (y >= 3 && y < ih - 2 && depth > fdepth) {
+          double a = fbm3(fx * 0.040, y * 0.062, fz * 0.040, 2, seed + 301u);
+          int carve = a > 0.69;
+          if (!carve) {
+            double p = noise3(fx * 0.028, y * 0.045, fz * 0.028, seed + 311u) - 0.5;
+            double q = noise3(fx * 0.028, y * 0.045 + 50.0, fz * 0.028, seed + 317u) - 0.5;
+            carve = (p * p + q * q) < 0.0007;
+          }
+          if (carve) b = (y <= 4) ? LAVA : AIR;
+        }
+      } else if (y == ih) b = (uint8_t)c.top;
+      else if (y <= SEA) { b = WATER; if (y == SEA && bio == B_OCEAN && tempH < 0.30) b = ICE; }
+      col[y] = b;
     }
+    if (ih < SEA && col[ih] == GRASS) col[ih] = DIRT;
   }
 }
+
+/* region of ncx*ncz chunks, chunk-major: chunk (i,j) at offset (i*ncz + j)*16384 */
+void gen_region(uint32_t seed, int cx0, int cz0, int ncx, int ncz, uint8_t *blocks, uint8_t *biomes, uint8_t *heights) {
+  for (int i = 0; i < ncx; i++) for (int j = 0; j < ncz; j++) {
+    size_t k = (size_t)i * ncz + j;
+    gen_chunk(seed, cx0 + i, cz0 + j, blocks + k * (CS * CS * NY), biomes + k * (CS * CS), heights + k * (CS * CS));
+  }
+}
+
+/* column map [x0,x0+w) x [z0,z0+h): 3 bytes per column (ih, biome, top) - row index x*h+z */
+void gen_columns(uint32_t seed, int x0, int z0, int w, int h, uint8_t *out) {
+  for (int i = 0; i < w; i++) for (int j = 0; j < h; j++) {
+    Col c; column_full(seed, x0 + i, z0 + j, &c);
+    uint8_t *o = out + ((size_t)i * h + j) * 3; o[0] = (uint8_t)c.ih; o[1] = (uint8_t)c.bio; o[2] = (uint8_t)c.top;
+  }
+}
+
+/* deterministic spawn search: square rings, integer maths only (identical to findGlobalSpawn in JS) */
+void find_spawn(uint32_t seed, int *ox, int *oz) {
+  int bestx = 0, bestz = 0, have = 0, bs = 1000000000;
+  for (int r = 0; r < 700; r += 6) {
+    for (int i = -r; i <= r; i += 6) {
+      int pts[4][2] = {{i, -r}, {i, r}, {-r, i}, {r, i}};
+      for (int q = 0; q < 4; q++) {
+        int x = pts[q][0], z = pts[q][1]; Col c; column_full(seed, x, z, &c);
+        if (c.ih < SEA + 2 || c.ih > 40 || c.bio == B_OCEAN || c.bio == B_BEACH || c.bio == B_MOUNTAIN) continue;
+        int ok = 1; static const int d4[4][2] = {{6, 0}, {-6, 0}, {0, 6}, {0, -6}};
+        for (int k = 0; k < 4; k++) { Col e; column_full(seed, x + d4[k][0], z + d4[k][1], &e); if (e.ih < SEA + 1 || abs(e.ih - c.ih) > 4) ok = 0; }
+        if (!ok) continue;
+        int score = r + ((c.bio == B_PLAINS || c.bio == B_FOREST) ? 0 : 30);
+        if (score < bs) { bs = score; bestx = x; bestz = z; have = 1; }
+      }
+    }
+    if (have && r > bs + 30) break;
+  }
+  *ox = bestx; *oz = bestz;
+}
+
+/* FNV-1a over a byte buffer (integrity / parity checksums shared with JS) */
+uint32_t fnv1a(const uint8_t *p, size_t n) { uint32_t h = 0x811C9DC5u; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; } return h; }
 '''
 
-# -------------------------------------------------------------------------- Rust source
-RUST_SOURCE = r'''// ============================================================
-//  MineKaggle - decor.rs   (Rust, std only)
-//  Stage 2 of the world pipeline: cave worms, flora, cabins, ruined towers.
-//  usage: decor <seed> <nx> <ny> <nz> <world.bin> <biomes.bin> <out.bin>
-//  Voxel layout: idx = (x*NZ + z)*NY + y
+CPP_SOURCE = r'''// ============================================================
+//  MineKaggle v2 - relief.cpp   (C++17, std only)
+//  Stage 3: turns the column map of the spawn region into a hill-shaded relief
+//  map (bilinear height field, Lambert + slope shading, bathymetry, contour lines,
+//  chunk grid).  Called from Python through ctypes; returns raw RGB.
+//  Build:  g++ -O2 -std=c++17 -shared -fPIC relief.cpp
 // ============================================================
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+template <typename T>
+struct Grid {
+    int w, h;
+    std::vector<T> d;
+    Grid(int w_, int h_) : w(w_), h(h_), d(static_cast<size_t>(w_) * h_) {}
+    T& at(int x, int z) { return d[static_cast<size_t>(x) * h + z]; }
+    const T& at(int x, int z) const { return d[static_cast<size_t>(x) * h + z]; }
+    int cx(int x) const { return std::min(std::max(x, 0), w - 1); }
+    int cz(int z) const { return std::min(std::max(z, 0), h - 1); }
+};
+
+struct Rgb { float r, g, b; };
+const Rgb BIOME[8] = {{36, 78, 160}, {222, 208, 140}, {120, 180, 70}, {46, 124, 50},
+                      {232, 200, 110}, {232, 240, 245}, {130, 130, 135}, {40, 100, 80}};
+
+float sampleH(const Grid<float>& g, float x, float z) {
+    x = std::min(std::max(x, 0.f), g.w - 1.001f);
+    z = std::min(std::max(z, 0.f), g.h - 1.001f);
+    int xi = static_cast<int>(x), zi = static_cast<int>(z);
+    float fx = x - xi, fz = z - zi;
+    float a = g.at(xi, zi), b = g.at(xi + 1, zi), c = g.at(xi, zi + 1), d = g.at(xi + 1, zi + 1);
+    return (a + (b - a) * fx) * (1 - fz) + (c + (d - c) * fx) * fz;
+}
+
+}  // namespace
+
+extern "C" {
+
+int relief_abi() { return 2; }
+
+/* cols: w*h columns, 3 bytes each (height, biome, top block), index x*h+z.
+   rgb : (w*scale) * (h*scale) * 3 bytes, row = z, column = x. */
+int render_relief(int w, int h, int scale, const uint8_t* cols, uint8_t* rgb) {
+    if (w < 2 || h < 2 || scale < 1) return -1;
+    Grid<float> H(w, h);
+    Grid<uint8_t> B(w, h);
+    for (int x = 0; x < w; x++)
+        for (int z = 0; z < h; z++) {
+            const uint8_t* c = cols + (static_cast<size_t>(x) * h + z) * 3;
+            H.at(x, z) = c[0];
+            B.at(x, z) = std::min<int>(c[1], 7);
+        }
+    const int W = w * scale, Hh = h * scale;
+    const float lx = -0.55f, lz = -0.65f, ly = 0.52f;  // light from the north-west, above
+    const float ll = std::sqrt(lx * lx + lz * lz + ly * ly);
+    for (int oz = 0; oz < Hh; oz++) {
+        for (int ox = 0; ox < W; ox++) {
+            float fx = (ox + 0.5f) / scale - 0.5f, fz = (oz + 0.5f) / scale - 0.5f;
+            float hc = sampleH(H, fx, fz);
+            float dx = sampleH(H, fx + 0.5f, fz) - sampleH(H, fx - 0.5f, fz);
+            float dz = sampleH(H, fx, fz + 0.5f) - sampleH(H, fx, fz - 0.5f);
+            float nx = -dx * 1.6f, nz = -dz * 1.6f, ny = 1.0f, nl = std::sqrt(nx * nx + nz * nz + ny * ny);
+            float lam = std::max(0.f, (nx * lx + nz * lz + ny * ly) / (nl * ll));
+            int bx = H.cx(static_cast<int>(std::lround(fx))), bz = H.cz(static_cast<int>(std::lround(fz)));
+            Rgb c = BIOME[B.at(bx, bz)];
+            float k = 0.45f + 0.9f * lam;
+            if (B.at(bx, bz) == 0) {  // bathymetry: deeper water is darker
+                float depth = std::max(0.f, 22.f - hc);
+                k = (1.05f - std::min(0.55f, depth * 0.045f)) * (0.9f + 0.15f * lam);
+            } else {
+                k *= 0.8f + 0.5f * std::min(1.f, std::max(0.f, (hc - 18.f) / 40.f));
+                if (std::fmod(hc, 4.0f) < 0.18f * (nl > 1.2f ? 1.f : 0.5f)) k *= 0.82f;  // contour lines
+            }
+            if (scale >= 4 && (((ox / scale) & 15) == 0 || ((oz / scale) & 15) == 0) && ((ox % scale) == 0 || (oz % scale) == 0)) k *= 0.9f;  // chunk grid
+            uint8_t* o = rgb + (static_cast<size_t>(oz) * W + ox) * 3;
+            o[0] = static_cast<uint8_t>(std::min(255.f, c.r * k));
+            o[1] = static_cast<uint8_t>(std::min(255.f, c.g * k));
+            o[2] = static_cast<uint8_t>(std::min(255.f, c.b * k));
+        }
+    }
+    return 0;
+}
+
+}  // extern "C"
+'''
+
+RUST_SOURCE = r'''// ============================================================
+//  MineKaggle v2 - decor.rs   (Rust, std only)
+//  Stage 2 of the world pipeline: trees, cacti, ground cover, cabins,
+//  ruined towers and cave worms.  Chunk-addressable: every feature is derived
+//  from hashes of its cell, so the output is bit-identical to gen.js.
+//
+//  usage: decor <seed> <cx0> <cz0> <ncx> <ncz> <colx0> <colz0> <colw> <colh> <region.bin> <cols.bin> <out.bin>
+//    region.bin : terrain of ncx*ncz chunks, chunk (i,j) at (i*ncz+j)*16384   (C stage output)
+//    cols.bin   : padded column map, 3 bytes (height, biome, top block) per column, index (x-colx0)*colh+(z-colz0)
+// ============================================================
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 
-const AIR: u8 = 0;
-const STONE: u8 = 1;
-const GRASS: u8 = 2;
-const DIRT: u8 = 3;
-const COBBLE: u8 = 4;
-const PLANKS: u8 = 5;
-const WATER: u8 = 7;
-const FLOW: u8 = 8;
-const SAND: u8 = 9;
-const GRAVEL: u8 = 10;
-const LOG: u8 = 11;
-const LEAVES: u8 = 12;
-const SNOW: u8 = 17;
-const ICE: u8 = 18;
-const CACTUS: u8 = 19;
-const GLASS: u8 = 20;
-const BRICKS: u8 = 21;
-const CRAFTING: u8 = 22;
-const FURNACE: u8 = 23;
-const TORCH: u8 = 24;
-const LAVA: u8 = 25;
-const BED: u8 = 28;
-const TALLGRASS: u8 = 29;
-const FLOWER_R: u8 = 30;
-const FLOWER_Y: u8 = 31;
-const DEADBUSH: u8 = 32;
-const SANDSTONE: u8 = 33;
-const MOSSY: u8 = 34;
-const GOLD_BLOCK: u8 = 35;
-const PINE_LEAVES: u8 = 38;
-
-const B_OCEAN: u8 = 0;
-const B_BEACH: u8 = 1;
-const B_PLAINS: u8 = 2;
-const B_FOREST: u8 = 3;
-const B_DESERT: u8 = 4;
-const B_TUNDRA: u8 = 5;
-const B_MOUNTAIN: u8 = 6;
-const B_TAIGA: u8 = 7;
+const NY: i32 = 64;
 const SEA: i32 = 22;
+const CS: i32 = 16;
+const AIR: u8 = 0; const STONE: u8 = 1; const GRASS: u8 = 2; const DIRT: u8 = 3; const COBBLE: u8 = 4; const PLANKS: u8 = 5;
+const WATER: u8 = 7; const SAND: u8 = 9; const GRAVEL: u8 = 10; const LOG: u8 = 11; const LEAVES: u8 = 12;
+const COAL_ORE: u8 = 13; const IRON_ORE: u8 = 14; const GOLD_ORE: u8 = 15; const DIAMOND_ORE: u8 = 16;
+const SNOW: u8 = 17; const CACTUS: u8 = 19; const GLASS: u8 = 20; const BRICKS: u8 = 21; const CRAFTING: u8 = 22;
+const FURNACE: u8 = 23; const TORCH: u8 = 24; const LAVA: u8 = 25; const TNT: u8 = 27; const BED: u8 = 28;
+const TALLGRASS: u8 = 29; const FLOWER_R: u8 = 30; const FLOWER_Y: u8 = 31; const DEADBUSH: u8 = 32;
+const SANDSTONE: u8 = 33; const MOSSY: u8 = 34; const GOLD_BLOCK: u8 = 35; const PINE_LEAVES: u8 = 38;
+const B_OCEAN: i32 = 0; const B_BEACH: i32 = 1; const B_PLAINS: i32 = 2; const B_FOREST: i32 = 3;
+const B_DESERT: i32 = 4; const B_TUNDRA: i32 = 5; const B_MOUNTAIN: i32 = 6; const B_TAIGA: i32 = 7;
+const WORM_CELL: i32 = 64;
+const WORMS_PER_CELL: i32 = 6;
+const STRUCT_CELL: i32 = 48;
+const TAU: f64 = 6.283185307179586;
+const HALF_PI: f64 = 1.5707963267948966;
 
-struct Rng(u64);
+fn hash3(x: i32, y: i32, z: i32, s: u32) -> u32 {
+    let mut h = s ^ (x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263) ^ (z as u32).wrapping_mul(2246822519);
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    h ^= h >> 16;
+    h = h.wrapping_mul(2654435761);
+    h ^= h >> 15;
+    h
+}
+fn rnd(h: u32) -> f64 { (h & 0xFFFFFF) as f64 / 16777216.0 }
+
+fn fsin(x: f64) -> f64 {
+    let x = x - TAU * (x / TAU + 0.5).floor();
+    let x2 = x * x;
+    x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362880.0 + x2 * (-1.0 / 39916800.0 + x2 * (1.0 / 6227020800.0 + x2 * (-1.0 / 1307674368000.0))))))))
+}
+fn fcos(x: f64) -> f64 { fsin(x + HALF_PI) }
+
+struct Rng { a: u32 }
 impl Rng {
-    fn new(seed: u64) -> Rng {
-        Rng(seed ^ 0x9E37_79B9_7F4A_7C15)
-    }
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
+    fn new(s: u32) -> Rng { Rng { a: s } }
     fn f(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / ((1u64 << 53) as f64)
+        self.a = self.a.wrapping_add(0x6D2B79F5);
+        let mut t = (self.a ^ (self.a >> 15)).wrapping_mul(1 | self.a);
+        t = (t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t))) ^ t;
+        ((t ^ (t >> 14)) as f64) / 4294967296.0
     }
-    fn range(&mut self, a: i32, b: i32) -> i32 {
-        a + (self.next() % ((b - a + 1) as u64)) as i32
-    }
+    fn range(&mut self, a: i32, b: i32) -> i32 { a + (self.f() * ((b - a + 1) as f64)).floor() as i32 }
 }
 
-struct World {
-    nx: i32,
-    ny: i32,
-    nz: i32,
-    b: Vec<u8>,
-    bio: Vec<u8>,
-    reserved: Vec<bool>,
-}
+#[derive(Default, Clone, Copy)]
+struct Stats { worms: u64, carved: u64, oaks: u64, pines: u64, cacti: u64, plants: u64, cabins: u64, towers: u64 }
 
-impl World {
-    fn inb(&self, x: i32, y: i32, z: i32) -> bool {
-        x >= 0 && y >= 0 && z >= 0 && x < self.nx && y < self.ny && z < self.nz
+struct Cols { x0: i32, z0: i32, w: i32, h: i32, d: Vec<u8> }
+impl Cols {
+    /// packed like gen.js: height | biome<<8 | top<<16  (0 outside the padded grid)
+    fn at(&self, x: i32, z: i32) -> u32 {
+        let (i, j) = (x - self.x0, z - self.z0);
+        if i < 0 || j < 0 || i >= self.w || j >= self.h { return 0; }
+        let o = ((i * self.h + j) * 3) as usize;
+        self.d[o] as u32 | ((self.d[o + 1] as u32) << 8) | ((self.d[o + 2] as u32) << 16)
     }
-    fn idx(&self, x: i32, y: i32, z: i32) -> usize {
-        ((x * self.nz + z) * self.ny + y) as usize
-    }
-    fn get(&self, x: i32, y: i32, z: i32) -> u8 {
-        if !self.inb(x, y, z) {
-            return 255;
+}
+fn ground_of(v: u32) -> i32 { let ih = (v & 255) as i32; if ih < SEA { SEA } else { ih } }
+
+#[derive(Clone)]
+struct Site { kind: i32, x0: i32, z0: i32, gy: i32, r: [i32; 4] }
+
+fn site_ok(c: &Cols, x0: i32, z0: i32, sx: i32, sz: i32, max_delta: i32, resv: Option<[i32; 4]>) -> i32 {
+    let (mut lo, mut hi) = (999, -999);
+    for x in (x0 - 1)..=(x0 + sx) {
+        for z in (z0 - 1)..=(z0 + sz) {
+            if let Some(r) = resv { if x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3] { return -1; } }
+            let v = c.at(x, z);
+            let bio = ((v >> 8) & 255) as i32;
+            let g = ground_of(v);
+            if g <= SEA { return -1; }
+            if bio == B_OCEAN || bio == B_BEACH { return -1; }
+            if g < lo { lo = g; }
+            if g > hi { hi = g; }
         }
-        self.b[self.idx(x, y, z)]
+    }
+    if hi - lo > max_delta { -1 } else { hi }
+}
+
+fn cell_structs(seed: u32, c: &Cols, qx: i32, qz: i32) -> Vec<Site> {
+    let mut out: Vec<Site> = Vec::new();
+    let mut rng = Rng::new(hash3(qx, 3, qz, seed ^ 0xCAB1));
+    if rng.f() < 0.5 {
+        for _ in 0..6 {
+            let x0 = qx * STRUCT_CELL + 6 + (rng.f() * 28.0).floor() as i32;
+            let z0 = qz * STRUCT_CELL + 6 + (rng.f() * 28.0).floor() as i32;
+            let gy = site_ok(c, x0, z0, 7, 6, 1, None);
+            if gy >= 0 { out.push(Site { kind: 0, x0, z0, gy, r: [x0 - 2, z0 - 2, x0 + 8, z0 + 7] }); break; }
+        }
+    }
+    if rng.f() < 0.35 {
+        for _ in 0..6 {
+            let x0 = qx * STRUCT_CELL + 6 + (rng.f() * 30.0).floor() as i32;
+            let z0 = qz * STRUCT_CELL + 6 + (rng.f() * 30.0).floor() as i32;
+            let resv = if out.is_empty() { None } else { Some(out[0].r) };
+            let gy = site_ok(c, x0, z0, 5, 5, 2, resv);
+            if gy >= 0 { out.push(Site { kind: 1, x0, z0, gy, r: [x0 - 2, z0 - 2, x0 + 6, z0 + 6] }); break; }
+        }
+    }
+    out
+}
+
+fn floor_div(a: i32, b: i32) -> i32 { (a as f64 / b as f64).floor() as i32 }
+
+struct Chunk<'a> { x0: i32, z0: i32, b: &'a mut [u8] }
+impl<'a> Chunk<'a> {
+    fn inside(&self, x: i32, z: i32) -> bool { x >= self.x0 && x < self.x0 + CS && z >= self.z0 && z < self.z0 + CS }
+    fn get(&self, x: i32, y: i32, z: i32) -> u8 {
+        if !self.inside(x, z) || y < 0 || y >= NY { return 255; }
+        self.b[(((x - self.x0) * CS + (z - self.z0)) * NY + y) as usize]
     }
     fn set(&mut self, x: i32, y: i32, z: i32, v: u8) {
-        if self.inb(x, y, z) {
-            let i = self.idx(x, y, z);
-            self.b[i] = v;
-        }
-    }
-    fn biome(&self, x: i32, z: i32) -> u8 {
-        self.bio[(x * self.nz + z) as usize]
-    }
-    fn is_ground(b: u8) -> bool {
-        !matches!(b, AIR | TALLGRASS | FLOWER_R | FLOWER_Y | DEADBUSH | LEAVES | PINE_LEAVES | LOG | CACTUS | TORCH | 255)
-    }
-    /// y of the highest solid ground block in the column (-1 if none)
-    fn ground(&self, x: i32, z: i32) -> i32 {
-        let mut y = self.ny - 1;
-        while y >= 0 {
-            if World::is_ground(self.get(x, y, z)) {
-                return y;
-            }
-            y -= 1;
-        }
-        -1
-    }
-    fn is_reserved(&self, x: i32, z: i32) -> bool {
-        if x < 0 || z < 0 || x >= self.nx || z >= self.nz {
-            return true;
-        }
-        self.reserved[(x * self.nz + z) as usize]
-    }
-    fn reserve(&mut self, x0: i32, z0: i32, x1: i32, z1: i32) {
-        for x in x0..=x1 {
-            for z in z0..=z1 {
-                if x >= 0 && z >= 0 && x < self.nx && z < self.nz {
-                    let i = (x * self.nz + z) as usize;
-                    self.reserved[i] = true;
-                }
-            }
-        }
+        if !self.inside(x, z) || y < 0 || y >= NY { return; }
+        self.b[(((x - self.x0) * CS + (z - self.z0)) * NY + y) as usize] = v;
     }
 }
 
-#[derive(Default)]
-struct Stats {
-    worms: u32,
-    carved: u64,
-    oaks: u32,
-    pines: u32,
-    cacti: u32,
-    plants: u32,
-    cabins: u32,
-    towers: u32,
-}
+fn carvable(b: u8) -> bool { matches!(b, STONE | GRASS | DIRT | SAND | GRAVEL | COAL_ORE | IRON_ORE | GOLD_ORE | DIAMOND_ORE | SNOW | SANDSTONE) }
 
-// ---------------------------------------------------------------- caves
-fn carvable(b: u8) -> bool {
-    matches!(b, STONE | GRASS | DIRT | SAND | GRAVEL | 13 | 14 | 15 | 16 | SNOW | SANDSTONE)
-}
+fn decor_chunk(seed: u32, cols: &Cols, cx: i32, cz: i32, blocks: &mut [u8], st: &mut Stats, scache: &mut HashMap<(i32, i32), Vec<Site>>) {
+    let (x0c, z0c) = (cx * CS, cz * CS);
+    let (x1c, z1c) = (x0c + CS, z0c + CS);
+    let mut ch = Chunk { x0: x0c, z0: z0c, b: blocks };
+    let hr = |x: i32, y: i32, z: i32, salt: u32| rnd(hash3(x, y, z, seed ^ salt));
 
-fn carve_sphere(w: &mut World, cx: f64, cy: f64, cz: f64, r: f64, st: &mut Stats) {
-    let ir = r.ceil() as i32;
-    let (bx, by, bz) = (cx.floor() as i32, cy.floor() as i32, cz.floor() as i32);
-    for dx in -ir..=ir {
-        for dy in -ir..=ir {
-            for dz in -ir..=ir {
-                let d = (dx * dx) as f64 + (dy * dy) as f64 * 1.5 + (dz * dz) as f64;
-                if d > r * r {
-                    continue;
-                }
-                let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                if y < 3 || x < 2 || z < 2 || x >= w.nx - 2 || z >= w.nz - 2 || y >= w.ny - 2 {
-                    continue;
-                }
-                if !carvable(w.get(x, y, z)) {
-                    continue;
-                }
-                let wet = |b: u8| b == WATER || b == FLOW || b == ICE;
-                if wet(w.get(x, y + 1, z)) || wet(w.get(x + 1, y, z)) || wet(w.get(x - 1, y, z)) || wet(w.get(x, y, z + 1)) || wet(w.get(x, y, z - 1)) {
-                    continue;
-                }
-                w.set(x, y, z, if y <= 4 { LAVA } else { AIR });
-                st.carved += 1;
-            }
+    // ---- structures touching this chunk
+    let mut structs: Vec<Site> = Vec::new();
+    for qx in floor_div(x0c - 14, STRUCT_CELL)..=floor_div(x1c + 14, STRUCT_CELL) {
+        for qz in floor_div(z0c - 14, STRUCT_CELL)..=floor_div(z1c + 14, STRUCT_CELL) {
+            let v = scache.entry((qx, qz)).or_insert_with(|| cell_structs(seed, cols, qx, qz));
+            for s in v.iter() { structs.push(s.clone()); }
         }
     }
-}
+    let reserved = |x: i32, z: i32| structs.iter().any(|s| x >= s.r[0] && x <= s.r[2] && z >= s.r[1] && z <= s.r[3]);
 
-fn cave_worms(w: &mut World, rng: &mut Rng, count: i32, st: &mut Stats) {
-    for _ in 0..count {
-        let x0 = rng.range(14, w.nx - 15) as f64;
-        let z0 = rng.range(14, w.nz - 15) as f64;
-        let g = w.ground(x0 as i32, z0 as i32);
-        let from_surface = rng.f() < 0.4 && g > SEA + 2;
-        let mut y = if from_surface { (g - 1) as f64 } else { rng.range(9, 36) as f64 };
-        let (mut x, mut z) = (x0, z0);
-        let mut yaw = rng.f() * std::f64::consts::TAU;
-        let mut pitch: f64 = if from_surface { -0.4 } else { 0.0 };
-        let r0 = 1.3 + rng.f() * 1.5;
-        let steps = rng.range(90, 220);
-        for s in 0..steps {
-            x += pitch.cos() * yaw.cos();
-            y += pitch.sin();
-            z += pitch.cos() * yaw.sin();
-            yaw += (rng.f() - 0.5) * 0.55;
-            pitch = pitch * 0.9 + (rng.f() - 0.5) * 0.3;
-            if y < 8.0 {
-                pitch += 0.12;
-            }
-            if y > (w.ny - 14) as f64 {
-                pitch -= 0.12;
-            }
-            pitch = pitch.max(-0.7).min(0.7);
-            let r = r0 * (0.8 + 0.45 * ((s as f64) * 0.09).sin());
-            carve_sphere(w, x, y, z, r, st);
-            if x < 4.0 || z < 4.0 || x > (w.nx - 4) as f64 || z > (w.nz - 4) as f64 {
-                break;
-            }
-        }
-        st.worms += 1;
-    }
-}
-
-// ---------------------------------------------------------------- trees
-fn put_leaf(w: &mut World, x: i32, y: i32, z: i32, leaf: u8) {
-    if w.get(x, y, z) == AIR || matches!(w.get(x, y, z), TALLGRASS | FLOWER_R | FLOWER_Y) {
-        w.set(x, y, z, leaf);
-    }
-}
-
-fn oak(w: &mut World, rng: &mut Rng, x: i32, g: i32, z: i32) {
-    let h = rng.range(4, 6);
-    let top = g + h;
-    for dy in -2i32..=1 {
-        let r: i32 = if dy <= -1 { 2 } else { 1 };
-        for dx in -r..=r {
-            for dz in -r..=r {
-                if r == 2 && dx.abs() == 2 && dz.abs() == 2 && rng.f() < 0.55 {
-                    continue;
-                }
-                if r == 1 && dy == 1 && dx.abs() == 1 && dz.abs() == 1 {
-                    continue;
-                }
-                put_leaf(w, x + dx, top + dy, z + dz, LEAVES);
-            }
-        }
-    }
-    for y in (g + 1)..=top {
-        w.set(x, y, z, LOG);
-    }
-    if w.get(x, g, z) == GRASS {
-        w.set(x, g, z, DIRT);
-    }
-}
-
-fn pine(w: &mut World, rng: &mut Rng, x: i32, g: i32, z: i32) {
-    let h = rng.range(6, 9);
-    let top = g + h;
-    let mut y = g + 2;
-    while y <= top + 1 {
-        let k = top + 1 - y;
-        let r = ((k + 1) / 2).min(3);
-        for dx in -r..=r {
-            for dz in -r..=r {
-                if r == 0 {
-                    if dx == 0 && dz == 0 {
-                        put_leaf(w, x, y, z, PINE_LEAVES);
-                    }
-                } else if dx * dx + dz * dz <= r * r + 1 {
-                    put_leaf(w, x + dx, y, z + dz, PINE_LEAVES);
-                }
-            }
-        }
-        y += 1;
-    }
-    for yy in (g + 1)..=top {
-        w.set(x, yy, z, LOG);
-    }
-}
-
-fn cactus(w: &mut World, rng: &mut Rng, x: i32, g: i32, z: i32) -> bool {
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        if w.get(x + dx, g + 1, z + dz) != AIR {
-            return false;
-        }
-    }
-    let h = rng.range(1, 3);
-    for y in 1..=h {
-        w.set(x, g + y, z, CACTUS);
-    }
-    true
-}
-
-// ---------------------------------------------------------------- structures
-fn clear_box(w: &mut World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
-    for x in x0..=x1 {
-        for z in z0..=z1 {
-            for y in y0..=y1 {
-                if w.get(x, y, z) != AIR && w.get(x, y, z) != 255 {
-                    w.set(x, y, z, AIR);
-                }
-            }
-        }
-    }
-}
-
-fn site_ok(w: &World, x0: i32, z0: i32, sx: i32, sz: i32, max_delta: i32) -> Option<(i32, i32)> {
-    let mut lo = 999;
-    let mut hi = -999;
-    for x in x0 - 1..=x0 + sx {
-        for z in z0 - 1..=z0 + sz {
-            if w.is_reserved(x, z) {
-                return None;
-            }
-            let g = w.ground(x, z);
-            let b = w.get(x, g, z);
-            if g <= SEA || matches!(b, WATER | FLOW | ICE | LAVA) {
-                return None;
-            }
-            let bi = w.biome(x, z);
-            if bi == B_OCEAN || bi == B_BEACH {
-                return None;
-            }
-            lo = lo.min(g);
-            hi = hi.max(g);
-        }
-    }
-    if hi - lo > max_delta {
-        return None;
-    }
-    Some((lo, hi))
-}
-
-fn foundation(w: &mut World, x: i32, z: i32, gy: i32, mat: u8) {
-    let mut y = w.ground(x, z);
-    if y < 1 {
-        y = 1;
-    }
-    while y <= gy {
-        w.set(x, y, z, mat);
-        y += 1;
-    }
-}
-
-fn cabin(w: &mut World, rng: &mut Rng, x0: i32, z0: i32, gy: i32) {
-    let (sx, sz) = (7, 6);
-    let desert = w.biome(x0 + 3, z0 + 3) == B_DESERT;
-    let wall = if desert { SANDSTONE } else { PLANKS };
-    clear_box(w, x0 - 1, gy + 1, z0 - 1, x0 + sx, gy + 8, z0 + sz);
-    for x in x0..x0 + sx {
-        for z in z0..z0 + sz {
-            foundation(w, x, z, gy, COBBLE);
-            w.set(x, gy, z, PLANKS);
-            let edge = x == x0 || x == x0 + sx - 1 || z == z0 || z == z0 + sz - 1;
-            let corner = (x == x0 || x == x0 + sx - 1) && (z == z0 || z == z0 + sz - 1);
-            if edge {
-                for y in 1..=3 {
-                    let b = if corner { LOG } else { wall };
-                    w.set(x, gy + y, z, b);
-                }
-            }
-            w.set(x, gy + 4, z, if edge { COBBLE } else { PLANKS });
-        }
-    }
-    // windows
-    for dy in [2] {
-        for dx in [2, 4] {
-            w.set(x0 + dx, gy + dy, z0, GLASS);
-            w.set(x0 + dx, gy + dy, z0 + sz - 1, GLASS);
-        }
-        for dz in [2, 3] {
-            w.set(x0, gy + dy, z0 + dz, GLASS);
-            w.set(x0 + sx - 1, gy + dy, z0 + dz, GLASS);
-        }
-    }
-    // door (south side, centre) + porch step
-    let dxc = x0 + sx / 2;
-    w.set(dxc, gy + 1, z0 + sz - 1, AIR);
-    w.set(dxc, gy + 2, z0 + sz - 1, AIR);
-    w.set(dxc, gy + 1, z0 + sz, if rng.f() < 0.5 { AIR } else { AIR });
-    // furniture
-    w.set(x0 + 1, gy + 1, z0 + 1, CRAFTING);
-    w.set(x0 + 2, gy + 1, z0 + 1, FURNACE);
-    w.set(x0 + sx - 2, gy + 1, z0 + 1, BED);
-    w.set(x0 + 4, gy + 1, z0 + 1, TORCH);
-    w.set(x0 + 1, gy + 1, z0 + sz - 2, TORCH);
-    w.set(x0 + sx - 2, gy + 1, z0 + sz - 2, TORCH);
-    w.reserve(x0 - 2, z0 - 2, x0 + sx + 1, z0 + sz + 1);
-}
-
-fn tower(w: &mut World, rng: &mut Rng, x0: i32, z0: i32, gy: i32) {
-    let s = 5;
-    let hgt = rng.range(9, 14);
-    clear_box(w, x0 - 1, gy + 1, z0 - 1, x0 + s, gy + hgt + 2, z0 + s);
-    for x in x0..x0 + s {
-        for z in z0..z0 + s {
-            foundation(w, x, z, gy, COBBLE);
-            w.set(x, gy, z, BRICKS);
-            let edge = x == x0 || x == x0 + s - 1 || z == z0 || z == z0 + s - 1;
-            if edge {
-                let col_h = hgt - rng.range(0, 4) * (if rng.f() < 0.5 { 1 } else { 0 });
-                for y in 1..=col_h {
-                    let r = rng.f();
-                    let b = if r < 0.55 { BRICKS } else if r < 0.85 { MOSSY } else { COBBLE };
-                    if y > 2 && rng.f() < 0.05 {
-                        continue;
-                    }
-                    w.set(x, gy + y, z, b);
-                }
-            }
-        }
-    }
-    // door
-    w.set(x0 + 2, gy + 1, z0 + s - 1, AIR);
-    w.set(x0 + 2, gy + 2, z0 + s - 1, AIR);
-    // arrow slits
-    for y in [4, 8] {
-        w.set(x0 + 2, gy + y, z0, AIR);
-        w.set(x0, gy + y, z0 + 2, AIR);
-    }
-    // middle floor with a hole in one corner
-    for x in (x0 + 1)..(x0 + s - 1) {
-        for z in (z0 + 1)..(z0 + s - 1) {
-            if !(x == x0 + 1 && z == z0 + 1) {
-                w.set(x, gy + 5, z, PLANKS);
-            }
-        }
-    }
-    w.set(x0 + 3, gy + 1, z0 + 1, TORCH);
-    w.set(x0 + 3, gy + 6, z0 + 3, TORCH);
-    // treasure
-    w.set(x0 + 2, gy + 1, z0 + 2, GOLD_BLOCK);
-    w.set(x0 + 2, gy, z0 + 2, 27); // TNT under the gold
-    w.reserve(x0 - 2, z0 - 2, x0 + s + 1, z0 + s + 1);
-}
-
-fn structures(w: &mut World, rng: &mut Rng, st: &mut Stats) {
-    let mut tries = 0;
-    while st.cabins < 7 && tries < 400 {
-        tries += 1;
-        let x0 = rng.range(10, w.nx - 20);
-        let z0 = rng.range(10, w.nz - 20);
-        if let Some((_lo, hi)) = site_ok(w, x0, z0, 7, 6, 1) {
-            cabin(w, rng, x0, z0, hi);
-            st.cabins += 1;
-        }
-    }
-    tries = 0;
-    while st.towers < 5 && tries < 400 {
-        tries += 1;
-        let x0 = rng.range(10, w.nx - 18);
-        let z0 = rng.range(10, w.nz - 18);
-        if let Some((_lo, hi)) = site_ok(w, x0, z0, 5, 5, 2) {
-            tower(w, rng, x0, z0, hi);
-            st.towers += 1;
-        }
-    }
-}
-
-// ---------------------------------------------------------------- flora
-fn flora(w: &mut World, rng: &mut Rng, st: &mut Stats) {
-    let mut tree_map = vec![false; (w.nx * w.nz) as usize];
-    for x in 3..w.nx - 3 {
-        for z in 3..w.nz - 3 {
-            if w.is_reserved(x, z) {
-                continue;
-            }
-            let g = w.ground(x, z);
-            if g <= SEA || g >= w.ny - 14 {
-                continue;
-            }
-            let top = w.get(x, g, z);
-            if w.get(x, g + 1, z) != AIR {
-                continue;
-            }
-            let bio = w.biome(x, z);
-            let r = rng.f();
-            let near_tree = {
-                let mut n = false;
-                for dx in -2..=2 {
-                    for dz in -2..=2 {
-                        if tree_map[((x + dx) * w.nz + (z + dz)) as usize] {
-                            n = true;
-                        }
-                    }
-                }
-                n
-            };
+    // ---- 1. trees + cacti
+    const M: i32 = 5;
+    let gw = CS + 2 * M;
+    let mut cand = vec![0i8; (gw * gw) as usize];
+    let mut cand_r = vec![0f64; (gw * gw) as usize];
+    for i in 0..gw {
+        for j in 0..gw {
+            let (x, z) = (x0c - M + i, z0c - M + j);
+            let v = cols.at(x, z);
+            let bio = ((v >> 8) & 255) as i32;
+            let top = ((v >> 16) & 255) as u8;
+            let g = ground_of(v);
+            if g <= SEA || g >= NY - 14 || reserved(x, z) { continue; }
+            let r = hr(x, 7, z, 0x7EE5);
+            let mut kind = 0i8;
             match bio {
-                B_PLAINS => {
-                    if top == GRASS && r < 0.004 && !near_tree {
-                        oak(w, rng, x, g, z);
-                        tree_map[(x * w.nz + z) as usize] = true;
-                        st.oaks += 1;
-                    } else if top == GRASS && r < 0.16 {
-                        w.set(x, g + 1, z, TALLGRASS);
-                        st.plants += 1;
-                    } else if top == GRASS && r < 0.19 {
-                        w.set(x, g + 1, z, if rng.f() < 0.5 { FLOWER_R } else { FLOWER_Y });
-                        st.plants += 1;
-                    }
-                }
-                B_FOREST => {
-                    if top == GRASS && r < 0.05 && !near_tree {
-                        oak(w, rng, x, g, z);
-                        tree_map[(x * w.nz + z) as usize] = true;
-                        st.oaks += 1;
-                    } else if top == GRASS && r < 0.14 {
-                        w.set(x, g + 1, z, TALLGRASS);
-                        st.plants += 1;
-                    } else if top == GRASS && r < 0.15 {
-                        w.set(x, g + 1, z, if rng.f() < 0.5 { FLOWER_R } else { FLOWER_Y });
-                        st.plants += 1;
-                    }
-                }
-                B_TAIGA => {
-                    if (top == GRASS || top == SNOW) && r < 0.045 && !near_tree {
-                        pine(w, rng, x, g, z);
-                        tree_map[(x * w.nz + z) as usize] = true;
-                        st.pines += 1;
-                    } else if top == GRASS && r < 0.08 {
-                        w.set(x, g + 1, z, TALLGRASS);
-                        st.plants += 1;
-                    }
-                }
-                B_TUNDRA => {
-                    if top == SNOW && r < 0.004 && !near_tree {
-                        pine(w, rng, x, g, z);
-                        tree_map[(x * w.nz + z) as usize] = true;
-                        st.pines += 1;
-                    }
-                }
-                B_DESERT => {
-                    if top == SAND && r < 0.006 {
-                        if cactus(w, rng, x, g, z) {
-                            st.cacti += 1;
-                        }
-                    } else if top == SAND && r < 0.02 {
-                        w.set(x, g + 1, z, DEADBUSH);
-                        st.plants += 1;
-                    }
-                }
+                B_PLAINS => { if top == GRASS && r < 0.004 { kind = 1; } }
+                B_FOREST => { if top == GRASS && r < 0.05 { kind = 1; } }
+                B_TAIGA => { if (top == GRASS || top == SNOW) && r < 0.045 { kind = 2; } }
+                B_TUNDRA => { if top == SNOW && r < 0.004 { kind = 2; } }
+                B_DESERT => { if top == SAND && r < 0.006 { kind = 3; } }
                 B_MOUNTAIN => {
-                    if top == GRASS && r < 0.006 && !near_tree {
-                        oak(w, rng, x, g, z);
-                        tree_map[(x * w.nz + z) as usize] = true;
-                        st.oaks += 1;
-                    } else if top == GRASS && r < 0.05 {
-                        w.set(x, g + 1, z, TALLGRASS);
-                        st.plants += 1;
-                    } else if (top == SNOW || top == STONE) && g < 50 && r < 0.003 && !near_tree {
-                        pine(w, rng, x, g, z);
-                        tree_map[(x * w.nz + z) as usize] = true;
-                        st.pines += 1;
-                    }
+                    if top == GRASS && r < 0.006 { kind = 1; }
+                    else if (top == SNOW || top == STONE) && g < 50 && r < 0.003 { kind = 2; }
                 }
                 _ => {}
             }
+            cand[(i * gw + j) as usize] = kind;
+            cand_r[(i * gw + j) as usize] = r;
         }
     }
-    let _ = (GRAVEL, B_OCEAN);
+    let better = |i2: i32, j2: i32, r: f64, i: i32, j: i32| -> bool {
+        let r2 = cand_r[(i2 * gw + j2) as usize];
+        r2 < r || (r2 == r && (i2 * gw + j2) < (i * gw + j))
+    };
+    fn put_leaf(ch: &mut Chunk, x: i32, y: i32, z: i32, leaf: u8) {
+        let b = ch.get(x, y, z);
+        if b == AIR || b == TALLGRASS || b == FLOWER_R || b == FLOWER_Y { ch.set(x, y, z, leaf); }
+    }
+    for i in 2..(gw - 2) {
+        for j in 2..(gw - 2) {
+            let kind = cand[(i * gw + j) as usize];
+            if kind == 0 { continue; }
+            let (x, z) = (x0c - M + i, z0c - M + j);
+            let g = ground_of(cols.at(x, z));
+            let r = cand_r[(i * gw + j) as usize];
+            if kind <= 2 {
+                let mut ok = true;
+                'o: for a in -2..=2 {
+                    for b in -2..=2 {
+                        if a == 0 && b == 0 { continue; }
+                        let k2 = cand[((i + a) * gw + j + b) as usize];
+                        if k2 != 0 && k2 <= 2 && better(i + a, j + b, r, i, j) { ok = false; break 'o; }
+                    }
+                }
+                if !ok { continue; }
+                if x < x0c - 3 || x >= x1c + 3 || z < z0c - 3 || z >= z1c + 3 { continue; }
+                if kind == 1 {
+                    let h = 4 + (hr(x, 8, z, 0x0A4B) * 3.0).floor() as i32;
+                    let top = g + h;
+                    for dy in -2..=1 {
+                        let rr: i32 = if dy <= -1 { 2 } else { 1 };
+                        for dx in -rr..=rr {
+                            for dz in -rr..=rr {
+                                if rr == 2 && dx.abs() == 2 && dz.abs() == 2 && hr(x + dx, top + dy, z + dz, 0x1EAF) < 0.55 { continue; }
+                                if rr == 1 && dy == 1 && dx.abs() == 1 && dz.abs() == 1 { continue; }
+                                put_leaf(&mut ch, x + dx, top + dy, z + dz, LEAVES);
+                            }
+                        }
+                    }
+                    for y in (g + 1)..=top { ch.set(x, y, z, LOG); }
+                    if ch.get(x, g, z) == GRASS { ch.set(x, g, z, DIRT); }
+                    if ch.inside(x, z) { st.oaks += 1; }
+                } else {
+                    let h = 6 + (hr(x, 9, z, 0x91E5) * 4.0).floor() as i32;
+                    let top = g + h;
+                    for y in (g + 2)..=(top + 1) {
+                        let k = top + 1 - y;
+                        let rr = std::cmp::min((k + 1) / 2, 3);
+                        for dx in -rr..=rr {
+                            for dz in -rr..=rr {
+                                if rr == 0 { if dx == 0 && dz == 0 { put_leaf(&mut ch, x, y, z, PINE_LEAVES); } }
+                                else if dx * dx + dz * dz <= rr * rr + 1 { put_leaf(&mut ch, x + dx, y, z + dz, PINE_LEAVES); }
+                            }
+                        }
+                    }
+                    for y in (g + 1)..=top { ch.set(x, y, z, LOG); }
+                    if ch.inside(x, z) { st.pines += 1; }
+                }
+            } else if kind == 3 {
+                if !ch.inside(x, z) { continue; }
+                let mut ok = true;
+                for (a, b) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if ground_of(cols.at(x + a, z + b)) > g { ok = false; }
+                    let k2 = cand[((i + a) * gw + j + b) as usize];
+                    if k2 == 3 && better(i + a, j + b, r, i, j) { ok = false; }
+                }
+                if !ok { continue; }
+                let h = 1 + (hr(x, 10, z, 0xCAC7) * 3.0).floor() as i32;
+                for y in 1..=h { ch.set(x, g + y, z, CACTUS); }
+                st.cacti += 1;
+            }
+        }
+    }
+
+    // ---- 2. structures
+    fn clear_box(ch: &mut Chunk, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+        for x in x0..=x1 { for z in z0..=z1 { for y in y0..=y1 {
+            let b = ch.get(x, y, z);
+            if b != AIR && b != 255 { ch.set(x, y, z, AIR); }
+        } } }
+    }
+    fn foundation(ch: &mut Chunk, cols: &Cols, x: i32, z: i32, gy: i32, mat: u8) {
+        if !ch.inside(x, z) { return; }
+        let mut y = ground_of(cols.at(x, z));
+        if y < 1 { y = 1; }
+        while y <= gy { ch.set(x, y, z, mat); y += 1; }
+    }
+    for s in structs.iter() {
+        let (x0, z0, gy) = (s.x0, s.z0, s.gy);
+        if s.kind == 0 {
+            let (sx, sz) = (7, 6);
+            if x0 + sx + 1 < x0c || x0 - 2 >= x1c || z0 + sz + 1 < z0c || z0 - 2 >= z1c { continue; }
+            let desert = ((cols.at(x0 + 3, z0 + 3) >> 8) & 255) as i32 == B_DESERT;
+            let wall = if desert { SANDSTONE } else { PLANKS };
+            clear_box(&mut ch, x0 - 1, gy + 1, z0 - 1, x0 + sx, gy + 8, z0 + sz);
+            for x in x0..(x0 + sx) {
+                for z in z0..(z0 + sz) {
+                    foundation(&mut ch, cols, x, z, gy, COBBLE);
+                    ch.set(x, gy, z, PLANKS);
+                    let edge = x == x0 || x == x0 + sx - 1 || z == z0 || z == z0 + sz - 1;
+                    let corner = (x == x0 || x == x0 + sx - 1) && (z == z0 || z == z0 + sz - 1);
+                    if edge { for y in 1..=3 { ch.set(x, gy + y, z, if corner { LOG } else { wall }); } }
+                    ch.set(x, gy + 4, z, if edge { COBBLE } else { PLANKS });
+                }
+            }
+            for dx in [2, 4] { ch.set(x0 + dx, gy + 2, z0, GLASS); ch.set(x0 + dx, gy + 2, z0 + sz - 1, GLASS); }
+            for dz in [2, 3] { ch.set(x0, gy + 2, z0 + dz, GLASS); ch.set(x0 + sx - 1, gy + 2, z0 + dz, GLASS); }
+            let dxc = x0 + (sx >> 1);
+            ch.set(dxc, gy + 1, z0 + sz - 1, AIR); ch.set(dxc, gy + 2, z0 + sz - 1, AIR); ch.set(dxc, gy + 1, z0 + sz, AIR);
+            ch.set(x0 + 1, gy + 1, z0 + 1, CRAFTING); ch.set(x0 + 2, gy + 1, z0 + 1, FURNACE); ch.set(x0 + sx - 2, gy + 1, z0 + 1, BED);
+            ch.set(x0 + 4, gy + 1, z0 + 1, TORCH); ch.set(x0 + 1, gy + 1, z0 + sz - 2, TORCH); ch.set(x0 + sx - 2, gy + 1, z0 + sz - 2, TORCH);
+            if ch.inside(x0, z0) { st.cabins += 1; }
+        } else {
+            let sz = 5;
+            let hgt = 9 + (hr(x0, 11, z0, 0x70E7) * 6.0).floor() as i32;
+            if x0 + sz + 1 < x0c || x0 - 2 >= x1c || z0 + sz + 1 < z0c || z0 - 2 >= z1c { continue; }
+            clear_box(&mut ch, x0 - 1, gy + 1, z0 - 1, x0 + sz, gy + hgt + 2, z0 + sz);
+            for x in x0..(x0 + sz) {
+                for z in z0..(z0 + sz) {
+                    foundation(&mut ch, cols, x, z, gy, COBBLE);
+                    ch.set(x, gy, z, BRICKS);
+                    let edge = x == x0 || x == x0 + sz - 1 || z == z0 || z == z0 + sz - 1;
+                    if edge {
+                        let col_h = hgt - if hr(x, 12, z, 0xC01) < 0.5 { (hr(x, 13, z, 0xC02) * 5.0).floor() as i32 } else { 0 };
+                        for y in 1..=col_h {
+                            let r = hr(x, gy + y, z, 0xB41C);
+                            let b = if r < 0.55 { BRICKS } else if r < 0.85 { MOSSY } else { COBBLE };
+                            if y > 2 && hr(x, gy + y, z, 0x5A1) < 0.05 { continue; }
+                            ch.set(x, gy + y, z, b);
+                        }
+                    }
+                }
+            }
+            ch.set(x0 + 2, gy + 1, z0 + sz - 1, AIR); ch.set(x0 + 2, gy + 2, z0 + sz - 1, AIR);
+            for y in [4, 8] { ch.set(x0 + 2, gy + y, z0, AIR); ch.set(x0, gy + y, z0 + 2, AIR); }
+            for x in (x0 + 1)..(x0 + sz - 1) { for z in (z0 + 1)..(z0 + sz - 1) { if !(x == x0 + 1 && z == z0 + 1) { ch.set(x, gy + 5, z, PLANKS); } } }
+            ch.set(x0 + 3, gy + 1, z0 + 1, TORCH); ch.set(x0 + 3, gy + 6, z0 + 3, TORCH);
+            ch.set(x0 + 2, gy + 1, z0 + 2, GOLD_BLOCK); ch.set(x0 + 2, gy, z0 + 2, TNT);
+            if ch.inside(x0, z0) { st.towers += 1; }
+        }
+    }
+
+    // ---- 3. ground cover
+    for lx in 0..CS {
+        for lz in 0..CS {
+            let (x, z) = (x0c + lx, z0c + lz);
+            let v = cols.at(x, z);
+            let bio = ((v >> 8) & 255) as i32;
+            let top = ((v >> 16) & 255) as u8;
+            let g = ground_of(v);
+            if g <= SEA || g >= NY - 14 || reserved(x, z) { continue; }
+            if ch.get(x, g, z) != top || ch.get(x, g + 1, z) != AIR { continue; }
+            let r = hr(x, 7, z, 0x7EE5);
+            let fl = if hr(x, 1, z, 0xF10E) < 0.5 { FLOWER_R } else { FLOWER_Y };
+            let mut p = 0u8;
+            match bio {
+                B_PLAINS => { if top == GRASS { p = if r < 0.16 { TALLGRASS } else if r < 0.19 { fl } else { 0 }; } }
+                B_FOREST => { if top == GRASS { p = if r < 0.14 { TALLGRASS } else if r < 0.15 { fl } else { 0 }; } }
+                B_TAIGA => { if top == GRASS && r < 0.08 { p = TALLGRASS; } }
+                B_DESERT => { if top == SAND && r >= 0.006 && r < 0.02 { p = DEADBUSH; } }
+                B_MOUNTAIN => { if top == GRASS && r < 0.05 { p = TALLGRASS; } }
+                _ => {}
+            }
+            if p != 0 { ch.set(x, g + 1, z, p); st.plants += 1; }
+        }
+    }
+
+    // ---- 4. cave worms
+    const REACH: i32 = 140;
+    let wet = |x: i32, y: i32, z: i32| -> bool { let v = cols.at(x, z); y > (v & 255) as i32 && y <= SEA };
+    for qx in floor_div(x0c - REACH, WORM_CELL)..=floor_div(x1c + REACH, WORM_CELL) {
+        for qz in floor_div(z0c - REACH, WORM_CELL)..=floor_div(z1c + REACH, WORM_CELL) {
+            for wi in 0..WORMS_PER_CELL {
+                let mut rng = Rng::new(hash3(qx, wi, qz, seed ^ 0x57A1));
+                let sx0 = (qx * WORM_CELL) as f64 + rng.f() * WORM_CELL as f64;
+                let sz0 = (qz * WORM_CELL) as f64 + rng.f() * WORM_CELL as f64;
+                let want_surface = rng.f() < 0.4;
+                let ry_deep = rng.range(9, 36);
+                let mut yaw = rng.f() * TAU;
+                let r0 = 1.3 + rng.f() * 1.5;
+                let steps = rng.range(70, 130);
+                let bound = steps as f64 + r0 * 1.25 + 4.0;
+                if sx0 + bound < x0c as f64 || sx0 - bound > x1c as f64 || sz0 + bound < z0c as f64 || sz0 - bound > z1c as f64 { continue; }
+                let ih0 = (cols.at(sx0.floor() as i32, sz0.floor() as i32) & 255) as i32;
+                let from_surface = want_surface && ih0 > SEA + 2;
+                let mut y = if from_surface { (ih0 - 1) as f64 } else { ry_deep as f64 };
+                let (mut x, mut z) = (sx0, sz0);
+                let mut pitch: f64 = if from_surface { -0.4 } else { 0.0 };
+                st.worms += 1;
+                for s in 0..steps {
+                    let cp = fcos(pitch);
+                    x += cp * fcos(yaw); y += fsin(pitch); z += cp * fsin(yaw);
+                    yaw += (rng.f() - 0.5) * 0.55;
+                    pitch = pitch * 0.9 + (rng.f() - 0.5) * 0.3;
+                    if y < 8.0 { pitch += 0.12; }
+                    if y > (NY - 14) as f64 { pitch -= 0.12; }
+                    if pitch > 0.7 { pitch = 0.7; }
+                    if pitch < -0.7 { pitch = -0.7; }
+                    let r = r0 * (0.8 + 0.45 * fsin(s as f64 * 0.09));
+                    if x + r + 1.0 < x0c as f64 || x - r - 1.0 >= x1c as f64 || z + r + 1.0 < z0c as f64 || z - r - 1.0 >= z1c as f64 { continue; }
+                    let ir = r.ceil() as i32;
+                    let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+                    for dx in -ir..=ir { for dy in -ir..=ir { for dz in -ir..=ir {
+                        let d = (dx * dx) as f64 + (dy * dy) as f64 * 1.5 + (dz * dz) as f64;
+                        if d > r * r { continue; }
+                        let (px, py, pz) = (bx + dx, by + dy, bz + dz);
+                        if !ch.inside(px, pz) { continue; }
+                        if py < 3 || py >= NY - 2 { continue; }
+                        let idx = (((px - x0c) * CS + (pz - z0c)) * NY + py) as usize;
+                        if !carvable(ch.b[idx]) { continue; }
+                        if wet(px, py + 1, pz) || wet(px + 1, py, pz) || wet(px - 1, py, pz) || wet(px, py, pz + 1) || wet(px, py, pz - 1) { continue; }
+                        ch.b[idx] = if py <= 4 { LAVA } else { AIR };
+                        st.carved += 1;
+                    } } }
+                }
+            }
+        }
+    }
+
+    // ---- 5. support clean-up
+    for lx in 0..CS {
+        for lz in 0..CS {
+            let base = ((lx * CS + lz) * NY) as usize;
+            for y in 1..NY as usize {
+                let b = ch.b[base + y];
+                if b == TALLGRASS || b == FLOWER_R || b == FLOWER_Y || b == DEADBUSH || b == CACTUS {
+                    let u = ch.b[base + y - 1];
+                    if u == AIR || u == LAVA || u == WATER { ch.b[base + y] = AIR; }
+                }
+            }
+        }
+    }
 }
 
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if a.len() < 8 {
-        eprintln!("usage: decor seed nx ny nz world biomes out");
+    if a.len() < 13 {
+        eprintln!("usage: decor seed cx0 cz0 ncx ncz colx0 colz0 colw colh region cols out");
         std::process::exit(2);
     }
-    let seed: u64 = a[1].parse().unwrap();
-    let nx: i32 = a[2].parse().unwrap();
-    let ny: i32 = a[3].parse().unwrap();
-    let nz: i32 = a[4].parse().unwrap();
-    let blocks = fs::read(&a[5]).expect("read world");
-    let bio = fs::read(&a[6]).expect("read biomes");
-    if blocks.len() != (nx * ny * nz) as usize || bio.len() != (nx * nz) as usize {
+    let p = |i: usize| -> i32 { a[i].parse().expect("int arg") };
+    let seed: u32 = a[1].parse::<u64>().expect("seed") as u32;
+    let (cx0, cz0, ncx, ncz) = (p(2), p(3), p(4), p(5));
+    let (colx0, colz0, colw, colh) = (p(6), p(7), p(8), p(9));
+    let mut region = fs::read(&a[10]).expect("read region");
+    let cd = fs::read(&a[11]).expect("read cols");
+    if region.len() != (ncx * ncz * CS * CS * NY) as usize || cd.len() != (colw * colh * 3) as usize {
         eprintln!("size mismatch");
         std::process::exit(3);
     }
-    let mut w = World { nx, ny, nz, b: blocks, bio, reserved: vec![false; (nx * nz) as usize] };
-    let mut rng = Rng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0xD1B5_4A32_D192_ED03);
+    let cols = Cols { x0: colx0, z0: colz0, w: colw, h: colh, d: cd };
     let mut st = Stats::default();
-    cave_worms(&mut w, &mut rng, (nx * nz / 520) as i32, &mut st);
-    structures(&mut w, &mut rng, &mut st);
-    flora(&mut w, &mut rng, &mut st);
-    fs::write(&a[7], &w.b).expect("write world");
-    println!(
-        "{{\"worms\":{},\"carved\":{},\"oaks\":{},\"pines\":{},\"cacti\":{},\"plants\":{},\"cabins\":{},\"towers\":{}}}",
-        st.worms, st.carved, st.oaks, st.pines, st.cacti, st.plants, st.cabins, st.towers
-    );
+    let mut cache: HashMap<(i32, i32), Vec<Site>> = HashMap::new();
+    for i in 0..ncx {
+        for j in 0..ncz {
+            let k = (i * ncz + j) as usize * (CS * CS * NY) as usize;
+            let slice = &mut region[k..k + (CS * CS * NY) as usize];
+            decor_chunk(seed, &cols, cx0 + i, cz0 + j, slice, &mut st, &mut cache);
+        }
+    }
+    fs::write(&a[12], &region).expect("write out");
+    println!("{{\"worms\":{},\"carved\":{},\"oaks\":{},\"pines\":{},\"cacti\":{},\"plants\":{},\"cabins\":{},\"towers\":{}}}",
+        st.worms, st.carved, st.oaks, st.pines, st.cacti, st.plants, st.cabins, st.towers);
 }
 '''
 
-# ------------------------------------------------------- the game (HTML + CSS + JS, WebGL)
 GAME_TEMPLATE = r'''<!DOCTYPE html>
 <html lang="zh">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MineKaggle</title>
+<title>MineKaggle v2</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none;-webkit-user-select:none}
@@ -864,6 +840,8 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
 #loading{position:absolute;inset:0;z-index:50;background:radial-gradient(circle at 50% 40%,#16233b,#05080f);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px}
 #lbarw{width:min(420px,70%);height:14px;background:#111;border:2px solid #556;border-radius:7px;overflow:hidden}#lbar{height:100%;width:0;background:linear-gradient(90deg,#3fae3f,#9cf06a);transition:width .15s}#lt{font-size:14px;color:#aac;text-align:center;padding:0 20px}
 
+.set select{width:100%;background:#1b2230;color:#fff;border:1px solid #556;border-radius:4px;padding:4px;font-size:12px}
+#dbg{white-space:pre}
 </style>
 </head>
 <body>
@@ -888,7 +866,7 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
   <div id="cursor"></div>
   <div id="menu"></div>
   <div id="loading">
-    <div class="logo">MINE<span>KAGGLE</span></div>
+    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v2</small></div>
     <div id="lbarw"><div id="lbar"></div></div>
     <div id="lt">启动中…</div>
   </div>
@@ -896,6 +874,450 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
 <script>
 window.__MK = /*__MK_DATA__*/null;
 </script>
+<script id="mk-gen-src" type="text/plain">
+/* ============================================================================
+ *  MineKaggle v2  -  gen.js   (chunk-addressable infinite world generator)
+ *
+ *  Every voxel of the infinite world is a PURE FUNCTION of (seed, x, y, z).
+ *  There is no global state, no sequential RNG shared between chunks, so
+ *    - chunks can be generated in any order, on any thread, in any language;
+ *    - terrain.c (C) and decor.rs (Rust) reproduce exactly the same bytes
+ *      (the browser verifies this at start-up: "native parity check").
+ *
+ *  Voxel layout of one chunk:  idx = (lx*16 + lz)*NY + y      (y fastest)
+ *  This file runs unchanged inside a Web Worker, on the main thread, or in Node.
+ * ========================================================================== */
+(function (root) {
+'use strict';
+const NY = 64, SEA = 22, CS = 16;
+const AIR = 0, STONE = 1, GRASS = 2, DIRT = 3, COBBLE = 4, PLANKS = 5, BEDROCK = 6, WATER = 7, FLOW = 8, SAND = 9, GRAVEL = 10, LOG = 11, LEAVES = 12,
+  COAL_ORE = 13, IRON_ORE = 14, GOLD_ORE = 15, DIAMOND_ORE = 16, SNOW = 17, ICE = 18, CACTUS = 19, GLASS = 20, BRICKS = 21, CRAFTING = 22, FURNACE = 23,
+  TORCH = 24, LAVA = 25, TNT = 27, BED = 28, TALLGRASS = 29, FLOWER_R = 30, FLOWER_Y = 31, DEADBUSH = 32, SANDSTONE = 33, MOSSY = 34, GOLD_BLOCK = 35, PINE_LEAVES = 38;
+const B_OCEAN = 0, B_BEACH = 1, B_PLAINS = 2, B_FOREST = 3, B_DESERT = 4, B_TUNDRA = 5, B_MOUNTAIN = 6, B_TAIGA = 7;
+
+/* ------------------------------------------------------------------ hashing / noise */
+function hash3(x, y, z, s) {
+  let h = (s ^ Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 2246822519)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  h = Math.imul(h, 2654435761) >>> 0;
+  h = (h ^ (h >>> 15)) >>> 0;
+  return h;
+}
+const rnd = h => (h & 0xFFFFFF) / 16777216.0;
+const fade = t => t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp01 = v => v < 0 ? 0 : (v > 1 ? 1 : v);
+function smooth(a, b, v) { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); }
+function noise2(x, z, s) {
+  const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi, u = fade(xf), v = fade(zf);
+  const a = rnd(hash3(xi, 0, zi, s)), b = rnd(hash3(xi + 1, 0, zi, s)), c = rnd(hash3(xi, 0, zi + 1, s)), d = rnd(hash3(xi + 1, 0, zi + 1, s));
+  return lerp(lerp(a, b, u), lerp(c, d, u), v);
+}
+function noise3(x, y, z, s) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z), xf = x - xi, yf = y - yi, zf = z - zi, u = fade(xf), v = fade(yf), w = fade(zf);
+  const c000 = rnd(hash3(xi, yi, zi, s)), c100 = rnd(hash3(xi + 1, yi, zi, s));
+  const c010 = rnd(hash3(xi, yi + 1, zi, s)), c110 = rnd(hash3(xi + 1, yi + 1, zi, s));
+  const c001 = rnd(hash3(xi, yi, zi + 1, s)), c101 = rnd(hash3(xi + 1, yi, zi + 1, s));
+  const c011 = rnd(hash3(xi, yi + 1, zi + 1, s)), c111 = rnd(hash3(xi + 1, yi + 1, zi + 1, s));
+  const x00 = lerp(c000, c100, u), x10 = lerp(c010, c110, u), x01 = lerp(c001, c101, u), x11 = lerp(c011, c111, u);
+  return lerp(lerp(x00, x10, v), lerp(x01, x11, v), w);
+}
+function fbm2(x, z, oct, s) {
+  let sum = 0, amp = 1, norm = 0, f = 1;
+  for (let i = 0; i < oct; i++) { sum += amp * noise2(x * f, z * f, (s + i * 101) >>> 0); norm += amp; amp *= 0.5; f *= 2.0; }
+  return sum / norm;
+}
+function fbm3(x, y, z, oct, s) {
+  let sum = 0, amp = 1, norm = 0, f = 1;
+  for (let i = 0; i < oct; i++) { sum += amp * noise3(x * f, y * f, z * f, (s + i * 131) >>> 0); norm += amp; amp *= 0.5; f *= 2.0; }
+  return sum / norm;
+}
+/* deterministic trig (plain IEEE ops only -> bit-identical in C, Rust and JS) */
+const PI = 3.141592653589793, TAU = 6.283185307179586, HALF_PI = 1.5707963267948966;
+function fsin(x) {
+  x = x - TAU * Math.floor(x / TAU + 0.5);
+  const x2 = x * x;
+  return x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362880.0 + x2 * (-1.0 / 39916800.0 + x2 * (1.0 / 6227020800.0 + x2 * (-1.0 / 1307674368000.0))))))));
+}
+const fcos = x => fsin(x + HALF_PI);
+/* mulberry32 */
+function Rng(seed) { this.a = seed >>> 0; }
+Rng.prototype.f = function () {
+  this.a = (this.a + 0x6D2B79F5) >>> 0;
+  let t = Math.imul(this.a ^ (this.a >>> 15), 1 | this.a);
+  t = ((t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t) >>> 0;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296.0;
+};
+Rng.prototype.range = function (a, b) { return a + Math.floor(this.f() * (b - a + 1)); };
+
+/* ------------------------------------------------------------------ column model */
+const colCache = new Map();
+let colSeed = -1;
+const ckey = (x, z) => (x + 16777216) * 33554432 + (z + 16777216);
+/* terrain description of one (x,z) column. Returns packed ih | bio<<8 | top<<16 and fills S.* */
+const S = {fill: 0, fdepth: 0, tempH: 0, ih: 0, bio: 0, top: 0, hills: 0};
+function columnFull(seed, x, z) {
+  const fx = x, fz = z;
+  const cont = fbm2(fx * 0.011, fz * 0.011, 4, (seed + 11) >>> 0);
+  const mount = fbm2(fx * 0.022 + 100.0, fz * 0.022 + 100.0, 4, (seed + 23) >>> 0);
+  const hills = fbm2(fx * 0.045, fz * 0.045, 3, (seed + 37) >>> 0);
+  const temp = fbm2(fx * 0.017 + 500.0, fz * 0.017 + 500.0, 3, (seed + 51) >>> 0);
+  const humid = fbm2(fx * 0.019 + 900.0, fz * 0.019 + 900.0, 3, (seed + 67) >>> 0);
+  const t = (cont - 0.5) * 3.2;
+  let h = SEA + 8.0 + t * 15.0 + (hills - 0.5) * 10.0;
+  const mf = smooth(0.52, 0.72, mount) * smooth(0.42, 0.58, cont);
+  h += mf * 30.0 * (0.55 + hills * 0.9);
+  if (h > NY - 4) h = NY - 4;
+  if (h < 4) h = 4;
+  const ih = Math.trunc(h);
+  const tempH = temp - (h > 40 ? (h - 40) * 0.012 : 0.0);
+  let bio;
+  if (ih < SEA - 1) bio = B_OCEAN;
+  else if (ih <= SEA + 1) bio = B_BEACH;
+  else if (ih >= SEA + 17) bio = B_MOUNTAIN;
+  else if (tempH < 0.42) bio = humid > 0.5 ? B_TAIGA : B_TUNDRA;
+  else if (tempH > 0.57 && humid < 0.50) bio = B_DESERT;
+  else if (humid > 0.5) bio = B_FOREST;
+  else bio = B_PLAINS;
+  let top = DIRT, fill = DIRT, fdepth = 3;
+  switch (bio) {
+    case B_OCEAN: { const gn = noise2(fx * 0.08, fz * 0.08, (seed + 77) >>> 0); top = gn > 0.62 ? GRAVEL : SAND; fill = top === GRAVEL ? GRAVEL : SAND; fdepth = 3; break; }
+    case B_BEACH: top = SAND; fill = SAND; fdepth = 3; break;
+    case B_DESERT: top = SAND; fill = SANDSTONE; fdepth = 4; break;
+    case B_TUNDRA: top = SNOW; fill = DIRT; fdepth = 3; break;
+    case B_TAIGA: top = GRASS; fill = DIRT; fdepth = 3; break;
+    case B_MOUNTAIN:
+      if (ih >= 46 || tempH < 0.36) { top = SNOW; fill = STONE; fdepth = 0; }
+      else if (noise2(fx * 0.12, fz * 0.12, (seed + 79) >>> 0) > 0.6) { top = GRAVEL; fill = STONE; fdepth = 0; }
+      else if (ih < 38) { top = GRASS; fill = DIRT; fdepth = 2; }
+      else { top = STONE; fill = STONE; fdepth = 0; }
+      break;
+    default: top = GRASS; fill = DIRT; fdepth = 3 + Math.trunc(hills * 2); break;
+  }
+  S.fill = fill; S.fdepth = fdepth; S.tempH = tempH; S.ih = ih; S.bio = bio; S.top = top; S.hills = hills;
+  return ih | (bio << 8) | (top << 16);
+}
+function colAt(seed, x, z) {
+  if (colSeed !== seed) { colCache.clear(); colSeed = seed; }
+  const k = ckey(x, z); let v = colCache.get(k);
+  if (v === undefined) { if (colCache.size > 600000) colCache.clear(); v = columnFull(seed, x, z); colCache.set(k, v); }
+  return v;
+}
+const groundOf = v => { const ih = v & 255; return ih < SEA ? SEA : ih; };
+
+/* ------------------------------------------------------------------ terrain (C stage) */
+function terrainChunk(seed, cx, cz, blocks, biomes, heights) {
+  blocks.fill(0);
+  const gx0 = cx * CS, gz0 = cz * CS;
+  for (let lx = 0; lx < CS; lx++) for (let lz = 0; lz < CS; lz++) {
+    const x = gx0 + lx, z = gz0 + lz, fx = x, fz = z;
+    const v = columnFull(seed, x, z);
+    if (colSeed === seed) colCache.set(ckey(x, z), v);
+    const ih = S.ih, bio = S.bio, top = S.top, fill = S.fill, fdepth = S.fdepth, tempH = S.tempH;
+    biomes[lx * CS + lz] = bio; heights[lx * CS + lz] = ih;
+    const base = (lx * CS + lz) * NY;
+    for (let y = 0; y < NY; y++) {
+      let b = AIR;
+      if (y === 0) b = BEDROCK;
+      else if (y <= 2 && rnd(hash3(x, y, z, (seed + 5) >>> 0)) < (y === 1 ? 0.7 : 0.3)) b = BEDROCK;
+      else if (y < ih) {
+        const depth = ih - y;
+        b = STONE;
+        if (depth <= fdepth) b = fill;
+        if (b === STONE) {
+          if (y <= 11 && noise3(fx * 0.23, y * 0.23, fz * 0.23, (seed + 201) >>> 0) > 0.968) b = DIAMOND_ORE;
+          else if (y <= 18 && noise3(fx * 0.20, y * 0.20, fz * 0.20, (seed + 211) >>> 0) > 0.952) b = GOLD_ORE;
+          else if (y <= 36 && noise3(fx * 0.19, y * 0.19, fz * 0.19, (seed + 221) >>> 0) > 0.93) b = IRON_ORE;
+          else if (y <= 54 && noise3(fx * 0.17, y * 0.17, fz * 0.17, (seed + 231) >>> 0) > 0.905) b = COAL_ORE;
+          else if (noise3(fx * 0.11, y * 0.11, fz * 0.11, (seed + 241) >>> 0) > 0.935) b = GRAVEL;
+          else if (noise3(fx * 0.10, y * 0.10, fz * 0.10, (seed + 251) >>> 0) > 0.94) b = DIRT;
+        }
+        if (y >= 3 && y < ih - 2 && depth > fdepth) {
+          const a = fbm3(fx * 0.040, y * 0.062, fz * 0.040, 2, (seed + 301) >>> 0);
+          let carve = a > 0.69;
+          if (!carve) {
+            const p = noise3(fx * 0.028, y * 0.045, fz * 0.028, (seed + 311) >>> 0) - 0.5;
+            const q = noise3(fx * 0.028, y * 0.045 + 50.0, fz * 0.028, (seed + 317) >>> 0) - 0.5;
+            carve = (p * p + q * q) < 0.0007;
+          }
+          if (carve) b = (y <= 4) ? LAVA : AIR;
+        }
+      } else if (y === ih) b = top;
+      else if (y <= SEA) { b = WATER; if (y === SEA && bio === B_OCEAN && tempH < 0.30) b = ICE; }
+      blocks[base + y] = b;
+    }
+    if (ih < SEA && blocks[base + ih] === GRASS) blocks[base + ih] = DIRT;
+  }
+}
+
+/* ------------------------------------------------------------------ decor (Rust stage) */
+const WORM_CELL = 64, WORMS_PER_CELL = 6, STRUCT_CELL = 48;
+const CARVABLE = new Uint8Array(256);
+for (const b of [STONE, GRASS, DIRT, SAND, GRAVEL, COAL_ORE, IRON_ORE, GOLD_ORE, DIAMOND_ORE, SNOW, SANDSTONE]) CARVABLE[b] = 1;
+
+function siteOk(seed, x0, z0, sx, sz, maxDelta, resv) {
+  let lo = 999, hi = -999;
+  for (let x = x0 - 1; x <= x0 + sx; x++) for (let z = z0 - 1; z <= z0 + sz; z++) {
+    if (resv && x >= resv[0] && x <= resv[2] && z >= resv[1] && z <= resv[3]) return -1;
+    const v = colAt(seed, x, z), ih = v & 255, bio = (v >> 8) & 255, g = groundOf(v);
+    if (g <= SEA) return -1;
+    if (bio === B_OCEAN || bio === B_BEACH) return -1;
+    if (g < lo) lo = g; if (g > hi) hi = g;
+  }
+  return hi - lo > maxDelta ? -1 : hi;
+}
+/* deterministic structure sites of one 48x48 cell: [{kind,x0,z0,gy,r:[x0,z0,x1,z1]}] */
+const structCache = new Map();
+function cellStructs(seed, qx, qz) {
+  const key = seed + ':' + qx + ':' + qz; let out = structCache.get(key); if (out) return out;
+  out = [];
+  const rng = new Rng(hash3(qx, 3, qz, (seed ^ 0xCAB1) >>> 0));
+  if (rng.f() < 0.5) {
+    for (let t = 0; t < 6; t++) {
+      const x0 = qx * STRUCT_CELL + 6 + Math.floor(rng.f() * 28), z0 = qz * STRUCT_CELL + 6 + Math.floor(rng.f() * 28);
+      const gy = siteOk(seed, x0, z0, 7, 6, 1, null);
+      if (gy >= 0) { out.push({kind: 0, x0, z0, gy, r: [x0 - 2, z0 - 2, x0 + 8, z0 + 7]}); break; }
+    }
+  }
+  if (rng.f() < 0.35) {
+    for (let t = 0; t < 6; t++) {
+      const x0 = qx * STRUCT_CELL + 6 + Math.floor(rng.f() * 30), z0 = qz * STRUCT_CELL + 6 + Math.floor(rng.f() * 30);
+      const gy = siteOk(seed, x0, z0, 5, 5, 2, out.length ? out[0].r : null);
+      if (gy >= 0) { out.push({kind: 1, x0, z0, gy, r: [x0 - 2, z0 - 2, x0 + 6, z0 + 6]}); break; }
+    }
+  }
+  if (structCache.size > 4000) structCache.clear();
+  structCache.set(key, out);
+  return out;
+}
+
+function decorChunk(seed, cx, cz, blocks, stats) {
+  const X0 = cx * CS, Z0 = cz * CS, X1 = X0 + CS, Z1 = Z0 + CS;
+  const st = stats || {worms: 0, carved: 0, oaks: 0, pines: 0, cacti: 0, plants: 0, cabins: 0, towers: 0};
+  const get = (x, y, z) => (x < X0 || x >= X1 || z < Z0 || z >= Z1 || y < 0 || y >= NY) ? 255 : blocks[((x - X0) * CS + (z - Z0)) * NY + y];
+  const set = (x, y, z, v) => { if (x < X0 || x >= X1 || z < Z0 || z >= Z1 || y < 0 || y >= NY) return; blocks[((x - X0) * CS + (z - Z0)) * NY + y] = v; };
+  const hr = (x, y, z, salt) => rnd(hash3(x, y, z, (seed ^ salt) >>> 0));
+  /* ---- structures touching this chunk (+ reservation zones) ---- */
+  const structs = [];
+  for (let qx = Math.floor((X0 - 14) / STRUCT_CELL); qx <= Math.floor((X1 + 14) / STRUCT_CELL); qx++)
+    for (let qz = Math.floor((Z0 - 14) / STRUCT_CELL); qz <= Math.floor((Z1 + 14) / STRUCT_CELL); qz++)
+      for (const s of cellStructs(seed, qx, qz)) structs.push(s);
+  const reserved = (x, z) => { for (const s of structs) if (x >= s.r[0] && x <= s.r[2] && z >= s.r[1] && z <= s.r[3]) return true; return false; };
+
+  /* ---- 1. trees + cacti ---- */
+  const M = 5, GW = CS + 2 * M, cand = new Int8Array(GW * GW), candR = new Float64Array(GW * GW);
+  for (let i = 0; i < GW; i++) for (let j = 0; j < GW; j++) {
+    const x = X0 - M + i, z = Z0 - M + j, v = colAt(seed, x, z), bio = (v >> 8) & 255, top = (v >> 16) & 255, g = groundOf(v);
+    if (g <= SEA || g >= NY - 14 || reserved(x, z)) continue;
+    const r = hr(x, 7, z, 0x7EE5); let kind = 0;
+    switch (bio) {
+      case B_PLAINS: if (top === GRASS && r < 0.004) kind = 1; break;
+      case B_FOREST: if (top === GRASS && r < 0.05) kind = 1; break;
+      case B_TAIGA: if ((top === GRASS || top === SNOW) && r < 0.045) kind = 2; break;
+      case B_TUNDRA: if (top === SNOW && r < 0.004) kind = 2; break;
+      case B_DESERT: if (top === SAND && r < 0.006) kind = 3; break;
+      case B_MOUNTAIN: if (top === GRASS && r < 0.006) kind = 1; else if ((top === SNOW || top === STONE) && g < 50 && r < 0.003) kind = 2; break;
+    }
+    cand[i * GW + j] = kind; candR[i * GW + j] = r;
+  }
+  const better = (i2, j2, r, i, j) => { // is candidate (i2,j2) preferred over (i,j)?
+    const r2 = candR[i2 * GW + j2]; return r2 < r || (r2 === r && (i2 * GW + j2) < (i * GW + j));
+  };
+  const putLeaf = (x, y, z, leaf) => { const b = get(x, y, z); if (b === AIR || b === TALLGRASS || b === FLOWER_R || b === FLOWER_Y) set(x, y, z, leaf); };
+  for (let i = 2; i < GW - 2; i++) for (let j = 2; j < GW - 2; j++) {
+    const kind = cand[i * GW + j]; if (!kind) continue;
+    const x = X0 - M + i, z = Z0 - M + j, g = groundOf(colAt(seed, x, z)), r = candR[i * GW + j];
+    if (kind <= 2) {
+      let ok = true;
+      for (let a = -2; a <= 2 && ok; a++) for (let b = -2; b <= 2; b++) { if (!a && !b) continue; const k2 = cand[(i + a) * GW + j + b]; if (k2 && k2 <= 2 && better(i + a, j + b, r, i, j)) { ok = false; break; } }
+      if (!ok) continue;
+      if (x < X0 - 3 || x >= X1 + 3 || z < Z0 - 3 || z >= Z1 + 3) continue;
+      if (kind === 1) {
+        const h = 4 + Math.floor(hr(x, 8, z, 0x0A4B) * 3), top = g + h;
+        for (let dy = -2; dy <= 1; dy++) {
+          const rr = dy <= -1 ? 2 : 1;
+          for (let dx = -rr; dx <= rr; dx++) for (let dz = -rr; dz <= rr; dz++) {
+            if (rr === 2 && Math.abs(dx) === 2 && Math.abs(dz) === 2 && hr(x + dx, top + dy, z + dz, 0x1EAF) < 0.55) continue;
+            if (rr === 1 && dy === 1 && Math.abs(dx) === 1 && Math.abs(dz) === 1) continue;
+            putLeaf(x + dx, top + dy, z + dz, LEAVES);
+          }
+        }
+        for (let y = g + 1; y <= top; y++) set(x, y, z, LOG);
+        if (get(x, g, z) === GRASS) set(x, g, z, DIRT);
+        if (x >= X0 && x < X1 && z >= Z0 && z < Z1) st.oaks++;
+      } else {
+        const h = 6 + Math.floor(hr(x, 9, z, 0x91E5) * 4), top = g + h;
+        for (let y = g + 2; y <= top + 1; y++) {
+          const k = top + 1 - y, rr = Math.min(Math.floor((k + 1) / 2), 3);
+          for (let dx = -rr; dx <= rr; dx++) for (let dz = -rr; dz <= rr; dz++) {
+            if (rr === 0) { if (dx === 0 && dz === 0) putLeaf(x, y, z, PINE_LEAVES); }
+            else if (dx * dx + dz * dz <= rr * rr + 1) putLeaf(x + dx, y, z + dz, PINE_LEAVES);
+          }
+        }
+        for (let y = g + 1; y <= top; y++) set(x, y, z, LOG);
+        if (x >= X0 && x < X1 && z >= Z0 && z < Z1) st.pines++;
+      }
+    } else if (kind === 3) {
+      if (x < X0 || x >= X1 || z < Z0 || z >= Z1) continue;
+      let ok = true;
+      for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        if (groundOf(colAt(seed, x + a, z + b)) > g) ok = false;
+        const k2 = cand[(i + a) * GW + j + b]; if (k2 === 3 && better(i + a, j + b, r, i, j)) ok = false;
+      }
+      if (!ok) continue;
+      const h = 1 + Math.floor(hr(x, 10, z, 0xCAC7) * 3);
+      for (let y = 1; y <= h; y++) set(x, g + y, z, CACTUS);
+      st.cacti++;
+    }
+  }
+
+  /* ---- 2. structures (cabins, ruined towers) ---- */
+  const clearBox = (x0, y0, z0, x1, y1, z1) => { for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) { const b = get(x, y, z); if (b !== AIR && b !== 255) set(x, y, z, AIR); } };
+  const foundation = (x, z, gy, mat) => { if (x < X0 || x >= X1 || z < Z0 || z >= Z1) return; let y = groundOf(colAt(seed, x, z)); if (y < 1) y = 1; for (; y <= gy; y++) set(x, y, z, mat); };
+  for (const s of structs) {
+    const x0 = s.x0, z0 = s.z0, gy = s.gy;
+    if (s.kind === 0) {
+      const sx = 7, sz = 6;
+      if (x0 + sx + 1 < X0 || x0 - 2 >= X1 || z0 + sz + 1 < Z0 || z0 - 2 >= Z1) continue;
+      const desert = ((colAt(seed, x0 + 3, z0 + 3) >> 8) & 255) === B_DESERT, wall = desert ? SANDSTONE : PLANKS;
+      clearBox(x0 - 1, gy + 1, z0 - 1, x0 + sx, gy + 8, z0 + sz);
+      for (let x = x0; x < x0 + sx; x++) for (let z = z0; z < z0 + sz; z++) {
+        foundation(x, z, gy, COBBLE); set(x, gy, z, PLANKS);
+        const edge = x === x0 || x === x0 + sx - 1 || z === z0 || z === z0 + sz - 1;
+        const corner = (x === x0 || x === x0 + sx - 1) && (z === z0 || z === z0 + sz - 1);
+        if (edge) for (let y = 1; y <= 3; y++) set(x, gy + y, z, corner ? LOG : wall);
+        set(x, gy + 4, z, edge ? COBBLE : PLANKS);
+      }
+      for (const dx of [2, 4]) { set(x0 + dx, gy + 2, z0, GLASS); set(x0 + dx, gy + 2, z0 + sz - 1, GLASS); }
+      for (const dz of [2, 3]) { set(x0, gy + 2, z0 + dz, GLASS); set(x0 + sx - 1, gy + 2, z0 + dz, GLASS); }
+      const dxc = x0 + (sx >> 1);
+      set(dxc, gy + 1, z0 + sz - 1, AIR); set(dxc, gy + 2, z0 + sz - 1, AIR); set(dxc, gy + 1, z0 + sz, AIR);
+      set(x0 + 1, gy + 1, z0 + 1, CRAFTING); set(x0 + 2, gy + 1, z0 + 1, FURNACE); set(x0 + sx - 2, gy + 1, z0 + 1, BED);
+      set(x0 + 4, gy + 1, z0 + 1, TORCH); set(x0 + 1, gy + 1, z0 + sz - 2, TORCH); set(x0 + sx - 2, gy + 1, z0 + sz - 2, TORCH);
+      if (x0 >= X0 && x0 < X1 && z0 >= Z0 && z0 < Z1) st.cabins++;
+    } else {
+      const sz = 5, hgt = 9 + Math.floor(hr(x0, 11, z0, 0x70E7) * 6);
+      if (x0 + sz + 1 < X0 || x0 - 2 >= X1 || z0 + sz + 1 < Z0 || z0 - 2 >= Z1) continue;
+      clearBox(x0 - 1, gy + 1, z0 - 1, x0 + sz, gy + hgt + 2, z0 + sz);
+      for (let x = x0; x < x0 + sz; x++) for (let z = z0; z < z0 + sz; z++) {
+        foundation(x, z, gy, COBBLE); set(x, gy, z, BRICKS);
+        const edge = x === x0 || x === x0 + sz - 1 || z === z0 || z === z0 + sz - 1;
+        if (edge) {
+          const colH = hgt - (hr(x, 12, z, 0xC01) < 0.5 ? Math.floor(hr(x, 13, z, 0xC02) * 5) : 0);
+          for (let y = 1; y <= colH; y++) {
+            const r = hr(x, gy + y, z, 0xB41C); let b = r < 0.55 ? BRICKS : r < 0.85 ? MOSSY : COBBLE;
+            if (y > 2 && hr(x, gy + y, z, 0x5A1) < 0.05) continue;
+            set(x, gy + y, z, b);
+          }
+        }
+      }
+      set(x0 + 2, gy + 1, z0 + sz - 1, AIR); set(x0 + 2, gy + 2, z0 + sz - 1, AIR);
+      for (const y of [4, 8]) { set(x0 + 2, gy + y, z0, AIR); set(x0, gy + y, z0 + 2, AIR); }
+      for (let x = x0 + 1; x < x0 + sz - 1; x++) for (let z = z0 + 1; z < z0 + sz - 1; z++) if (!(x === x0 + 1 && z === z0 + 1)) set(x, gy + 5, z, PLANKS);
+      set(x0 + 3, gy + 1, z0 + 1, TORCH); set(x0 + 3, gy + 6, z0 + 3, TORCH);
+      set(x0 + 2, gy + 1, z0 + 2, GOLD_BLOCK); set(x0 + 2, gy, z0 + 2, TNT);
+      if (x0 >= X0 && x0 < X1 && z0 >= Z0 && z0 < Z1) st.towers++;
+    }
+  }
+
+  /* ---- 3. ground cover (grass, flowers, dead bushes) ---- */
+  for (let lx = 0; lx < CS; lx++) for (let lz = 0; lz < CS; lz++) {
+    const x = X0 + lx, z = Z0 + lz, v = colAt(seed, x, z), bio = (v >> 8) & 255, top = (v >> 16) & 255, g = groundOf(v);
+    if (g <= SEA || g >= NY - 14 || reserved(x, z)) continue;
+    if (get(x, g, z) !== top || get(x, g + 1, z) !== AIR) continue;
+    const r = hr(x, 7, z, 0x7EE5), fl = hr(x, 1, z, 0xF10E) < 0.5 ? FLOWER_R : FLOWER_Y; let p = 0;
+    switch (bio) {
+      case B_PLAINS: if (top === GRASS) p = r < 0.16 ? TALLGRASS : r < 0.19 ? fl : 0; break;
+      case B_FOREST: if (top === GRASS) p = r < 0.14 ? TALLGRASS : r < 0.15 ? fl : 0; break;
+      case B_TAIGA: if (top === GRASS && r < 0.08) p = TALLGRASS; break;
+      case B_DESERT: if (top === SAND && r >= 0.006 && r < 0.02) p = DEADBUSH; break;
+      case B_MOUNTAIN: if (top === GRASS && r < 0.05) p = TALLGRASS; break;
+    }
+    if (p) { set(x, g + 1, z, p); st.plants++; }
+  }
+
+  /* ---- 4. cave worms (6 per 64x64 cell, reach <= 133 blocks) ---- */
+  const REACH = 140;
+  const wet = (x, y, z) => { const v = colAt(seed, x, z); return y > (v & 255) && y <= SEA; };
+  for (let qx = Math.floor((X0 - REACH) / WORM_CELL); qx <= Math.floor((X1 + REACH) / WORM_CELL); qx++)
+    for (let qz = Math.floor((Z0 - REACH) / WORM_CELL); qz <= Math.floor((Z1 + REACH) / WORM_CELL); qz++)
+      for (let wi = 0; wi < WORMS_PER_CELL; wi++) {
+        const rng = new Rng(hash3(qx, wi, qz, (seed ^ 0x57A1) >>> 0));
+        const sx0 = qx * WORM_CELL + rng.f() * WORM_CELL, sz0 = qz * WORM_CELL + rng.f() * WORM_CELL;
+        const wantSurface = rng.f() < 0.4, ryDeep = rng.range(9, 36);   /* fixed draw order, independent of terrain */
+        let yaw = rng.f() * TAU;
+        const r0 = 1.3 + rng.f() * 1.5, steps = rng.range(70, 130);
+        const bound = steps + r0 * 1.25 + 4;
+        if (sx0 + bound < X0 || sx0 - bound > X1 || sz0 + bound < Z0 || sz0 - bound > Z1) continue;
+        const ih0 = colAt(seed, Math.floor(sx0), Math.floor(sz0)) & 255;
+        const fromSurface = wantSurface && ih0 > SEA + 2;
+        let y = fromSurface ? (ih0 - 1) : ryDeep, x = sx0, z = sz0;
+        let pitch = fromSurface ? -0.4 : 0.0;
+        st.worms++;
+        for (let s = 0; s < steps; s++) {
+          const cp = fcos(pitch);
+          x += cp * fcos(yaw); y += fsin(pitch); z += cp * fsin(yaw);
+          yaw += (rng.f() - 0.5) * 0.55;
+          pitch = pitch * 0.9 + (rng.f() - 0.5) * 0.3;
+          if (y < 8.0) pitch += 0.12;
+          if (y > NY - 14) pitch -= 0.12;
+          if (pitch > 0.7) pitch = 0.7; if (pitch < -0.7) pitch = -0.7;
+          const r = r0 * (0.8 + 0.45 * fsin(s * 0.09));
+          if (x + r + 1 < X0 || x - r - 1 >= X1 || z + r + 1 < Z0 || z - r - 1 >= Z1) continue;
+          const ir = Math.ceil(r), bx = Math.floor(x), by = Math.floor(y), bz = Math.floor(z);
+          for (let dx = -ir; dx <= ir; dx++) for (let dy = -ir; dy <= ir; dy++) for (let dz = -ir; dz <= ir; dz++) {
+            const d = dx * dx + dy * dy * 1.5 + dz * dz;
+            if (d > r * r) continue;
+            const px = bx + dx, py = by + dy, pz = bz + dz;
+            if (px < X0 || px >= X1 || pz < Z0 || pz >= Z1) continue;
+            if (py < 3 || py >= NY - 2) continue;
+            const idx = ((px - X0) * CS + (pz - Z0)) * NY + py;
+            if (!CARVABLE[blocks[idx]]) continue;
+            if (wet(px, py + 1, pz) || wet(px + 1, py, pz) || wet(px - 1, py, pz) || wet(px, py, pz + 1) || wet(px, py, pz - 1)) continue;
+            blocks[idx] = py <= 4 ? LAVA : AIR; st.carved++;
+          }
+        }
+      }
+
+  /* ---- 5. support clean-up: plants / cacti must stand on something ---- */
+  for (let lx = 0; lx < CS; lx++) for (let lz = 0; lz < CS; lz++) {
+    const base = (lx * CS + lz) * NY;
+    for (let y = 1; y < NY; y++) {
+      const b = blocks[base + y];
+      if (b === TALLGRASS || b === FLOWER_R || b === FLOWER_Y || b === DEADBUSH || b === CACTUS) {
+        const u = blocks[base + y - 1];
+        if (u === AIR || u === LAVA || u === WATER) blocks[base + y] = AIR;
+      }
+    }
+  }
+  return st;
+}
+
+/* ------------------------------------------------------------------ public API */
+function genChunk(seed, cx, cz, decor) {
+  const blocks = new Uint8Array(CS * CS * NY), biomes = new Uint8Array(CS * CS), heights = new Uint8Array(CS * CS);
+  terrainChunk(seed >>> 0, cx, cz, blocks, biomes, heights);
+  if (decor !== false) decorChunk(seed >>> 0, cx, cz, blocks, null);
+  return {cx, cz, blocks, biomes, heights};
+}
+function fnv1a(u8) { let h = 0x811C9DC5; for (let i = 0; i < u8.length; i++) { h ^= u8[i]; h = Math.imul(h, 16777619); } return h >>> 0; }
+
+const API = {NY, SEA, CS, hash3, noise2, noise3, fsin, fcos, Rng, colAt, columnFull, terrainChunk, decorChunk, genChunk, fnv1a};
+if (typeof module !== 'undefined' && module.exports) module.exports = API; else root.MKGEN = API;
+
+/* ---- worker side:  postMessage({id,seed,cx,cz,decor}) -> {id,cx,cz,blocks,biomes,heights} ---- */
+if (typeof WorkerGlobalScope !== 'undefined' && root instanceof WorkerGlobalScope) {
+  root.onmessage = e => {
+    const m = e.data;
+    if (m.type === 'gen') { const c = genChunk(m.seed, m.cx, m.cz, m.decor); root.postMessage({type: 'chunk', id: m.id, cx: c.cx, cz: c.cz, blocks: c.blocks, biomes: c.biomes, heights: c.heights}, [c.blocks.buffer, c.biomes.buffer, c.heights.buffer]); }
+  };
+  root.postMessage({type: 'ready'});
+}
+})(typeof self !== 'undefined' ? self : (typeof globalThis !== 'undefined' ? globalThis : this));
+
+</script>
+<script>(new Function(document.getElementById("mk-gen-src").textContent))();</script>
 <script>
 /* ---- 01_blocks.js ---- */
 'use strict';
@@ -1068,243 +1490,139 @@ function recipeNeeds(r) {
   return need;
 }
 
-/* ---- 02_worldgen.js ---- */
+
+/* ---- 02_stream.js ---- */
 'use strict';
-/* ================= MineKaggle :: JS fallback world generator =================
- * Same algorithm as native/terrain.c + native/decor.rs. It is only used when the
- * native stages could not run (no gcc / no rustc), e.g. inside the browser simulator. */
-const JSGEN = (function () {
-  const SEA = 22;
-  const hash3 = (x, y, z, s) => {
-    let h = (s ^ Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 2246822519)) >>> 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; h = (h ^ (h >>> 16)) >>> 0;
-    h = Math.imul(h, 2654435761) >>> 0; h = (h ^ (h >>> 15)) >>> 0; return h;
-  };
-  const rnd = h => (h & 0xFFFFFF) / 16777216;
-  const fade = t => t * t * t * (t * (t * 6 - 15) + 10);
-  const lerp = (a, b, t) => a + (b - a) * t;
-  const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
-  const smooth = (a, b, v) => { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
-  function noise2(x, z, s) {
-    const xi = Math.floor(x), zi = Math.floor(z), u = fade(x - xi), v = fade(z - zi);
-    return lerp(lerp(rnd(hash3(xi, 0, zi, s)), rnd(hash3(xi + 1, 0, zi, s)), u), lerp(rnd(hash3(xi, 0, zi + 1, s)), rnd(hash3(xi + 1, 0, zi + 1, s)), u), v);
-  }
-  function noise3(x, y, z, s) {
-    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z), u = fade(x - xi), v = fade(y - yi), w = fade(z - zi);
-    const c = (a, b, d) => rnd(hash3(xi + a, yi + b, zi + d, s));
-    return lerp(lerp(lerp(c(0,0,0), c(1,0,0), u), lerp(c(0,1,0), c(1,1,0), u), v), lerp(lerp(c(0,0,1), c(1,0,1), u), lerp(c(0,1,1), c(1,1,1), u), v), w);
-  }
-  function fbm2(x, z, oct, s) { let sum = 0, amp = 1, norm = 0, f = 1; for (let i = 0; i < oct; i++) { sum += amp * noise2(x * f, z * f, s + i * 101); norm += amp; amp *= 0.5; f *= 2; } return sum / norm; }
-  function fbm3(x, y, z, oct, s) { let sum = 0, amp = 1, norm = 0, f = 1; for (let i = 0; i < oct; i++) { sum += amp * noise3(x * f, y * f, z * f, s + i * 131); norm += amp; amp *= 0.5; f *= 2; } return sum / norm; }
-  const yieldUI = () => new Promise(r => setTimeout(r, 0));
+/* ================= MineKaggle v2 :: infinite-world streaming =================
+ * The renderer/physics/lighting code works on a finite WINDOW of CC x CC chunks.
+ * The window slides over the infinite world (floating origin): whenever the player
+ * strays too far from its centre the arrays are rolled by whole chunks, all entities
+ * are re-based and the chunks that entered the window are streamed in.
+ * Chunk data comes from (1) the native bake (C + Rust, build time) or
+ * (2) a pool of Web Workers running gen.js (the bit-identical JS twin) or
+ * (3) the main thread as a last resort. */
+const CC = 32;                                   // window size in chunks (512 x 512 blocks)
+const chunkKey = (cx, cz) => (cx + 33554432) * 67108864 + (cz + 33554432);
 
-  async function terrain(seed, nx, ny, nz, progress) {
-    seed = seed >>> 0;
-    const blocks = new Uint8Array(nx * nz * ny), biomes = new Uint8Array(nx * nz), heights = new Uint8Array(nx * nz);
-    for (let x = 0; x < nx; x++) {
-      for (let z = 0; z < nz; z++) {
-        const fx = x, fz = z;
-        const cont = fbm2(fx * 0.011, fz * 0.011, 4, seed + 11), mount = fbm2(fx * 0.022 + 100, fz * 0.022 + 100, 4, seed + 23);
-        const hills = fbm2(fx * 0.045, fz * 0.045, 3, seed + 37), temp = fbm2(fx * 0.017 + 500, fz * 0.017 + 500, 3, seed + 51), humid = fbm2(fx * 0.019 + 900, fz * 0.019 + 900, 3, seed + 67);
-        const t = (cont - 0.5) * 3.2;
-        let h = SEA + 8 + t * 15 + (hills - 0.5) * 10;
-        h += smooth(0.52, 0.72, mount) * smooth(0.42, 0.58, cont) * 30 * (0.55 + hills * 0.9);
-        const dEdge = Math.min(x, z, nx - 1 - x, nz - 1 - z), ef = smooth(0, 12, dEdge);
-        h = (SEA - 7) + (h - (SEA - 7)) * ef;
-        if (h > ny - 4) h = ny - 4; if (h < 4) h = 4;
-        const ih = Math.floor(h), tempH = temp - (h > 40 ? (h - 40) * 0.012 : 0);
-        let bio;
-        if (ih < SEA - 1) bio = 0; else if (ih <= SEA + 1) bio = 1; else if (ih >= SEA + 17) bio = 6;
-        else if (tempH < 0.42) bio = humid > 0.5 ? 7 : 5; else if (tempH > 0.57 && humid < 0.50) bio = 4; else if (humid > 0.5) bio = 3; else bio = 2;
-        biomes[x * nz + z] = bio; heights[x * nz + z] = ih;
-        let top = B.DIRT, fill = B.DIRT, fd = 3;
-        switch (bio) {
-          case 0: { const gn = noise2(fx * 0.08, fz * 0.08, seed + 77); top = gn > 0.62 ? B.GRAVEL : B.SAND; fill = top; fd = 3; break; }
-          case 1: top = B.SAND; fill = B.SAND; fd = 3; break;
-          case 4: top = B.SAND; fill = B.SANDSTONE; fd = 4; break;
-          case 5: top = B.SNOW; fill = B.DIRT; fd = 3; break;
-          case 7: top = B.GRASS; fill = B.DIRT; fd = 3; break;
-          case 6:
-            if (ih >= 46 || tempH < 0.36) { top = B.SNOW; fill = B.STONE; fd = 0; }
-            else if (noise2(fx * 0.12, fz * 0.12, seed + 79) > 0.6) { top = B.GRAVEL; fill = B.STONE; fd = 0; }
-            else if (ih < 38) { top = B.GRASS; fill = B.DIRT; fd = 2; } else { top = B.STONE; fill = B.STONE; fd = 0; }
-            break;
-          default: top = B.GRASS; fill = B.DIRT; fd = 3 + Math.floor(hills * 2);
-        }
-        const base = (x * nz + z) * ny;
-        for (let y = 0; y < ny; y++) {
-          let b = 0;
-          if (y === 0) b = B.BEDROCK;
-          else if (y <= 2 && rnd(hash3(x, y, z, seed + 5)) < (y === 1 ? 0.7 : 0.3)) b = B.BEDROCK;
-          else if (y < ih) {
-            const depth = ih - y; b = B.STONE; if (depth <= fd) b = fill;
-            if (b === B.STONE) {
-              if (y <= 11 && noise3(fx * 0.23, y * 0.23, fz * 0.23, seed + 201) > 0.968) b = B.DIAMOND_ORE;
-              else if (y <= 18 && noise3(fx * 0.20, y * 0.20, fz * 0.20, seed + 211) > 0.952) b = B.GOLD_ORE;
-              else if (y <= 36 && noise3(fx * 0.19, y * 0.19, fz * 0.19, seed + 221) > 0.93) b = B.IRON_ORE;
-              else if (y <= 54 && noise3(fx * 0.17, y * 0.17, fz * 0.17, seed + 231) > 0.905) b = B.COAL_ORE;
-              else if (noise3(fx * 0.11, y * 0.11, fz * 0.11, seed + 241) > 0.935) b = B.GRAVEL;
-              else if (noise3(fx * 0.10, y * 0.10, fz * 0.10, seed + 251) > 0.94) b = B.DIRT;
-            }
-            if (y >= 3 && y < ih - 2 && depth > fd) {
-              let carve = fbm3(fx * 0.040, y * 0.062, fz * 0.040, 2, seed + 301) > 0.69;
-              if (!carve) { const p = noise3(fx * 0.028, y * 0.045, fz * 0.028, seed + 311) - 0.5, q = noise3(fx * 0.028, y * 0.045 + 50, fz * 0.028, seed + 317) - 0.5; carve = p * p + q * q < 0.0007; }
-              if (carve) b = y <= 4 ? B.LAVA : 0;
-            }
-          } else if (y === ih) b = top;
-          else if (y <= SEA) { b = B.WATER; if (y === SEA && bio === 0 && tempH < 0.30) b = B.ICE; }
-          blocks[base + y] = b;
-        }
-        if (ih < SEA && blocks[base + ih] === B.GRASS) blocks[base + ih] = B.DIRT;
-      }
-      if (x % 6 === 0) { if (progress) progress(x / nx); await yieldUI(); }
-    }
-    return {blocks, biomes, heights};
+class Streamer {
+  constructor(world, seed, bake) {
+    this.w = world; this.seed = seed >>> 0; this.bake = bake || null;
+    this.pending = new Set(); this.done = new Map(); this.jobs = new Map(); this.workers = []; this.useWorkers = false;
+    this.desired = []; this.lastKey = ''; this.nextId = 1; this.R = 6; this.frame = 0;
+    this.stats = {gen: 0, baked: 0, installed: 0, genMs: 0, mode: 'main'};
+    this.initWorkers();
   }
+  initWorkers() {
+    try {
+      const src = document.getElementById('mk-gen-src').textContent;
+      const url = URL.createObjectURL(new Blob([src], {type: 'text/javascript'}));
+      const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
+      for (let i = 0; i < n; i++) {
+        const wk = new Worker(url); wk.busy = 0;
+        wk.onmessage = e => this.onMsg(wk, e.data);
+        wk.onerror = () => this.failWorkers();
+        this.workers.push(wk);
+      }
+      this.useWorkers = true; this.stats.mode = n + ' workers';
+    } catch (e) { this.useWorkers = false; this.workers = []; this.stats.mode = 'main thread'; }
+  }
+  failWorkers() {
+    if (!this.useWorkers) return;
+    this.useWorkers = false; this.stats.mode = 'main thread (worker blocked)';
+    for (const wk of this.workers) try { wk.terminate(); } catch (e) {}
+    this.workers = []; this.pending.clear(); this.jobs.clear();
+  }
+  onMsg(wk, m) {
+    if (m.type !== 'chunk') return;
+    wk.busy--; const j = this.jobs.get(m.id); this.jobs.delete(m.id); if (!j) return;
+    this.pending.delete(j.k); this.stats.gen++; this.stats.genMs += performance.now() - j.t;
+    this.done.set(j.k, {blocks: m.blocks, biomes: m.biomes});
+  }
+  reset() { this.pending.clear(); this.done.clear(); this.jobs.clear(); this.desired = []; this.lastKey = ''; }
+  fromBake(gcx, gcz) {
+    const b = this.bake; if (!b) return null;
+    const i = gcx - b.cx0, j = gcz - b.cz0; if (i < 0 || j < 0 || i >= b.n || j >= b.n) return null;
+    const o = i * b.n + j;
+    return {blocks: b.blocks.subarray(o * 16384, (o + 1) * 16384), biomes: b.biomes.subarray(o * 256, (o + 1) * 256), needDecor: !b.decor};
+  }
+  rebuildDesired(pgx, pgz) {
+    const w = this.w, R = this.R, out = [];
+    for (let dx = -R; dx <= R; dx++) for (let dz = -R; dz <= R; dz++) {
+      const d2 = dx * dx + dz * dz; if (d2 > R * R + 1) continue;
+      const gcx = pgx + dx, gcz = pgz + dz, lx = gcx - w.gcx0, lz = gcz - w.gcz0;
+      if (lx < 0 || lz < 0 || lx >= w.ccx || lz >= w.ccz) continue;
+      out.push({gcx, gcz, d: d2});
+    }
+    out.sort((a, b) => a.d - b.d); this.desired = out;
+  }
+  /* returns number of wanted chunks that are not installed yet */
+  update(px, pz, budgetMs) {
+    const w = this.w, t0 = performance.now(); this.frame++;
+    const pgx = w.gcx0 + (Math.floor(px) >> 4), pgz = w.gcz0 + (Math.floor(pz) >> 4), key = pgx + ',' + pgz + ',' + this.R + ',' + w.gcx0 + ',' + w.gcz0;
+    if (key !== this.lastKey || this.frame % 45 === 0) { this.lastKey = key; this.rebuildDesired(pgx, pgz); }
+    // 1. request: bake hits are free, the rest goes to workers (nearest first)
+    let left = 0; const cap = this.useWorkers ? this.workers.length * 2 : 0; let inflight = this.pending.size;
+    for (const c of this.desired) {
+      const lx = c.gcx - w.gcx0, lz = c.gcz - w.gcz0;
+      if (lx < 0 || lz < 0 || lx >= w.ccx || lz >= w.ccz || w.ready[lx * w.ccz + lz]) continue;
+      left++;
+      const k = chunkKey(c.gcx, c.gcz); if (this.done.has(k) || this.pending.has(k)) continue;
+      const b = this.fromBake(c.gcx, c.gcz); if (b) { this.done.set(k, b); this.stats.baked++; continue; }
+      if (this.useWorkers && inflight < cap) {
+        let wk = null; for (const x of this.workers) if (x.busy < 2 && (!wk || x.busy < wk.busy)) wk = x;
+        if (!wk) continue;
+        const id = this.nextId++; wk.busy++; inflight++; this.pending.add(k); this.jobs.set(id, {k, t: performance.now()});
+        wk.postMessage({type: 'gen', id, seed: this.seed, cx: c.gcx, cz: c.gcz, decor: true});
+      } else if (!this.useWorkers && performance.now() - t0 < budgetMs * 0.5) {
+        const g = MKGEN.genChunk(this.seed, c.gcx, c.gcz, true); this.stats.gen++; this.done.set(k, {blocks: g.blocks, biomes: g.biomes});
+      }
+    }
+    // 2. install finished chunks, nearest first, inside the time budget
+    if (this.done.size) {
+      const list = [];
+      for (const [k, d] of this.done) {
+        const gcx = Math.floor(k / 67108864) - 33554432, gcz = k % 67108864 - 33554432, lx = gcx - w.gcx0, lz = gcz - w.gcz0;
+        if (lx < 0 || lz < 0 || lx >= w.ccx || lz >= w.ccz) { if (Math.abs(gcx - pgx) + Math.abs(gcz - pgz) > this.R + 10) this.done.delete(k); continue; }
+        list.push({k, d, lx, lz, gcx, gcz, dd: (gcx - pgx) * (gcx - pgx) + (gcz - pgz) * (gcz - pgz)});
+      }
+      list.sort((a, b) => a.dd - b.dd);
+      for (const it of list) {
+        if (performance.now() - t0 > budgetMs) break;
+        if (it.d.needDecor) { it.d = {blocks: it.d.blocks.slice(), biomes: it.d.biomes}; MKGEN.decorChunk(this.seed, it.gcx, it.gcz, it.d.blocks); }
+        w.installChunk(it.lx, it.lz, it.d); this.done.delete(it.k); this.stats.installed++; left = Math.max(0, left - 1);
+      }
+    }
+    return left;
+  }
+  /* keep the player inside the window: roll it when he leaves the central area */
+  maybeShift(p) {
+    const w = this.w, pcx = Math.floor(p.x) >> 4, pcz = Math.floor(p.z) >> 4, mid = w.ccx >> 1;
+    const dcx = Math.abs(pcx - mid) > 3 ? pcx - mid : 0, dcz = Math.abs(pcz - mid) > 3 ? pcz - mid : 0;
+    if (dcx || dcz) { w.shift(dcx, dcz); this.lastKey = ''; return true; }
+    return false;
+  }
+}
 
-  async function decor(blocks, biomes, nx, ny, nz, seed, progress) {
-    let rs = (seed * 2654435761 + 12345) >>> 0;
-    const R = () => { rs = (rs + 0x6D2B79F5) >>> 0; let t = rs; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-    const range = (a, b) => a + Math.floor(R() * (b - a + 1));
-    const reserved = new Uint8Array(nx * nz);
-    const inb = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
-    const get = (x, y, z) => inb(x, y, z) ? blocks[(x * nz + z) * ny + y] : 255;
-    const set = (x, y, z, v) => { if (inb(x, y, z)) blocks[(x * nz + z) * ny + y] = v; };
-    const isGround = b => !(b === 0 || b === 29 || b === 30 || b === 31 || b === 32 || b === 12 || b === 38 || b === 11 || b === 19 || b === 24 || b === 255);
-    const ground = (x, z) => { for (let y = ny - 1; y >= 0; y--) if (isGround(get(x, y, z))) return y; return -1; };
-    const isRes = (x, z) => x < 0 || z < 0 || x >= nx || z >= nz || reserved[x * nz + z] === 1;
-    const reserve = (x0, z0, x1, z1) => { for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) if (x >= 0 && z >= 0 && x < nx && z < nz) reserved[x * nz + z] = 1; };
-    const bio = (x, z) => biomes[x * nz + z];
-    const carvable = b => b === 1 || b === 2 || b === 3 || b === 9 || b === 10 || b === 13 || b === 14 || b === 15 || b === 16 || b === 17 || b === 33;
-    const wet = b => b === 7 || b === 8 || b === 18;
-    function sphere(cx, cy, cz, r) {
-      const ir = Math.ceil(r), bx = Math.floor(cx), by = Math.floor(cy), bz = Math.floor(cz);
-      for (let dx = -ir; dx <= ir; dx++) for (let dy = -ir; dy <= ir; dy++) for (let dz = -ir; dz <= ir; dz++) {
-        if (dx * dx + dy * dy * 1.5 + dz * dz > r * r) continue;
-        const x = bx + dx, y = by + dy, z = bz + dz;
-        if (y < 3 || x < 2 || z < 2 || x >= nx - 2 || z >= nz - 2 || y >= ny - 2) continue;
-        if (!carvable(get(x, y, z))) continue;
-        if (wet(get(x, y + 1, z)) || wet(get(x + 1, y, z)) || wet(get(x - 1, y, z)) || wet(get(x, y, z + 1)) || wet(get(x, y, z - 1))) continue;
-        set(x, y, z, y <= 4 ? B.LAVA : 0);
+/* global (infinite-world) spawn search: square rings over the pure column function (integer maths only,
+   identical to find_spawn() in terrain.c so that Python can bake the right region) */
+function findGlobalSpawn(seed) {
+  let bx = 0, bz = 0, have = false, bs = 1e9;
+  for (let r = 0; r < 700; r += 6) {
+    for (let i = -r; i <= r; i += 6) {
+      const pts = [[i, -r], [i, r], [-r, i], [r, i]];
+      for (const [x, z] of pts) {
+        const v = MKGEN.colAt(seed, x, z), ih = v & 255, bio = (v >> 8) & 255;
+        if (ih < MKGEN.SEA + 2 || ih > 40 || bio === 0 || bio === 1 || bio === 6) continue;
+        let ok = true; for (const [dx, dz] of [[6, 0], [-6, 0], [0, 6], [0, -6]]) { const q = MKGEN.colAt(seed, x + dx, z + dz) & 255; if (q < MKGEN.SEA + 1 || Math.abs(q - ih) > 4) ok = false; }
+        if (!ok) continue;
+        const score = r + ((bio === 2 || bio === 3) ? 0 : 30);
+        if (score < bs) { bs = score; bx = x; bz = z; have = true; }
       }
     }
-    const worms = Math.floor(nx * nz / 520);
-    for (let i = 0; i < worms; i++) {
-      let x = range(14, nx - 15), z = range(14, nz - 15); const g = ground(x, z);
-      const fromSurface = R() < 0.4 && g > SEA + 2;
-      let y = fromSurface ? g - 1 : range(9, 36), yaw = R() * Math.PI * 2, pitch = fromSurface ? -0.4 : 0;
-      const r0 = 1.3 + R() * 1.5, steps = range(90, 220);
-      for (let s = 0; s < steps; s++) {
-        x += Math.cos(pitch) * Math.cos(yaw); y += Math.sin(pitch); z += Math.cos(pitch) * Math.sin(yaw);
-        yaw += (R() - 0.5) * 0.55; pitch = pitch * 0.9 + (R() - 0.5) * 0.3;
-        if (y < 8) pitch += 0.12; if (y > ny - 14) pitch -= 0.12; pitch = Math.max(-0.7, Math.min(0.7, pitch));
-        sphere(x, y, z, r0 * (0.8 + 0.45 * Math.sin(s * 0.09)));
-        if (x < 4 || z < 4 || x > nx - 4 || z > nz - 4) break;
-      }
-    }
-    if (progress) { progress(0.3); await yieldUI(); }
-    const clearBox = (x0, y0, z0, x1, y1, z1) => { for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) { const b = get(x, y, z); if (b !== 0 && b !== 255) set(x, y, z, 0); } };
-    function site(x0, z0, sx, sz, maxd) {
-      let lo = 999, hi = -999;
-      for (let x = x0 - 1; x <= x0 + sx; x++) for (let z = z0 - 1; z <= z0 + sz; z++) {
-        if (isRes(x, z)) return null;
-        const g = ground(x, z), b = get(x, g, z);
-        if (g <= SEA || b === 7 || b === 8 || b === 18 || b === 25) return null;
-        const bi = bio(x, z); if (bi === 0 || bi === 1) return null;
-        lo = Math.min(lo, g); hi = Math.max(hi, g);
-      }
-      return hi - lo > maxd ? null : hi;
-    }
-    const foundation = (x, z, gy, mat) => { for (let y = Math.max(1, ground(x, z)); y <= gy; y++) set(x, y, z, mat); };
-    let cabins = 0, towers = 0, tries = 0;
-    while (cabins < 7 && tries++ < 400) {
-      const x0 = range(10, nx - 20), z0 = range(10, nz - 20), gy = site(x0, z0, 7, 6, 1);
-      if (gy === null) continue; cabins++;
-      const sx = 7, sz = 6, wall = bio(x0 + 3, z0 + 3) === 4 ? B.SANDSTONE : B.PLANKS;
-      clearBox(x0 - 1, gy + 1, z0 - 1, x0 + sx, gy + 8, z0 + sz);
-      for (let x = x0; x < x0 + sx; x++) for (let z = z0; z < z0 + sz; z++) {
-        foundation(x, z, gy, B.COBBLE); set(x, gy, z, B.PLANKS);
-        const edge = x === x0 || x === x0 + sx - 1 || z === z0 || z === z0 + sz - 1, corner = (x === x0 || x === x0 + sx - 1) && (z === z0 || z === z0 + sz - 1);
-        if (edge) for (let y = 1; y <= 3; y++) set(x, gy + y, z, corner ? B.LOG : wall);
-        set(x, gy + 4, z, edge ? B.COBBLE : B.PLANKS);
-      }
-      for (const dx of [2, 4]) { set(x0 + dx, gy + 2, z0, B.GLASS); set(x0 + dx, gy + 2, z0 + sz - 1, B.GLASS); }
-      for (const dz of [2, 3]) { set(x0, gy + 2, z0 + dz, B.GLASS); set(x0 + sx - 1, gy + 2, z0 + dz, B.GLASS); }
-      const dxc = x0 + 3; set(dxc, gy + 1, z0 + sz - 1, 0); set(dxc, gy + 2, z0 + sz - 1, 0);
-      set(x0 + 1, gy + 1, z0 + 1, B.CRAFTING); set(x0 + 2, gy + 1, z0 + 1, B.FURNACE); set(x0 + sx - 2, gy + 1, z0 + 1, B.BED);
-      set(x0 + 4, gy + 1, z0 + 1, B.TORCH); set(x0 + 1, gy + 1, z0 + sz - 2, B.TORCH); set(x0 + sx - 2, gy + 1, z0 + sz - 2, B.TORCH);
-      reserve(x0 - 2, z0 - 2, x0 + sx + 1, z0 + sz + 1);
-    }
-    tries = 0;
-    while (towers < 5 && tries++ < 400) {
-      const x0 = range(10, nx - 18), z0 = range(10, nz - 18), gy = site(x0, z0, 5, 5, 2);
-      if (gy === null) continue; towers++;
-      const s = 5, hg = range(9, 14);
-      clearBox(x0 - 1, gy + 1, z0 - 1, x0 + s, gy + hg + 2, z0 + s);
-      for (let x = x0; x < x0 + s; x++) for (let z = z0; z < z0 + s; z++) {
-        foundation(x, z, gy, B.COBBLE); set(x, gy, z, B.BRICKS);
-        if (x === x0 || x === x0 + s - 1 || z === z0 || z === z0 + s - 1) {
-          const ch = hg - (R() < 0.5 ? range(0, 4) : 0);
-          for (let y = 1; y <= ch; y++) { const r = R(); if (y > 2 && R() < 0.05) continue; set(x, gy + y, z, r < 0.55 ? B.BRICKS : r < 0.85 ? B.MOSSY : B.COBBLE); }
-        }
-      }
-      set(x0 + 2, gy + 1, z0 + s - 1, 0); set(x0 + 2, gy + 2, z0 + s - 1, 0);
-      for (const y of [4, 8]) { set(x0 + 2, gy + y, z0, 0); set(x0, gy + y, z0 + 2, 0); }
-      for (let x = x0 + 1; x < x0 + s - 1; x++) for (let z = z0 + 1; z < z0 + s - 1; z++) if (!(x === x0 + 1 && z === z0 + 1)) set(x, gy + 5, z, B.PLANKS);
-      set(x0 + 3, gy + 1, z0 + 1, B.TORCH); set(x0 + 3, gy + 6, z0 + 3, B.TORCH);
-      set(x0 + 2, gy + 1, z0 + 2, B.GOLD_BLOCK); set(x0 + 2, gy, z0 + 2, B.TNT);
-      reserve(x0 - 2, z0 - 2, x0 + s + 1, z0 + s + 1);
-    }
-    if (progress) { progress(0.6); await yieldUI(); }
-    const leaf = (x, y, z, l) => { const b = get(x, y, z); if (b === 0 || b === 29 || b === 30 || b === 31) set(x, y, z, l); };
-    const treeMap = new Uint8Array(nx * nz);
-    function oak(x, g, z) {
-      const top = g + range(4, 6);
-      for (let dy = -2; dy <= 1; dy++) { const r = dy <= -1 ? 2 : 1;
-        for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) {
-          if (r === 2 && Math.abs(dx) === 2 && Math.abs(dz) === 2 && R() < 0.55) continue;
-          if (r === 1 && dy === 1 && Math.abs(dx) === 1 && Math.abs(dz) === 1) continue;
-          leaf(x + dx, top + dy, z + dz, B.LEAVES);
-        } }
-      for (let y = g + 1; y <= top; y++) set(x, y, z, B.LOG);
-      if (get(x, g, z) === B.GRASS) set(x, g, z, B.DIRT);
-    }
-    function pine(x, g, z) {
-      const top = g + range(6, 9);
-      for (let y = g + 2; y <= top + 1; y++) {
-        const k = top + 1 - y, r = Math.min(3, (k + 1) >> 1);
-        for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) {
-          if (r === 0) { if (dx === 0 && dz === 0) leaf(x, y, z, B.PINE_LEAVES); } else if (dx * dx + dz * dz <= r * r + 1) leaf(x + dx, y, z + dz, B.PINE_LEAVES);
-        }
-      }
-      for (let y = g + 1; y <= top; y++) set(x, y, z, B.LOG);
-    }
-    const near = (x, z) => { for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) if (treeMap[(x + dx) * nz + z + dz]) return true; return false; };
-    for (let x = 3; x < nx - 3; x++) {
-      for (let z = 3; z < nz - 3; z++) {
-        if (isRes(x, z)) continue;
-        const g = ground(x, z); if (g <= SEA || g >= ny - 14) continue;
-        const top = get(x, g, z); if (get(x, g + 1, z) !== 0) continue;
-        const r = R(), bi = bio(x, z);
-        const mark = () => { treeMap[x * nz + z] = 1; };
-        if (bi === 2) { if (top === B.GRASS && r < 0.004 && !near(x, z)) { oak(x, g, z); mark(); } else if (top === B.GRASS && r < 0.16) set(x, g + 1, z, B.TALLGRASS); else if (top === B.GRASS && r < 0.19) set(x, g + 1, z, R() < 0.5 ? B.FLOWER_R : B.FLOWER_Y); }
-        else if (bi === 3) { if (top === B.GRASS && r < 0.05 && !near(x, z)) { oak(x, g, z); mark(); } else if (top === B.GRASS && r < 0.14) set(x, g + 1, z, B.TALLGRASS); else if (top === B.GRASS && r < 0.15) set(x, g + 1, z, R() < 0.5 ? B.FLOWER_R : B.FLOWER_Y); }
-        else if (bi === 7) { if ((top === B.GRASS || top === B.SNOW) && r < 0.045 && !near(x, z)) { pine(x, g, z); mark(); } else if (top === B.GRASS && r < 0.08) set(x, g + 1, z, B.TALLGRASS); }
-        else if (bi === 5) { if (top === B.SNOW && r < 0.004 && !near(x, z)) { pine(x, g, z); mark(); } }
-        else if (bi === 4) {
-          if (top === B.SAND && r < 0.006) { let ok = true; for (const [a, b] of [[1,0],[-1,0],[0,1],[0,-1]]) if (get(x + a, g + 1, z + b) !== 0) ok = false; if (ok) { const h = range(1, 3); for (let y = 1; y <= h; y++) set(x, g + y, z, B.CACTUS); } }
-          else if (top === B.SAND && r < 0.02) set(x, g + 1, z, B.DEADBUSH);
-        } else if (bi === 6) {
-          if (top === B.GRASS && r < 0.006 && !near(x, z)) { oak(x, g, z); mark(); } else if (top === B.GRASS && r < 0.05) set(x, g + 1, z, B.TALLGRASS);
-          else if ((top === B.SNOW || top === B.STONE) && g < 50 && r < 0.003 && !near(x, z)) { pine(x, g, z); mark(); }
-        }
-      }
-      if (x % 16 === 0) { if (progress) progress(0.6 + 0.4 * x / nx); await yieldUI(); }
-    }
-    return blocks;
+    if (have && r > bs + 30) break;
   }
-  return {terrain, decor};
-})();
+  return [bx, bz];
+}
 
 /* ---- 03_textures.js ---- */
 'use strict';
@@ -1464,21 +1782,30 @@ function iconURL(id) {
   return ICON_CACHE[id] = c.toDataURL();
 }
 
+
 /* ---- 04_world.js ---- */
 'use strict';
 /* ================= MineKaggle :: voxel world, lighting, fluids, physics helpers ================= */
 class World {
-  constructor(nx, ny, nz, blocks, biomes) {
-    this.nx = nx; this.ny = ny; this.nz = nz; this.blocks = blocks; this.biomes = biomes;
+  /* cc x cc chunks window over the infinite world; gcx0/gcz0 = global chunk coordinate of local chunk (0,0) */
+  constructor(cc, ny) {
+    const nx = cc * 16, nz = cc * 16;
+    this.nx = nx; this.ny = ny; this.nz = nz;
     const n = nx * ny * nz;
+    this.blocks = new Uint8Array(n); this.biomes = new Uint8Array(nx * nz);
     this.meta = new Uint8Array(n); this.sky = new Uint8Array(n); this.blk = new Uint8Array(n);
-    this.hmap = new Uint8Array(nx * nz);
-    this.ccx = nx >> 4; this.ccz = nz >> 4;
+    this.hmap = new Uint8Array(nx * nz).fill(ny);
+    this.ccx = cc; this.ccz = cc; this.ready = new Uint8Array(cc * cc); this.topY = new Uint8Array(cc * cc);
+    this.gcx0 = 0; this.gcz0 = 0; this.onShift = null;
     this.dirty = new Set(); this.urgent = new Set();
-    this.edits = new Map(); this.ticks = new Map(); this.furnaces = new Map();
+    this.editsG = new Map(); this.editN = 0; this.farFurn = new Map();
+    this.ticks = new Map(); this.furnaces = new Map();
     this.q = []; this.time = 0; this.tickAcc = 0; this.record = true;
     this.onBreakNatural = null; this.onTNT = null;
   }
+  get ox() { return this.gcx0 * 16; }
+  get oz() { return this.gcz0 * 16; }
+  isReady(x, z) { return x >= 0 && z >= 0 && x < this.nx && z < this.nz && this.ready[(x >> 4) * this.ccz + (z >> 4)] === 1; }
   idx(x, y, z) { return (x * this.nz + z) * this.ny + y; }
   inb(x, y, z) { return x >= 0 && y >= 0 && z >= 0 && x < this.nx && y < this.ny && z < this.nz; }
   get(x, y, z) {
@@ -1574,7 +1901,8 @@ class World {
     const col = x * this.nz + z;
     if (LBLOCK[id]) { if (y + 1 > this.hmap[col]) this.hmap[col] = y + 1; }
     else if (y + 1 === this.hmap[col]) { let h = y; while (h > 0 && !LBLOCK[this.blocks[col * this.ny + h - 1]]) h--; this.hmap[col] = h; }
-    if (this.record) this.edits.set(i, id | (meta << 8));
+    if (this.record) this.recordEdit(x, y, z, id, meta);
+    { const tk = (x >> 4) * this.ccz + (z >> 4); if (y + 1 > this.topY[tk]) this.topY[tk] = y + 1; }
     const ch = this.relight(x - 15, y - 15, z - 15, x + 15, y + 15, z + 15, true);
     this.markChunks(x - 1, z - 1, x + 1, z + 1, true);
     if (ch) this.markChunks(ch.x0 - 1, ch.z0 - 1, ch.x1 + 1, ch.z1 + 1, false);
@@ -1589,7 +1917,8 @@ class World {
     for (const [x, y, z, id, meta] of list) {
       if (!this.inb(x, y, z)) continue;
       const i = this.idx(x, y, z); this.blocks[i] = id; this.meta[i] = meta || 0;
-      if (this.record) this.edits.set(i, id | ((meta || 0) << 8));
+      if (this.record) this.recordEdit(x, y, z, id, meta || 0);
+      { const tk = (x >> 4) * this.ccz + (z >> 4); if (y + 1 > this.topY[tk]) this.topY[tk] = y + 1; }
       cols.add(x * this.nz + z);
       if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z;
     }
@@ -1692,7 +2021,9 @@ class World {
     const x0 = Math.floor(e.x - e.hw), x1 = Math.floor(e.x + e.hw - 1e-6), y0 = Math.floor(e.y), y1 = Math.floor(e.y + e.h - 1e-6), z0 = Math.floor(e.z - e.hw), z1 = Math.floor(e.z + e.hw - 1e-6);
     let hit = false;
     for (let bx = x0; bx <= x1; bx++) for (let by = y0; by <= y1; by++) for (let bz = z0; bz <= z1; bz++) {
-      const id = this.get(bx, by, bz); if (!SOLID[id]) continue;
+      let id = this.get(bx, by, bz);
+      if (bx >= 0 && bz >= 0 && bx < this.nx && bz < this.nz && this.ready[(bx >> 4) * this.ccz + (bz >> 4)] === 0) id = B.BEDROCK;   /* not streamed in yet: act as a wall */
+      if (!SOLID[id]) continue;
       const top = by + HH[id];
       if (e.y >= top - 1e-6 || e.y + e.h <= by + 1e-6) continue;
       if (axis === 'x') { e.x = d > 0 ? bx - e.hw - eps : bx + 1 + e.hw + eps; hit = true; }
@@ -1708,11 +2039,12 @@ class World {
     return false;
   }
   waterHeight(id, meta) { return id === B.WATER ? 0.875 : (meta === 8 ? 1 : 0.1 + meta * 0.1); }
-  findSpawn() {
-    const cx = this.nx >> 1, cz = this.nz >> 1; let best = null, bd = 1e9;
-    for (let r = 0; r < 90; r += 1) for (let a = 0; a < Math.max(1, r * 4); a++) {
+  findSpawn(cx, cz) {
+    if (cx === undefined) { cx = this.nx >> 1; cz = this.nz >> 1; } let best = null, bd = 1e9;
+    for (let r = 0; r < 60; r += 1) for (let a = 0; a < Math.max(1, r * 4); a++) {
       const th = a / Math.max(1, r * 4) * Math.PI * 2, x = Math.floor(cx + Math.cos(th) * r), z = Math.floor(cz + Math.sin(th) * r);
       if (x < 6 || z < 6 || x >= this.nx - 6 || z >= this.nz - 6) continue;
+      if (!this.ready[(x >> 4) * this.ccz + (z >> 4)]) continue;
       const h = this.hmap[x * this.nz + z]; if (h <= 23) continue;
       const g = this.get(x, h - 1, z); if (g !== B.GRASS && g !== B.SAND && g !== B.SNOW && g !== B.STONE) continue;
       if (this.get(x, h, z) !== 0 && !isPlant(this.get(x, h, z))) continue;
@@ -1722,13 +2054,93 @@ class World {
     }
     return best || [cx + 0.5, this.ny - 2, cz + 0.5];
   }
-  serializeEdits() { const a = []; for (const [i, v] of this.edits) a.push(i, v); return a; }
-  applyEdits(a) { for (let k = 0; k < a.length; k += 2) { const i = a[k], v = a[k + 1]; this.blocks[i] = v & 255; this.meta[i] = v >> 8; this.edits.set(i, v); } }
+  /* ---------- persistent edits live in GLOBAL chunk coordinates ---------- */
+  recordEdit(x, y, z, id, meta) {
+    const ck = chunkKey(this.gcx0 + (x >> 4), this.gcz0 + (z >> 4)); let m = this.editsG.get(ck);
+    if (!m) { m = new Map(); this.editsG.set(ck, m); }
+    const li = ((x & 15) * 16 + (z & 15)) * this.ny + y; if (!m.has(li)) this.editN++; m.set(li, id | (meta << 8));
+  }
+  serializeEdits() { const a = []; for (const [ck, m] of this.editsG) { const gcx = Math.floor(ck / 67108864) - 33554432, gcz = ck % 67108864 - 33554432; for (const [li, v] of m) a.push(gcx, gcz, li, v); } return a; }
+  applyEdits(a) { for (let k = 0; k + 3 < a.length; k += 4) { const ck = chunkKey(a[k], a[k + 1]); let m = this.editsG.get(ck); if (!m) { m = new Map(); this.editsG.set(ck, m); } if (!m.has(a[k + 2])) this.editN++; m.set(a[k + 2], a[k + 3]); } }
+  serializeFurnaces() {
+    const out = [], ox = this.ox, oz = this.oz;
+    for (const f of this.furnaces.values()) out.push([f.x + ox, f.y, f.z + oz, f.slots, f.burn, f.burnMax, f.cook]);
+    for (const arr of this.farFurn.values()) for (const f of arr) out.push([f.gx, f.gy, f.gz, f.slots, f.burn, f.burnMax, f.cook]);
+    return out;
+  }
+  stashFurnace(gx, gy, gz, f) {
+    const ck = chunkKey(gx >> 4, gz >> 4); let a = this.farFurn.get(ck); if (!a) { a = []; this.farFurn.set(ck, a); }
+    a.push({gx, gy, gz, slots: f.slots, burn: f.burn, burnMax: f.burnMax, cook: f.cook});
+  }
+  /* ---------- streaming: put one generated chunk into the window ---------- */
+  installChunk(cx, cz, d) {
+    const {nx, ny, nz, ccz} = this, gcx = this.gcx0 + cx, gcz = this.gcz0 + cz, x0 = cx * 16, z0 = cz * 16;
+    for (let lx = 0; lx < 16; lx++) {
+      const dst = ((x0 + lx) * nz + z0) * ny;
+      this.blocks.set(d.blocks.subarray(lx * 1024, lx * 1024 + 1024), dst); this.meta.fill(0, dst, dst + 1024);
+      this.biomes.set(d.biomes.subarray(lx * 16, lx * 16 + 16), (x0 + lx) * nz + z0);
+    }
+    const ck = chunkKey(gcx, gcz), ed = this.editsG.get(ck);
+    if (ed) for (const [li, v] of ed) { const y = li % ny, t = (li - y) / ny, lz = t % 16, lx = (t - lz) / 16, i = ((x0 + lx) * nz + z0 + lz) * ny + y; this.blocks[i] = v & 255; this.meta[i] = v >> 8; }
+    const fl = this.farFurn.get(ck);
+    if (fl) { this.farFurn.delete(ck); for (const f of fl) { const x = f.gx - this.ox, z = f.gz - this.oz; this.furnaces.set(this.idx(x, f.gy, z), {slots: f.slots, burn: f.burn, burnMax: f.burnMax, cook: f.cook, x, y: f.gy, z}); } }
+    let top = 0;
+    for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
+      const col = (x0 + lx) * nz + z0 + lz, base = col * ny; let h = ny, t = ny - 1;
+      while (h > 0 && !LBLOCK[this.blocks[base + h - 1]]) h--;
+      this.hmap[col] = h;
+      while (t > 0 && this.blocks[base + t] === 0) t--; if (t + 1 > top) top = t + 1;
+    }
+    this.topY[cx * ccz + cz] = top; this.ready[cx * ccz + cz] = 1;
+    this.relight(x0 - 15, 0, z0 - 15, x0 + 30, ny - 1, z0 + 30, false);
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const ax = cx + a, bz = cz + b; if (ax >= 0 && bz >= 0 && ax < this.ccx && bz < ccz && this.ready[ax * ccz + bz]) this.dirty.add(ax * ccz + bz); }
+  }
+  /* wipe everything and re-centre the window (loading a save / teleport) */
+  reset(gcx0, gcz0) {
+    this.blocks.fill(0); this.meta.fill(0); this.sky.fill(0); this.blk.fill(0); this.hmap.fill(this.ny); this.biomes.fill(0);
+    this.ready.fill(0); this.topY.fill(0); this.gcx0 = gcx0; this.gcz0 = gcz0;
+    this.dirty.clear(); this.urgent.clear(); this.ticks.clear(); this.furnaces.clear();
+  }
+  /* slide the window by (dcx, dcz) chunks: local coordinates shrink by 16*dc */
+  shift(dcx, dcz) {
+    const {nx, ny, nz, ccx, ccz} = this, dx = dcx * 16, dz = dcz * 16, oxOld = this.ox, ozOld = this.oz;
+    const inWin = (x, z) => x >= 0 && z >= 0 && x < nx && z < nz;
+    // furnaces + scheduled ticks are keyed by linear index: rebuild them
+    const nf = new Map();
+    for (const f of this.furnaces.values()) {
+      const gx = f.x + oxOld, gz = f.z + ozOld; f.x -= dx; f.z -= dz;
+      if (inWin(f.x, f.z)) nf.set(this.idx(f.x, f.y, f.z), f); else this.stashFurnace(gx, f.y, gz, f);
+    }
+    const nt = new Map();
+    for (const [i, t] of this.ticks) { const y = i % ny, q = (i - y) / ny, z = q % nz, x = (q - z) / nz, X = x - dx, Z = z - dz; if (inWin(X, Z)) nt.set(this.idx(X, y, Z), t); }
+    const roll = (arr, sx, sz, u, ax, az, fillv) => {
+      const slab = sz * u;
+      if (ax > 0) { arr.copyWithin(0, ax * slab, sx * slab); arr.fill(fillv, (sx - ax) * slab); }
+      else if (ax < 0) { arr.copyWithin(-ax * slab, 0, (sx + ax) * slab); arr.fill(fillv, 0, -ax * slab); }
+      if (az) for (let x = 0; x < sx; x++) {
+        const b = x * slab;
+        if (az > 0) { arr.copyWithin(b, b + az * u, b + slab); arr.fill(fillv, b + slab - az * u, b + slab); }
+        else { arr.copyWithin(b - az * u, b, b + slab + az * u); arr.fill(fillv, b, b - az * u); }
+      }
+    };
+    roll(this.blocks, nx, nz, ny, dx, dz, 0); roll(this.meta, nx, nz, ny, dx, dz, 0); roll(this.sky, nx, nz, ny, dx, dz, 0); roll(this.blk, nx, nz, ny, dx, dz, 0);
+    roll(this.hmap, nx, nz, 1, dx, dz, ny); roll(this.biomes, nx, nz, 1, dx, dz, 0);
+    roll(this.ready, ccx, ccz, 1, dcx, dcz, 0); roll(this.topY, ccx, ccz, 1, dcx, dcz, 0);
+    this.gcx0 += dcx; this.gcz0 += dcz; this.furnaces = nf; this.ticks = nt;
+    const remap = set => { const o = new Set(); for (const k of set) { const cx = ((k / ccz) | 0) - dcx, cz = (k % ccz) - dcz; if (cx >= 0 && cz >= 0 && cx < ccx && cz < ccz) o.add(cx * ccz + cz); } return o; };
+    this.dirty = remap(this.dirty); this.urgent = remap(this.urgent);
+    if (this.onShift) this.onShift(dx, dz, dcx, dcz);
+  }
 }
+
 
 /* ---- 05_render.js ---- */
 'use strict';
-/* ================= MineKaggle :: WebGL renderer (chunk mesher, sky, entities) ================= */
+/* ================= MineKaggle v2 :: WebGL renderer =================
+ *  chunk-relative meshes (cheap floating-origin shifts), nearest-first time-sliced meshing,
+ *  sun shadow map (PCF), water fresnel + sun glitter, in-scattering fog,
+ *  scene -> FBO at 0.5x..2x resolution (dynamic resolution scaling up to 4K),
+ *  bloom + god rays + FXAA + filmic shoulder + dithering in the post chain. */
 const M4 = {
   id() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); },
   mul(a, b) { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; },
@@ -1752,47 +2164,72 @@ const FUV = [[0,1],[1,1],[1,0],[0,0]];
 const AOV = [0.42, 0.62, 0.82, 1.0];
 
 class MeshBuf {
-  constructor() { this.buf = new ArrayBuffer(1 << 20); this.f = new Float32Array(this.buf); this.u = new Uint32Array(this.buf); this.n = 0; }
+  constructor() { this.buf = new ArrayBuffer(1 << 20); this.f = new Float32Array(this.buf); this.u = new Uint32Array(this.buf); this.n = 0; this.ox = 0; this.oz = 0; }
   grow() { const nb = new ArrayBuffer(this.buf.byteLength * 2); new Uint8Array(nb).set(new Uint8Array(this.buf)); this.buf = nb; this.f = new Float32Array(nb); this.u = new Uint32Array(nb); }
-  vert(x, y, z, u, v, p) { if ((this.n + 1) * 24 > this.buf.byteLength) this.grow(); const o = this.n * 6; this.f[o] = x; this.f[o+1] = y; this.f[o+2] = z; this.f[o+3] = u; this.f[o+4] = v; this.u[o+5] = p; this.n++; }
+  vert(x, y, z, u, v, p) { if ((this.n + 1) * 24 > this.buf.byteLength) this.grow(); const o = this.n * 6; this.f[o] = x - this.ox; this.f[o+1] = y; this.f[o+2] = z - this.oz; this.f[o+3] = u; this.f[o+4] = v; this.u[o+5] = p; this.n++; }
   quad(P, U, V, L, flip) { // P: 4 positions (arrays), U/V uv, L packed light x4
     const o = flip ? [1,2,3,1,3,0] : [0,1,2,0,2,3];
     for (const k of o) this.vert(P[k][0], P[k][1], P[k][2], U[k], V[k], L[k]);
   }
   take() { return new Float32Array(this.buf.slice(0, this.n * 24)); }
-  reset() { this.n = 0; }
+  reset() { this.n = 0; this.ox = 0; this.oz = 0; }
 }
+/* packed vertex light: sky, block, shade, flags (bits 0-3 effect, bits 4-6 face normal id) */
 const pack = (sky, blk, shade, flag) => ((Math.max(0, Math.min(255, sky | 0))) | (Math.max(0, Math.min(255, blk | 0)) << 8) | (Math.max(0, Math.min(255, shade | 0)) << 16) | (flag << 24)) >>> 0;
 const TS = 1 / 16, EPS = 0.0008;
 const tileUV = (tile, u) => ((tile % 16) + u * (1 - 2 * EPS * 16) + EPS * 16) * TS;
 const tileV = (tile, v) => ((tile >> 4) + v * (1 - 2 * EPS * 16) + EPS * 16) * TS;
 
 const VS_WORLD = `attribute vec3 aPos; attribute vec2 aUV; attribute vec4 aL;
-uniform mat4 uVP; uniform float uTime; uniform vec3 uCam;
-varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW;
-void main(){ vec3 p=aPos; float f=floor(aL.w*255.0+0.5);
- if(f>0.5&&f<1.5){ p.y+=sin(p.x*1.7+uTime*1.8)*0.03+sin(p.z*1.3+uTime*1.4)*0.03-0.025; }
- else if(f>2.5){ p.x+=sin(uTime*2.0+p.y*3.0+p.z)*0.035; p.z+=cos(uTime*1.7+p.y*2.0+p.x)*0.035; }
- vUV=aUV; vL=aL; vW=p; vDist=length(p-uCam); gl_Position=uVP*vec4(p,1.0); }`;
+uniform mat4 uVP, uLVP; uniform float uTime; uniform vec3 uCam, uMO; uniform vec2 uOrg;
+varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
+void main(){ vec3 p=aPos+uMO; float f=floor(aL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
+ vec3 gp=p+vec3(uOrg.x,0.0,uOrg.y);
+ if(fl>0.5&&fl<1.5){ p.y+=sin(gp.x*1.7+uTime*1.8)*0.03+sin(gp.z*1.3+uTime*1.4)*0.03-0.025; }
+ else if(fl>2.5){ p.x+=sin(uTime*2.0+p.y*3.0+gp.z)*0.035; p.z+=cos(uTime*1.7+p.y*2.0+gp.x)*0.035; }
+ vec3 n=vec3(0.0,1.0,0.0);
+ if(fa<0.5) n=vec3(1.0,0.0,0.0); else if(fa<1.5) n=vec3(-1.0,0.0,0.0); else if(fa<3.5&&fa>2.5) n=vec3(0.0,-1.0,0.0); else if(fa>3.5&&fa<4.5) n=vec3(0.0,0.0,1.0); else if(fa>4.5&&fa<5.5) n=vec3(0.0,0.0,-1.0);
+ vN=n; vUV=aUV; vL=aL; vW=vec3(gp.x,p.y,gp.z); vP=p; vDist=length(p-uCam);
+ vec4 lp=uLVP*vec4(p+n*0.06,1.0); vSM=lp.xyz*0.5+0.5;
+ gl_Position=uVP*vec4(p,1.0); }`;
 const FS_WORLD = `#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
-uniform sampler2D uTex; uniform float uDay; uniform vec3 uSkyTint; uniform vec3 uFog; uniform vec2 uFogR; uniform float uTime; uniform float uPass;
-varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW;
-void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5);
+uniform sampler2D uTex, uShadow; uniform float uDay, uTime, uPass, uSh, uSunI; uniform vec3 uSkyTint, uFog, uSunDir, uSunCol, uCam, uHorC, uZenC; uniform vec2 uFogR, uShTexel;
+varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
+float shadowAt(vec3 s, float ndl){
+  float e=min(min(s.x,1.0-s.x),min(s.y,1.0-s.y));
+  if(e<0.0||s.z>1.0) return 1.0;
+  float bias=0.0010+0.0018*(1.0-ndl); float lit=0.0;
+  for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++){ float d=texture2D(uShadow,s.xy+vec2(float(i),float(j))*uShTexel*1.2).r; lit+=(s.z-bias<=d)?1.0:0.0; }
+  return mix(1.0,lit/9.0,smoothstep(0.0,0.06,e));
+}
+void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fl=f-floor(f/16.0)*16.0;
  if(uPass<0.5&&t.a<0.5) discard;
  float sk=pow(vL.x,1.55)*uDay; float bl=pow(vL.y,1.9);
- vec3 lc=max(uSkyTint*sk, vec3(1.18,0.9,0.62)*bl)+0.02;
+ float ndl=max(dot(vN,uSunDir),0.0); float open=smoothstep(0.55,1.0,vL.x);
+ float sh=1.0; if(uSh>0.5&&ndl>0.0&&open>0.0) sh=shadowAt(vSM,ndl);
+ vec3 sun=uSunCol*(ndl*open*sh)*uSunI;
+ vec3 lc=max(uSkyTint*sk*0.80+sun*0.62, vec3(1.18,0.9,0.62)*bl)+0.02;
  vec3 c=t.rgb*lc*vL.z; float a=1.0;
- if(f>1.5&&f<2.5){ float sh=0.85+0.15*sin(vW.x*3.0+uTime*2.0)*sin(vW.z*3.0+uTime*1.6); c=t.rgb*sh*1.15; }
- if(uPass>0.5){ c*=0.9+0.1*sin(vW.x*2.3+uTime*1.3)*sin(vW.z*2.1+uTime*1.1); a=0.72; }
- float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0);
- c=mix(c,uFog,fg*fg*(3.0-2.0*fg)); gl_FragColor=vec4(c,a); }`;
+ vec3 vd=normalize(vP-uCam);
+ if(fl>1.5&&fl<2.5){ float shm=0.85+0.15*sin(vW.x*3.0+uTime*2.0)*sin(vW.z*3.0+uTime*1.6); c=t.rgb*shm*1.15; }
+ if(uPass>0.5){
+   c*=0.9+0.1*sin(vW.x*2.3+uTime*1.3)*sin(vW.z*2.1+uTime*1.1);
+   vec3 Nw=normalize(vN+vec3(0.07*sin(vW.x*3.1+uTime*1.7)*sin(vW.z*2.9+uTime*1.3),0.0,0.07*cos(vW.x*2.3+vW.z*2.7+uTime*1.5)));
+   float fr=pow(1.0-clamp(dot(-vd,Nw),0.0,1.0),4.0)*0.8+0.04;
+   vec3 R=reflect(vd,Nw); vec3 skyc=mix(uHorC,uZenC,pow(clamp(R.y,0.0,1.0),0.5))*max(uDay,0.2);
+   float spec=pow(max(dot(R,uSunDir),0.0),160.0)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y);
+   c=mix(c,skyc,fr)+uSunCol*spec*1.6; a=mix(0.72,0.94,fr);
+ }
+ float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); fg=fg*fg*(3.0-2.0*fg);
+ float sc=pow(max(dot(vd,uSunDir),0.0),6.0)*0.4*uSunI;
+ c=mix(c,uFog+uSunCol*sc*0.5,fg); gl_FragColor=vec4(c,a); }`;
 const VS_SKY = `attribute vec2 aP; varying vec2 vN; void main(){ vN=aP; gl_Position=vec4(aP,0.9999,1.0); }`;
 const FS_SKY = `precision highp float; varying vec2 vN;
-uniform vec3 uF,uR,uU,uSun,uMoon,uZen,uHor,uCam; uniform float uDusk,uNight,uStars,uTime,uCloudY,uCloudL,uDayF;
+uniform vec3 uF,uR,uU,uSun,uMoon,uZen,uHor,uCam; uniform vec2 uOrg; uniform float uDusk,uNight,uStars,uTime,uCloudY,uCloudL,uDayF;
 float h21(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
 float h31(vec3 p){ return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453); }
 float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y); }
@@ -1802,32 +2239,78 @@ void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);
  if(d.y<0.0) c=mix(uHor,uHor*0.75,clamp(-d.y*4.0,0.0,1.0));
  float sd=max(dot(d,uSun),0.0);
  c+=vec3(1.0,0.5,0.2)*pow(sd,5.0)*uDusk*0.7*(1.0-h*0.6);
- c+=vec3(1.0,0.9,0.7)*pow(sd,48.0)*0.5*uDayF;
+ c+=vec3(1.0,0.9,0.7)*pow(sd,48.0)*0.5*uDayF + vec3(1.0,0.85,0.6)*pow(sd,8.0)*0.12*uDayF;
  float disk=smoothstep(0.9988,0.9994,dot(d,uSun)); c=mix(c,vec3(1.0,0.96,0.8),disk*uDayF);
  float md=dot(d,uMoon); c=mix(c,vec3(0.92,0.95,1.0),smoothstep(0.9990,0.9995,md)*uNight);
  if(d.y>0.0){ vec3 sp=d*70.0; float r=h31(floor(sp)); float tw=0.6+0.4*sin(uTime*2.0+r*40.0); c+=vec3(1.0)*step(0.9965,r)*uStars*tw*smoothstep(0.0,0.2,d.y); }
- if(d.y>0.015){ vec2 uv=(uCam.xz+d.xz*((uCloudY-uCam.y)/d.y))*0.011+vec2(uTime*0.006,uTime*0.002); float n=fbm(uv); float cov=smoothstep(0.50,0.68,n)*smoothstep(0.015,0.16,d.y); vec3 cc=mix(uHor,vec3(1.0),0.6)*uCloudL; c=mix(c,cc,cov*0.88); }
- gl_FragColor=vec4(c,1.0); }`;
+ if(d.y>0.015){ vec2 uv=(uCam.xz+uOrg+d.xz*((uCloudY-uCam.y)/d.y))*0.011+vec2(uTime*0.006,uTime*0.002); float n=fbm(uv); float cov=smoothstep(0.50,0.68,n)*smoothstep(0.015,0.16,d.y); vec3 cc=mix(uHor,vec3(1.0),0.6)*uCloudL; cc*=0.86+0.2*smoothstep(0.5,0.8,fbm(uv*1.7+3.1)); c=mix(c,cc,cov*0.88); }
+ gl_FragColor=vec4(c,0.0); }`;
 const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist;
 void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); gl_Position=uVP*w; }`;
 const FS_ENT = `precision mediump float; uniform vec3 uColor,uLight,uFog; uniform vec2 uFogR; uniform vec4 uFlash; uniform float uFlat,uAlpha; varying float vSh; varying float vDist;
 void main(){ vec3 c=uColor*uLight*(uFlat>0.5?1.0:vSh); c=mix(c,uFlash.rgb,uFlash.a); float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); c=mix(c,uFog,fg*fg); gl_FragColor=vec4(c,uAlpha); }`;
+/* shadow map */
+const VS_SHADOW = `attribute vec3 aPos; attribute vec2 aUV; uniform mat4 uLVP; uniform vec3 uMO; varying vec2 vUV; void main(){ vUV=aUV; gl_Position=uLVP*vec4(aPos+uMO,1.0); }`;
+const FS_SHADOW = `precision mediump float; uniform sampler2D uTex; varying vec2 vUV; void main(){ if(texture2D(uTex,vUV).a<0.5) discard; gl_FragColor=vec4(1.0); }`;
+/* post chain */
+const VS_POST = `attribute vec2 aP; varying vec2 vUV; void main(){ vUV=aP*0.5+0.5; gl_Position=vec4(aP,0.0,1.0); }`;
+const FS_BRIGHT = `precision mediump float; uniform sampler2D uScene; uniform vec2 uTexel; varying vec2 vUV;
+void main(){ vec3 c=texture2D(uScene,vUV+uTexel*vec2(-1.5,-1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(1.5,-1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(-1.5,1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(1.5,1.5)).rgb; c*=0.25;
+ float l=dot(c,vec3(0.299,0.587,0.114)); gl_FragColor=vec4(c*smoothstep(0.62,1.1,l)*1.3,1.0); }`;
+const FS_BLUR = `precision mediump float; uniform sampler2D uScene; uniform vec2 uDir; varying vec2 vUV;
+void main(){ vec3 c=texture2D(uScene,vUV).rgb*0.2270; c+=(texture2D(uScene,vUV+uDir*1.3846).rgb+texture2D(uScene,vUV-uDir*1.3846).rgb)*0.3162; c+=(texture2D(uScene,vUV+uDir*3.2308).rgb+texture2D(uScene,vUV-uDir*3.2308).rgb)*0.0703; gl_FragColor=vec4(c,1.0); }`;
+const FS_POST = `precision highp float; uniform sampler2D uScene, uBloom; uniform vec2 uTexel; uniform vec3 uSun; uniform float uBloomI, uExposure, uTime, uFxaa, uVig, uSat, uRays;
+varying vec2 vUV;
+float luma(vec3 c){ return dot(c,vec3(0.299,0.587,0.114)); }
+float hsh(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+void main(){ vec2 uv=vUV; vec3 col=texture2D(uScene,uv).rgb;
+ if(uFxaa>0.5){
+  vec3 nw=texture2D(uScene,uv+vec2(-1.0,-1.0)*uTexel).rgb, ne=texture2D(uScene,uv+vec2(1.0,-1.0)*uTexel).rgb, sw=texture2D(uScene,uv+vec2(-1.0,1.0)*uTexel).rgb, se=texture2D(uScene,uv+vec2(1.0,1.0)*uTexel).rgb;
+  float lnw=luma(nw),lne=luma(ne),lsw=luma(sw),lse=luma(se),lm=luma(col);
+  float lmin=min(lm,min(min(lnw,lne),min(lsw,lse))), lmax=max(lm,max(max(lnw,lne),max(lsw,lse)));
+  vec2 dir=vec2(-((lnw+lne)-(lsw+lse)),((lnw+lsw)-(lne+lse)));
+  float dr=max((lnw+lne+lsw+lse)*0.03125,0.0078125); float rcp=1.0/(min(abs(dir.x),abs(dir.y))+dr);
+  dir=clamp(dir*rcp,vec2(-8.0),vec2(8.0))*uTexel;
+  vec3 a=0.5*(texture2D(uScene,uv+dir*(1.0/3.0-0.5)).rgb+texture2D(uScene,uv+dir*(2.0/3.0-0.5)).rgb);
+  vec3 b=a*0.5+0.25*(texture2D(uScene,uv+dir*-0.5).rgb+texture2D(uScene,uv+dir*0.5).rgb);
+  float lb=luma(b); col=(lb<lmin||lb>lmax)?a:b;
+ }
+ if(uRays>0.5&&uSun.z>0.002){
+  vec2 d=(uSun.xy-uv); float len=length(d); vec2 stp=d/16.0*min(1.0,0.45/max(len,0.001)); vec2 p=uv; float acc=0.0, w=1.0;
+  for(int i=0;i<16;i++){ p+=stp; acc+=(1.0-texture2D(uScene,p).a)*w; w*=0.93; }
+  col+=vec3(1.0,0.82,0.55)*acc/16.0*uSun.z*0.55;
+ }
+ col+=texture2D(uBloom,uv).rgb*uBloomI;
+ col*=uExposure;
+ vec3 hi=max(col-0.75,0.0); col=min(col,vec3(0.75))+0.25*(1.0-exp(-hi*4.0));
+ col=mix(vec3(luma(col)),col,uSat); col=(col-0.5)*1.05+0.5;
+ col*=1.0-uVig*smoothstep(0.38,1.05,length(uv-0.5)*1.3);
+ col+=(hsh(gl_FragCoord.xy+fract(uTime))-0.5)/255.0;
+ gl_FragColor=vec4(col,1.0); }`;
+
+const QUALITY = [
+  {name: '低', scaleMax: 0.8, scale: 0.7, min: 0.5, shadow: false, bloom: false, fxaa: true, rays: false},
+  {name: '中', scaleMax: 1.0, scale: 1.0, min: 0.6, shadow: false, bloom: true, fxaa: true, rays: true},
+  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, bloom: true, fxaa: true, rays: true},
+  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 68, bloom: true, fxaa: true, rays: true, k4: true}
+];
 
 class Renderer {
   constructor(canvas, world) {
     this.canvas = canvas; this.w = world;
-    const opt = {antialias: true, alpha: false, powerPreference: 'high-performance', preserveDrawingBuffer: false};
+    const opt = {antialias: false, alpha: false, powerPreference: 'high-performance', preserveDrawingBuffer: false};
     const gl = canvas.getContext('webgl', opt) || canvas.getContext('experimental-webgl', opt);
     if (!gl) throw new Error('WebGL not available');
     this.gl = gl;
     this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL']); this.pSky = this.prog(VS_SKY, FS_SKY, ['aP']); this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
+    this.pPost = null;
+    try { this.pPost = this.prog(VS_POST, FS_POST, ['aP']); this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
     const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ATLAS);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.tex = tex;
     this.skyVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
-    // unit cube (centered) for entities / particles
     const cv = []; for (const f of FACES) { const o = [0,1,2,0,2,3]; for (const k of o) { const c = f.c[k]; cv.push(c[0] - 0.5, c[1] - 0.5, c[2] - 0.5, f.n[0], f.n[1], f.n[2]); } }
     this.cubeVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.cubeVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cv), gl.STATIC_DRAW);
     const ev = [], E = [[0,0,0,1,0,0],[1,0,0,1,1,0],[1,1,0,0,1,0],[0,1,0,0,0,0],[0,0,1,1,0,1],[1,0,1,1,1,1],[1,1,1,0,1,1],[0,1,1,0,0,1],[0,0,0,0,0,1],[1,0,0,1,0,1],[1,1,0,1,1,1],[0,1,0,0,1,1]];
@@ -1836,10 +2319,12 @@ class Renderer {
     this.chunks = new Array(world.ccx * world.ccz).fill(null);
     this.mb = new MeshBuf(); this.mw = new MeshBuf();
     this.crackVB = gl.createBuffer(); this.crackN = 0; this.crackKey = '';
-    this.buildRing();
-    this.stats = {tris: 0, chunks: 0, meshed: 0};
+    this.stats = {tris: 0, chunks: 0, meshed: 0, scale: 1, w: 0, h: 0, shadow: false};
     this.fogR = [60, 120]; this.renderDist = 8;
-    this.resize();
+    this.scene = null; this.bloomA = null; this.bloomB = null; this.postOn = !!this.pPost; this.sh = null; this.shadowOn = false;
+    this.ema = 0; this.tAcc = 0; this.good = 0; this.bad = 0; this.ceilT = 0; this.ceil = 9; this.lvp = M4.id();
+    this.dummy = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.dummy); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    this.setQuality(2);
   }
   prog(vs, fs, attrs) {
     const gl = this.gl, mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('Shader: ' + gl.getShaderInfoLog(sh)); return sh; };
@@ -1848,23 +2333,72 @@ class Renderer {
     p.u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); p.u[a.name] = gl.getUniformLocation(p, a.name); }
     return p;
   }
-  resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, this.quality === 'low' ? 1 : 1.5);
-    const w = Math.floor(this.canvas.clientWidth * dpr), h = Math.floor(this.canvas.clientHeight * dpr);
-    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
-    this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+  /* ---------------- quality / resolution ---------------- */
+  setQuality(q) {
+    q = Math.max(0, Math.min(3, q | 0)); if (this.q === q && this.qp) return; this.q = q; const P = this.qp = QUALITY[q];
+    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays;
+    const cw = Math.max(1, this.canvas.clientWidth), want = P.k4 ? Math.max(1, 3840 / (cw * Math.min(window.devicePixelRatio || 1, 2))) : P.scale;
+    this.scale = Math.max(this.scaleMin, Math.min(this.scaleMax, want)); this.ceil = 9; this.good = this.bad = 0;
+    this.shadowOn = !!P.shadow && this.initShadow(2048); this.shE = P.shE || 46;
+    this.scene = this.scene && (this.freeScene(), null);
   }
-  buildRing() { // endless ocean illusion: four big quads around the finite world at sea level
-    const w = this.w, S = 900, y = 22.875, a = -S, b = w.nx + S, c = -S, d = w.nz + S, mk = new MeshBuf();
-    const P = pack(255, 0, 255, 1), u = tileUV(T.water, 0.5), v = tileV(T.water, 0.5);
-    const rect = (x0, z0, x1, z1) => mk.quad([[x0,y,z1],[x1,y,z1],[x1,y,z0],[x0,y,z0]], [u,u,u,u], [v,v,v,v], [P,P,P,P], false);
-    rect(a, c, 0, d); rect(w.nx, c, b, d); rect(0, c, w.nx, 0); rect(0, w.nz, w.nx, d);
-    this.ringN = mk.n; this.ringVB = this.gl.createBuffer(); this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.ringVB); this.gl.bufferData(this.gl.ARRAY_BUFFER, mk.take(), this.gl.STATIC_DRAW);
+  initShadow(size) {
+    if (this.sh) return true;
+    const gl = this.gl, ext = gl.getExtension('WEBGL_depth_texture'); if (!ext) return false;
+    try {
+      this.pShadow = this.prog(VS_SHADOW, FS_SHADOW, ['aPos', 'aUV']);
+      const dt = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, dt);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, dt, 0);
+      let ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      if (!ok) { const ct = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, ct); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ct, 0); ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE; }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!ok) return false;
+      this.sh = {fb, tex: dt, size}; return true;
+    } catch (e) { console.warn('shadow map unavailable', e); return false; }
+  }
+  mkTarget(w, h, depth) {
+    const gl = this.gl, tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    let rb = null;
+    if (depth) { rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb); }
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE; gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return {fb, tex, rb, w, h, ok};
+  }
+  freeTarget(t) { if (!t) return; const gl = this.gl; gl.deleteFramebuffer(t.fb); gl.deleteTexture(t.tex); if (t.rb) gl.deleteRenderbuffer(t.rb); }
+  freeScene() { this.freeTarget(this.scene); this.freeTarget(this.bloomA); this.freeTarget(this.bloomB); this.scene = this.bloomA = this.bloomB = null; }
+  resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = Math.max(2, Math.floor(this.canvas.clientWidth * dpr)), ch = Math.max(2, Math.floor(this.canvas.clientHeight * dpr));
+    if (this.canvas.width !== cw || this.canvas.height !== ch) { this.canvas.width = cw; this.canvas.height = ch; }
+    if (!this.postOn) { this.iw = cw; this.ih = ch; return; }
+    const iw = Math.max(2, Math.floor(cw * this.scale)), ih = Math.max(2, Math.floor(ch * this.scale));
+    if (!this.scene || this.scene.w !== iw || this.scene.h !== ih) {
+      this.freeScene(); this.scene = this.mkTarget(iw, ih, true);
+      if (!this.scene.ok) { console.warn('FBO incomplete, post chain disabled'); this.freeScene(); this.postOn = false; this.iw = cw; this.ih = ch; return; }
+      this.bloomA = this.mkTarget(Math.max(2, iw >> 2), Math.max(2, ih >> 2), false); this.bloomB = this.mkTarget(Math.max(2, iw >> 2), Math.max(2, ih >> 2), false);
+    }
+    this.iw = iw; this.ih = ih;
+  }
+  /* dynamic resolution scaling: probe upwards when 60 fps are sustained, back off when frames get long */
+  adapt(dt) {
+    if (!this.postOn || !this.dr) return;
+    this.ema = this.ema ? this.ema * 0.93 + dt * 0.07 : dt; this.tAcc += dt; if (this.tAcc < 0.5) return; this.tAcc = 0;
+    const ms = this.ema * 1000; this.ceilT -= 0.5;
+    if (ms > 19.5) { this.bad++; this.good = 0; } else if (ms < 17.9) { this.good++; this.bad = 0; } else { this.good = 0; this.bad = 0; }
+    if (this.bad >= 2 && this.scale > this.scaleMin + 1e-6) { this.scale = Math.max(this.scaleMin, +(this.scale - 0.1).toFixed(2)); this.ceil = this.scale; this.ceilT = 40; this.bad = 0; this.ema = 0; }
+    else if (this.good >= 6 && this.scale < this.scaleMax - 1e-6 && (this.scale < this.ceil - 1e-6 || this.ceilT <= 0)) { this.scale = Math.min(this.scaleMax, +(this.scale + 0.1).toFixed(2)); if (this.ceilT <= 0) this.ceil = 9; this.good = 0; this.ema = 0; }
   }
   /* ---------------- chunk meshing ---------------- */
   meshChunk(cx, cz) {
     const w = this.w, {nx, ny, nz, blocks, sky, blk, meta} = w, mb = this.mb, mw = this.mw; mb.reset(); mw.reset();
-    const x0 = cx * 16, z0 = cz * 16, NZY = nz * ny;
+    const x0 = cx * 16, z0 = cz * 16, NZY = nz * ny, ytop = Math.min(ny, w.topY[cx * w.ccz + cz] + 1);
+    mb.ox = x0; mb.oz = z0; mw.ox = x0; mw.oz = z0;
     const get = (x, y, z) => w.get(x, y, z);
     const L = (arr, x, y, z) => (y >= ny) ? (arr === sky ? 15 : 0) : (y < 0 || x < 0 || z < 0 || x >= nx || z >= nz) ? (arr === sky && y >= 0 ? 15 : 0) : arr[(x * nz + z) * ny + y];
     const AX = [[0,1,2],[1,0,2],[2,0,1]];
@@ -1892,13 +2426,13 @@ class Renderer {
         U.push(tileUV(tile, FUV[k][0]));
         V.push(tileV(tile, (f >= 2 && f <= 3) ? FUV[k][1] : (FUV[k][1] === 0 ? 1 - hh : 1)));
         const shade = fullbright ? 255 : AOV[a] * F.sh * 255;
-        Lp.push(pack(ss / 15 * 255, bb / 15 * 255, shade, flag && (topWater ? (c[1] ? 1 : 0) : flag)));
+        Lp.push(pack(ss / 15 * 255, bb / 15 * 255, shade, ((flag && (topWater ? (c[1] ? 1 : 0) : flag)) | 0) | (f << 4)));
       }
       buf.quad(P, U, V, Lp, ao[0] + ao[2] < ao[1] + ao[3]);
     };
     for (let x = x0; x < x0 + 16; x++) for (let z = z0; z < z0 + 16; z++) {
       const base = (x * nz + z) * ny;
-      for (let y = 0; y < ny; y++) {
+      for (let y = 0; y < ytop; y++) {
         const id = blocks[base + y]; if (id === 0) continue;
         const sh = SHAPE[id], b = BL[id];
         if (sh === SH.CUBE || sh === SH.SLAB) {
@@ -1921,14 +2455,14 @@ class Renderer {
             const top = f === 2;
             cubeFace(mw, x, y, z, f, T.water, wh, 1, false, true);
             if (top) { // underside of the surface, seen from below
-              const sky0 = L(sky, x, y + 1, z) / 15 * 255, P = pack(sky0, 0, 255, 1), u0 = tileUV(T.water, 0), u1 = tileUV(T.water, 1), v0 = tileV(T.water, 0), v1 = tileV(T.water, 1), yy = y + wh;
+              const sky0 = L(sky, x, y + 1, z) / 15 * 255, P = pack(sky0, 0, 255, 1 | (3 << 4)), u0 = tileUV(T.water, 0), u1 = tileUV(T.water, 1), v0 = tileV(T.water, 0), v1 = tileV(T.water, 1), yy = y + wh;
               mw.quad([[x,yy,z],[x+1,yy,z],[x+1,yy,z+1],[x,yy,z+1]], [u0,u1,u1,u0], [v1,v1,v0,v0], [P,P,P,P], false);
             }
           }
         } else if (sh === SH.CROSS) {
           const s0 = L(sky, x, y, z) / 15 * 255, b0 = L(blk, x, y, z) / 15 * 255, t = b.t[0];
           const u0 = tileUV(t, 0), u1 = tileUV(t, 1), v0 = tileV(t, 0), v1 = tileV(t, 1);
-          const Pb = pack(s0, b0, 235, 0), Pt = pack(s0, b0, 255, 3);
+          const Pb = pack(s0, b0, 235, 96), Pt = pack(s0, b0, 255, 3 | 96);
           const q = (ax, az, bx, bz) => { mb.quad([[x+ax,y,z+az],[x+bx,y,z+bz],[x+bx,y+1,z+bz],[x+ax,y+1,z+az]], [u0,u1,u1,u0], [v1,v1,v0,v0], [Pb,Pb,Pt,Pt], false); mb.quad([[x+bx,y,z+bz],[x+ax,y,z+az],[x+ax,y+1,z+az],[x+bx,y+1,z+bz]], [u0,u1,u1,u0], [v1,v1,v0,v0], [Pb,Pb,Pt,Pt], false); };
           q(0.12, 0.12, 0.88, 0.88); q(0.88, 0.12, 0.12, 0.88);
         } else if (sh === SH.TORCH) {
@@ -1936,7 +2470,7 @@ class Renderer {
           const cxx = x + 0.5 + ox * 0.36, czz = z + 0.5 + oz * 0.36, yb = y + (m ? 0.18 : 0), hw = 1 / 16, hgt = 10 / 16;
           const s0 = L(sky, x, y, z) / 15 * 255, b0 = 255, t = b.t[0];
           const ua = tileUV(t, 7 / 16), ub = tileUV(t, 9 / 16), va = tileV(t, 6 / 16), vb = tileV(t, 1);
-          const P1 = pack(s0, b0, 255, 0);
+          const P1 = pack(s0, b0, 255, 96);
           const X0 = cxx - hw, X1 = cxx + hw, Z0 = czz - hw, Z1 = czz + hw, Y0 = yb, Y1 = yb + hgt;
           mb.quad([[X1,Y0,Z1],[X1,Y0,Z0],[X1,Y1,Z0],[X1,Y1,Z1]], [ua,ub,ub,ua], [vb,vb,va,va], [P1,P1,P1,P1], false);
           mb.quad([[X0,Y0,Z0],[X0,Y0,Z1],[X0,Y1,Z1],[X0,Y1,Z0]], [ua,ub,ub,ua], [vb,vb,va,va], [P1,P1,P1,P1], false);
@@ -1952,24 +2486,39 @@ class Renderer {
   buildChunk(cx, cz) {
     const gl = this.gl, k = cx * this.w.ccz + cz, m = this.meshChunk(cx, cz);
     let c = this.chunks[k];
-    if (!c) c = this.chunks[k] = {vb: gl.createBuffer(), wb: gl.createBuffer(), n: 0, wn: 0, cx, cz};
+    if (!c) c = this.chunks[k] = {vb: gl.createBuffer(), wb: gl.createBuffer(), n: 0, wn: 0, cx, cz, d: 0};
     gl.bindBuffer(gl.ARRAY_BUFFER, c.vb); gl.bufferData(gl.ARRAY_BUFFER, m.o, gl.STATIC_DRAW); c.n = m.on;
     gl.bindBuffer(gl.ARRAY_BUFFER, c.wb); gl.bufferData(gl.ARRAY_BUFFER, m.wt, gl.STATIC_DRAW); c.wn = m.wn;
+    this.stats.meshed++;
   }
-  async buildAll(progress) {
-    const w = this.w; let done = 0, total = w.ccx * w.ccz, t0 = performance.now();
-    for (let cx = 0; cx < w.ccx; cx++) for (let cz = 0; cz < w.ccz; cz++) {
-      this.buildChunk(cx, cz); done++;
-      if (performance.now() - t0 > 30) { t0 = performance.now(); if (progress) progress(done / total); await new Promise(r => setTimeout(r, 0)); }
+  nbReady(cx, cz) { const w = this.w; for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const x = cx + a, z = cz + b; if (x >= 0 && z >= 0 && x < w.ccx && z < w.ccz && !w.ready[x * w.ccz + z]) return false; } return true; }
+  /* nearest-first meshing inside a time budget; returns the number of chunks still waiting */
+  processDirty(budgetMs, px, pz) {
+    const w = this.w; if (!w.dirty.size) return 0; const ccz = w.ccz;
+    const pcx = Math.floor(px) >> 4, pcz = Math.floor(pz) >> 4, R = this.renderDist + 1, R2 = R * R;
+    for (const k of w.urgent) { if (w.ready[k]) this.buildChunk((k / ccz) | 0, k % ccz); w.dirty.delete(k); } w.urgent.clear();
+    const el = [];
+    for (const k of w.dirty) {
+      if (!w.ready[k]) { w.dirty.delete(k); continue; }
+      const cx = (k / ccz) | 0, cz = k % ccz, dx = cx - pcx, dz = cz - pcz, d = dx * dx + dz * dz;
+      if (d > R2 || !this.nbReady(cx, cz)) continue; el.push([d, k]);
     }
-    w.dirty.clear(); w.urgent.clear();
+    if (!el.length) return 0; el.sort((a, b) => a[0] - b[0]);
+    const t0 = performance.now(); let i = 0;
+    for (; i < el.length; i++) { const k = el[i][1]; this.buildChunk((k / ccz) | 0, k % ccz); w.dirty.delete(k); if (performance.now() - t0 > budgetMs) { i++; break; } }
+    return el.length - i;
   }
-  processDirty(budgetMs) {
-    const w = this.w; if (!w.dirty.size) return;
-    for (const k of w.urgent) { this.buildChunk((k / w.ccz) | 0, k % w.ccz); w.dirty.delete(k); } w.urgent.clear();
-    const t0 = performance.now();
-    for (const k of w.dirty) { this.buildChunk((k / w.ccz) | 0, k % w.ccz); w.dirty.delete(k); if (performance.now() - t0 > budgetMs) break; }
+  /* streaming hooks */
+  onShift(dcx, dcz) {
+    const w = this.w, gl = this.gl, ccx = w.ccx, ccz = w.ccz, old = this.chunks, nw = new Array(ccx * ccz).fill(null);
+    for (let cx = 0; cx < ccx; cx++) for (let cz = 0; cz < ccz; cz++) {
+      const c = old[cx * ccz + cz]; if (!c) continue; const ncx = cx - dcx, ncz = cz - dcz;
+      if (ncx >= 0 && ncz >= 0 && ncx < ccx && ncz < ccz) { c.cx = ncx; c.cz = ncz; nw[ncx * ccz + ncz] = c; } else { gl.deleteBuffer(c.vb); gl.deleteBuffer(c.wb); }
+    }
+    this.chunks = nw; this.crackKey = '';
   }
+  reset() { const gl = this.gl; for (const c of this.chunks) if (c) { gl.deleteBuffer(c.vb); gl.deleteBuffer(c.wb); } this.chunks = new Array(this.w.ccx * this.w.ccz).fill(null); this.crackKey = ''; }
+  loaded() { let n = 0; for (const c of this.chunks) if (c) n++; return n; }
   /* ---------------- sky colours ---------------- */
   skyParams(dayTime) {
     const a = dayTime / 24000 * Math.PI * 2, sx = Math.cos(a), sy = Math.sin(a);
@@ -1988,8 +2537,41 @@ class Renderer {
     for (const [a, s] of [[r0, 1], [r0, -1], [r1, 1], [r1, -1], [r2, 1], [r2, -1]]) { const q = [r3[0] + s * a[0], r3[1] + s * a[1], r3[2] + s * a[2], r3[3] + s * a[3]]; const l = Math.hypot(q[0], q[1], q[2]); p.push(q.map(v => v / l)); }
     return p;
   }
+  /* ---------------- frame ---------------- */
+  frustum(vp) {
+    const p = []; const r = i => [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]];
+    const r0 = r(0), r1 = r(1), r2 = r(2), r3 = r(3);
+    for (const [a, s] of [[r0, 1], [r0, -1], [r1, 1], [r1, -1], [r2, 1], [r2, -1]]) { const q = [r3[0] + s * a[0], r3[1] + s * a[1], r3[2] + s * a[2], r3[3] + s * a[3]]; const l = Math.hypot(q[0], q[1], q[2]); p.push(q.map(v => v / l)); }
+    return p;
+  }
+  lightMatrix(eye, sun, E) {
+    const f = [-sun[0], -sun[1], -sun[2]], up = Math.abs(sun[1]) > 0.97 ? [1, 0, 0] : [0, 1, 0];
+    let r = [f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]]; const rl = Math.hypot(r[0], r[1], r[2]); r = r.map(v => v / rl);
+    const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    const texel = 2 * E / this.sh.size, dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const cx = Math.floor(dot(eye, r) / texel) * texel, cy = Math.floor(dot(eye, u) / texel) * texel, cf = Math.floor(dot(eye, f) / texel) * texel;
+    const c = [r[0] * cx + u[0] * cy + f[0] * cf, r[1] * cx + u[1] * cy + f[1] * cf, r[2] * cx + u[2] * cy + f[2] * cf];
+    const near = 1, far = 360, pos = [c[0] - f[0] * 180, c[1] - f[1] * 180, c[2] - f[2] * 180];
+    const o = new Float32Array(16); o[0] = 1 / E; o[5] = 1 / E; o[10] = -2 / (far - near); o[14] = -(far + near) / (far - near); o[15] = 1;
+    return M4.mul(o, M4.view(pos, f, r, u));
+  }
+  shadowPass(eye, sun) {
+    const gl = this.gl, sh = this.sh, E = this.shE; const lvp = this.lightMatrix(eye, sun, E);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sh.fb); gl.viewport(0, 0, sh.size, sh.size); gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+    const p = this.pShadow; gl.useProgram(p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.uniform1i(p.u.uTex, 0); gl.uniformMatrix4fv(p.u.uLVP, false, lvp);
+    gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
+    const lim = (E * 1.5 + 12) * (E * 1.5 + 12);
+    for (const c of this.chunks) {
+      if (!c || !c.n) continue; const mx = c.cx * 16, mz = c.cz * 16, dx = mx + 8 - eye[0], dz = mz + 8 - eye[2]; if (dx * dx + dz * dz > lim) continue;
+      gl.uniform3f(p.u.uMO, mx, 0, mz); gl.bindBuffer(gl.ARRAY_BUFFER, c.vb);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12); gl.drawArrays(gl.TRIANGLES, 0, c.n);
+    }
+    gl.disableVertexAttribArray(0); gl.disableVertexAttribArray(1); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return lvp;
+  }
   render(fr, drawEntities) {
-    const gl = this.gl, w = this.w, cam = fr.cam; this.resize();
+    const gl = this.gl, w = this.w, cam = fr.cam; this.resize(); this.adapt(fr.dt || 0.016);
     const sp = this.skyParams(fr.dayTime); this.sp = sp;
     const aspect = this.canvas.width / this.canvas.height;
     const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), spch = Math.sin(cam.pitch);
@@ -1999,26 +2581,9 @@ class Renderer {
     let fog = sp.hor, fogR = this.fogR, dayMul = sp.light;
     if (fr.under === 'water') { fog = [0.06 * sp.light + 0.02, 0.2 * sp.light + 0.03, 0.42 * sp.light + 0.05]; fogR = [1, 26]; }
     else if (fr.under === 'lava') { fog = [0.8, 0.28, 0.04]; fogR = [0.2, 3]; }
-    gl.clearColor(fog[0], fog[1], fog[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    // sky
-    gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
-    let p = this.pSky; gl.useProgram(p); const t = Math.tan(cam.fov / 2);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    const U = p.u, v3 = (n, a) => gl.uniform3f(U[n], a[0], a[1], a[2]);
-    v3('uF', f); gl.uniform3f(U.uR, r[0] * t * aspect, r[1] * t * aspect, r[2] * t * aspect); gl.uniform3f(U.uU, u[0] * t, u[1] * t, u[2] * t);
-    v3('uSun', sp.sun); v3('uMoon', sp.moon); v3('uZen', fr.under ? fog : sp.zen); v3('uHor', fr.under ? fog : sp.hor); v3('uCam', eye);
-    gl.uniform1f(U.uDusk, sp.dusk); gl.uniform1f(U.uNight, sp.night); gl.uniform1f(U.uStars, Math.max(0, sp.night - 0.25) * (fr.under ? 0 : 1)); gl.uniform1f(U.uTime, fr.time);
-    gl.uniform1f(U.uCloudY, 70); gl.uniform1f(U.uCloudL, sp.cloudL); gl.uniform1f(U.uDayF, sp.dayF);
-    gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disableVertexAttribArray(0);
-    // world
-    gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.depthFunc(gl.LEQUAL);
-    p = this.pWorld; gl.useProgram(p); const W = p.u;
-    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.uniform1i(W.uTex, 0);
-    gl.uniformMatrix4fv(W.uVP, false, vp); gl.uniform1f(W.uTime, fr.time); gl.uniform3f(W.uCam, eye[0], eye[1], eye[2]);
-    gl.uniform1f(W.uDay, dayMul); gl.uniform3f(W.uSkyTint, sp.tint[0], sp.tint[1], sp.tint[2]); gl.uniform3f(W.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(W.uFogR, fogR[0], fogR[1]);
-    gl.uniform1f(W.uPass, 0);
-    for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
-    const bindV = vb => { gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 24, 20); };
+    const sunI = Math.max(0, Math.min(1, (sp.sun[1] - 0.02) / 0.3)) * (fr.under ? 0.3 : 1), du = Math.min(1, sp.dusk);
+    const sunCol = [1.0, 0.96 - 0.34 * du, 0.86 - 0.5 * du];
+    // ---- visibility (frustum + distance)
     const planes = this.frustum(vp), vis = [], maxD = this.renderDist * 16;
     for (const c of this.chunks) {
       if (!c || (c.n === 0 && c.wn === 0)) continue;
@@ -2027,12 +2592,45 @@ class Renderer {
       for (const q of planes) { const px = q[0] > 0 ? mx + 16 : mx, py = q[1] > 0 ? w.ny : 0, pz = q[2] > 0 ? mz + 16 : mz; if (q[0] * px + q[1] * py + q[2] * pz + q[3] < 0) { ok = false; break; } }
       if (ok) { c.d = dx * dx + dz * dz; vis.push(c); }
     }
+    vis.sort((a, b) => a.d - b.d);   // front to back for the opaque pass (less overdraw)
+    // ---- sun shadow map
+    const useSh = this.shadowOn && this.sh && sunI > 0.06 && !fr.under;
+    if (useSh) this.lvp = this.shadowPass(eye, sp.sun);
+    this.stats.shadow = !!useSh;
+    // ---- scene target
+    const post = this.postOn && this.scene;
+    if (post) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.scene.fb); gl.viewport(0, 0, this.scene.w, this.scene.h); } else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, this.canvas.width, this.canvas.height); }
+    gl.clearColor(fog[0], fog[1], fog[2], post ? 0 : 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    // sky
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+    let p = this.pSky; gl.useProgram(p); const t = Math.tan(cam.fov / 2);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const U = p.u, v3 = (n, a) => gl.uniform3f(U[n], a[0], a[1], a[2]);
+    v3('uF', f); gl.uniform3f(U.uR, r[0] * t * aspect, r[1] * t * aspect, r[2] * t * aspect); gl.uniform3f(U.uU, u[0] * t, u[1] * t, u[2] * t);
+    v3('uSun', sp.sun); v3('uMoon', sp.moon); v3('uZen', fr.under ? fog : sp.zen); v3('uHor', fr.under ? fog : sp.hor); v3('uCam', eye); gl.uniform2f(U.uOrg, w.ox, w.oz);
+    gl.uniform1f(U.uDusk, sp.dusk); gl.uniform1f(U.uNight, sp.night); gl.uniform1f(U.uStars, Math.max(0, sp.night - 0.25) * (fr.under ? 0 : 1)); gl.uniform1f(U.uTime, fr.time);
+    gl.uniform1f(U.uCloudY, 70); gl.uniform1f(U.uCloudL, sp.cloudL); gl.uniform1f(U.uDayF, sp.dayF);
+    gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disableVertexAttribArray(0);
+    // world
+    gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.depthFunc(gl.LEQUAL);
+    p = this.pWorld; gl.useProgram(p); const W = p.u;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.uniform1i(W.uTex, 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, useSh ? this.sh.tex : this.dummy); gl.uniform1i(W.uShadow, 1); gl.activeTexture(gl.TEXTURE0);
+    gl.uniformMatrix4fv(W.uVP, false, vp); gl.uniformMatrix4fv(W.uLVP, false, this.lvp); gl.uniform1f(W.uTime, fr.time); gl.uniform3f(W.uCam, eye[0], eye[1], eye[2]); gl.uniform2f(W.uOrg, w.ox, w.oz);
+    gl.uniform1f(W.uDay, dayMul); gl.uniform3f(W.uSkyTint, sp.tint[0], sp.tint[1], sp.tint[2]); gl.uniform3f(W.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(W.uFogR, fogR[0], fogR[1]);
+    gl.uniform3f(W.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(W.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(W.uSunI, sunI);
+    gl.uniform3f(W.uHorC, sp.hor[0], sp.hor[1], sp.hor[2]); gl.uniform3f(W.uZenC, sp.zen[0], sp.zen[1], sp.zen[2]);
+    gl.uniform1f(W.uSh, useSh ? 1 : 0); const ss = this.sh ? 1 / this.sh.size : 0; gl.uniform2f(W.uShTexel, ss, ss);
+    gl.uniform1f(W.uPass, 0); gl.uniform3f(W.uMO, 0, 0, 0);
+    for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
+    const bindV = vb => { gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 24, 20); };
     let tris = 0;
-    for (const c of vis) if (c.n) { bindV(c.vb); gl.drawArrays(gl.TRIANGLES, 0, c.n); tris += c.n / 3; }
+    for (const c of vis) if (c.n) { gl.uniform3f(W.uMO, c.cx * 16, 0, c.cz * 16); bindV(c.vb); gl.drawArrays(gl.TRIANGLES, 0, c.n); tris += c.n / 3; }
+    gl.uniform3f(W.uMO, 0, 0, 0);
     // crack overlay
     if (fr.crack) {
       const key = fr.crack.x + ',' + fr.crack.y + ',' + fr.crack.z + ',' + fr.crack.stage;
-      if (key !== this.crackKey) { this.crackKey = key; const mb = new MeshBuf(), s = 0.003; const tile = T['crack' + fr.crack.stage]; const P = pack(255, 0, 255, 0);
+      if (key !== this.crackKey) { this.crackKey = key; const mb = new MeshBuf(), s = 0.003; const tile = T['crack' + fr.crack.stage]; const P = pack(255, 0, 255, 96);
         for (let ff = 0; ff < 6; ff++) { const F = FACES[ff]; const pp = F.c.map(c => [fr.crack.x - s + c[0] * (1 + 2 * s), fr.crack.y - s + c[1] * (1 + 2 * s), fr.crack.z - s + c[2] * (1 + 2 * s)]); mb.quad(pp, FUV.map(a => tileUV(tile, a[0])), FUV.map(a => tileV(tile, a[1])), [P,P,P,P], false); }
         gl.bindBuffer(gl.ARRAY_BUFFER, this.crackVB); gl.bufferData(gl.ARRAY_BUFFER, mb.take(), gl.DYNAMIC_DRAW); this.crackN = mb.n; }
       bindV(this.crackVB); gl.drawArrays(gl.TRIANGLES, 0, this.crackN);
@@ -2054,16 +2652,42 @@ class Renderer {
     }
     gl.disableVertexAttribArray(1); gl.disableVertexAttribArray(0);
     // water (back to front)
-    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
     p = this.pWorld; gl.useProgram(p); gl.uniform1f(p.u.uPass, 1);
     for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
-    vis.sort((a, b) => b.d - a.d);
     if (fr.under === 'water') gl.disable(gl.CULL_FACE);
-    bindV(this.ringVB); gl.drawArrays(gl.TRIANGLES, 0, this.ringN);
-    for (const c of vis) if (c.wn) { bindV(c.wb); gl.drawArrays(gl.TRIANGLES, 0, c.wn); tris += c.wn / 3; }
+    for (let i = vis.length - 1; i >= 0; i--) { const c = vis[i]; if (c.wn) { gl.uniform3f(p.u.uMO, c.cx * 16, 0, c.cz * 16); bindV(c.wb); gl.drawArrays(gl.TRIANGLES, 0, c.wn); tris += c.wn / 3; } }
+    gl.uniform3f(p.u.uMO, 0, 0, 0);
     gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE);
     for (let i = 0; i < 3; i++) gl.disableVertexAttribArray(i);
-    this.stats.tris = tris | 0; this.stats.chunks = vis.length;
+    this.stats.tris = tris | 0; this.stats.chunks = vis.length; this.stats.scale = this.scale; this.stats.w = this.iw; this.stats.h = this.ih;
+    if (post) this.postPass(fr, sp, vp, eye, sunI, du);
+  }
+  postPass(fr, sp, vp, eye, sunI, du) {
+    const gl = this.gl, sc = this.scene; gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const bloom = this.bloomOn && !fr.under;
+    gl.activeTexture(gl.TEXTURE0);
+    if (bloom) {
+      const A = this.bloomA, B = this.bloomB;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb); gl.viewport(0, 0, A.w, A.h); gl.useProgram(this.pBright); gl.bindTexture(gl.TEXTURE_2D, sc.tex); gl.uniform1i(this.pBright.u.uScene, 0); gl.uniform2f(this.pBright.u.uTexel, 1 / sc.w, 1 / sc.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.useProgram(this.pBlur); gl.uniform1i(this.pBlur.u.uScene, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, B.fb); gl.bindTexture(gl.TEXTURE_2D, A.tex); gl.uniform2f(this.pBlur.u.uDir, 1 / A.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb); gl.bindTexture(gl.TEXTURE_2D, B.tex); gl.uniform2f(this.pBlur.u.uDir, 0, 1 / A.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    const p = this.pPost, P = p.u; gl.useProgram(p);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sc.tex); gl.uniform1i(P.uScene, 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloom ? this.bloomA.tex : this.dummy); gl.uniform1i(P.uBloom, 1); gl.activeTexture(gl.TEXTURE0);
+    // sun position on screen
+    const sx = eye[0] + sp.sun[0] * 400, sy = eye[1] + sp.sun[1] * 400, sz = eye[2] + sp.sun[2] * 400;
+    const cx = vp[0] * sx + vp[4] * sy + vp[8] * sz + vp[12], cy = vp[1] * sx + vp[5] * sy + vp[9] * sz + vp[13], cw = vp[3] * sx + vp[7] * sy + vp[11] * sz + vp[15];
+    let strength = 0, ux = 0.5, uy = 0.5;
+    if (cw > 0.1) { const nx = cx / cw, ny = cy / cw; ux = nx * 0.5 + 0.5; uy = ny * 0.5 + 0.5; strength = sunI * Math.max(0, Math.min(1, (1.7 - Math.max(Math.abs(nx), Math.abs(ny))) / 0.7)) * (1 - du * 0.3); }
+    gl.uniform3f(P.uSun, ux, uy, fr.under ? 0 : strength); gl.uniform2f(P.uTexel, 1 / sc.w, 1 / sc.h);
+    gl.uniform1f(P.uBloomI, bloom ? 0.55 : 0); gl.uniform1f(P.uExposure, 1.0 + 0.06 * sp.dayF); gl.uniform1f(P.uTime, fr.time); gl.uniform1f(P.uFxaa, this.fxaaOn && this.scale < 1.6 ? 1 : 0);
+    gl.uniform1f(P.uVig, 0.32); gl.uniform1f(P.uSat, 1.1); gl.uniform1f(P.uRays, this.raysOn ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disableVertexAttribArray(0);
   }
   /* draw one box with the entity program. colour rgb 0..1, light rgb multiplier */
   box(model, color, light, flash, alpha) {
@@ -2336,6 +2960,7 @@ class Particle {
   draw(r) { const lt = r.lightAt(this.x, this.y, this.z); r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.scale(this.s, this.s, this.s)), this.c, lt); }
 }
 
+
 /* ---- 07_hud.js ---- */
 'use strict';
 /* ================= MineKaggle :: audio + HUD + minimap ================= */
@@ -2443,7 +3068,7 @@ const HUD = {
     if (this.mapMode === 0) { this.mini.style.display = 'none'; return; }
     const big = this.mapMode === 2; this.mini.style.display = 'block'; this.mini.classList.toggle('big', big);
     const S = 128, d = this.mimg.data, px = Math.floor(p.x) - 64, pz = Math.floor(p.z) - 64, ny = w.ny;
-    const topY = (x, z) => { if (x < 0 || z < 0 || x >= w.nx || z >= w.nz) return -1; const base = (x * w.nz + z) * ny; for (let y = ny - 1; y >= 0; y--) { const id = w.blocks[base + y]; if (id && !isPlant(id) && id !== B.TORCH) return y; } return 0; };
+    const topY = (x, z) => { if (x < 0 || z < 0 || x >= w.nx || z >= w.nz || !w.ready[(x >> 4) * w.ccz + (z >> 4)]) return -1; const base = (x * w.nz + z) * ny; for (let y = ny - 1; y >= 0; y--) { const id = w.blocks[base + y]; if (id && !isPlant(id) && id !== B.TORCH) return y; } return 0; };
     for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
       const x = px + i, z = pz + j, o = (j * S + i) * 4, y = topY(x, z);
       if (y < 0) { d[o] = 8; d[o + 1] = 10; d[o + 2] = 20; d[o + 3] = 255; continue; }
@@ -2459,9 +3084,11 @@ const HUD = {
     const p = G.player, w = G.world, r = G.renderer;
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
-    return `MineKaggle  ${G.fps | 0} FPS\nXYZ ${p.x.toFixed(2)} ${p.y.toFixed(2)} ${p.z.toFixed(2)}\n区块 ${px >> 4},${pz >> 4}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${r.stats.tris}  区块 ${r.stats.chunks}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.edits.size}\n管线 ${G.meta.pipeline || 'JS'}`;
+    const st = G.stream.stats, rs = r.stats;
+    return `MineKaggle v2  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
+
 
 /* ---- 08_screens.js ---- */
 'use strict';
@@ -2638,6 +3265,8 @@ const MENU = {
   settingsHTML() {
     const s = G.settings;
     return `<div class="set"><label>视距 <b id="v_rd">${s.rd}</b> 区块<input type="range" min="3" max="12" value="${s.rd}" data-k="rd"></label>
+    <label>画质 / 光影预设<select data-k="quality">${['低', '中', '高 (阴影)', '4K 极致 (超采样 + 阴影 + 泛光)'].map((n, i) => `<option value="${i}" ${s.quality === i ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="chk"><input type="checkbox" ${s.drs !== false ? 'checked' : ''} data-k="drs"> 动态分辨率 (自动保持流畅)</label>
     <label>视野 FOV <b id="v_fov">${s.fov}</b><input type="range" min="55" max="105" value="${s.fov}" data-k="fov"></label>
     <label>鼠标灵敏度 <b id="v_sens">${s.sens}</b><input type="range" min="0.3" max="2.5" step="0.1" value="${s.sens}" data-k="sens"></label>
     <label>音量 <b id="v_vol">${s.vol}</b><input type="range" min="0" max="1" step="0.05" value="${s.vol}" data-k="vol"></label>
@@ -2654,15 +3283,15 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">多语言协同体素沙盒 · C × Rust × Python × JavaScript</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v2 · Python × C × C++ × Rust × JavaScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
       <details class="setd"><summary>⚙ 设置</summary>${this.settingsHTML()}</details>
     </div><div class="tright">
-      <div class="prev">${m.preview ? `<img src="data:image/png;base64,${m.preview}"><div class="cap">Python 生成的世界群系图 (${m.size || ''}) · 种子 ${m.seed}</div>` : '<div class="cap">世界将在浏览器中生成 (JS 回退管线)</div>'}</div>
+      <div class="prev">${m.preview ? `<img src="data:image/png;base64,${m.preview}"><div class="cap">Python + C++ 生成的出生区浮雕地图 (${m.size || ''}) · 种子 ${m.seed} · 世界在此之外无限延伸</div>` : '<div class="cap">世界将在浏览器中生成 (JS 回退管线)</div>'}</div>
       <div class="rep"><div class="rt">构建管线报告 · ${m.pipeline || ''}</div><table>${stages}</table>
-      <div class="stat">${st.ores ? `矿脉: 煤 ${st.ores.coal} · 铁 ${st.ores.iron} · 金 ${st.ores.gold} · 钻 ${st.ores.diamond} · 熔岩 ${st.ores.lava}<br>` : ''}${st.decor ? `地物: 橡树 ${st.decor.oaks} · 松树 ${st.decor.pines} · 仙人掌 ${st.decor.cacti} · 小屋 ${st.decor.cabins} · 废塔 ${st.decor.towers} · 洞穴蠕虫 ${st.decor.worms}` : ''}</div></div>
+      <div class="stat">${st.ores ? `出生区矿脉: 煤 ${st.ores.coal} · 铁 ${st.ores.iron} · 金 ${st.ores.gold} · 钻 ${st.ores.diamond} · 熔岩 ${st.ores.lava}<br>` : ''}${st.decor ? `地物: 橡树 ${st.decor.oaks} · 松树 ${st.decor.pines} · 仙人掌 ${st.decor.cacti} · 小屋 ${st.decor.cabins} · 废塔 ${st.decor.towers} · 洞穴蠕虫 ${st.decor.worms}` : ''}</div></div>
     </div></div></div>`, 'titlemenu');
     const root = $('menu'); this.bindSettings(root);
     $('b_surv').onclick = () => G.startGame('survival', false); $('b_crea').onclick = () => G.startGame('creative', false);
@@ -2686,6 +3315,7 @@ const MENU = {
   }
 };
 
+
 /* ---- 09_main.js ---- */
 'use strict';
 /* ================= MineKaggle :: game core, input, main loop, boot ================= */
@@ -2693,16 +3323,16 @@ const MK = window.__MK || null;
 const G = {
   world: null, renderer: null, player: null, inv: new Inventory(), mobs: [], drops: [], tnts: [], parts: [], cursor: null, screenOpen: false, paused: false, playing: false,
   dayTime: 1500, dayF: 1, fps: 60, keys: {}, mouseDown: [false, false, false], target: null, mine: null, noLock: false, debug: false, meta: {stages: [], pipeline: 'JS'},
-  settings: {rd: 8, fov: 75, sens: 1, vol: 0.6, keepInv: false, peaceful: false}, spawnT: 0, saveT: 0, atkCd: 0, placeCd: 0, mineSnd: 0, mouseX: 0.5, mouseY: 0.5, time: 0
+  settings: {rd: 8, fov: 75, sens: 1, vol: 0.6, keepInv: false, peaceful: false, quality: 2, drs: true}, spawnT: 0, saveT: 0, atkCd: 0, placeCd: 0, mineSnd: 0, mouseX: 0.5, mouseY: 0.5, time: 0
 };
 G.sfx = (n, v) => window.__sfx(n, v);
 G.invChanged = () => { HUD.refreshHotbar(); if (G.screenOpen) { SCR.render(); } };
 G.dropItem = (x, y, z, id, n, d) => { if (G.drops.length > 250) G.drops.shift(); G.drops.push(new Drop(x, y, z, id, n, d !== undefined ? d : (toolInfo(id) ? toolInfo(id).dur : 0))); };
 G.particle = (x, y, z, c, life) => { if (G.parts.length > 400) return; G.parts.push(new Particle(x, y, z, c, 0.08 + Math.random() * 0.08, life || 0.7)); };
-G.applySettings = () => { const s = G.settings; AUDIO.vol = s.vol; if (G.renderer) { G.renderer.renderDist = s.rd; G.renderer.fogR = [Math.max(16, s.rd * 16 * 0.55), s.rd * 16 + 6]; } };
+G.applySettings = () => { const s = G.settings; AUDIO.vol = s.vol; if (G.renderer) { const r = G.renderer; r.renderDist = s.rd; r.fogR = [Math.max(16, s.rd * 16 * 0.55), s.rd * 16 + 6]; r.dr = s.drs !== false; r.setQuality(s.quality === undefined ? 2 : s.quality); } if (G.stream) G.stream.R = Math.min(13, s.rd + 2); };
 G.saveSettings = () => { try { localStorage.setItem('minekaggle.settings', JSON.stringify(G.settings)); } catch (e) {} };
 G.loadSettings = () => { try { const s = JSON.parse(localStorage.getItem('minekaggle.settings')); if (s) Object.assign(G.settings, s); } catch (e) {} };
-G.saveKey = () => 'minekaggle.save.' + G.meta.seed + '.' + G.world.nx;
+G.saveKey = () => 'minekaggle.save.' + G.meta.seed + '.inf2';
 
 /* ---------------- boot ---------------- */
 function loadStatus(t, p) { $('lt').textContent = t; if (p !== undefined) $('lbar').style.width = Math.round(p * 100) + '%'; }
@@ -2716,68 +3346,104 @@ async function boot() {
     G.loadSettings(); loadStatus('生成程序化纹理…', 0.02); await new Promise(r => setTimeout(r, 20));
     let t0 = performance.now(); buildAtlas(); HUD.init(); SCR.init(); mk('JS', '程序化纹理图集 + 物品图标', performance.now() - t0, true, TILE_NAMES.length + ' 个贴图');
     const meta = MK && MK.meta ? MK.meta : {}; G.meta = Object.assign({stages: [], pipeline: 'JS (浏览器回退)', seed: 20240607}, meta);
-    const NX = MK && MK.nx || 192, NY = MK && MK.ny || 64, NZ = MK && MK.nz || 192, seed = G.meta.seed;
-    let blocks = null, biomes = null; const flags = MK && MK.flags || {};
-    if (MK && MK.world) {
-      t0 = performance.now(); loadStatus('解压 Python/C/Rust 生成的世界数据…', 0.1);
-      try { blocks = await inflateB64(MK.world); biomes = await inflateB64(MK.biomes); if (blocks.length !== NX * NY * NZ) throw new Error('size'); mk('JS', '解压世界 (zlib → DecompressionStream)', performance.now() - t0, true, (blocks.length / 1048576).toFixed(2) + ' MB'); }
-      catch (e) { blocks = null; mk('JS', '解压世界', performance.now() - t0, false, '失败, 使用 JS 回退: ' + e.message); }
+    const NY = 64, seed = G.meta.seed >>> 0, flags = MK && MK.flags || {};
+    /* ---- native bake (C terrain + Rust decor), verified against the JS twin ---- */
+    let bake = null;
+    if (MK && MK.bake && MK.world) {
+      t0 = performance.now(); loadStatus('解压 C/Rust 烘焙区域…', 0.06);
+      try {
+        const n = MK.bake.n, blocks = await inflateB64(MK.world), biomes = await inflateB64(MK.biomes);
+        if (blocks.length !== n * n * 16384 || biomes.length !== n * n * 256) throw new Error('尺寸不符');
+        const sum = MKGEN.fnv1a(blocks) >>> 0; if (MK.bake.fnv !== undefined && sum !== (MK.bake.fnv >>> 0)) throw new Error('FNV-1a 校验失败');
+        mk('JS', '解压烘焙区域 + FNV-1a 校验 (Python/C++ ↔ JS)', performance.now() - t0, true, (blocks.length / 1048576).toFixed(1) + ' MB · ' + n + '×' + n + ' 区块 · 校验 ' + sum.toString(16));
+        t0 = performance.now(); loadStatus('原生 ↔ JS 逐字节一致性验证…', 0.1); await new Promise(r => setTimeout(r, 10));
+        const probes = [[0, 0], [n - 1, 0], [0, n - 1], [n - 1, n - 1], [n >> 1, n >> 1], [(n >> 1) - 3, (n >> 1) + 2], [n >> 2, (3 * n) >> 2]]; let bad = 0;
+        for (const [i, j] of probes) {
+          const g = MKGEN.genChunk(seed, MK.bake.cx0 + i, MK.bake.cz0 + j, flags.decor !== false), o = (i * n + j) * 16384;
+          for (let k = 0; k < 16384; k++) if (g.blocks[k] !== blocks[o + k]) { bad++; break; }
+        }
+        if (bad) throw new Error(bad + '/' + probes.length + ' 个抽样区块与 JS 不一致');
+        mk('JS', '一致性验证: ' + (flags.decor ? 'C 地形 + Rust 装饰' : 'C 地形') + ' ≡ JS 孪生生成器', performance.now() - t0, true, probes.length + ' 个抽样区块逐字节相同');
+        bake = {cx0: MK.bake.cx0, cz0: MK.bake.cz0, n, blocks, biomes, decor: flags.decor !== false};
+      } catch (e) { bake = null; mk('JS', '烘焙区域', performance.now() - t0, false, '已丢弃, 改用 JS 流式生成: ' + e.message); }
     }
-    if (!blocks) {
-      t0 = performance.now(); loadStatus('JS 回退管线: 生成地形…', 0.1);
-      const g = await JSGEN.terrain(seed, NX, NY, NZ, p => loadStatus('JS 回退管线: 生成地形…', 0.1 + p * 0.3)); blocks = g.blocks; biomes = g.biomes;
-      mk('JS', '地形/群系/洞穴/矿脉 (C 阶段的回退)', performance.now() - t0, true, 'terrain.c 不可用'); flags.decor = false;
-    }
-    if (!flags.decor) {
-      t0 = performance.now(); loadStatus('JS 回退管线: 洞穴蠕虫、树木、小屋、废塔…', 0.42);
-      await JSGEN.decor(blocks, biomes, NX, NY, NZ, seed, p => loadStatus('JS 回退管线: 装饰世界…', 0.42 + p * 0.2));
-      mk('JS', '洞穴蠕虫/植被/结构 (Rust 阶段的回退)', performance.now() - t0, true, 'decor.rs 不可用');
-    }
-    G.meta.stages = (G.meta.stages || []).concat(stages.splice(0)); stages.length = 0;
-    t0 = performance.now(); loadStatus('计算天空光与方块光 (洪水填充)…', 0.64); await new Promise(r => setTimeout(r, 20));
-    const world = new World(NX, NY, NZ, blocks, biomes); G.world = world; world.fullRelight();
-    G.meta.stages.push({lang: 'JS', name: '全世界光照洪水填充', ms: Math.round(performance.now() - t0), ok: true, note: (NX * NY * NZ / 1e6).toFixed(1) + 'M 体素'});
+    if (!bake) mk('JS', '无限世界 (gen.js 孪生生成器)', 0, true, '全部区块由 Web Worker 即时生成');
+    G.meta.stages = (G.meta.stages || []).concat(stages.splice(0));
+    loadStatus('创建世界窗口 (' + CC + '×' + CC + ' 区块, 浮动原点)…', 0.14); await new Promise(r => setTimeout(r, 20));
+    const world = new World(CC, NY); G.world = world;
     world.onBreakNatural = (x, y, z, id) => { for (const [i, n] of dropsOf(id, 0, Math.random)) G.dropItem(x + 0.5, y + 0.5, z + 0.5, i, n); };
-    loadStatus('创建 WebGL 渲染器…', 0.7);
-    const r = new Renderer($('gl'), world); G.renderer = r; G.applySettings();
-    t0 = performance.now(); await r.buildAll(p => loadStatus('构建区块网格 (平滑光照 + AO)…', 0.72 + p * 0.27));
-    G.meta.stages.push({lang: 'JS', name: '区块网格化 (AO + 平滑光照)', ms: Math.round(performance.now() - t0), ok: true, note: world.ccx * world.ccz + ' 区块'});
-    G.player = new Player(world); G.spawn = world.findSpawn(); G.player.teleport(G.spawn); G.player.spawn = G.spawn.slice();
+    loadStatus('创建 WebGL 渲染器…', 0.18);
+    const r = new Renderer($('gl'), world); G.renderer = r;
+    G.stream = new Streamer(world, seed, bake);
+    world.onShift = (dx, dz, dcx, dcz) => { r.onShift(dcx, dcz); G.onShift(dx, dz); };
+    G.applySettings();
+    const sg = findGlobalSpawn(seed); t0 = performance.now();
+    await G.loadAround(sg[0], sg[1], 5);
+    G.meta.stages.push({lang: 'JS', name: '首批区块: 流式生成 + 光照 + 网格化 (AO)', ms: Math.round(performance.now() - t0), ok: true, note: world.ccx * 0 + r.loaded() + ' 区块 · ' + G.stream.stats.mode});
+    G.player = new Player(world);
+    const lx = sg[0] - world.ox, lz = sg[1] - world.oz;
+    let sp = world.findSpawn(lx, lz); if (!sp) { const h = world.hmap[lx * world.nz + lz]; sp = [lx + 0.5, Math.min(h, NY - 3), lz + 0.5]; }
+    G.spawn = sp; G.player.teleport(sp); G.player.spawn = [sp[0] + world.ox, sp[1], sp[2] + world.oz];
     loadStatus('完成!', 1); await new Promise(r => setTimeout(r, 150));
     $('loading').style.display = 'none'; G.booted = true; initInput(); requestAnimationFrame(loop); MENU.title();
   } catch (e) {
     console.error(e); $('lt').innerHTML = '<span style="color:#ff6b6b">启动失败: ' + (e && e.message || e) + '<br>请确认浏览器支持 WebGL。</span>';
   }
 }
+/* re-centre the window on a global block position and stream the surroundings in */
+G.loadAround = async (gx, gz, radius) => {
+  const w = G.world, r = G.renderer, s = G.stream; G.loading = true;
+  w.reset(Math.floor(gx / 16) - (CC >> 1), Math.floor(gz / 16) - (CC >> 1)); r.reset(); s.reset(); s.R = radius;
+  const lx = gx - w.ox, lz = gz - w.oz, total = Math.max(1, Math.round(Math.PI * radius * radius)); let t0 = performance.now();
+  $('loading').style.display = 'flex';
+  for (;;) {
+    const left = s.update(lx, lz, 14), back = r.processDirty(24, lx, lz);
+    loadStatus('流式生成世界区块 (' + s.stats.mode + ')…', 0.2 + 0.75 * Math.min(1, 1 - left / total));
+    if (left === 0 && back === 0 && !s.pending.size) break;
+    await new Promise(res => setTimeout(res, 4));
+    if (performance.now() - t0 > 60000) break;
+  }
+  s.R = Math.min(13, G.settings.rd + 2); G.loading = false; $('loading').style.display = 'none';
+};
+G.onShift = (dx, dz) => {
+  const p = G.player; if (p) { p.x -= dx; p.z -= dz; }
+  for (const arr of [G.mobs, G.drops, G.tnts, G.parts]) for (const e of arr) { e.x -= dx; e.z -= dz; }
+  if (G.spawn) { G.spawn[0] -= dx; G.spawn[2] -= dz; }
+  G.mine = null; G.target = null; G.crackKey = null;
+};
 
 /* ---------------- starting / saving ---------------- */
 G.hasSave = () => { try { return !!localStorage.getItem(G.saveKey()); } catch (e) { return false; } };
-G.startGame = (mode, load) => {
+G.startGame = async (mode, load) => {
   audioInit(); const p = G.player; let data = null;
   if (load) { try { data = JSON.parse(localStorage.getItem(G.saveKey())); } catch (e) { data = null; } }
   G.inv = new Inventory(); G.mobs = []; G.drops = []; G.tnts = []; G.parts = [];
-  if (data) G.applySave(data); else {
+  let awaited = false;
+  if (data && data.v === 2) { MENU.hide(); await G.applySave(data); awaited = true; }
+  else {
     p.creative = mode === 'creative'; p.flying = false; G.dayTime = 1500;
     if (p.creative) [B.STONE, B.COBBLE, B.PLANKS, B.GLASS, B.TORCH, B.TNT, B.DIRT, B.SAND].forEach(id => G.inv.add(id, 64));
     G.spawnInitialMobs();
     HUD.toast(p.creative ? '创造模式：双击空格飞行 · E 打开全部物品' : '生存模式：对准树木按住左键砍树 → 按 E 合成木板、工作台和工具', 6000);
   }
-  G.playing = true; G.paused = false; MENU.hide(); HUD.refreshHotbar(); G.applySettings(); G.requestLock(); $('hud').style.display = 'block'; G.saveT = 0;
+  G.playing = true; G.paused = false; MENU.hide(); HUD.refreshHotbar(); G.applySettings(); if (!awaited) G.requestLock(); else HUD.toast('存档已载入 · 点击画面锁定鼠标', 3500); $('hud').style.display = 'block'; G.saveT = 0;
 };
 G.save = (toast) => {
   if (!G.playing) return; const p = G.player, w = G.world;
-  const data = {v: 1, seed: G.meta.seed, creative: p.creative, dayTime: G.dayTime, inv: G.inv.toJSON(), sel: G.inv.sel, edits: w.serializeEdits(),
-    player: {x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, health: p.health, food: p.food, sat: p.sat, spawn: p.spawn, flying: p.flying},
-    furnaces: [...w.furnaces.entries()].map(([k, f]) => [k, f.slots, f.burn, f.burnMax, f.cook, f.x, f.y, f.z])};
+  const data = {v: 2, seed: G.meta.seed, creative: p.creative, dayTime: G.dayTime, inv: G.inv.toJSON(), sel: G.inv.sel, edits: w.serializeEdits(),
+    player: {x: p.x + w.ox, y: p.y, z: p.z + w.oz, yaw: p.yaw, pitch: p.pitch, health: p.health, food: p.food, sat: p.sat, spawn: p.spawn, flying: p.flying},
+    furnaces: w.serializeFurnaces()};
   G.lastSave = data;
-  try { localStorage.setItem(G.saveKey(), JSON.stringify(data)); if (toast) HUD.toast('已保存到浏览器存储 (' + w.edits.size + ' 处方块修改)'); }
+  try { localStorage.setItem(G.saveKey(), JSON.stringify(data)); if (toast) HUD.toast('已保存到浏览器存储 (' + w.editN + ' 处方块修改)'); }
   catch (e) { if (toast) HUD.toast('浏览器存储不可用，请用“导出存档文件”'); }
 };
-G.applySave = (d) => {
-  const w = G.world, p = G.player; w.applyEdits(d.edits || []); w.fullRelight(); w.dirty.clear(); G.renderer.buildAll();
-  p.creative = !!d.creative; Object.assign(p, {x: d.player.x, y: d.player.y, z: d.player.z, yaw: d.player.yaw, pitch: d.player.pitch, health: d.player.health, food: d.player.food, sat: d.player.sat, spawn: d.player.spawn, flying: d.player.flying}); p.dead = false;
+G.applySave = async (d) => {
+  const w = G.world, p = G.player; w.editsG.clear(); w.editN = 0; w.farFurn.clear(); w.applyEdits(d.edits || []);
+  for (const f of d.furnaces || []) w.stashFurnace(f[0], f[1], f[2], {slots: f[3], burn: f[4], burnMax: f[5], cook: f[6]});
+  await G.loadAround(d.player.x, d.player.z, 5);
+  p.creative = !!d.creative; Object.assign(p, {x: d.player.x - w.ox, y: d.player.y, z: d.player.z - w.oz, yaw: d.player.yaw, pitch: d.player.pitch, health: d.player.health, food: d.player.food, sat: d.player.sat, spawn: d.player.spawn, flying: d.player.flying}); p.dead = false;
+  p.vx = p.vy = p.vz = 0; G.spawn = [p.x, p.y, p.z];
   G.inv.load(d.inv); G.inv.sel = d.sel || 0; G.dayTime = d.dayTime || 1500;
-  for (const f of d.furnaces || []) w.furnaces.set(f[0], {slots: f[1], burn: f[2], burnMax: f[3], cook: f[4], x: f[5], y: f[6], z: f[7]});
 };
 G.exportSave = () => { G.save(false); const blob = new Blob([JSON.stringify(G.lastSave)], {type: 'application/json'}), a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'minekaggle-save.json'; a.click(); };
 G.importSave = (file) => { if (!file) return; const rd = new FileReader(); rd.onload = () => { try { const d = JSON.parse(rd.result); localStorage.setItem(G.saveKey(), JSON.stringify(d)); } catch (e) { HUD.toast('存档文件无效'); return; } location.reload(); }; rd.readAsText(file); };
@@ -2789,7 +3455,10 @@ G.onDeath = (why) => {
   const p = G.player; if (!G.settings.keepInv) { G.inv.slots.forEach(s => { if (s) G.dropItem(p.x, p.y + 0.5, p.z, s.id, s.n, s.d); }); G.inv.slots.fill(null); }
   if (G.screenOpen) SCR.close(); document.exitPointerLock && document.exitPointerLock(); MENU.death(why); HUD.refreshHotbar();
 };
-G.respawn = () => { const p = G.player; p.dead = false; p.health = 20; p.food = 20; p.sat = 5; p.air = 15; p.fall = 0; p.invuln = 2; p.teleport(p.spawn); MENU.hide(); G.mobs = G.mobs.filter(m => !m.d.hostile); G.requestLock(); };
+G.respawn = async () => { const p = G.player, w = G.world; p.dead = false; p.health = 20; p.food = 20; p.sat = 5; p.air = 15; p.fall = 0; p.invuln = 2; MENU.hide(); G.mobs = G.mobs.filter(m => !m.d.hostile);
+  const lx = p.spawn[0] - w.ox, lz = p.spawn[2] - w.oz;
+  if (!w.isReady(Math.floor(lx), Math.floor(lz)) || Math.abs((Math.floor(lx) >> 4) - (CC >> 1)) > 3 || Math.abs((Math.floor(lz) >> 4) - (CC >> 1)) > 3) { G.drops = []; G.tnts = []; G.parts = []; G.mobs = []; await G.loadAround(p.spawn[0], p.spawn[2], 5); p.teleport([p.spawn[0] - w.ox, p.spawn[1] + 1, p.spawn[2] - w.oz]); } else p.teleport([lx, p.spawn[1], lz]);
+  G.requestLock(); };
 
 /* ---------------- interaction ---------------- */
 function rayAABB(o, d, min, max) { let t0 = 0, t1 = 1e9; for (let i = 0; i < 3; i++) { if (Math.abs(d[i]) < 1e-9) { if (o[i] < min[i] || o[i] > max[i]) return -1; } else { let a = (min[i] - o[i]) / d[i], b = (max[i] - o[i]) / d[i]; if (a > b) { const t = a; a = b; b = t; } t0 = Math.max(t0, a); t1 = Math.min(t1, b); if (t0 > t1) return -1; } } return t0; }
@@ -2842,7 +3511,7 @@ function useItemOrPlace() {
   if (t && !p.sneak) {
     if (t.id === B.CRAFTING) { SCR.open('craft'); return; }
     if (t.id === B.FURNACE || t.id === B.FURNACE_ON) { SCR.open('furnace', getFurnace(t.x, t.y, t.z)); return; }
-    if (t.id === B.BED) { const night = G.dayF < 0.35; p.spawn = [t.x + 0.5, t.y + 0.6, t.z + 0.5]; if (night) { G.dayTime = 0; HUD.toast('你睡了一觉，天亮了。重生点已设置。'); G.sfx('levelup'); } else HUD.toast('重生点已设置 (只能在夜晚入睡)'); return; }
+    if (t.id === B.BED) { const night = G.dayF < 0.35; p.spawn = [t.x + 0.5 + w.ox, t.y + 0.6, t.z + 0.5 + w.oz]; if (night) { G.dayTime = 0; HUD.toast('你睡了一觉，天亮了。重生点已设置。'); G.sfx('levelup'); } else HUD.toast('重生点已设置 (只能在夜晚入睡)'); return; }
     if (t.id === B.TNT) { w.set(t.x, t.y, t.z, 0); G.tnts.push(new PrimedTNT(t.x + 0.5, t.y, t.z + 0.5, 3)); G.sfx('fuse', 0.6); return; }
   }
   const it = ITEMS[held];
@@ -2871,7 +3540,7 @@ G.explode = (cx, cy, cz, r, cre) => {
 
 /* ---------------- mob spawning ---------------- */
 G.trySpawnAt = (x, z, type, anyY) => {
-  const w = G.world; if (x < 4 || z < 4 || x >= w.nx - 4 || z >= w.nz - 4) return false;
+  const w = G.world; if (x < 4 || z < 4 || x >= w.nx - 4 || z >= w.nz - 4 || !w.isReady(x, z)) return false;
   let y = w.hmap[x * w.nz + z]; if (y <= 22) return false;
   const g = w.get(x, y - 1, z); if (type === 'pig' && g !== B.GRASS) return false; if (!SOLID[g]) return false;
   if (w.get(x, y, z) !== 0 || w.get(x, y + 1, z) !== 0) return false;
@@ -2881,7 +3550,7 @@ function spawnTick() {
   const p = G.player, w = G.world, hostile = G.mobs.filter(m => m.d.hostile).length, passive = G.mobs.length - hostile;
   if (hostile < 12 && !G.settings.peaceful && !p.creative) {
     for (let k = 0; k < 10; k++) {
-      const a = Math.random() * 6.28, d = 16 + Math.random() * 18, x = Math.floor(p.x + Math.cos(a) * d), z = Math.floor(p.z + Math.sin(a) * d); if (x < 3 || z < 3 || x >= w.nx - 3 || z >= w.nz - 3) continue;
+      const a = Math.random() * 6.28, d = 16 + Math.random() * 18, x = Math.floor(p.x + Math.cos(a) * d), z = Math.floor(p.z + Math.sin(a) * d); if (x < 3 || z < 3 || x >= w.nx - 3 || z >= w.nz - 3 || !w.isReady(x, z)) continue;
       let y = Math.floor(p.y + (Math.random() * 16 - 8)); y = Math.max(3, Math.min(w.ny - 3, y)); while (y > 2 && !w.solid(x, y - 1, z)) y--;
       if (w.get(x, y, z) !== 0 || w.get(x, y + 1, z) !== 0 || !SOLID[w.get(x, y - 1, z)] || isLiquid(w.get(x, y - 1, z))) continue;
       const light = Math.max(w.blkAt(x, y, z), Math.floor(w.skyAt(x, y, z) * G.dayF)); if (light > 7) continue;
@@ -2943,6 +3612,7 @@ function loop(now) {
   let dt = Math.min(0.05, (now - lastT) / 1000); lastT = now; G.time += dt;
   fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { G.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
   const w = G.world, p = G.player, r = G.renderer, k = G.keys;
+  if (G.loading) return;
   const active = G.playing && !G.paused && !p.dead;
   if (active && !G.screenOpen) {
     if (G.noLock) { const sx = 2.2 * G.settings.sens * dt, ex = G.mouseX < 0.1 ? 1 : G.mouseX > 0.9 ? -1 : 0, ey = G.mouseY < 0.08 ? 1 : G.mouseY > 0.92 ? -1 : 0; p.yaw += ex * sx; p.pitch = Math.max(-1.55, Math.min(1.55, p.pitch + ey * sx * 0.6)); }
@@ -2975,8 +3645,9 @@ function loop(now) {
     const bobY = Math.abs(Math.sin(p.walkT)) * 0.045 * p.bob;
     cam = {x: p.x, y: p.eye() + bobY, z: p.z, yaw: p.yaw, pitch: p.pitch, fov: G.fovCur};
   } else { const a = G.time * 0.05, c = G.spawn || [w.nx / 2, 30, w.nz / 2]; cam = {x: c[0] + Math.cos(a) * 46, y: 52, z: c[2] + Math.sin(a) * 46, yaw: -a - Math.PI / 2 + 0.0, pitch: -0.42, fov: 1.1}; cam.yaw = Math.atan2(-(c[0] - cam.x), -(c[2] - cam.z)); }
-  r.processDirty(5);
-  const fr = {cam, dayTime: G.dayTime, time: G.time, under: G.playing ? p.headIn : null, sel: null, crack: null};
+  const ref = G.playing ? p : {x: G.spawn[0], z: G.spawn[2]};
+  if (!G.loading) { if (G.playing && !p.dead) G.stream.maybeShift(p); G.stream.update(ref.x, ref.z, G.playing ? 3.2 : 8); r.processDirty(G.playing ? 4.2 : 8, ref.x, ref.z); }
+  const fr = {cam, dt, dayTime: G.dayTime, time: G.time, under: G.playing ? p.headIn : null, sel: null, crack: null};
   if (G.playing && G.target && !G.screenOpen && !p.dead) { const t = G.target; fr.sel = {x: t.x, y: t.y, z: t.z, h: SHAPE[t.id] === SH.SLAB ? HH[t.id] : 1}; }
   if (G.mine && G.mine.progress > 0.02) fr.crack = {x: G.mine.x, y: G.mine.y, z: G.mine.z, stage: Math.min(9, Math.floor(G.mine.progress * 10))};
   r.render(fr, rr => { for (const m of G.mobs) m.draw(rr); for (const d of G.drops) d.draw(rr); for (const t of G.tnts) t.draw(rr); for (const q of G.parts) q.draw(rr); });
@@ -3006,15 +3677,18 @@ function interact(dt) {
 
 boot();
 
+
 </script>
 </body>
 </html>
 '''
 
 # =====================================================================================
-#                                    PIPELINE
+#                                    PIPELINE  (Python)
 # =====================================================================================
 NY = 64
+SEA = 22
+PAD = 150            # column padding around the bake: cave worms reach ~133 blocks
 BIOME_COLORS = [(36, 78, 160), (222, 208, 140), (120, 180, 70), (46, 124, 50), (232, 200, 110), (232, 240, 245), (130, 130, 135), (40, 100, 80)]
 BIOME_NAMES = ["ocean", "beach", "plains", "forest", "desert", "tundra", "mountain", "taiga"]
 
@@ -3030,7 +3704,7 @@ class Log:
 
     def stage(self, lang, name, ms, ok, note=""):
         self.stages.append({"lang": lang, "name": name, "ms": int(ms), "ok": bool(ok), "note": note})
-        self.say("%-6s %-44s %s  %s" % (lang, name, "OK  " if ok else "SKIP", note))
+        self.say("%-6s %-46s %s  %s" % (lang, name, "OK  " if ok else "SKIP", note))
 
 
 def out_dir():
@@ -3059,77 +3733,100 @@ def find_tool(names, extra=()):
     return None
 
 
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
 # ------------------------------------------------------------------------------ stage 1: C
-def stage_c(log, work, seed, nx, nz):
+def stage_c(log, work, seed, n):
+    """C: terrain of an n x n chunk region around the spawn + the padded column map. Returns a dict or None."""
     t0 = time.time()
     cc = find_tool(["gcc", "cc", "clang"])
     if not cc:
-        log.stage("C", "terrain.c  (no C compiler found)", 0, False, "-> JS fallback")
+        log.stage("C", "terrain.c  (no C compiler found)", 0, False, "-> JS twin generates every chunk in the browser")
         return None
     try:
         import ctypes
-        src = os.path.join(work, "terrain.c")
-        lib = os.path.join(work, "libterrain.so")
-        with open(src, "w") as f:
-            f.write(C_SOURCE)
-        r = run([cc, "-O2", "-shared", "-fPIC", "-o", lib, src, "-lm"], 120)
+        src, lib = os.path.join(work, "terrain.c"), os.path.join(work, "libterrain.so")
+        write(src, C_SOURCE)
+        r = run([cc, "-O2", "-ffp-contract=off", "-shared", "-fPIC", "-o", lib, src, "-lm"], 120)
         if r.returncode != 0:
             log.say(r.stdout[-1500:])
             raise RuntimeError("compile failed")
         dll = ctypes.CDLL(lib)
         dll.abi_version.restype = ctypes.c_int
-        assert dll.abi_version() == 3, "ABI mismatch"
-        n = nx * NY * nz
-        blocks = (ctypes.c_uint8 * n)()
-        biomes = (ctypes.c_uint8 * (nx * nz))()
-        heights = (ctypes.c_uint8 * (nx * nz))()
-        dll.gen_world.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        dll.gen_world.restype = None
+        assert dll.abi_version() == 4, "ABI mismatch"
+        vp = ctypes.c_void_p
+        dll.fnv1a.restype = ctypes.c_uint32
+        dll.fnv1a.argtypes = [vp, ctypes.c_size_t]
+        dll.find_spawn.argtypes = [ctypes.c_uint32, vp, vp]
+        dll.gen_region.argtypes = [ctypes.c_uint32] + [ctypes.c_int] * 4 + [vp, vp, vp]
+        dll.gen_columns.argtypes = [ctypes.c_uint32] + [ctypes.c_int] * 4 + [vp]
+        dll.gen_chunk.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_int, vp, vp, vp]
+        sx, sz = ctypes.c_int(0), ctypes.c_int(0)
+        dll.find_spawn(seed, ctypes.byref(sx), ctypes.byref(sz))
+        spawn = (sx.value, sz.value)
+        cx0, cz0 = (spawn[0] >> 4) - n // 2, (spawn[1] >> 4) - n // 2
+        total = n * n
+        blocks = (ctypes.c_uint8 * (total * 16384))()
+        biomes = (ctypes.c_uint8 * (total * 256))()
+        heights = (ctypes.c_uint8 * (total * 256))()
         tg = time.time()
-        dll.gen_world(seed & 0xFFFFFFFF, nx, NY, nz, ctypes.addressof(blocks), ctypes.addressof(biomes), ctypes.addressof(heights))
+        dll.gen_region(seed, cx0, cz0, n, n, ctypes.addressof(blocks), ctypes.addressof(biomes), ctypes.addressof(heights))
         tg = (time.time() - tg) * 1000
-        b, bi, h = bytes(blocks), bytes(biomes), bytes(heights)
-        # sanity checks (Python verifies the native output)
-        assert len(b) == n and b[0] == 6, "bedrock row missing"
-        assert 0 < b.count(b"\x01") < n, "no stone?"
-        log.stage("C", "terrain.c  %s -O2 -> ctypes" % os.path.basename(cc), (time.time() - t0) * 1000, True, "gen_world %.0f ms for %.1fM voxels" % (tg, n / 1e6))
-        return b, bi, h
+        # padded column map (heights, biomes, top block) - used by Rust and by the relief renderer
+        x0, z0, w = cx0 * 16 - PAD, cz0 * 16 - PAD, n * 16 + 2 * PAD
+        cols = (ctypes.c_uint8 * (w * w * 3))()
+        tc = time.time()
+        dll.gen_columns(seed, x0, z0, w, w, ctypes.addressof(cols))
+        tc = (time.time() - tc) * 1000
+        b, bi = bytes(blocks), bytes(biomes)
+        # sanity: bedrock floor, stone present, determinism, region layout == single-chunk call
+        assert b[0] == 6, "bedrock row missing"
+        assert 0 < b.count(b"\x01") < len(b), "no stone?"
+        cb, cbi, ch = (ctypes.c_uint8 * 16384)(), (ctypes.c_uint8 * 256)(), (ctypes.c_uint8 * 256)()
+        k = (n // 2) * n + (n // 2)
+        dll.gen_chunk(seed, cx0 + n // 2, cz0 + n // 2, ctypes.addressof(cb), ctypes.addressof(cbi), ctypes.addressof(ch))
+        assert bytes(cb) == b[k * 16384:(k + 1) * 16384], "region layout mismatch"
+        log.stage("C", "terrain.c  %s -O2 -ffp-contract=off -> ctypes" % os.path.basename(cc), (time.time() - t0) * 1000, True,
+                  "%dx%d chunks (%.1fM voxels) in %.0f ms + %.0f ms columns | spawn %s" % (n, n, len(b) / 1e6, tg, tc, spawn))
+        return {"dll": dll, "blocks": b, "biomes": bi, "cols": bytes(cols), "x0": x0, "z0": z0, "w": w, "cx0": cx0, "cz0": cz0, "spawn": spawn}
     except Exception as e:
-        log.stage("C", "terrain.c", (time.time() - t0) * 1000, False, "%s -> JS fallback" % e)
+        log.stage("C", "terrain.c", (time.time() - t0) * 1000, False, "%s -> JS twin" % e)
         return None
 
 
 # ---------------------------------------------------------------------------- stage 2: Rust
-def stage_rust(log, work, seed, nx, nz, blocks, biomes):
+def stage_rust(log, work, seed, n, c):
     t0 = time.time()
     rc = find_tool(["rustc"], ["~/.cargo/bin/rustc", "/usr/local/cargo/bin/rustc", "/opt/rust/bin/rustc"])
     if not rc and CONFIG["TRY_INSTALL_RUST"]:
         try:
             log.say("rustc not found, trying rustup (needs internet) ...")
-            r = run(["bash", "-c", "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"], 400)
+            run(["bash", "-c", "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"], 400)
             rc = find_tool(["rustc"], ["~/.cargo/bin/rustc"])
         except Exception as e:
             log.say("rustup failed: %s" % e)
     if not rc:
-        log.stage("Rust", "decor.rs  (rustc not found)", 0, False, "-> JS fallback")
+        log.stage("Rust", "decor.rs  (rustc not found)", 0, False, "-> the JS twin decorates the baked chunks in the browser")
         return None
     try:
         src, exe = os.path.join(work, "decor.rs"), os.path.join(work, "decor_bin")
-        with open(src, "w") as f:
-            f.write(RUST_SOURCE)
+        write(src, RUST_SOURCE)
         tc = time.time()
         r = run([rc, "-O", "--edition", "2021", "-o", exe, src], 300)
         if r.returncode != 0:
             log.say(r.stdout[-2000:])
             raise RuntimeError("rustc failed")
         tc = (time.time() - tc) * 1000
-        win, bin_, wout = [os.path.join(work, n) for n in ("w_in.bin", "b_in.bin", "w_out.bin")]
+        win, cin, wout = [os.path.join(work, x) for x in ("w_in.bin", "c_in.bin", "w_out.bin")]
         with open(win, "wb") as f:
-            f.write(blocks)
-        with open(bin_, "wb") as f:
-            f.write(biomes)
+            f.write(c["blocks"])
+        with open(cin, "wb") as f:
+            f.write(c["cols"])
         tr = time.time()
-        r = run([exe, str(seed), str(nx), str(NY), str(nz), win, bin_, wout], 120)
+        r = run([exe, str(seed), str(c["cx0"]), str(c["cz0"]), str(n), str(n), str(c["x0"]), str(c["z0"]), str(c["w"]), str(c["w"]), win, cin, wout], 180)
         if r.returncode != 0:
             log.say(r.stdout[-1000:])
             raise RuntimeError("decor exited with %d" % r.returncode)
@@ -3137,49 +3834,91 @@ def stage_rust(log, work, seed, nx, nz, blocks, biomes):
         stats = json.loads(r.stdout.strip().splitlines()[-1])
         with open(wout, "rb") as f:
             out = f.read()
-        assert len(out) == len(blocks), "size mismatch"
+        assert len(out) == len(c["blocks"]), "size mismatch"
         log.stage("Rust", "decor.rs  rustc -O -> native process", (time.time() - t0) * 1000, True, "compile %.0f ms, run %.0f ms" % (tc, tr))
         return out, stats
     except Exception as e:
-        log.stage("Rust", "decor.rs", (time.time() - t0) * 1000, False, "%s -> JS fallback" % e)
+        log.stage("Rust", "decor.rs", (time.time() - t0) * 1000, False, "%s -> JS twin" % e)
         return None
 
 
-# ------------------------------------------------------------------------ analytics (Python)
+# -------------------------------------------------------------------------- stage 3: C++
 def png_bytes(w, h, rgb_rows):
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
     raw = b"".join(b"\x00" + bytes(r) for r in rgb_rows)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
 
 
-def biome_preview(biomes, heights, nx, nz):
+def python_preview(cols_region, w):
+    """pure-Python fallback of the relief map (flat biome colours with a little height shading)"""
     rows = []
-    for z in range(nz):
+    for z in range(w):
         row = bytearray()
-        for x in range(nx):
-            b = biomes[x * nz + z]
-            c = BIOME_COLORS[b if b < 8 else 0]
-            h = heights[x * nz + z]
+        for x in range(w):
+            o = (x * w + z) * 3
+            h, b = cols_region[o], cols_region[o + 1]
+            col = BIOME_COLORS[b if b < 8 else 0]
             k = 0.72 + 0.5 * min(1.0, max(0.0, (h - 10) / 40.0)) if b != 0 else 0.7 + 0.3 * (h / 24.0)
-            row += bytes((min(255, int(c[0] * k)), min(255, int(c[1] * k)), min(255, int(c[2] * k))))
+            row += bytes((min(255, int(col[0] * k)), min(255, int(col[1] * k)), min(255, int(col[2] * k))))
         rows.append(row)
-    return png_bytes(nx, nz, rows)
+    return png_bytes(w, w, rows)
 
 
-def analyse(blocks, biomes):
+def stage_cpp(log, work, c, n):
+    t0 = time.time()
+    # crop the padded column map to the baked region
+    w = n * 16
+    region = bytearray()
+    for x in range(w):
+        o = ((x + PAD) * c["w"] + PAD) * 3
+        region += c["cols"][o:o + w * 3]
+    region = bytes(region)
+    cxx = find_tool(["g++", "c++", "clang++"])
+    scale = max(1, int(CONFIG["RELIEF_SCALE"]))
+    if cxx:
+        try:
+            import ctypes
+            src, lib = os.path.join(work, "relief.cpp"), os.path.join(work, "librelief.so")
+            write(src, CPP_SOURCE)
+            r = run([cxx, "-O2", "-std=c++17", "-shared", "-fPIC", "-o", lib, src], 180)
+            if r.returncode != 0:
+                log.say(r.stdout[-1500:])
+                raise RuntimeError("compile failed")
+            dll = ctypes.CDLL(lib)
+            dll.render_relief.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p]
+            out = (ctypes.c_uint8 * (w * scale * w * scale * 3))()
+            tr = time.time()
+            assert dll.render_relief(w, w, scale, region, ctypes.addressof(out)) == 0
+            tr = (time.time() - tr) * 1000
+            rgb = bytes(out)
+            W = w * scale
+            png = png_bytes(W, W, (rgb[i * W * 3:(i + 1) * W * 3] for i in range(W)))
+            log.stage("C++", "relief.cpp  %s -O2 -std=c++17 -> ctypes" % os.path.basename(cxx), (time.time() - t0) * 1000, True,
+                      "%dx%d hill-shaded relief in %.0f ms" % (W, W, tr))
+            return png, region
+        except Exception as e:
+            log.stage("C++", "relief.cpp", (time.time() - t0) * 1000, False, "%s -> pure-Python preview" % e)
+    else:
+        log.stage("C++", "relief.cpp  (no C++ compiler found)", 0, False, "-> pure-Python preview")
+    return python_preview(region, w), region
+
+
+# ------------------------------------------------------------------------ analytics (Python)
+def analyse(blocks, region_cols):
     cnt = lambda i: blocks.count(bytes([i]))
     n = len(blocks)
     ores = {"coal": cnt(13), "iron": cnt(14), "gold": cnt(15), "diamond": cnt(16), "lava": cnt(25)}
-    tot = float(len(biomes))
-    bio = {BIOME_NAMES[i]: round(100.0 * biomes.count(bytes([i])) / tot, 1) for i in range(8)}
-    return {"ores": ores, "biomes": bio, "voxels": n, "solid_pct": round(100.0 * (n - cnt(0) - cnt(7)) / n, 1)}
+    bio_bytes = region_cols[1::3]
+    tot = float(len(bio_bytes))
+    bio = {BIOME_NAMES[i]: round(100.0 * bio_bytes.count(bytes([i])) / tot, 1) for i in range(8)}
+    return {"ores": ores, "biomes": bio, "voxels": n}
 
 
 # ----------------------------------------------------------------------------------- page
-def build_page(meta, world_b64, biomes_b64, nx, nz, flags):
-    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "nx": nx, "ny": NY, "nz": nz, "flags": flags}
+def build_page(meta, world_b64, biomes_b64, bake, flags):
+    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags}
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     return GAME_TEMPLATE.replace("/*__MK_DATA__*/null", payload)
 
@@ -3199,9 +3938,8 @@ def show(page, info_html, height):
 def main():
     log = Log()
     seed = int(CONFIG["SEED"]) & 0xFFFFFFFF
-    chunks = max(8, min(16, int(CONFIG["CHUNKS"])))
-    nx = nz = chunks * 16
-    log.say("MineKaggle  |  Python %s  |  %s  |  world %dx%dx%d  seed %d" % (platform.python_version(), platform.system(), nx, NY, nz, seed))
+    n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
+    log.say("MineKaggle v2  |  Python %s  |  %s  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), seed, n, n))
     out = out_dir()
     work = os.path.join(out, "minekaggle_build")
     try:
@@ -3209,47 +3947,42 @@ def main():
     except Exception:
         work = out
 
-    blocks = biomes = heights = None
     flags = {"terrain": False, "decor": False}
-    decor_stats = None
-    res = stage_c(log, work, seed, nx, nz)
-    if res:
-        blocks, biomes, heights = res
+    meta = {"seed": seed, "size": "%dx%d" % (n * 16, n * 16), "stages": [], "stats": {}}
+    bake, world_b64, biomes_b64 = None, None, None
+    c = stage_c(log, work, seed, n)
+    if c:
         flags["terrain"] = True
-        rr = stage_rust(log, work, seed, nx, nz, blocks, biomes)
+        blocks = c["blocks"]
+        rr = stage_rust(log, work, seed, n, c)
+        decor_stats = None
         if rr:
             blocks, decor_stats = rr
             flags["decor"] = True
-    else:
-        log.stage("Rust", "decor.rs  (needs the C terrain first)", 0, False, "-> JS fallback")
-
-    meta = {"seed": seed, "size": "%dx%d" % (nx, nz), "stages": [], "stats": {}}
-    page_info = ""
-    world_b64 = biomes_b64 = None
-    if blocks is not None:
+        else:
+            log.stage("Rust", "decor.rs  (JS twin decorates in the browser)", 0, False, "bake carries terrain only")
+        png, region = stage_cpp(log, work, c, n)
         t0 = time.time()
-        st = analyse(blocks, biomes)
-        png = biome_preview(biomes, heights, nx, nz)
+        st = analyse(blocks, region)
         meta["preview"] = base64.b64encode(png).decode()
         meta["stats"] = {"ores": st["ores"]}
         if decor_stats:
             meta["stats"]["decor"] = decor_stats
-        log.stage("Python", "analysis + biome preview PNG (pure Python)", (time.time() - t0) * 1000, True,
-                  "ores %s | biomes %s" % (st["ores"], st["biomes"]))
+        meta["spawn"] = list(c["spawn"])
+        fnv = c["dll"].fnv1a(blocks, len(blocks))
+        log.stage("Python", "analysis + integrity FNV-1a", (time.time() - t0) * 1000, True,
+                  "ores %s | biomes %s | fnv %08x" % (st["ores"], st["biomes"], fnv))
         t0 = time.time()
-        zb = zlib.compress(blocks, 9)
-        zi = zlib.compress(biomes, 9)
-        world_b64 = base64.b64encode(zb).decode()
-        biomes_b64 = base64.b64encode(zi).decode()
-        log.stage("Python", "zlib level 9 + base64 packing", (time.time() - t0) * 1000, True,
-                  "%.2f MB -> %.0f KB" % (len(blocks) / 1048576.0, len(zb) / 1024.0))
-    langs = ["Python"] + (["C"] if flags["terrain"] else []) + (["Rust"] if flags["decor"] else []) + ["JS"]
-    meta["pipeline"] = " + ".join(langs) + ("" if flags["terrain"] else "  (native stages unavailable -> pure-JS fallback)")
+        zb, zi = zlib.compress(blocks, 9), zlib.compress(c["biomes"], 9)
+        world_b64, biomes_b64 = base64.b64encode(zb).decode(), base64.b64encode(zi).decode()
+        bake = {"cx0": c["cx0"], "cz0": c["cz0"], "n": n, "fnv": fnv}
+        log.stage("Python", "zlib level 9 + base64 packing", (time.time() - t0) * 1000, True, "%.2f MB -> %.0f KB" % (len(blocks) / 1048576.0, len(zb) / 1024.0))
+    langs = ["Python"] + (["C"] if flags["terrain"] else []) + (["C++"] if flags["terrain"] else []) + (["Rust"] if flags["decor"] else []) + ["JS"]
+    meta["pipeline"] = " + ".join(langs) + ("" if flags["terrain"] else "  (native stages unavailable -> pure-JS twin)")
     meta["stages"] = log.stages
 
-    t0 = time.time()
-    page = build_page(meta, world_b64, biomes_b64, nx, nz, flags)
-    path = os.path.join(out, "minekaggle.html")
+    page = build_page(meta, world_b64, biomes_b64, bake, flags)
+    path = os.path.join(out, "minekaggle_v2.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
@@ -3257,8 +3990,8 @@ def main():
     except Exception as e:
         log.say("could not write html: %s" % e)
     log.say("pipeline: %s" % meta["pipeline"])
-    info = ("<b style='color:#7CFC9A'>MineKaggle</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; %dx%d blocks"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; file: minekaggle.html</span>") % (meta["pipeline"], seed, nx, nz)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v2</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; file: minekaggle_v2.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
