@@ -1,7 +1,14 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v5   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v6   -   infinite voxel world for a CPU-only Kaggle notebook
 # -------------------------------------------------------------------------------------
+#  v6 "Lumen": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME code size class - every pixel and every motion refined.
+#     * light:  cloud shadows that really drift over the terrain (same noise as the sky clouds), underwater caustics, flickering torch /
+#               lava light, back-lit translucent leaves, valley haze, shooting stars, hue-preserving filmic highlight shoulder
+#     * motion: eye adaptation (iris opens in caves, closes in sunlight), stair-step / sneak camera smoothing, frame-rate independent FOV,
+#               inertial hand sway, re-timed swing arc, springy hotbar
+#     * safety: every new shader path lives behind #ifdef V6 and is compile-tested at start-up; if a driver rejects it the renderer silently
+#               drops back to the exact v5 shaders.  No gameplay, world-generation, save or network code was touched.
 #  v5 "Aurora": SAME world, SAME saves, SAME controls, SAME multiplayer - smoother, brighter, faster to build.
 #     * flowing water (advected 3-layer normals, current-driven glitter), flowing lava (domain-warped crust + pulsing heat),
 #       night-time aurora curtains in the sky, chunk dissolve-in (no more terrain pop-in)
@@ -791,7 +798,7 @@ GAME_TEMPLATE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MineKaggle v5</title>
+<title>MineKaggle v6</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none;-webkit-user-select:none}
@@ -810,8 +817,8 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Mi
 #mini{position:absolute;right:10px;top:10px;width:128px;height:128px;border:2px solid rgba(0,0,0,.7);border-radius:6px;image-rendering:pixelated;box-shadow:0 2px 10px #0008}
 #mini.big{width:min(70vh,520px);height:min(70vh,520px);right:50%;top:50%;transform:translate(50%,-50%);border-width:3px}
 #hand{position:absolute;right:calc(50% - 360px);bottom:-14px;width:260px;height:260px;image-rendering:pixelated;transform-origin:80% 100%;filter:drop-shadow(0 6px 6px rgba(0,0,0,.5));rotate:-8deg}
-#hand.swing{animation:swing .28s ease-out}
-@keyframes swing{0%{translate:0 0;rotate:0deg}35%{translate:-60px -50px;rotate:-38deg}100%{translate:0 0;rotate:0deg}}
+#hand.swing{animation:swing .34s cubic-bezier(.3,.7,.3,1)}#hand{will-change:transform,translate,rotate}
+@keyframes swing{0%{translate:0 0;rotate:0deg}16%{translate:12px 9px;rotate:5deg}44%{translate:-70px -58px;rotate:-42deg}72%{translate:-16px -11px;rotate:-9deg}100%{translate:0 0;rotate:0deg}}
 #bars{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:stretch;gap:4px;pointer-events:auto}
 #vitals{display:flex;justify-content:space-between;gap:20px}
 #hearts,#food{display:flex;gap:1px;font-size:17px;text-shadow:0 1px 2px #000}
@@ -826,6 +833,9 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Mi
 .hslot img,.slot img{width:34px;height:34px;image-rendering:pixelated;pointer-events:none}
 .hslot b,.slot b{position:absolute;right:2px;bottom:0;font-size:13px;text-shadow:1px 1px 0 #000,-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000}
 .hslot i,.slot i{position:absolute;left:3px;bottom:2px;height:3px;border-radius:2px}
+.hslot{transition:transform .17s cubic-bezier(.3,1.6,.5,1),box-shadow .24s ease,background .22s ease,border-color .15s ease}.hslot:not(.sel):hover{background:rgba(255,255,255,.16)}
+#msg{transition:opacity .45s ease,transform .5s cubic-bezier(.2,.9,.3,1);transform:translateX(-50%) translateY(-7px)}#msg.show{transform:translateX(-50%) translateY(0)}
+#hearts .ht,#food .fd{transition:color .25s ease,opacity .25s ease,filter .25s ease}#hotbar,#bars{will-change:transform}
 #screen{display:none;position:absolute;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;gap:16px;z-index:20}
 .panel{background:#c6c6c6;border:4px solid #fff;border-right-color:#555;border-bottom-color:#555;padding:12px 14px;border-radius:4px;color:#333;display:flex;flex-direction:column;gap:10px;box-shadow:0 10px 40px #000a;max-height:96%;overflow:auto}
 .ptitle{font-weight:700;font-size:15px;display:flex;gap:8px;align-items:center}.ptitle span{margin-right:auto}
@@ -892,7 +902,7 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
   <div id="cursor"></div>
   <div id="menu"></div>
   <div id="loading">
-    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v5</small></div>
+    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v6</small></div>
     <div id="lbarw"><div id="lbar"></div></div>
     <div id="lt">启动中…</div>
   </div>
@@ -2310,6 +2320,14 @@ mat3 cotFrame(vec3 N, vec3 p, vec2 uv){ vec3 dp1=dFdx(p), dp2=dFdy(p); vec2 du1=
   vec3 p2=cross(dp2,N), p1=cross(N,dp1); vec3 T=p2*du1.x+p1*du2.x; vec3 B=p2*du1.y+p1*du2.y;
   float im=inversesqrt(max(max(dot(T,T),dot(B,B)),1e-12)); return mat3(T*im,B*im,N); }
 #endif
+#ifdef V6
+float hsk(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+float vsk(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(hsk(i),hsk(i+vec2(1.0,0.0)),f.x),mix(hsk(i+vec2(0.0,1.0)),hsk(i+vec2(1.0,1.0)),f.x),f.y); }
+float cloudCov(vec2 p){ float n=vsk(p)*0.55+vsk(p*2.1)*0.28+vsk(p*4.3)*0.17; return smoothstep(0.47,0.70,n); }
+float cloudShade(vec3 P){ float k=max((70.0-P.y)/max(uSunDir.y,0.18),0.0); vec2 uv=(P.xz+uSunDir.xz*k)*0.011+vec2(uTime*0.006,uTime*0.002); return 1.0-0.46*cloudCov(uv); }
+float caustic(vec2 p,float t){ vec2 q=p*0.85; float a=vsk(q*2.0+vec2(t*0.45,t*0.31)); float b=vsk(q*2.8-vec2(t*0.38,-t*0.5)+vec2(a*1.5,3.7)); float c2=vsk(q*3.4+vec2(b*1.2,a*1.2)-t*0.25);
+  float r1=1.0-abs(a*2.0-1.0), r2=1.0-abs(b*2.0-1.0), r3=1.0-abs(c2*2.0-1.0); return pow(r1*r2,3.0)*1.8+pow(r2*r3,5.0)*1.5; }
+#endif
 void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
  if(uFade<0.999&&ign(gl_FragCoord.xy)>uFade) discard;   /* v5: dissolve-in of fresh chunks */
  if(uPass<0.5&&t.a<0.5) discard;
@@ -2329,14 +2347,31 @@ void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa
  }
 #endif
  float sk=pow(vL.x,1.55)*uDay; float bl=pow(vL.y,1.9);
+#ifdef V6
+ { float fk=vsk(vW.xz*0.42+vW.y*0.31+vec2(uTime*1.7,-uTime*1.3)); bl*=1.0+(0.22*(fk-0.5)+0.025*sin(uTime*13.0+vW.x*3.1+vW.z*2.7))*smoothstep(0.05,0.6,vL.y); }   /* v6: living torch / lava light */
+#endif
  float ndlG=max(dot(vN,uSunDir),0.0); float ndl=max(dot(N,uSunDir),0.0)*mix(1.0,smoothstep(0.0,0.12,ndlG),step(0.5,uBump));
  float open=smoothstep(0.55,1.0,vL.x);
  float sh=1.0; if(uSh>0.5&&ndlG>0.0&&open>0.0) sh=shadowAt(vSM,ndlG);
+#ifdef V6
+ float cs=1.0; if(uSunI>0.05&&ndlG>0.0){ cs=cloudShade(vW); sh*=mix(1.0,cs,smoothstep(0.3,0.9,vL.x)); }   /* v6: drifting cloud shadows */
+#endif
  vec3 sun=uSunCol*(ndl*open*sh)*uSunI;
  vec3 lc=max(uSkyTint*sk*0.80+sun*0.62, vec3(1.18,0.9,0.62)*bl)+0.02;
  lc+=vec3(0.50,0.40,0.26)*(1.0-abs(N.y)*0.6+max(-N.y,0.0)*0.5)*sk*uSunI*0.045*step(uPass,0.5);   /* v4: warm ground-bounce */
  lc*=mix(0.84,1.04,rel);
  vec3 c=alb*lc*vL.z*(1.0-bevA*0.12); float a=1.0;
+#ifdef V6
+ if(uPass<0.5){
+   float back=pow(max(dot(vd,uSunDir),0.0),3.0);                                   /* back-lit translucent foliage */
+   c+=alb*vec3(1.0,0.92,0.55)*back*(1.0-ndl*0.7)*0.5*uSunI*open*sh*step(2.5,fl)*(0.6+0.4*t.g);
+   float dep=22.6-vW.y;                                                              /* underwater caustics */
+   if(dep>0.0&&vW.y>4.0&&uSunI>0.05&&fl<0.5){
+     float cw=smoothstep(0.0,0.7,dep)*exp(-dep*0.10)*(0.35+0.65*max(vN.y,0.0))*smoothstep(0.15,0.7,vL.x);
+     c+=alb*uSunCol*uSunI*caustic(vW.xz,uTime)*cw*(0.25+0.75*sh)*0.6*(1.0+uHDR*0.6);
+   }
+ }
+#endif
  if(shiny>0.05){ vec3 H=normalize(uSunDir-vd); float nh=max(dot(N,H),0.0); c+=uSunCol*alb*pow(nh,36.0)*shiny*0.9*uSunI*sh*open*ndlG*(1.0+uHDR*1.5); }
  if(fl>1.5&&fl<2.5){ vec2 lq=(abs(vN.y)>0.5)?vW.xz:vec2(vW.x+vW.z,vW.y); float lt=uTime*0.11;
    vec2 lw=vec2(vn2(lq*1.3+vec2(lt,0.0)),vn2(lq*1.3+vec2(7.7,-lt)))-0.5;
@@ -2359,8 +2394,14 @@ void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa
    float glit=pow(max(dot(R,uSunDir),0.0),60.0)*smoothstep(0.55,0.95,cos(wp.x*21.0+tm*3.1)*cos(wp.y*19.0-tm*2.7)*0.5+0.5)*0.9;
    float spec=(pow(rs,160.0)*0.55+pow(rs,900.0)*2.4+glit)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y);
    c=mix(c,skyc,fr)+uSunCol*spec*(1.0+uHDR*2.2); a=mix(0.72,0.94,fr);
+#ifdef V6
+   { float crest=smoothstep(0.60,0.78,hh)*step(0.5,vN.y); c+=vec3(0.80,0.92,1.0)*crest*0.07*max(uDay,0.15)*(0.4+0.6*sh); a=min(a+crest*0.05,0.97); c=mix(c,c*vec3(0.80,0.96,1.05),0.30*(1.0-fr)); }
+#endif
  }
  float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); fg=fg*fg*(3.0-2.0*fg);
+#ifdef V6
+ if(uUnder<0.5){ float hz=exp(-max(vW.y-21.0,0.0)*0.07)*smoothstep(12.0,70.0,vDist)*0.16; fg=fg+(1.0-fg)*hz*uDay; }   /* valley haze */
+#endif
  float sc=pow(max(dot(vd,uSunDir),0.0),6.0)*0.4*uSunI;
  vec3 fogC=uUnder>0.5?uFog:mix(uFog,uZenC*max(uDay,0.2),clamp(vd.y,0.0,1.0)*0.3);
  c=mix(c,fogC+uSunCol*sc*0.5,fg); gl_FragColor=vec4(c,a); }`;
@@ -2400,6 +2441,18 @@ void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);
    float cur=exp(-pow((ap.y-cen)*2.4,2.0)); float ray=0.55+0.45*vn(vec2(ap.x*11.0+sw*6.0,uTime*0.35)); float pls=0.75+0.25*sin(uTime*0.4+ap.x*1.7);
    vec3 ac=mix(vec3(0.12,1.0,0.55),vec3(0.62,0.28,0.95),smoothstep(0.0,0.9,ap.y-cen+0.35));
    c+=ac*cur*ray*pls*smoothstep(0.15,0.55,uStars)*smoothstep(0.06,0.32,d.y)*0.20*(1.0+uHDR*0.7); }
+#ifdef V6
+ if(uStars>0.3&&d.y>0.08){
+   float sl=floor(uTime/7.0), ph=(uTime/7.0-sl)*7.0;
+   float r1=h21(vec2(sl,1.7)), r2=h21(vec2(sl,5.3)), r3=h21(vec2(sl,9.1)), r4=h21(vec2(sl,13.7));
+   if(r1>0.45&&ph<1.1){
+     vec2 ap2=d.xz/(d.y+0.25); vec2 a0=vec2(r2*2.0-1.0,r3*2.0-1.0)*1.1; vec2 v=normalize(vec2(r4-0.5,r2-0.5)+vec2(0.001));
+     vec2 rel=ap2-(a0+v*ph*1.5); float along=-dot(rel,v); float perp=length(rel+v*along);
+     float tail=step(0.0,along)*(1.0-smoothstep(0.0,0.45,along)); float fd=smoothstep(0.0,0.08,ph)*(1.0-smoothstep(0.7,1.1,ph));
+     c+=vec3(0.85,0.92,1.0)*(exp(-perp*perp*5200.0)*tail+exp(-dot(rel,rel)*9000.0)*1.5)*fd*smoothstep(0.3,0.6,uStars)*smoothstep(0.08,0.25,d.y)*2.2;
+   }
+ }
+#endif
  gl_FragColor=vec4(c,0.0); }`;
 const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
 void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); vLP=aPos; vLN=aNor; gl_Position=uVP*w; }`;
@@ -2451,7 +2504,12 @@ void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;
  if(uRays>0.5) col+=texture2D(uRaysT,g).rgb;
  col+=texture2D(uBloom,g).rgb*uBloomI+texture2D(uBloom2,g).rgb*uBloom2I;
  col*=uExposure;
+#ifdef V6
+ { float mx=max(col.r,max(col.g,col.b)); float hiM=max(mx-0.72,0.0); float tm=mx>0.72?0.72+0.28*(1.0-exp(-hiM*3.6)):mx;
+   col*=tm/max(mx,1e-4); col=mix(col,vec3(tm),smoothstep(0.72,1.0,tm)*clamp(hiM*0.5,0.0,0.35)); }   /* v6: filmic shoulder keeps hue, rolls to white */
+#else
  vec3 hi=max(col-0.75,0.0); col=min(col,vec3(0.75))+0.25*(1.0-exp(-hi*4.0));
+#endif
  col=mix(vec3(luma(col)),col,uSat);
  col=(col-0.5)*1.05+0.5;
  if(uGrade>0.5){ float l=luma(col); col+=mix(vec3(-0.010,0.006,0.016),vec3(0.018,0.008,-0.016),smoothstep(0.2,0.8,l));
@@ -2479,11 +2537,17 @@ class Renderer {
     this.ext = {deriv: X('OES_standard_derivatives'), aniso: X('EXT_texture_filter_anisotropic') || X('WEBKIT_EXT_texture_filter_anisotropic'), hf: X('OES_texture_half_float'), hfl: X('OES_texture_half_float_linear'), cbhf: X('EXT_color_buffer_half_float')};
     this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
     this.hq = !!this.ext.deriv; const HQD = '#extension GL_OES_standard_derivatives : enable\n#define HQ 1\n';
-    try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], this.hq ? HQD : ''); }
-    catch (e) { console.warn('HQ world shader rejected, using base path', e); this.hq = false; this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], ''); }
-    this.pSky = this.prog(VS_SKY, FS_SKY, ['aP']); this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
+    const V6D = '#define V6 1\n'; this.v6 = true; this.expo = 1;
+    try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], (this.hq ? HQD : '') + V6D); }
+    catch (e0) {
+      console.warn('v6 world shader rejected -> exact v5 shaders', e0); this.v6 = false;
+      try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], this.hq ? HQD : ''); }
+      catch (e) { console.warn('HQ world shader rejected, using base path', e); this.hq = false; this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], ''); }
+    }
+    try { this.pSky = this.prog(VS_SKY, FS_SKY, ['aP'], V6D); } catch (e) { console.warn('v6 sky rejected -> v5 sky', e); this.pSky = this.prog(VS_SKY, FS_SKY, ['aP']); }
+    this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
     this.pPost = null;
-    try { this.pPost = this.prog(VS_POST, FS_POST, ['aP']); this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); this.pRays = this.prog(VS_POST, FS_RAYS, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
+    try { try { this.pPost = this.prog(VS_POST, FS_POST, ['aP'], V6D); } catch (e1) { console.warn('v6 post rejected -> v5 post', e1); this.pPost = this.prog(VS_POST, FS_POST, ['aP']); } this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); this.pRays = this.prog(VS_POST, FS_RAYS, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
     this.tex = null; this.nrm = null; this.cell = 0;
     this.skyVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
     const cv = []; for (const f of FACES) { const o = [0,1,2,0,2,3]; for (const k of o) { const c = f.c[k]; cv.push(c[0] - 0.5, c[1] - 0.5, c[2] - 0.5, f.n[0], f.n[1], f.n[2]); } }
@@ -2726,6 +2790,15 @@ class Renderer {
   reset() { const gl = this.gl; for (const c of this.chunks) if (c) { gl.deleteBuffer(c.vb); gl.deleteBuffer(c.wb); } this.chunks = new Array(this.w.ccx * this.w.ccz).fill(null); this.crackKey = ''; }
   loaded() { let n = 0; for (const c of this.chunks) if (c) n++; return n; }
   /* ---------------- sky colours ---------------- */
+  /* v6: eye adaptation - the iris opens slowly in the dark (cave, night interior) and closes quickly in sunlight */
+  adaptEye(fr) {
+    const dt = Math.min(0.1, fr.dt || 0.016), c = fr.cam, w = this.w; let s = 1;
+    try { s = Math.max(0, Math.min(1, w.skyAt(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z)) / 15)); } catch (e) { s = 1; }
+    const sd = this.sp ? this.sp.dayF : 1;
+    const tgt = fr.under ? 1 : 1 + 0.26 * (1 - s) * (0.35 + 0.65 * sd) - 0.035 * s * sd;
+    if (this.expo === undefined || !isFinite(this.expo)) this.expo = tgt;
+    this.expo += (tgt - this.expo) * (1 - Math.exp(-(tgt > this.expo ? 0.9 : 2.6) * dt));
+  }
   skyParams(dayTime) {
     const a = dayTime / 24000 * Math.PI * 2, sx = Math.cos(a), sy = Math.sin(a);
     const sun = [sx, sy, 0.28], l = Math.hypot(...sun); sun[0] /= l; sun[1] /= l; sun[2] /= l;
@@ -2778,7 +2851,7 @@ class Renderer {
     return lvp;
   }
   render(fr, drawEntities, tile) {
-    const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize(); this.adapt(fr.dt || 0.016); this.lastFr = fr; this.lastDraw = drawEntities; }
+    const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize(); this.adapt(fr.dt || 0.016); this.adaptEye(fr); this.lastFr = fr; this.lastDraw = drawEntities; }
     const sp = this.skyParams(fr.dayTime); this.sp = sp;
     const aspect = this.canvas.width / this.canvas.height;
     const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), spch = Math.sin(cam.pitch);
@@ -2909,7 +2982,7 @@ class Renderer {
     gl.uniform2f(P.uTexel, 1 / sc.w, 1 / sc.h);
     if (tile) { gl.uniform2f(P.uRes, tile.W, tile.H); gl.uniform4f(P.uTile, tile.ox, tile.oy, tile.sx, tile.sy); } else { gl.uniform2f(P.uRes, this.canvas.width, this.canvas.height); gl.uniform4f(P.uTile, 0, 0, 1, 1); }
     gl.uniform1f(P.uBloomI, bloom ? 0.55 : 0); gl.uniform1f(P.uBloom2I, bloom ? (hdr ? 0.34 : 0.22) : 0);
-    gl.uniform1f(P.uExposure, 1.0 + 0.06 * sp.dayF); gl.uniform1f(P.uTime, fr.time);
+    gl.uniform1f(P.uExposure, (1.0 + 0.06 * sp.dayF) * (this.expo || 1)); gl.uniform1f(P.uTime, fr.time);
     gl.uniform1f(P.uFxaa, !tile && this.fxaaOn && this.effScale < 1.45 ? 1 : 0); gl.uniform1f(P.uSS, tile ? 1 : this.effScale);
     gl.uniform1f(P.uVig, 0.32); gl.uniform1f(P.uSat, 1.1); gl.uniform1f(P.uRays, rays ? 1 : 0);
     gl.uniform1f(P.uGrade, this.grade); gl.uniform1f(P.uNight, sp.night); gl.uniform1f(P.uSharp, this.sharp);
@@ -3349,7 +3422,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v5  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v6  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -3550,7 +3623,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v5 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v6 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -3932,9 +4005,12 @@ function loop(now) {
   // camera
   let cam;
   if (G.playing) {
-    const baseFov = G.settings.fov * Math.PI / 180; G.fovCur = (G.fovCur || baseFov) + ((baseFov * (p.sprint ? 1.1 : 1) * (p.flying && p.sprint ? 1.15 : 1)) - (G.fovCur || baseFov)) * Math.min(1, 8 * dt);
+    const baseFov = G.settings.fov * Math.PI / 180; G.fovCur = (G.fovCur || baseFov) + ((baseFov * (p.sprint ? 1.1 : 1) * (p.flying && p.sprint ? 1.15 : 1)) - (G.fovCur || baseFov)) * (1 - Math.exp(-9 * dt));
     const bobY = Math.abs(Math.sin(p.walkT)) * 0.045 * p.bob;
-    cam = {x: p.x, y: p.eye() + bobY, z: p.z, yaw: p.yaw, pitch: p.pitch, fov: G.fovCur};
+    const ey = p.eye(); G.stepOff = G.stepOff || 0;                       /* v6: stair-step / sneak / landing smoothing */
+    if (G.eyeLast !== undefined) { const dy = ey - G.eyeLast; if (p.onGround && G.wasGnd && Math.abs(dy) > 0.1 && Math.abs(dy) < 1.2) G.stepOff = Math.max(-1.2, Math.min(1.2, G.stepOff - dy)); else if (Math.abs(dy) >= 1.5) G.stepOff = 0; }
+    G.eyeLast = ey; G.wasGnd = p.onGround; G.stepOff *= Math.exp(-12 * dt); if (Math.abs(G.stepOff) < 0.0004) G.stepOff = 0;
+    cam = {x: p.x, y: ey + bobY + G.stepOff, z: p.z, yaw: p.yaw, pitch: p.pitch, fov: G.fovCur};
   } else { const a = G.time * 0.05, c = G.spawn || [w.nx / 2, 30, w.nz / 2]; cam = {x: c[0] + Math.cos(a) * 46, y: 52, z: c[2] + Math.sin(a) * 46, yaw: -a - Math.PI / 2 + 0.0, pitch: -0.42, fov: 1.1}; cam.yaw = Math.atan2(-(c[0] - cam.x), -(c[2] - cam.z)); }
   const ref = G.playing ? p : {x: G.spawn[0], z: G.spawn[2]};
   if (!G.loading) { if (G.playing && !p.dead) G.stream.maybeShift(p); G.stream.update(ref.x, ref.z, G.playing ? 3.2 : 8); r.processDirty(G.playing ? Math.max(1.4, Math.min(7, 7 - (r.ema * 1000 - 8) * 0.55)) : 8, ref.x, ref.z); }
@@ -3944,6 +4020,16 @@ function loop(now) {
   r.render(fr, rr => { Net.draw(rr); for (const m of G.mobs) m.draw(rr); for (const d of G.drops) d.draw(rr); for (const t of G.tnts) t.draw(rr); for (const q of G.parts) q.draw(rr); });
   G.dayF = r.sp ? r.sp.dayF : 1;
   if (G.playing && !p.dead) HUD.update(dt, p, G.dayTime);
+  if (G.playing && !p.dead) {                                         /* v6: inertial hand sway (look + walk + breathing) */
+    const hd = G.handEl || (G.handEl = document.getElementById('hand'));
+    if (hd) {
+      let dyw = p.yaw - (G.hYaw === undefined ? p.yaw : G.hYaw); dyw = Math.atan2(Math.sin(dyw), Math.cos(dyw)); const dpt = p.pitch - (G.hPit === undefined ? p.pitch : G.hPit); G.hYaw = p.yaw; G.hPit = p.pitch;
+      const id = Math.max(dt, 0.004), tx = Math.max(-34, Math.min(34, -dyw / id * 9)), ty = Math.max(-26, Math.min(26, dpt / id * 9)), k = 1 - Math.exp(-11 * dt);
+      G.hsx = (G.hsx || 0) + (tx - (G.hsx || 0)) * k; G.hsy = (G.hsy || 0) + (ty - (G.hsy || 0)) * k;
+      const wx = Math.sin(p.walkT) * 7 * p.bob, wy = Math.abs(Math.cos(p.walkT)) * 9 * p.bob + Math.sin(G.time * 1.6) * 2.2;
+      hd.style.transform = 'translate3d(' + (G.hsx + wx).toFixed(2) + 'px,' + (G.hsy + wy).toFixed(2) + 'px,0)';
+    }
+  }
 }
 function interact(dt) {
   const p = G.player, w = G.world, md = G.mouseDown;
@@ -4865,7 +4951,9 @@ def main():
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v5  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v6  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    if sys.platform == "emscripten":
+        log.say("browser simulator detected (Pyodide / WebAssembly): gcc / g++ / rustc cannot exist inside a tab -> the bit-identical JS twin builds the SAME world; all v6 light + motion features are unaffected")
     out = out_dir()
     work = os.path.join(out, "minekaggle_build")
     try:
@@ -4926,20 +5014,20 @@ def main():
     meta["stages"] = log.stages
 
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v5.html")
+    path = os.path.join(out, "minekaggle_v6.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         log.say("standalone page written: %s (%.0f KB)  -> download it and open in any browser for fullscreen" % (path, len(page) / 1024.0))
     except Exception as e:
         log.say("could not write html: %s" % e)
-    log.say("v5 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
+    log.say("v6 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
     log.say("pipeline: %s" % meta["pipeline"])
     if CONFIG.get("MULTIPLAYER", True):
         room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
         log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
-    info = ("<b style='color:#7CFC9A'>MineKaggle v5</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v5.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v6</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v6.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
