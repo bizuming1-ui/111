@@ -1,6 +1,17 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v6   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v7   -   infinite voxel world for a CPU-only Kaggle notebook
+# -------------------------------------------------------------------------------------
+#  v7 "Forge": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME shaders - the CRAFTING SYSTEM taken apart and rebuilt (deeper, not bigger).
+#     * every v6 recipe is untouched (same shape, same output, same count, same priority).  New: cobblestone + plant fibre -> mossy cobblestone.
+#     * recipe engine: O(1) hashed matcher (normalised shape + mirror / sorted multiset) replaces the linear scan; the v6 scanner is kept as the
+#       reference oracle.  At start-up the game proves  fast == reference  on every recipe x every offset x both mirrors x 4000 random grids,
+#       checks shadowing / dangling ids / reachability from natural drops, and silently falls back to the v6 scanner if anything disagrees.
+#     * Python + node cross-check: the build extracts the recipe table from the page, node audits it, Python re-matches every recipe with an
+#       independent implementation (3 implementations must agree).  Skipped automatically where node is missing (e.g. browser simulator).
+#     * smooth crafting: shift-craft is inventory-aware (never spills items on the floor), recipe book keeps its scroll position, counts are
+#       computed once per frame instead of once per recipe, hover shows the exact layout + how many times you can craft it,
+#       Shift+click a recipe fills the grid with the maximum number of sets, "only craftable" filter.
 # -------------------------------------------------------------------------------------
 #  v6 "Lumen": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME code size class - every pixel and every motion refined.
 #     * light:  cloud shadows that really drift over the terrain (same noise as the sky clouds), underwater caustics, flickering torch /
@@ -798,7 +809,7 @@ GAME_TEMPLATE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MineKaggle v6</title>
+<title>MineKaggle v7</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none;-webkit-user-select:none}
@@ -853,7 +864,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Mi
 .rtitle{font-weight:700;font-size:14px}.rtitle small{font-weight:400;color:#555}
 .rlist{display:grid;grid-template-columns:repeat(5,42px);gap:2px;overflow:auto;align-content:start}
 .rec{position:relative;width:42px;height:42px;background:#8f8f8f;border:2px solid #555;display:flex;align-items:center;justify-content:center;cursor:pointer;opacity:.45}
-.rec.ok{opacity:1;border-color:#2c9a2c;background:#a5c9a5;box-shadow:0 0 6px #2c9a2c88}.rec img{width:32px;height:32px;image-rendering:pixelated}.rec b{position:absolute;right:1px;bottom:0;font-size:11px;color:#fff;text-shadow:1px 1px 0 #000}
+.rec.ok{opacity:1;border-color:#2c9a2c;background:#a5c9a5;box-shadow:0 0 6px #2c9a2c88}.rec img{width:32px;height:32px;image-rendering:pixelated}.rec b{position:absolute;right:1px;bottom:0;font-size:11px;color:#fff;text-shadow:1px 1px 0 #000}.rbar{display:flex;gap:6px}.rbar .tab{font-size:12px;padding:3px 8px;cursor:pointer}.rinfo{min-height:78px;background:#9d9d9d;border:2px solid #555;padding:6px;font-size:12px;color:#222}.rinfo small{color:#555}.rpo{display:flex;align-items:center;gap:6px;font-weight:700;margin-bottom:5px}.rpo img{width:28px;height:28px;image-rendering:pixelated}.rpo em{font-weight:400;font-style:normal;color:#1b6b1b}.rpat{display:grid;gap:2px;width:max-content}.rpat i{width:28px;height:28px;background:#8f8f8f;border:2px solid #555;display:flex;align-items:center;justify-content:center}.rpat i.e{opacity:.5}.rpat img{width:22px;height:22px;image-rendering:pixelated}.rnote{margin-top:4px;color:#444}
 #cursor{position:fixed;left:-100px;top:-100px;width:40px;height:40px;transform:translate(-50%,-50%);pointer-events:none;z-index:100}
 #cursor img{width:36px;height:36px;image-rendering:pixelated}#cursor b{position:absolute;right:0;bottom:0;font-size:13px;text-shadow:1px 1px 0 #000}#cursor i{display:none}
 #menu{display:none;position:absolute;inset:0;z-index:30;background:radial-gradient(ellipse at center,rgba(5,10,20,.35),rgba(5,10,20,.8));backdrop-filter:blur(2px);overflow:auto}
@@ -902,7 +913,7 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
   <div id="cursor"></div>
   <div id="menu"></div>
   <div id="loading">
-    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v6</small></div>
+    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v7</small></div>
     <div id="lbarw"><div id="lbar"></div></div>
     <div id="lt">启动中…</div>
   </div>
@@ -1495,8 +1506,8 @@ shapeless([B.IRON_BLOCK], I.IRON_INGOT, 9);
 shapeless([B.DIAMOND_BLOCK], I.DIAMOND, 9);
 shaped(['GG', 'GG'], {G: B.GRAVEL}, B.COBBLE, 1);
 
-/** grid: array of item ids (0 = empty), gw/gh grid size. returns recipe or null */
-function matchRecipe(grid, gw, gh) {
+/** v6 linear scanner - kept verbatim as the REFERENCE ORACLE for the v7 hashed matcher (and as its silent fallback) */
+function matchRecipeRef(grid, gw, gh) {
   let x0 = 99, y0 = 99, x1 = -1, y1 = -1, count = 0;
   for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) if (grid[y * gw + x]) { count++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   if (!count) return null;
@@ -1520,12 +1531,107 @@ function matchRecipe(grid, gw, gh) {
   }
   return null;
 }
+
+/* ---- v7 "Forge": additive recipes (every recipe above is untouched and keeps its priority) ---- */
+shapeless([B.COBBLE, I.FIBER], B.MOSSY, 1);           // vanilla: cobblestone + vine -> mossy cobblestone (plant fibre is our vine)
+
+/* ---- v7 hashed matcher (allocation-free on the hot path) ----
+ * shaped   : 32-bit FNV of the TRIMMED cells + shape  -> bucket; a recipe is registered under its own layout AND its mirror image
+ * shapeless: commutative sum of per-id mixes + count  -> bucket; buckets are verified exactly, so a hash collision can never craft wrongly
+ * "first registered wins" is preserved exactly (RECIPES order), also between a shaped and a shapeless hit. */
+const RX = {n: -1, shaped: new Map(), less: new Map(), safe: true, report: null};
+const rxMix = v => Math.imul((v | 0) + 0x7f4a7c15, 0x85ebca6b) >>> 0;
+function rxPush(map, key, e) { const b = map.get(key); if (b) b.push(e); else map.set(key, [e]); }
+function rxBuild() {
+  RX.shaped.clear(); RX.less.clear(); RX.n = RECIPES.length;
+  RECIPES.forEach((r, i) => {
+    r._i = i; r._need = null;
+    if (r.list) { let s = 0; for (const v of r.list) s = (s + rxMix(v)) >>> 0; rxPush(RX.less, s * 16 + r.list.length, r); return; }
+    const m = []; for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) m.push(r.cells[y * r.w + (r.w - 1 - x)]);
+    for (const cells of [r.cells, m]) { let k = 0x811c9dc5; for (const v of cells) k = Math.imul(k ^ v, 16777619); rxPush(RX.shaped, (k >>> 0) * 16 + r.w * 4 + r.h, {r, cells}); }
+  });
+}
+function matchRecipeFast(grid, gw, gh) {
+  if (RX.n !== RECIPES.length) rxBuild();
+  let x0 = 99, y0 = 99, x1 = -1, y1 = -1, count = 0, sum = 0;
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { const v = grid[y * gw + x]; if (v) { count++; sum = (sum + rxMix(v)) >>> 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+  if (!count) return null;
+  const w = x1 - x0 + 1, h = y1 - y0 + 1; let best = null;
+  const lb = RX.less.get(sum * 16 + count);
+  if (lb) for (const r of lb) {
+    if (r.list.length !== count) continue;
+    const rest = r.list.slice(); let ok = true;
+    for (let k = 0; k < grid.length; k++) { const v = grid[k]; if (v) { const j = rest.indexOf(v); if (j < 0) { ok = false; break; } rest.splice(j, 1); } }
+    if (ok) { best = r; break; }
+  }
+  let k = 0x811c9dc5;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) k = Math.imul(k ^ (grid[(y0 + y) * gw + x0 + x] || 0), 16777619);
+  const sb = RX.shaped.get((k >>> 0) * 16 + w * 4 + h);
+  if (sb) for (const e of sb) {
+    if (best && best._i < e.r._i) break;
+    let ok = true;
+    for (let y = 0; y < h && ok; y++) for (let x = 0; x < w; x++) if ((grid[(y0 + y) * gw + x0 + x] || 0) !== e.cells[y * w + x]) { ok = false; break; }
+    if (ok) { best = e.r; break; }
+  }
+  return best;
+}
+/** grid: array of item ids (0 = empty), gw/gh grid size. returns recipe or null */
+function matchRecipe(grid, gw, gh) { return RX.safe ? matchRecipeFast(grid, gw, gh) : matchRecipeRef(grid, gw, gh); }
 function recipeNeeds(r) {
+  if (r._need) return r._need;
   const need = {};
   const arr = r.list ? r.list : r.cells;
   for (const v of arr) if (v) need[v] = (need[v] || 0) + 1;
-  return need;
+  return (r._need = need);
 }
+
+/* ---- v7 self-audit: runs once at start-up (a few ms), also executed by node in the Python build ---- */
+function recipeAudit() {
+  const rep = {recipes: RECIPES.length, checks: 0, mismatch: [], shadowed: [], dangling: [], malformed: [], unreachable: [], ok: true};
+  const known = id => id < 256 ? !!BL[id] : !!ITEMS[id];
+  if (RX.n !== RECIPES.length) rxBuild();
+  const pool = new Set();
+  const same = (g, gw, gh) => { rep.checks++; const f = matchRecipeFast(g, gw, gh), s = matchRecipeRef(g, gw, gh); if (f !== s) rep.mismatch.push([g.join(','), gw, gh, f ? f._i : -1, s ? s._i : -1]); return f; };
+  RECIPES.forEach((r, i) => {
+    const ing = r.list ? r.list : r.cells;
+    if (!(r.n > 0) || !known(r.out)) rep.dangling.push(['out', i, r.out]);
+    if (!r.list && (r.cells.length !== r.w * r.h || r.w > 3 || r.h > 3)) rep.malformed.push(i);
+    if (!ing.some(Boolean)) rep.malformed.push(i);
+    for (const v of ing) { if (v) { pool.add(v); if (!known(v)) rep.dangling.push(['in', i, v]); } else if (v === undefined) rep.malformed.push(i); }
+  });
+  RECIPES.forEach((r, i) => {
+    if (r.list) {
+      for (const gs of [2, 3]) for (const order of [r.list, r.list.slice().reverse()]) { const g = new Array(gs * gs).fill(0); order.forEach((v, k) => { if (k < g.length) g[k] = v; }); const f = same(g, gs, gs); if (f !== r && !(f && f._i < i)) rep.shadowed.push(i); }
+      return;
+    }
+    for (const gs of [3, 2]) { if (r.w > gs || r.h > gs) continue;
+      for (let oy = 0; oy + r.h <= gs; oy++) for (let ox = 0; ox + r.w <= gs; ox++) for (const mir of [false, true]) {
+        const g = new Array(gs * gs).fill(0);
+        for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) g[(oy + y) * gs + ox + x] = r.cells[y * r.w + (mir ? r.w - 1 - x : x)];
+        const f = same(g, gs, gs); if (f !== r && !(f && f._i < i)) rep.shadowed.push(i);
+      }
+    }
+  });
+  const ids = Array.from(pool); let seed = 0x2545F491;
+  const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+  for (let t = 0; t < 4000; t++) { const gs = 2 + (t & 1), g = new Array(gs * gs); const fill = 0.25 + rnd() * 0.6; for (let k = 0; k < g.length; k++) g[k] = rnd() < fill ? ids[(rnd() * ids.length) | 0] : 0; same(g, gs, gs); }
+  /* reachability: everything a player is meant to hold must be obtainable from natural drops + crafting + smelting */
+  const have = new Set([I.RAW_PORK, I.ROTTEN, I.GUNPOWDER]);
+  for (const b of BL) if (b && b.hd >= 0) { const d = b.dr === undefined ? b.id : b.dr; if (d) have.add(d); }
+  have.add(I.APPLE); have.add(I.STICK); have.add(I.FIBER); have.add(I.COAL);
+  for (let again = true; again;) { again = false;
+    for (const r of RECIPES) if (!have.has(r.out) && Object.keys(recipeNeeds(r)).every(k => have.has(+k))) { have.add(r.out); again = true; }
+    for (const k in SMELT) if (have.has(+k) && !have.has(SMELT[k])) { have.add(SMELT[k]); again = true; }
+  }
+  const targets = new Set(pool); for (const r of RECIPES) targets.add(r.out); for (const k in SMELT) { targets.add(+k); targets.add(SMELT[k]); }
+  for (const id of targets) if (!have.has(id)) rep.unreachable.push(id);
+  rep.ok = !rep.mismatch.length && !rep.dangling.length && !rep.malformed.length;
+  return rep;
+}
+try { RX.report = recipeAudit(); RX.safe = RX.report.ok; if (!RX.report.ok) console.warn('[recipes] audit failed -> exact v6 scanner stays active', RX.report); else console.info('[recipes] v7 hashed matcher verified: ' + RX.report.recipes + ' recipes, ' + RX.report.checks + ' grids, shadowed ' + RX.report.shadowed.length + ', unreachable ' + RX.report.unreachable.length); }
+catch (e) { RX.safe = false; console.warn('[recipes] audit crashed -> exact v6 scanner stays active', e); }
+if (typeof window !== 'undefined') window.MK_RECIPE_REPORT = RX.report;
+
 
 
 /* ---- 02_stream.js ---- */
@@ -3055,6 +3161,7 @@ class Inventory {
     return n;
   }
   count(id) { let c = 0; for (const s of this.slots) if (s && s.id === id) c += s.n; return c; }
+  room(id) { const ms = maxStack(id); let r = 0; for (const s of this.slots) { if (!s) r += ms; else if (ms > 1 && s.id === id) r += ms - s.n; } return r; }   // v7: how many more of `id` fit
   remove(id, n) { for (let i = 35; i >= 0 && n > 0; i--) { const s = this.slots[i]; if (s && s.id === id) { const t = Math.min(s.n, n); s.n -= t; n -= t; if (!s.n) this.slots[i] = null; } } return n === 0; }
   useSelected(n) { const s = this.slots[this.sel]; if (!s) return; s.n -= n || 1; if (s.n <= 0) this.slots[this.sel] = null; }
   damageTool(amount) { const s = this.slots[this.sel]; if (!s || !toolInfo(s.id)) return false; s.d -= amount || 1; if (s.d <= 0) { this.slots[this.sel] = null; return true; } return false; }
@@ -3422,7 +3529,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v6  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v7  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -3475,6 +3582,15 @@ function slotClick(arr, i, btn, shift, kind) {
   G.invChanged();
 }
 
+function recipePatternHTML(r, times, need) {
+  let cells, w;
+  if (r.list) { w = Math.min(3, r.list.length); cells = r.list; } else { w = r.w; cells = r.cells; }
+  let g = `<div class="rpat" style="grid-template-columns:repeat(${w},28px)">`;
+  for (const id of cells) g += id ? `<i title="${itemName(id)}"><img src="${iconURL(id)}"></i>` : '<i class="e"></i>';
+  g += '</div>';
+  return `<div class="rpo"><img src="${iconURL(r.out)}"><span>${itemName(r.out)} ×${r.n}${times > 0 ? `<em> · 可合成 ${Math.min(times, 64)} 次</em>` : ''}</span></div>${g}${r.list ? '<div class="rnote">无序合成：材料随意摆放</div>' : ''}`;
+}
+
 const SCR = {
   type: null, craft: null, furnace: null, tab: 'inv', acc: 0,
   init() {
@@ -3497,24 +3613,32 @@ const SCR = {
   },
   recalc() { const c = this.craft; if (!c) return; c.recipe = matchRecipe(c.grid.map(s => s ? s.id : 0), c.gw, c.gh); },
   takeResult(shift) {
-    const c = this.craft, inv = G.inv;
+    const c = this.craft, inv = G.inv; let made = 0, blocked = false;
     for (let t = 0; t < (shift ? 64 : 1); t++) {
       const r = matchRecipe(c.grid.map(s => s ? s.id : 0), c.gw, c.gh); if (!r) break;
       const dur = toolInfo(r.out) ? toolInfo(r.out).dur : 0;
-      if (shift) { const left = inv.add(r.out, r.n, dur); if (left > 0) G.dropItem(G.player.x, G.player.y + 1, G.player.z, r.out, left); }
+      if (shift) { if (inv.room(r.out) < r.n) { blocked = true; break; } inv.add(r.out, r.n, dur); }      // v7: never spill crafted items on the floor
       else { const cu = G.cursor; if (cu && (cu.id !== r.out || cu.n + r.n > maxStack(r.out))) break; G.cursor = cu ? {id: cu.id, n: cu.n + r.n, d: cu.d} : {id: r.out, n: r.n, d: dur}; }
       for (let i = 0; i < c.grid.length; i++) if (c.grid[i]) { c.grid[i].n--; if (c.grid[i].n <= 0) c.grid[i] = null; }
+      made++;
     }
+    if (blocked && !made) HUD.toast('背包已满，无法放入合成结果', 1500);
+    else if (blocked) HUD.toast('背包已满，已合成 ' + made + ' 次', 1500);
     G.sfx('click', 0.3); G.invChanged();
   },
-  fillRecipe(r) {
+  fillRecipe(r, many) {
     const c = this.craft, inv = G.inv;
-    for (let i = 0; i < c.grid.length; i++) if (c.grid[i]) { const s = c.grid[i]; const left = inv.add(s.id, s.n, s.d); if (left > 0) return; c.grid[i] = null; }
-    const take = id => { for (let k = 0; k < 36; k++) { const s = inv.slots[k]; if (s && s.id === id) { s.n--; if (s.n <= 0) inv.slots[k] = null; return {id, n: 1, d: s.d}; } } return null; };
+    for (let i = 0; i < c.grid.length; i++) if (c.grid[i]) { const s = c.grid[i]; const left = inv.add(s.id, s.n, s.d); if (left > 0) { s.n = left; HUD.toast('背包已满，无法清空合成格', 1500); G.invChanged(); return; } c.grid[i] = null; }
+    const need = recipeNeeds(r); let m = 1;
+    if (many) { m = 64; for (const id in need) m = Math.min(m, Math.floor(inv.count(+id) / need[id]), maxStack(+id)); m = Math.max(1, m); }
+    const order = []; for (let k = 9; k < 36; k++) order.push(k); for (let k = 0; k < 9; k++) order.push(k);   // spend the main inventory before the hotbar
+    const take = id => { let got = 0, d = 0; for (const k of order) { const s = inv.slots[k]; if (s && s.id === id && got < m) { const t = Math.min(s.n, m - got); s.n -= t; got += t; d = s.d; if (s.n <= 0) inv.slots[k] = null; } } return got ? {id, n: got, d} : null; };
     if (r.list) { r.list.forEach((id, i) => { const s = take(id); if (s) c.grid[i] = s; }); }
     else for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) { const id = r.cells[y * r.w + x]; if (id) { const s = take(id); if (s) c.grid[y * c.gw + x] = s; } }
     G.sfx('click', 0.3); G.invChanged();
   },
+  countAll() { const m = {}; for (const s of G.inv.slots) if (s) m[s.id] = (m[s.id] || 0) + s.n; if (this.craft) for (const s of this.craft.grid) if (s) m[s.id] = (m[s.id] || 0) + s.n; return m; },
+  onlyOk: false,
   have(id) { let n = G.inv.count(id); if (this.craft) for (const s of this.craft.grid) if (s && s.id === id) n += s.n; return n; },
   slot(arr, i, kind) {
     const d = el('div', 'slot' + (kind ? ' ' + kind : '')); const st = arr[i]; d.innerHTML = stackHTML(st); if (st) d.title = itemName(st.id);
@@ -3522,7 +3646,7 @@ const SCR = {
   },
   render() {
     if (!G.screenOpen) return;
-    const root = $('screen'); root.innerHTML = ''; const inv = G.inv, cr = this.craft; this.recalc();
+    const root = $('screen'); const oldList = root.querySelector('.rlist'), keepScroll = oldList ? oldList.scrollTop : 0; root.innerHTML = ''; const inv = G.inv, cr = this.craft; this.recalc();
     const panel = el('div', 'panel');
     const title = this.type === 'craft' ? '工作台' : this.type === 'furnace' ? '熔炉' : (G.player.creative && this.tab === 'creative' ? '创造模式物品栏' : '背包');
     const head = el('div', 'ptitle', `<span>${title}</span>`);
@@ -3555,17 +3679,23 @@ const SCR = {
     panel.append(invg, hot);
     root.appendChild(panel);
     if (cr && !(this.tab === 'creative' && G.player.creative) && this.type !== 'furnace') {
-      const side = el('div', 'rbook'); side.innerHTML = '<div class="rtitle">📖 配方书 <small>(点击自动摆放)</small></div>';
+      const side = el('div', 'rbook'); side.innerHTML = '<div class="rtitle">📖 配方书 <small>(点击摆放 · Shift = 最大份数)</small></div>';
+      const bar = el('div', 'rbar'); const tg = el('button', 'tab' + (this.onlyOk ? ' on' : ''), this.onlyOk ? '✔ 仅显示可合成' : '仅显示可合成'); tg.type = 'button'; tg.onclick = () => { this.onlyOk = !this.onlyOk; this.render(); }; bar.appendChild(tg); side.appendChild(bar);
+      const info = el('div', 'rinfo', '<small>悬停配方查看摆放方式</small>');
       const list = el('div', 'rlist');
       const rs = RECIPES.filter(r => r.list ? r.list.length <= cr.gw * cr.gh : (r.w <= cr.gw && r.h <= cr.gh));
-      const scored = rs.map(r => { const need = recipeNeeds(r); let ok = true; for (const id in need) if (this.have(+id) < need[id]) ok = false; return {r, ok}; }).sort((a, b) => b.ok - a.ok);
-      for (const {r, ok} of scored) {
+      const cnt = this.countAll();                                   // v7: counted once, not once per recipe
+      const scored = rs.map(r => { const need = recipeNeeds(r); let times = 1e9; for (const id in need) times = Math.min(times, Math.floor((cnt[id] || 0) / need[id])); return {r, ok: times > 0, times}; }).sort((a, b) => b.ok - a.ok);
+      for (const {r, ok, times} of scored) {
+        if (this.onlyOk && !ok) continue;
         const d = el('div', 'rec' + (ok ? ' ok' : '')); d.innerHTML = `<img src="${iconURL(r.out)}">${r.n > 1 ? `<b>${r.n}</b>` : ''}`;
         const need = recipeNeeds(r); d.title = itemName(r.out) + ' ← ' + Object.keys(need).map(id => itemName(+id) + '×' + need[id]).join('、');
-        d.onclick = () => { if (ok) this.fillRecipe(r); else HUD.toast('材料不足：' + d.title, 1800); };
+        d.onmouseenter = () => { info.innerHTML = recipePatternHTML(r, ok ? times : 0, need); };
+        d.onclick = e => { if (ok) this.fillRecipe(r, e.shiftKey); else HUD.toast('材料不足：' + d.title, 1800); };
         list.appendChild(d);
       }
-      side.appendChild(list); root.appendChild(side);
+      side.appendChild(info);
+      side.appendChild(list); root.appendChild(side); list.scrollTop = keepScroll;
     }
     this.renderCursor();
   },
@@ -3623,7 +3753,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v6 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v7 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -4418,7 +4548,7 @@ def write(path, text):
 
 
 # ---------------------------------------------------------------- toolchain bootstrap (v3)
-INSTALL = bool(CONFIG.get("AUTO_INSTALL", CONFIG.get("TRY_INSTALL_RUST", False))) and os.environ.get("MK_AUTO_INSTALL", "1").lower() not in ("0", "false", "no")
+INSTALL = bool(CONFIG.get("AUTO_INSTALL", CONFIG.get("TRY_INSTALL_RUST", False))) and os.environ.get("MK_AUTO_INSTALL", "1").lower() not in ("0", "false", "no") and sys.platform != "emscripten"
 EXTRA_RUSTC = ["~/.cargo/bin/rustc", "/usr/local/cargo/bin/rustc", "/opt/rust/bin/rustc"]
 C_FLAGS = [["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-funroll-loops", "-fomit-frame-pointer", "-fno-semantic-interposition", "-pipe", "-shared", "-fPIC"],
            ["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-funroll-loops", "-shared", "-fPIC"],
@@ -4924,6 +5054,83 @@ def analyse(blocks, region_cols):
     return {"ores": ores, "biomes": bio, "voxels": n}
 
 
+# ---------------------------------------------------------------------- v7: recipe audit (node runs the page's own recipe code, Python re-checks it independently)
+def _py_first_match(table, grid, gw, gh):
+    """independent third implementation of crafting-grid matching (no hashing, no mirrors table: plain row comparison)"""
+    cells = [(i % gw, i // gw, v) for i, v in enumerate(grid) if v]
+    if not cells:
+        return -1
+    x0, x1 = min(c[0] for c in cells), max(c[0] for c in cells)
+    y0, y1 = min(c[1] for c in cells), max(c[1] for c in cells)
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    rows = [[grid[(y0 + y) * gw + x0 + x] for x in range(w)] for y in range(h)]
+    flat = sorted(c[2] for c in cells)
+    for i, r in enumerate(table):
+        if "l" in r:
+            if sorted(r["l"]) == flat:
+                return i
+        elif r["w"] == w and r["h"] == h:
+            pat = [r["c"][y * w:(y + 1) * w] for y in range(h)]
+            if pat == rows or [row[::-1] for row in pat] == rows:
+                return i
+    return -1
+
+
+def stage_recipes(log, work, tools):
+    t0 = time.time()
+    node = tools.get("node")
+    name = "recipe audit  JS fast==ref  +  Python re-match"
+    if not node:
+        log.stage("Python", name, 0, False, "node missing -> the page still audits its recipes itself at start-up (v6 scanner is the automatic fallback)")
+        return None
+    try:
+        a = GAME_TEMPLATE.index("/* ================= MineKaggle :: blocks, items, recipes ================= */")
+        b = GAME_TEMPLATE.index("/* ---- 02_stream.js ---- */")
+        js = ("(function(){\n" + GAME_TEMPLATE[a:b] + "\nconsole.log('@@' + JSON.stringify({report: RX.report, table: RECIPES.map(function(r){"
+              " return r.list ? {l: r.list, o: r.out, n: r.n} : {w: r.w, h: r.h, c: r.cells, o: r.out, n: r.n}; })}));\n})();\n")
+        path = os.path.join(work, "recipes_audit.js")
+        write(path, js)
+        r = run([node, path], 60)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@")]
+        if not line:
+            raise RuntimeError("node produced no report: " + r.stdout[-200:])
+        data = json.loads(line[-1][2:])
+        rep, table = data["report"], data["table"]
+        checks, bad = 0, []
+        for i, rc in enumerate(table):
+            if "l" in rc:
+                for gs in (2, 3):
+                    for order in (rc["l"], rc["l"][::-1]):
+                        g = [0] * (gs * gs)
+                        for k, v in enumerate(order[:gs * gs]):
+                            g[k] = v
+                        checks += 1
+                        if _py_first_match(table, g, gs, gs) != i:
+                            bad.append(i)
+                continue
+            for gs in (2, 3):
+                if rc["w"] > gs or rc["h"] > gs:
+                    continue
+                for oy in range(gs - rc["h"] + 1):
+                    for ox in range(gs - rc["w"] + 1):
+                        for mir in (0, 1):
+                            g = [0] * (gs * gs)
+                            for y in range(rc["h"]):
+                                for x in range(rc["w"]):
+                                    g[(oy + y) * gs + ox + x] = rc["c"][y * rc["w"] + (rc["w"] - 1 - x if mir else x)]
+                            checks += 1
+                            if _py_first_match(table, g, gs, gs) != i:
+                                bad.append(i)
+        ok = bool(rep.get("ok")) and not bad
+        note = "%d recipes | JS %d grids fast==ref | Python %d grids | shadowed %d | unreachable %d%s" % (
+            rep["recipes"], rep["checks"], checks, len(rep["shadowed"]), len(rep["unreachable"]), "" if ok else " | MISMATCH %s" % sorted(set(bad))[:8])
+        log.stage("Python", name, (time.time() - t0) * 1000, ok, note)
+        return {"recipes": rep["recipes"], "ok": ok}
+    except Exception as e:
+        log.stage("Python", name, (time.time() - t0) * 1000, False, "%s" % e)
+        return None
+
+
 # ----------------------------------------------------------------------------------- page
 def build_page(meta, world_b64, biomes_b64, bake, flags, photo_js=""):
     data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags,
@@ -4951,9 +5158,9 @@ def main():
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v6  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v7  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     if sys.platform == "emscripten":
-        log.say("browser simulator detected (Pyodide / WebAssembly): gcc / g++ / rustc cannot exist inside a tab -> the bit-identical JS twin builds the SAME world; all v6 light + motion features are unaffected")
+        log.say("browser simulator detected (Pyodide / WebAssembly): gcc / g++ / rustc cannot exist inside a tab -> the bit-identical JS twin builds the SAME world; all v6 light + motion features and the v7 crafting engine are unaffected")
     out = out_dir()
     work = os.path.join(out, "minekaggle_build")
     try:
@@ -4964,6 +5171,7 @@ def main():
     vers = {k: (first_line(v) if v else "") for k, v in tools.items()}
     log.stage("Setup", "toolchains", 0, True, "gcc %s | g++ %s | rustc %s | node %s | tsc %s" % tuple(("ok" if vers[k] else "-") for k in ("cc", "cxx", "rustc", "node", "tsc")))
     photo_js = stage_ts(log, work, tools)
+    stage_recipes(log, work, tools)
     write(os.path.join(work, "build.sh"), BUILD_SH)
     pre_ex = None
     if CONFIG.get("PARALLEL_BUILD", True) and (tools["rustc"] or tools["cxx"]):
@@ -5014,20 +5222,20 @@ def main():
     meta["stages"] = log.stages
 
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v6.html")
+    path = os.path.join(out, "minekaggle_v7.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         log.say("standalone page written: %s (%.0f KB)  -> download it and open in any browser for fullscreen" % (path, len(page) / 1024.0))
     except Exception as e:
         log.say("could not write html: %s" % e)
-    log.say("v6 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
+    log.say("v7 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
     log.say("pipeline: %s" % meta["pipeline"])
     if CONFIG.get("MULTIPLAYER", True):
         room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
         log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
-    info = ("<b style='color:#7CFC9A'>MineKaggle v6</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v6.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v7</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v7.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
