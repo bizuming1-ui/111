@@ -1,6 +1,18 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v9   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v10   -   infinite voxel world for a CPU-only Kaggle notebook
+# -------------------------------------------------------------------------------------
+#  v10 "Cinema": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME recipes, SAME shaders as fallback - every thing you HOLD or SEE DROP is now a real 3-D object (deeper, not bigger).
+#     * dropped items: flat coloured boxes -> lit 3-D objects.  Blocks are cubes textured from the HD photoreal atlas (same tiles as the terrain); every other item / plant / torch is a
+#       16 px sprite re-sampled with Scale2x (64 px), grain-enriched, EXTRUDED into a 1 px-thick solid with real side walls, bump-mapped from its own luminance and shaded with sun diffuse,
+#       GGX specular, sky reflection, Fresnel rim, gem glints (diamond / gold) and a contact shadow.  Stacks show 2 or 3 copies like the real thing.
+#     * first-person hand: the held block / tool / food is rendered in the 3-D scene (depth-cleared overlay pass, so bloom, tone-mapping and DoF-free sharpness apply), with equip animation,
+#       look-inertia, walk bob, breathing and a real swing arc; an empty hand shows a lit forearm + sleeve.  The old CSS hand stays as an automatic fallback.
+#     * entities (mobs, avatars, TNT, particles): sun-wrapped diffuse, Blinn highlight, Fresnel rim and 3-D value-noise surface grain on top of the v4 bevel / contact-shadow look.
+#     * post: contrast-adaptive sharpening (no halos), triangular-PDF dither (no banding in skies), ACES blend + warm halation on the 4K / 8K grade, Karis-weighted bloom (no specular fireflies).
+#     * smoothness: a frame-time governor sheds POM -> god rays -> bloom ONLY after dynamic resolution has hit its floor, and restores them when there is head-room.
+#     * proof: Python, C and JS each implement the item extruder; Python == C == JS (FNV-1a over 64 random masks) is checked at build time, and the page re-checks Python == JS before it enables 3-D items.
+#     * switch: CONFIG["CINEMA"] = False restores the exact v9 look.  Browser simulator: runs unchanged in Pyodide (WebAssembly).
 # -------------------------------------------------------------------------------------
 #  v9 "Photon": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME recipes - the PIXEL look turned into PHOTOREAL materials (deeper, not bigger).
 #     * materials: stone / dirt / grass / sand / gravel / snow / ice / bark / rings / planks / leaves / ores / bricks are re-synthesised per texel at up to 256 px / tile
@@ -11,7 +23,7 @@
 #       pseudo contact-AO from the parallax depth.  Everything sits behind #ifdef V9; the shader is compile-tested at start-up and the renderer falls back to the exact v6 shaders if a driver refuses it.
 #     * 4K / 8K tiers use 256 px cells (4096^2 atlas) when the GPU allows it; otherwise the cell shrinks automatically.  The v5 dynamic resolution keeps frame times flat.
 #     * languages: C (noise_check.c: independent noise, bit-compared with the page's JS by node), Python (orchestration + Windows launcher), JS (synthesiser + shaders), plus the v8 C / C++ / Rust / TS stages.
-#     * Windows: MineKaggle_v9_Windows.bat is written next to the html - Edge / Chrome with the D3D11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
+#     * Windows: MineKaggle_v10_Windows.bat is written next to the html - Edge / Chrome with the D3D11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
 #     * browser simulator: this cell still runs unchanged in Pyodide (WebAssembly) - see the simulator page of this project.
 # -------------------------------------------------------------------------------------
 #  v8 "Codex": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME shaders - the crafting system finished and made frictionless (deeper, not bigger).
@@ -87,6 +99,7 @@ CONFIG = {
     "VERIFY_JS": True,           # let node run gen.js and prove it is byte-identical to the C / Rust output
     "CACHE": True,               # v5: reuse compiled .so / binaries when source + compiler + CPU are unchanged (re-runs start in ~1 s)
     "PARALLEL_BUILD": True,      # v5: rustc and g++ compile in the background while gcc builds and bakes the terrain
+    "CINEMA": True,              # v10: 3-D dropped items + 3-D hand, cinematic entity light, CAS / TPDF post, frame-time governor (False = exact v9 look)
     "IFRAME_HEIGHT": 820,        # height of the game window inside the notebook
     "SHOW": True,                # display the game inside the notebook output
     # ---- v4 multiplayer: every player pastes the SAME cell. Same SEED (+ same ROOM) = same world = same room.
@@ -853,6 +866,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Mi
 #mini.big{width:min(70vh,520px);height:min(70vh,520px);right:50%;top:50%;transform:translate(50%,-50%);border-width:3px}
 #hand{position:absolute;right:calc(50% - 360px);bottom:-14px;width:260px;height:260px;image-rendering:pixelated;transform-origin:80% 100%;filter:drop-shadow(0 6px 6px rgba(0,0,0,.5));rotate:-8deg}
 #hand.swing{animation:swing .34s cubic-bezier(.3,.7,.3,1)}#hand{will-change:transform,translate,rotate}
+body.v10hand #hand{display:none}
 @keyframes swing{0%{translate:0 0;rotate:0deg}16%{translate:12px 9px;rotate:5deg}44%{translate:-70px -58px;rotate:-42deg}72%{translate:-16px -11px;rotate:-9deg}100%{translate:0 0;rotate:0deg}}
 #bars{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:stretch;gap:4px;pointer-events:auto}
 #vitals{display:flex;justify-content:space-between;gap:20px}
@@ -2896,20 +2910,41 @@ void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);
  }
 #endif
  gl_FragColor=vec4(c,0.0); }`;
-const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
-void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); vLP=aPos; vLN=aNor; gl_Position=uVP*w; }`;
-const FS_ENT = `precision mediump float; uniform vec3 uColor,uLight,uFog; uniform vec2 uFogR; uniform vec4 uFlash; uniform float uFlat,uAlpha; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
+const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN; varying vec3 vWN; varying vec3 vVd;
+void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); vLP=aPos; vLN=aNor; vWN=n; vVd=uCam-w.xyz; gl_Position=uVP*w; }`;
+const FS_ENT = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#ifdef V10
+uniform vec3 uSunDir,uSunCol; uniform float uSunK; varying vec3 vWN; varying vec3 vVd;
+float h31(vec3 p){ return fract(sin(dot(p,vec3(12.9898,78.233,37.719)))*43758.5453); }
+float vn3(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(mix(h31(i),h31(i+vec3(1.0,0.0,0.0)),f.x),mix(h31(i+vec3(0.0,1.0,0.0)),h31(i+vec3(1.0,1.0,0.0)),f.x),f.y),mix(mix(h31(i+vec3(0.0,0.0,1.0)),h31(i+vec3(1.0,0.0,1.0)),f.x),mix(h31(i+vec3(0.0,1.0,1.0)),h31(i+vec3(1.0,1.0,1.0)),f.x),f.y),f.z); }
+#endif
+ uniform vec3 uColor,uLight,uFog; uniform vec2 uFogR; uniform vec4 uFlash; uniform float uFlat,uAlpha; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
 void main(){ vec3 a=abs(vLP); vec3 m=vec3(1.0)-abs(vLN); float e=max(max(a.x*m.x,a.y*m.y),a.z*m.z); float edge=smoothstep(0.40,0.5,e);
  float k=uFlat>0.5?1.0:vSh*(1.0-0.16*edge)*(0.92+0.16*(vLP.y+0.5));
- vec3 c=uColor*uLight*k; c=mix(c,uFlash.rgb,uFlash.a); float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); c=mix(c,uFog,fg*fg); gl_FragColor=vec4(c,uAlpha); }`;
+ vec3 c=uColor*uLight*k;
+#ifdef V10
+ if(uFlat<0.5){ vec3 N=normalize(vWN), V=normalize(vVd), L=normalize(uSunDir); float nl=dot(N,L); float lk=clamp(dot(uLight,vec3(0.3333)),0.0,1.0); float sk=uSunK*smoothstep(0.35,0.9,lk);
+   float gr=vn3(vLP*19.0+vLN*3.1)*0.65+vn3(vLP*47.0)*0.35; c*=1.0+(gr-0.5)*0.15;                       /* surface grain (fabric / skin / hide) */
+   c*=mix(1.0,0.80+0.40*clamp(nl*0.5+0.5,0.0,1.0),sk);                                                    /* sun-wrapped diffuse on top of the face shading */
+   vec3 H=normalize(L+V); c+=uSunCol*sk*pow(max(dot(N,H),0.0),30.0)*0.09*max(nl,0.0)*k;                     /* Blinn highlight */
+   c+=uLight*pow(1.0-max(dot(N,V),0.0),3.0)*0.09; }                                                       /* Fresnel rim */
+#endif
+ c=mix(c,uFlash.rgb,uFlash.a); float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); c=mix(c,uFog,fg*fg); gl_FragColor=vec4(c,uAlpha); }`;
 /* shadow map */
 const VS_SHADOW = `attribute vec3 aPos; attribute vec2 aUV; uniform mat4 uLVP; uniform vec3 uMO; varying vec2 vUV; void main(){ vUV=aUV; gl_Position=uLVP*vec4(aPos+uMO,1.0); }`;
 const FS_SHADOW = `precision mediump float; uniform sampler2D uTex; varying vec2 vUV; void main(){ if(texture2D(uTex,vUV).a<0.5) discard; gl_FragColor=vec4(1.0); }`;
 /* post chain */
 const VS_POST = `attribute vec2 aP; varying vec2 vUV; void main(){ vUV=aP*0.5+0.5; gl_Position=vec4(aP,0.0,1.0); }`;
 const FS_BRIGHT = `precision mediump float; uniform sampler2D uScene; uniform vec2 uTexel; varying vec2 vUV;
-void main(){ vec3 c=texture2D(uScene,vUV+uTexel*vec2(-1.5,-1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(1.5,-1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(-1.5,1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(1.5,1.5)).rgb; c*=0.25;
- float l=dot(c,vec3(0.299,0.587,0.114)); gl_FragColor=vec4(min(c,vec3(12.0))*smoothstep(0.62,1.1,l)*1.3,1.0); }`;
+void main(){ vec3 a=texture2D(uScene,vUV+uTexel*vec2(-1.5,-1.5)).rgb, b=texture2D(uScene,vUV+uTexel*vec2(1.5,-1.5)).rgb, d=texture2D(uScene,vUV+uTexel*vec2(-1.5,1.5)).rgb, e=texture2D(uScene,vUV+uTexel*vec2(1.5,1.5)).rgb;
+ vec3 k=vec3(0.299,0.587,0.114); float wa=1.0/(1.0+dot(a,k)), wb=1.0/(1.0+dot(b,k)), wd=1.0/(1.0+dot(d,k)), we=1.0/(1.0+dot(e,k));   /* v10: Karis-weighted -> no specular fireflies in the bloom */
+ vec3 c=(a*wa+b*wb+d*wd+e*we)/(wa+wb+wd+we);
+ float l=dot(c,k); gl_FragColor=vec4(min(c,vec3(12.0))*smoothstep(0.62,1.1,l)*1.3,1.0); }`;
 const FS_BLUR = `precision mediump float; uniform sampler2D uScene; uniform vec2 uDir; varying vec2 vUV;
 void main(){ vec3 c=texture2D(uScene,vUV).rgb*0.2270; c+=(texture2D(uScene,vUV+uDir*1.3846).rgb+texture2D(uScene,vUV-uDir*1.3846).rgb)*0.3162; c+=(texture2D(uScene,vUV+uDir*3.2308).rgb+texture2D(uScene,vUV-uDir*3.2308).rgb)*0.0703; gl_FragColor=vec4(c,1.0); }`;
 const FS_RAYS = `precision highp float; uniform sampler2D uScene; uniform vec3 uSun; uniform float uHDR; varying vec2 vUV;
@@ -2941,8 +2976,16 @@ void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;
  else { col=texture2D(uScene,uv).rgb; if(uFxaa>0.5) col=fxaa(uv,col);
    if(uGrade>0.5){ vec2 dv=g-0.5; float k=dot(dv,dv)*0.0035; col.r=texture2D(uScene,uv-dv*k).r; col.b=texture2D(uScene,uv+dv*k).b; } }
  if(uSharp>0.0){ vec2 st=uTexel*max(uSS,1.0);
-   vec3 bl=(texture2D(uScene,uv+vec2(st.x,0.0)).rgb+texture2D(uScene,uv-vec2(st.x,0.0)).rgb+texture2D(uScene,uv+vec2(0.0,st.y)).rgb+texture2D(uScene,uv-vec2(0.0,st.y)).rgb)*0.25;
-   col+=clamp(col-bl,-0.06,0.06)*uSharp; }
+   vec3 sa=texture2D(uScene,uv+vec2(st.x,0.0)).rgb, sb=texture2D(uScene,uv-vec2(st.x,0.0)).rgb, sc=texture2D(uScene,uv+vec2(0.0,st.y)).rgb, sd=texture2D(uScene,uv-vec2(0.0,st.y)).rgb;
+   vec3 bl=(sa+sb+sc+sd)*0.25;
+#ifdef V10
+   float lmn=min(min(luma(sa),luma(sb)),min(min(luma(sc),luma(sd)),luma(col))), lmx=max(max(luma(sa),luma(sb)),max(max(luma(sc),luma(sd)),luma(col)));
+   float amp=sqrt(clamp(min(lmn,1.0-lmx)/max(lmx,0.001),0.0,1.0));      /* contrast-adaptive: flat areas get more, hard edges less -> no halos */
+   col+=clamp(col-bl,-0.08,0.08)*uSharp*(0.55+0.9*amp);
+#else
+   col+=clamp(col-bl,-0.06,0.06)*uSharp;
+#endif
+ }
  if(uRays>0.5) col+=texture2D(uRaysT,g).rgb;
  col+=texture2D(uBloom,g).rgb*uBloomI+texture2D(uBloom2,g).rgb*uBloom2I;
  col*=uExposure;
@@ -2956,8 +2999,17 @@ void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;
  col=(col-0.5)*1.05+0.5;
  if(uGrade>0.5){ float l=luma(col); col+=mix(vec3(-0.010,0.006,0.016),vec3(0.018,0.008,-0.016),smoothstep(0.2,0.8,l));
    col=mix(col,vec3(l)*vec3(0.86,0.96,1.18),uNight*0.22); col=mix(col,col*col*(3.0-2.0*col),0.14); }
+#ifdef V10
+ if(uGrade>0.5){ vec3 x=col*0.9; vec3 aces=clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); col=mix(col,aces,0.20);
+   col+=texture2D(uBloom2,g).rgb*vec3(0.050,0.016,0.004)*uBloom2I; }                                  /* ACES blend + warm halation */
+#endif
  col*=1.0-uVig*smoothstep(0.38,1.05,length(g-0.5)*1.3);
- float gn=hsh(g*uRes+fract(uTime)); col+=(gn-0.5)/255.0+(uGrade>0.5?(gn-0.5)*0.010*(1.0-luma(col)):0.0);
+ float gn=hsh(g*uRes+fract(uTime));
+#ifdef V10
+ float gn2=hsh(g*uRes*1.37+fract(uTime*1.7)+7.1); col+=(gn+gn2-1.0)/255.0+(uGrade>0.5?(gn-0.5)*0.010*(1.0-luma(col)):0.0);   /* triangular-PDF dither */
+#else
+ col+=(gn-0.5)/255.0+(uGrade>0.5?(gn-0.5)*0.010*(1.0-luma(col)):0.0);
+#endif
  gl_FragColor=vec4(max(col,vec3(0.0)),1.0); }`;
 
 const QUALITY = [
@@ -2988,9 +3040,10 @@ class Renderer {
       catch (e) { console.warn('HQ world shader rejected, using base path', e); this.hq = false; this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], ''); }
     }
     try { this.pSky = this.prog(VS_SKY, FS_SKY, ['aP'], V6D); } catch (e) { console.warn('v6 sky rejected -> v5 sky', e); this.pSky = this.prog(VS_SKY, FS_SKY, ['aP']); }
-    this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
+    this.v10e = false; if (V10.enabled()) { try { this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor'], '#define V10 1\n'); this.v10e = true; } catch (e10) { console.warn('v10 entity shader rejected -> v9', e10); } }
+    if (!this.v10e) this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
     this.pPost = null;
-    try { try { this.pPost = this.prog(VS_POST, FS_POST, ['aP'], V6D); } catch (e1) { console.warn('v6 post rejected -> v5 post', e1); this.pPost = this.prog(VS_POST, FS_POST, ['aP']); } this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); this.pRays = this.prog(VS_POST, FS_RAYS, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
+    try { try { this.pPost = V10.post(this, V6D); } catch (e1) { console.warn('v6 post rejected -> v5 post', e1); this.pPost = this.prog(VS_POST, FS_POST, ['aP']); } this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); this.pRays = this.prog(VS_POST, FS_RAYS, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
     this.tex = null; this.nrm = null; this.hgt = null; this.cell = 0;
     this.skyVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
     const cv = []; for (const f of FACES) { const o = [0,1,2,0,2,3]; for (const k of o) { const c = f.c[k]; cv.push(c[0] - 0.5, c[1] - 0.5, c[2] - 0.5, f.n[0], f.n[1], f.n[2]); } }
@@ -3007,6 +3060,7 @@ class Renderer {
     this.ema = 0; this.tAcc = 0; this.good = 0; this.bad = 0; this.ceilT = 0; this.ceil = 9; this.lvp = M4.id();
     this.dummy = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.dummy); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
     this.setQuality(2);
+    V10.attach(this);
   }
   prog(vs, fs, attrs, defs) {
     const gl = this.gl, mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('Shader: ' + gl.getShaderInfoLog(sh)); return sh; };
@@ -3297,7 +3351,7 @@ class Renderer {
     return lvp;
   }
   render(fr, drawEntities, tile) {
-    const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize(); this.adapt(fr.dt || 0.016); this.adaptEye(fr); this.lastFr = fr; this.lastDraw = drawEntities; }
+    const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize(); this.adapt(fr.dt || 0.016); V10.govern(this, fr.dt || 0.016); this.adaptEye(fr); this.lastFr = fr; this.lastDraw = drawEntities; }
     const sp = this.skyParams(fr.dayTime); this.sp = sp;
     const aspect = this.canvas.width / this.canvas.height;
     const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), spch = Math.sin(cam.pitch);
@@ -3373,8 +3427,10 @@ class Renderer {
     gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.cubeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
     gl.uniform1f(E.uFlat, 0); gl.uniform1f(E.uAlpha, 1); gl.uniform4f(E.uFlash, 0, 0, 0, 0);
+    try { V10.entFrame(this, E, sp, sunI, sunCol, dayMul, fog, fogR, eye, vp, fr.time); } catch (e10) { V10.fail(e10); }
     this.lightMul = dayMul; this.skyTint = sp.tint;
     this.vpNow = vp; if (drawEntities) drawEntities(this);
+    if (this.v10) V10.flush(this);
     if (fr.sel) {
       gl.disable(gl.CULL_FACE); gl.uniform1f(E.uFlat, 1); gl.uniform3f(E.uColor, 0, 0, 0); gl.uniform3f(E.uLight, 1, 1, 1); gl.uniform1f(E.uAlpha, 0.85);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
@@ -3393,6 +3449,7 @@ class Renderer {
     gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE);
     for (let i = 0; i < 3; i++) gl.disableVertexAttribArray(i);
     this.stats.tris = tris | 0; this.stats.chunks = vis.length; this.stats.scale = this.scale; this.stats.w = this.iw; this.stats.h = this.ih;
+    if (this.v10 && fr.hand) { try { V10.hand(this, fr, sp, sunI, sunCol, tile, aspect, fog, dayMul); } catch (e10) { V10.fail(e10); } }
     if (post) this.postPass(fr, sp, vp, eye, sunI, du, tile);
   }
   postPass(fr, sp, vp, eye, sunI, du, tile) {
@@ -3487,6 +3544,313 @@ class Renderer {
     return [Math.max(t[0] * s, 1.18 * b) + 0.03, Math.max(t[1] * s, 0.9 * b) + 0.03, Math.max(t[2] * s, 0.62 * b) + 0.03];
   }
 }
+
+/* ---- v10 "Cinema": real 3-D items (drops + first-person hand), cinematic entity light, frame-time governor ----
+   Additive only: no world generation, save, network, recipe or input code is touched.  Every new GPU path is compile-tested at start-up
+   and silently falls back to the exact v9 behaviour (flat boxes + the CSS hand) if a driver refuses it or a self-check disagrees. */
+/*MK10-EXTRUDE-BEGIN*/
+function v10Sides(m) {            /* m: 16x16 opacity mask (1 = opaque). Returns [x, y, dir, ...] in raster order. dir 0=-x 1=+x 2=up 3=down */
+  const out = [];
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    if (!m[y * 16 + x]) continue;
+    if (x === 0 || !m[y * 16 + x - 1]) out.push(x, y, 0);
+    if (x === 15 || !m[y * 16 + x + 1]) out.push(x, y, 1);
+    if (y === 0 || !m[(y - 1) * 16 + x]) out.push(x, y, 2);
+    if (y === 15 || !m[(y + 1) * 16 + x]) out.push(x, y, 3);
+  }
+  return out;
+}
+function v10Fnv(list, h) { h = h === undefined ? 0x811c9dc5 : h; for (const v of list) { h ^= v & 255; h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+function v10SelfTest() {
+  let st = 12345, h = 0x811c9dc5;
+  for (let k = 0; k < 64; k++) {
+    const m = new Uint8Array(256); let n = 0;
+    for (let i = 0; i < 256; i++) { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; m[i] = ((st >>> 16) & 3) !== 0 ? 1 : 0; n += m[i]; }
+    const s = v10Sides(m), ns = s.length / 3;
+    h = v10Fnv([n & 255, (n >> 8) & 255, ns & 255, (ns >> 8) & 255], h); h = v10Fnv(s, h);
+  }
+  return h >>> 0;
+}
+/*MK10-EXTRUDE-END*/
+
+/* ---------------- shaders ---------------- */
+const VS_ITEM = `attribute vec3 aPos; attribute vec3 aNor; attribute vec2 aUV; uniform mat4 uVP,uM;
+varying vec3 vWP; varying vec3 vN; varying vec3 vLP; varying vec3 vLN; varying vec2 vUV;
+void main(){ vec4 w=uM*vec4(aPos,1.0); vWP=w.xyz; vN=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor); vLP=aPos; vLN=aNor; vUV=aUV; gl_Position=uVP*w; }`;
+const FS_ITEM = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uTex;
+uniform vec3 uLight,uSunDir,uSunCol,uHor,uZen,uFog,uCamP; uniform vec2 uFogR;
+uniform float uSunK,uSky,uDay,uRough,uMetal,uEnv,uSpark,uEmis,uBump,uEdge,uHand,uTime,uBright;
+varying vec3 vWP; varying vec3 vN; varying vec3 vLP; varying vec3 vLN; varying vec2 vUV;
+float luma3(vec3 c){ return dot(c,vec3(0.299,0.587,0.114)); }
+#ifdef HQ
+vec3 bumpN(vec3 N, vec3 p, float h, float k){
+  vec3 dpx=dFdx(p), dpy=dFdy(p); float dhx=dFdx(h), dhy=dFdy(h);
+  vec3 r1=cross(dpy,N), r2=cross(N,dpx); float det=dot(dpx,r1);
+  vec3 g=sign(det)*(dhx*r1+dhy*r2);
+  return normalize(abs(det)*N-k*g); }
+#endif
+void main(){
+  vec4 t=texture2D(uTex,vUV); if(t.a<0.5) discard;
+  vec3 alb=t.rgb*uBright; vec3 N=normalize(vN);
+#ifdef HQ
+  N=bumpN(N,vWP,luma3(alb),uBump);
+#endif
+  vec3 V=normalize(uCamP-vWP); vec3 L=normalize(uSunDir); float ndl=dot(N,L);
+  float dif=clamp((ndl+0.30)/1.30,0.0,1.0); float sk=uSunK*smoothstep(0.25,0.85,uSky);
+  float hm=0.80+0.20*N.y;
+  vec3 a=abs(vLP); vec3 m=vec3(1.0)-abs(vLN); float e=max(max(a.x*m.x,a.y*m.y),a.z*m.z); float edge=smoothstep(0.42,0.5,e)*uEdge;
+  vec3 lit=uLight*(0.84*hm)+uSunCol*sk*dif*0.52*(1.0-0.5*uMetal);
+  vec3 c=alb*lit*(1.0-0.18*edge)*(1.0-0.55*uMetal);
+  vec3 H=normalize(L+V); float nh=max(dot(N,H),0.0), nv=max(dot(N,V),0.001), nl=max(ndl,0.0), lh=max(dot(L,H),0.0);
+  float al=max(uRough*uRough,0.035); float al2=al*al; float dn=nh*nh*(al2-1.0)+1.0; float D=al2/(3.14159265*dn*dn);
+  vec3 F0=mix(vec3(0.04),alb,uMetal); vec3 F=F0+(vec3(1.0)-F0)*pow(1.0-lh,5.0); float Vis=0.25/max(lh*lh,0.04);
+  c+=uSunCol*sk*min(D*Vis,8.0)*F*nl*(0.55+0.6*uMetal);
+  vec3 R=reflect(-V,N); vec3 env=mix(uHor,uZen,pow(clamp(R.y,0.0,1.0),0.5))*max(uDay,0.12);
+  vec3 Fe=F0+(max(vec3(1.0-uRough),F0)-F0)*pow(1.0-nv,5.0);
+  c+=env*Fe*uEnv*smoothstep(0.1,0.8,uSky)*0.6*mix(vec3(1.0),alb,uMetal);
+  c+=uLight*pow(1.0-nv,3.0)*0.10;
+  float sw=smoothstep(0.93,1.0,sin((vUV.x+vUV.y*1.6)*8.0-uTime*2.2)); c+=sw*uSpark*vec3(1.0,0.96,0.85)*(0.25+0.9*luma3(alb))*(0.3+0.7*clamp(sk+0.3,0.0,1.0));
+  c=max(c,alb*uEmis*1.25);
+  float dist=length(uCamP-vWP); float fg=uHand>0.5?0.0:clamp((dist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); c=mix(c,uFog,fg*fg);
+  gl_FragColor=vec4(c,1.0); }`;
+
+/* ---------------- sprite source: 16 px art -> Scale2x x2 (64 px) + dilated edges + fine material grain ---------------- */
+function v10Source(id) {
+  try {
+    if (id >= 256) return itemCanvas(id).getContext('2d').getImageData(0, 0, 16, 16).data;
+    const t = BL[id].t[0];
+    return ATLAS.getContext('2d').getImageData((t % 16) * 16, (t >> 4) * 16, 16, 16).data;
+  } catch (e) { return null; }
+}
+function v10Epx(a, w, h) {       /* Scale2x / EPX on packed 0xAABBGGRR ints; never copies a transparent neighbour into an opaque pixel */
+  const o = new Uint32Array(w * h * 4), W = w * 2, op = v => (v >>> 24) >= 128;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const P = a[y * w + x], A = y > 0 ? a[(y - 1) * w + x] : P, B = x < w - 1 ? a[y * w + x + 1] : P, C = x > 0 ? a[y * w + x - 1] : P, D = y < h - 1 ? a[(y + 1) * w + x] : P;
+    let p1 = P, p2 = P, p3 = P, p4 = P;
+    if (op(P)) {
+      if (C === A && C !== D && A !== B && op(A)) p1 = A;
+      if (A === B && A !== C && B !== D && op(B)) p2 = B;
+      if (D === C && D !== B && C !== A && op(C)) p3 = C;
+      if (B === D && B !== A && D !== C && op(D)) p4 = D;
+    }
+    const i = (y * 2) * W + x * 2; o[i] = p1; o[i + 1] = p2; o[i + W] = p3; o[i + W + 1] = p4;
+  }
+  return o;
+}
+function v10Sprite(id) {
+  const src = v10Source(id); if (!src) return null;
+  const a = new Uint32Array(256), mask = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) { const al = src[i * 4 + 3]; mask[i] = al >= 128 ? 1 : 0; a[i] = ((al << 24) | (src[i * 4 + 2] << 16) | (src[i * 4 + 1] << 8) | src[i * 4]) >>> 0; }
+  const b = v10Epx(v10Epx(a, 16, 16), 32, 32), N = 64, out = new Uint8Array(N * N * 4), solid = new Uint8Array(N * N);
+  const nz = (x, y, s) => { let h = (Math.imul(x + 1, 374761393) ^ Math.imul(y + 7, 668265263) ^ Math.imul(id + 3, 2246822519) ^ s) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) & 1023) / 1023; };
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = y * N + x, px = b[i], o = i * 4;
+    if (!mask[(y >> 2) * 16 + (x >> 2)]) continue;
+    const g = 1 + (nz(x, y, 17) - 0.5) * 0.06 + (nz(x >> 1, y >> 1, 91) - 0.5) * 0.05;       /* zero-mean grain: keeps the art's average colour */
+    out[o] = Math.min(255, (px & 255) * g); out[o + 1] = Math.min(255, ((px >>> 8) & 255) * g); out[o + 2] = Math.min(255, ((px >>> 16) & 255) * g); out[o + 3] = 255; solid[i] = 1;
+  }
+  for (let pass = 0; pass < 2; pass++) {                      /* dilate colour into transparent texels so bilinear taps never darken the silhouette */
+    const snap = solid.slice();
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const i = y * N + x; if (snap[i]) continue; let r = 0, g = 0, bl = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= N || yy >= N) continue; const j = yy * N + xx; if (snap[j]) { r += out[j * 4]; g += out[j * 4 + 1]; bl += out[j * 4 + 2]; n++; } }
+      if (n) { out[i * 4] = r / n; out[i * 4 + 1] = g / n; out[i * 4 + 2] = bl / n; solid[i] = 1; out[i * 4 + 3] = 0; }
+    }
+  }
+  return {data: out, mask, N};
+}
+
+/* ---------------- materials (rough, metal, env, spark, emis, bump, edge, bright) ---------------- */
+function v10Mat(id) {
+  if (id < 256) {
+    const b = BL[id], nm = b ? b.name : '', em = b && b.em ? b.em / 15 : 0;
+    if (/钻石/.test(nm)) return [0.22, 0.0, 0.9, 0.7, em, 0.9, 1, 1];
+    if (/金块|铁块|矿|冰|玻璃|黑曜/.test(nm)) return [0.34, /块/.test(nm) ? 0.7 : 0.0, 0.8, /金|钻/.test(nm) ? 0.5 : 0.15, em, 0.9, 1, 1];
+    return [0.82, 0, 0.12, 0, em, 0.9, 1, 1];
+  }
+  const ti = toolInfo(id), nm = itemName(id);
+  if (ti) { if (ti.tier === 0) return [0.72, 0, 0.12, 0, 0, 1, 0, 1]; if (ti.tier === 1) return [0.78, 0, 0.12, 0, 0, 1, 0, 1]; if (ti.tier === 3) return [0.16, 0.2, 1, 0.8, 0, 1, 0, 1]; return [0.30, 0.9, 1, ti.tier === 4 ? 0.5 : 0.1, 0, 1, 0, 1]; }
+  if (/钻石/.test(nm)) return [0.14, 0.25, 1, 1, 0, 1, 0, 1.04];
+  if (/金/.test(nm)) return [0.24, 0.95, 1, 0.55, 0, 1, 0, 1];
+  if (/铁/.test(nm)) return [0.30, 0.95, 1, 0.1, 0, 1, 0, 1];
+  if (/苹果|猪排|猪肉/.test(nm)) return [0.34, 0, 0.5, 0, 0, 1, 0, 1];
+  if (/煤/.test(nm)) return [0.42, 0.0, 0.4, 0.05, 0, 1, 0, 1];
+  return [0.66, 0, 0.22, 0, 0, 1, 0, 1];
+}
+
+const V10 = {
+  on: false, handOn: false, cache: {}, tcache: {}, err: 0, swingT: -1, eq: 1, lastId: -1, hl: null, hs: 1, gv: {t: 0, bad: 0, good: 0, lvl: 0}, info: 'off', stamp: 0, ready: 0,
+  enabled() { const f = window.__MK && window.__MK.flags; return !(f && f.v10 === false); },
+  post(r, V6D) {          /* post-processing with the v10 branch (CAS sharpen, TPDF dither, ACES blend, halation, Karis bloom) */
+    if (V10.enabled()) { try { const p = r.prog(VS_POST, FS_POST, ['aP'], V6D + '#define V10 1\n'); r.v10p = true; return p; } catch (e) { console.warn('[v10] post rejected -> v9 post', e); } }
+    return r.prog(VS_POST, FS_POST, ['aP'], V6D);
+  },
+  attach(r) {
+    r.v10 = false; r.v10F = null; if (!V10.enabled()) { V10.info = 'disabled by CONFIG'; return; }
+    try {
+      const want = window.__MK && window.__MK.v10 ? window.__MK.v10.fnv : null, got = v10SelfTest();
+      if (want !== null && want !== undefined && (want >>> 0) !== got) throw new Error('item extruder mismatch (python ' + want + ' / js ' + got + ')');
+      r.pItem = r.prog(VS_ITEM, FS_ITEM, ['aPos', 'aNor', 'aUV'], r.hq ? '#extension GL_OES_standard_derivatives : enable\n#define HQ 1\n' : '');
+      r.v10 = true; V10.on = true; V10.handOn = true; V10.info = '3-D items + hand ' + (want === null || want === undefined ? '(self-check only)' : '(python == js)');
+      V10.warm(r);
+    } catch (e) { console.warn('[v10] 3-D items disabled -> v9 look', e); V10.info = 'fallback: ' + String(e && e.message || e).slice(0, 60); V10.on = V10.handOn = false; }
+  },
+  fail(e) { V10.err++; console.warn('[v10] runtime error', e); if (V10.err >= 3) { V10.on = V10.handOn = false; V10.info = 'fallback after errors'; document.body.classList.remove('v10hand'); } },
+  warm(r) {                /* build the meshes + textures of every item in idle time so the first drop / first hand never hitches */
+    const ids = []; for (const k in ITEMS) ids.push(+k); for (let i = 1; i < 256; i++) if (BL[i] && !BL[i].liq && SHAPE[i] !== SH.LIQ && ITEMS[i] === undefined) ids.push(i);
+    let i = 0; const tick = () => { if (!V10.on) return; const t0 = performance.now(); try { while (i < ids.length && performance.now() - t0 < 4) V10.mesh(r, ids[i++]); } catch (e) { return; } if (i < ids.length) setTimeout(tick, 60); else V10.ready = ids.length; };
+    setTimeout(tick, 2500);
+  },
+  mesh(r, id) {            /* cached GPU mesh: cube (atlas) for blocks, 3-D extruded 64 px sprite for items / plants / torches */
+    let M = V10.cache[id]; if (M !== undefined) return M || null;
+    const gl = r.gl; M = false;
+    try {
+      const b = id < 256 ? BL[id] : null, v = [];
+      if (id < 256 && !b) { V10.cache[id] = false; return null; }
+      if (b && (b.sh === SH.CUBE || b.sh === SH.SLAB)) {
+        const hh = b.sh === SH.SLAB ? HH[id] : 1;
+        for (let f = 0; f < 6; f++) {
+          const F = FACES[f]; let tile = b.t[f]; if (f === 4 && b.front >= 0) tile = b.front; const side = f !== 2 && f !== 3;
+          for (const k of [0, 1, 2, 0, 2, 3]) { const c = F.c[k], fv = FUV[k][1]; v.push(c[0] - 0.5, (c[1] - 0.5) * hh, c[2] - 0.5, F.n[0], F.n[1], F.n[2], tileUV(tile, FUV[k][0]), tileV(tile, side ? 1 - (1 - fv) * hh : fv)); }
+        }
+        M = {cube: true, n: 36, tex: null, scale: 0.34, mat: v10Mat(id)};
+      } else {
+        const S = v10Sprite(id); if (!S) { V10.cache[id] = false; return null; }
+        const th = 0.0625 * 0.5, q = (x, y, z, nx, ny, nz, u, w) => v.push(x, y, z, nx, ny, nz, u, w);
+        const quad = (p, n, uv) => { for (const k of [0, 1, 2, 0, 2, 3]) q(p[k][0], p[k][1], p[k][2], n[0], n[1], n[2], uv[k][0], uv[k][1]); };
+        quad([[-.5, -.5, th], [.5, -.5, th], [.5, .5, th], [-.5, .5, th]], [0, 0, 1], [[0, 1], [1, 1], [1, 0], [0, 0]]);
+        quad([[.5, -.5, -th], [-.5, -.5, -th], [-.5, .5, -th], [.5, .5, -th]], [0, 0, -1], [[1, 1], [0, 1], [0, 0], [1, 0]]);
+        const sd = v10Sides(S.mask);
+        for (let i = 0; i < sd.length; i += 3) {
+          const x = sd[i], y = sd[i + 1], d = sd[i + 2], x0 = x / 16 - 0.5, x1 = (x + 1) / 16 - 0.5, y1 = 0.5 - y / 16, y0 = 0.5 - (y + 1) / 16, u = (x + 0.5) / 16, w = (y + 0.5) / 16, uv = [[u, w], [u, w], [u, w], [u, w]];
+          if (d === 0) quad([[x0, y0, -th], [x0, y0, th], [x0, y1, th], [x0, y1, -th]], [-1, 0, 0], uv);
+          else if (d === 1) quad([[x1, y0, th], [x1, y0, -th], [x1, y1, -th], [x1, y1, th]], [1, 0, 0], uv);
+          else if (d === 2) quad([[x0, y1, th], [x1, y1, th], [x1, y1, -th], [x0, y1, -th]], [0, 1, 0], uv);
+          else quad([[x0, y0, -th], [x1, y0, -th], [x1, y0, th], [x0, y0, th]], [0, -1, 0], uv);
+        }
+        const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, S.N, S.N, 0, gl.RGBA, gl.UNSIGNED_BYTE, (() => { const d = S.data; for (let i = 0; i < S.N * S.N; i++) { /* alpha from the exact 16 px mask */ d[i * 4 + 3] = S.mask[((i / S.N | 0) >> 2) * 16 + ((i % S.N) >> 2)] ? 255 : 0; } return d; })());
+        gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const ea = r.ext.aniso; if (ea) gl.texParameterf(gl.TEXTURE_2D, ea.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(16, gl.getParameter(ea.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1));
+        M = {cube: false, n: v.length / 8, tex: t, scale: 0.46, mat: v10Mat(id)};
+      }
+      const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW); M.vb = vb; M.n = v.length / 8;
+    } catch (e) { console.warn('[v10] mesh failed for', id, e); M = false; }
+    V10.cache[id] = M; return M || null;
+  },
+  /* per-frame data captured by Renderer.render (called just before the entities are drawn) */
+  entFrame(r, E, sp, sunI, sunCol, dayMul, fog, fogR, eye, vp, time) {
+    const gl = r.gl; r.v10F = {stamp: ++V10.stamp, q: r.v10F ? r.v10F.q : [], sun: sp.sun, sunCol, sunI, dayMul, fog, fogR, eye, vp, hor: sp.hor, zen: sp.zen, time: time % 600};
+    if (r.v10e) { gl.uniform3f(E.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(E.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(E.uSunK, sunI); }
+  },
+  drop(r, d, lt, bob) {
+    if (!V10.on || !r.v10 || !r.v10F) return false;
+    try {
+      const M = V10.mesh(r, d.id); if (!M) return false;
+      const cnt = d.n >= 17 ? 3 : d.n >= 2 ? 2 : 1, s = M.scale, ang = d.t * 1.6, sky = Math.min(1, r.w.skyAt(Math.floor(d.x), Math.floor(d.y + 0.5), Math.floor(d.z)) / 15);
+      r.blob(d.x, d.y, d.z, 0.2);
+      for (let i = 0; i < cnt; i++) {
+        const ox = i === 0 ? 0 : (i === 1 ? 0.07 : -0.06), oz = i === 0 ? 0 : (i === 1 ? 0.05 : -0.07), oy = i * 0.025 * 0 + (i === 0 ? 0 : (i === 1 ? 0.03 : 0.06));
+        const m = M4.mul(M4.trans(d.x + ox, d.y + bob + (M.cube ? 0.0 : 0.12) + oy, d.z + oz), M4.mul(M4.rotY(ang + i * 1.3), M4.mul(M4.rotX(M.cube ? 0.0 : 0.0), M4.scale(s, s, s))));
+        r.v10F.q.push({id: d.id, M, m, lt, sky, s});
+      }
+      return true;
+    } catch (e) { V10.fail(e); return false; }
+  },
+  setCommon(r, p, F, camP, sunV, hand) {
+    const gl = r.gl, U = p.u;
+    gl.uniform3f(U.uSunDir, sunV[0], sunV[1], sunV[2]); gl.uniform3f(U.uSunCol, F.sunCol[0], F.sunCol[1], F.sunCol[2]); gl.uniform1f(U.uSunK, F.sunI);
+    gl.uniform3f(U.uHor, F.hor[0], F.hor[1], F.hor[2]); gl.uniform3f(U.uZen, F.zen[0], F.zen[1], F.zen[2]); gl.uniform1f(U.uDay, F.dayMul);
+    gl.uniform3f(U.uFog, F.fog[0], F.fog[1], F.fog[2]); gl.uniform2f(U.uFogR, F.fogR[0], F.fogR[1]); gl.uniform3f(U.uCamP, camP[0], camP[1], camP[2]);
+    gl.uniform1f(U.uTime, F.time); gl.uniform1f(U.uHand, hand ? 1 : 0);
+  },
+  drawOne(r, p, M, m, lt, sky, s) {
+    const gl = r.gl, U = p.u, mt = M.mat;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, M.tex || r.tex); gl.uniform1i(U.uTex, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, M.vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+    gl.uniformMatrix4fv(U.uM, false, m); gl.uniform3f(U.uLight, lt[0], lt[1], lt[2]); gl.uniform1f(U.uSky, sky);
+    gl.uniform1f(U.uRough, mt[0]); gl.uniform1f(U.uMetal, mt[1]); gl.uniform1f(U.uEnv, mt[2]); gl.uniform1f(U.uSpark, mt[3]); gl.uniform1f(U.uEmis, mt[4]);
+    gl.uniform1f(U.uBump, (M.cube ? 0.012 : 0.02) * s * mt[5]); gl.uniform1f(U.uEdge, M.cube ? 1 : 0); gl.uniform1f(U.uBright, mt[7]);
+    gl.drawArrays(gl.TRIANGLES, 0, M.n);
+  },
+  restoreEnt(r) {
+    const gl = r.gl; gl.disableVertexAttribArray(2); gl.enable(gl.CULL_FACE); gl.useProgram(r.pEnt); r.ent = r.pEnt;
+    gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.bindBuffer(gl.ARRAY_BUFFER, r.cubeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  },
+  flush(r) {               /* draws every queued dropped item with one program setup */
+    const F = r.v10F; if (!F || !F.q.length) return; const q = F.q;
+    try {
+      const gl = r.gl, p = r.pItem; gl.useProgram(p); gl.uniformMatrix4fv(p.u.uVP, false, F.vp);
+      V10.setCommon(r, p, F, F.eye, F.sun, false);
+      gl.disable(gl.CULL_FACE); gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2);
+      q.sort((a, b) => a.id - b.id);
+      for (const it of q) V10.drawOne(r, p, it.M, it.m, it.lt, it.sky, it.s);
+    } catch (e) { V10.fail(e); }
+    q.length = 0; V10.restoreEnt(r);
+  },
+  /* ---------------- first-person hand ---------------- */
+  swing() { V10.swingT = 0; },
+  handFrame(dt, p) {
+    if (!V10.handOn || !G.playing || p.dead) { if (document.body.classList.contains('v10hand') && !G.playing) document.body.classList.remove('v10hand'); return null; }
+    const s = G.inv.heldStack(), id = s ? s.id : 0;
+    if (id !== V10.lastId) { V10.lastId = id; V10.eq = 0; }
+    V10.eq = Math.min(1, V10.eq + dt / 0.24);
+    let sw = -1; if (V10.swingT >= 0) { V10.swingT += dt; sw = V10.swingT / 0.34; if (sw >= 1) { V10.swingT = -1; sw = -1; } }
+    const bob = p.bob || 0, wk = p.walkT || 0, e = 1 - Math.pow(1 - V10.eq, 3);
+    return {id, sw, equip: e, wx: Math.sin(wk) * 0.016 * bob, wy: Math.abs(Math.cos(wk)) * 0.020 * bob + Math.sin(G.time * 1.6) * 0.0035, sx: (G.hsx || 0) * 0.0016, sy: -(G.hsy || 0) * 0.0016, creative: !!p.creative};
+  },
+  hand(r, fr, sp, sunI, sunCol, tile, aspect, fog, dayMul) {
+    const h = fr.hand; if (!h || !V10.handOn || !r.v10) return;
+    const gl = r.gl, cam = fr.cam, cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp2 = Math.sin(cam.pitch);
+    const f = [-sy * cp, sp2, -cy * cp], rr = [cy, 0, -sy], u = [rr[1] * f[2] - rr[2] * f[1], rr[2] * f[0] - rr[0] * f[2], rr[0] * f[1] - rr[1] * f[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], sv = [dot(sp.sun, rr), dot(sp.sun, u), -dot(sp.sun, f)];
+    const dtk = 1 - Math.exp(-7 * Math.max(fr.dt || 0.016, 0.001)), lt = r.lightAt(cam.x, cam.y - 0.2, cam.z), sk = Math.min(1, r.w.skyAt(Math.floor(cam.x), Math.floor(cam.y), Math.floor(cam.z)) / 15);
+    if (!V10.hl) { V10.hl = lt.slice(); V10.hs = sk; } else { for (let i = 0; i < 3; i++) V10.hl[i] += (lt[i] - V10.hl[i]) * dtk; V10.hs += (sk - V10.hs) * dtk; }
+    let proj = M4.persp(1.02, aspect, 0.02, 10); if (tile) proj = M4.mul(tile.m, proj);
+    gl.clear(gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
+    const a = h.sw >= 0 ? Math.sin(Math.PI * Math.pow(h.sw, 0.72)) : 0, dn = (1 - h.equip) * 0.6;
+    const px = 0.50 + h.sx + h.wx - 0.17 * a, py = -0.40 + h.sy + h.wy - dn + 0.10 * a, pz = -0.90 - 0.10 * a;
+    const F = r.v10F || {}; const FF = {sunCol, sunI, dayMul, fog, fogR: [1e5, 2e5], hor: sp.hor, zen: sp.zen, time: fr.time % 600};
+    const rotSw = M4.mul(M4.rotX(-0.95 * a), M4.rotZ(0.35 * a));
+    if (h.id) {
+      const M = V10.mesh(r, h.id);
+      if (M) {
+        const s = M.cube ? 0.40 : 0.78;
+        const base = M.cube ? M4.mul(M4.rotY(0.62), M4.mul(M4.rotX(0.30), M4.scale(s, s, s))) : M4.mul(M4.rotY(0.52), M4.mul(M4.rotX(0.10), M4.mul(M4.rotZ(-0.10), M4.mul(M4.trans(-0.06, 0.12, 0), M4.scale(s, s, s)))));
+        const m = M4.mul(M4.trans(px, py, pz), M4.mul(rotSw, base));
+        const p = r.pItem; gl.useProgram(p); gl.uniformMatrix4fv(p.u.uVP, false, proj); V10.setCommon(r, p, FF, [0, 0, 0], sv, true);
+        gl.disable(gl.CULL_FACE); gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2);
+        V10.drawOne(r, p, M, m, V10.hl, V10.hs, s * 0.9);
+        V10.restoreEnt(r);
+      }
+    } else {                                                                    /* empty hand: a lit forearm + sleeve */
+      const E = r.pEnt.u; gl.useProgram(r.pEnt); r.ent = r.pEnt; gl.uniformMatrix4fv(E.uVP, false, proj); gl.uniform3f(E.uCam, 0, 0, 0); gl.uniform3f(E.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(E.uFogR, 1e5, 2e5);
+      if (r.v10e) { gl.uniform3f(E.uSunDir, sv[0], sv[1], sv[2]); gl.uniform3f(E.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(E.uSunK, sunI); }
+      gl.uniform1f(E.uFlat, 0); gl.uniform1f(E.uAlpha, 1); gl.uniform4f(E.uFlash, 0, 0, 0, 0);
+      gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.bindBuffer(gl.ARRAY_BUFFER, r.cubeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12); gl.enable(gl.CULL_FACE);
+      const base = M4.mul(M4.trans(px + 0.04, py - 0.10, pz - 0.05), M4.mul(rotSw, M4.mul(M4.rotY(-0.32), M4.rotX(0.55))));
+      r.box(M4.mul(base, M4.mul(M4.trans(0, 0, -0.16), M4.scale(0.17, 0.17, 0.42))), [0.80, 0.58, 0.44], V10.hl);
+      r.box(M4.mul(base, M4.mul(M4.trans(0, 0, 0.20), M4.scale(0.185, 0.185, 0.36))), [0.27, 0.43, 0.74], V10.hl);
+      gl.disableVertexAttribArray(1); gl.disableVertexAttribArray(0);
+    }
+    if (!V10.shown) { V10.shown = true; document.body.classList.add('v10hand'); }
+  },
+  /* ---------------- frame-time governor: when resolution scaling is already at its floor, shed the most expensive effects first ---------------- */
+  govern(r, dt) {
+    if (!V10.enabled() || !r.postOn || !r.dr) return;
+    const g = V10.gv; g.t += dt; if (g.t < 0.5) return; g.t = 0;
+    const tgt = 1000 / Math.min(r.hz, 90), ms = r.ema * 1000, atMin = r.scale <= r.scaleMin + 0.011;
+    if (atMin && ms > tgt * 1.25) { g.bad++; g.good = 0; } else if (ms > 0 && ms < tgt * 0.85 && r.scale >= r.scaleMax - 0.06) { g.good++; g.bad = 0; } else { g.bad = 0; g.good = 0; }
+    if (g.bad >= 3 && g.lvl < 3) { g.lvl++; g.bad = 0; V10.applyLvl(r); } else if (g.good >= 16 && g.lvl > 0) { g.lvl--; g.good = 0; V10.applyLvl(r); }
+  },
+  applyLvl(r) { const L = V10.gv.lvl, P = r.qp; r.pom = !!(r.hq && r.v9 && P.pom) && L < 1; r.raysOn = !!P.rays && L < 2; r.bloomOn = !!(P.bloom && r.postOn) && L < 3; }
+};
 
 /* ---- 06_entities.js ---- */
 'use strict';
@@ -3721,6 +4085,7 @@ class Drop {
   draw(r) {
     const c = itemColor(this.id), lt = r.lightAt(this.x, this.y, this.z), bob = Math.sin(this.t * 2.5) * 0.05 + 0.18, s = this.id < 256 ? 0.3 : 0.26;
     const m = M4.mul(M4.trans(this.x, this.y + bob, this.z), M4.mul(M4.rotY(this.t * 1.6), M4.scale(s, s, this.id < 256 ? s : 0.07)));
+    if (V10.drop(r, this, lt, bob)) return;
     r.box(m, c, lt);
   }
 }
@@ -3831,7 +4196,7 @@ const HUD = {
     if (!id) { g.fillStyle = '#c68f6a'; g.fillRect(24, 12, 16, 40); g.fillStyle = '#b07c58'; g.fillRect(24, 12, 4, 40); g.fillStyle = '#4a73b8'; g.fillRect(24, 34, 16, 14); return; }
     const img = new Image(); img.onload = () => { if (this.handItem === id) { g.clearRect(0, 0, 48, 48); g.drawImage(img, 0, 0, 32, 32, 6, 6, 40, 40); } }; img.src = iconURL(id);
   },
-  swing() { const h = this.hand; h.classList.remove('swing'); void h.offsetWidth; h.classList.add('swing'); },
+  swing() { V10.swing(); const h = this.hand; h.classList.remove('swing'); void h.offsetWidth; h.classList.add('swing'); },
   update(dt, p, dayTime) {
     if (this.msgT > 0) { this.msgT -= dt; if (this.msgT <= 0) $('msg').classList.remove('show'); }
     const hs = this.hearts.children, fs = this.food.children, as = this.air.children, creative = p.creative;
@@ -3872,7 +4237,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v7  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v10  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -4172,7 +4537,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v9 Photon · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v10 Cinema · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -4567,6 +4932,7 @@ function loop(now) {
   const fr = {cam, dt, dayTime: G.dayTime, time: G.time, under: G.playing ? p.headIn : null, sel: null, crack: null};
   if (G.playing && G.target && !G.screenOpen && !p.dead) { const t = G.target; fr.sel = {x: t.x, y: t.y, z: t.z, h: SHAPE[t.id] === SH.SLAB ? HH[t.id] : 1}; }
   if (G.mine && G.mine.progress > 0.02) fr.crack = {x: G.mine.x, y: G.mine.y, z: G.mine.z, stage: Math.min(9, Math.floor(G.mine.progress * 10))};
+  fr.hand = V10.handFrame(dt, p);
   r.render(fr, rr => { Net.draw(rr); for (const m of G.mobs) m.draw(rr); for (const d of G.drops) d.draw(rr); for (const t of G.tnts) t.draw(rr); for (const q of G.parts) q.draw(rr); });
   G.dayF = r.sp ? r.sp.dayF : 1;
   if (G.playing && !p.dead) HUD.update(dt, p, G.dayTime);
@@ -5715,10 +6081,10 @@ console.log((fnv >>> 0).toString(16).padStart(8, "0"));
 '''
 
 WIN_BAT = r'''@echo off
-rem MineKaggle v9 Photon - Windows Ultra launcher.  Double-click it next to minekaggle_v9.html.
+rem MineKaggle v10 Cinema - Windows Ultra launcher.  Double-click it next to minekaggle_v10.html.
 rem Opens the game in Edge / Chrome with the Direct3D 11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
-title MineKaggle v9 Photon - Windows Ultra
-set "HTML=%~dp0minekaggle_v9.html"
+title MineKaggle v10 Cinema - Windows Ultra
+set "HTML=%~dp0minekaggle_v10.html"
 set "EXE="
 if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
 if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "EXE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
@@ -5727,7 +6093,7 @@ if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "EXE=%Pr
 if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
 if not defined EXE goto fallback
 reg add "HKCU\Software\Microsoft\DirectX\UserGpuPreferences" /v "%EXE%" /t REG_SZ /d "GpuPreference=2;" /f >nul 2>&1
-start "" "%EXE%" --new-window --user-data-dir="%TEMP%\minekaggle_v9_profile" --use-angle=d3d11 --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=CalculateNativeWinOcclusion "--app=file:///%HTML:\=/%"
+start "" "%EXE%" --new-window --user-data-dir="%TEMP%\minekaggle_v10_profile" --use-angle=d3d11 --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=CalculateNativeWinOcclusion "--app=file:///%HTML:\=/%"
 exit /b 0
 :fallback
 echo Edge / Chrome not found - opening the default browser.
@@ -5757,7 +6123,7 @@ def stage_v9(log, work, tools, out):
     except Exception as e:
         log.stage("C", "noise_check.c  (v9 material noise audit)", 0, False, "skipped: %s" % str(e)[:120])
     try:
-        bat = os.path.join(out, "MineKaggle_v9_Windows.bat")
+        bat = os.path.join(out, "MineKaggle_v10_Windows.bat")
         with open(bat, "wb") as f:
             f.write(WIN_BAT.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii", "replace"))
         log.stage("Python", "Windows Ultra launcher (.bat)", 0, True, "%s  -> double-click on Windows: Edge / Chrome + D3D11 + high-performance GPU" % bat)
@@ -5765,8 +6131,110 @@ def stage_v9(log, work, tools, out):
         log.stage("Python", "Windows Ultra launcher (.bat)", 0, False, "could not write: %s" % str(e)[:100])
 
 
+# ---------------------------------------------------------------------- v10 "Cinema": Python <-> C <-> JS audit of the 3-D item extruder
+V10_STATE = {"fnv": None}
+V10_C_SOURCE = r'''/* item_check.c - v10: independent C implementation of the sprite extruder's side-wall enumeration (the geometry behind every 3-D item).
+   Prints FNV-1a over 64 pseudo-random 16x16 masks; Python and the page's JS must print the same 8 hex digits. */
+#include <stdio.h>
+#include <stdint.h>
+static uint32_t H = 0x811c9dc5u;
+static void fnv(uint32_t v) { H ^= (v & 255u); H *= 16777619u; }
+int main(void) {
+    uint32_t st = 12345u;
+    for (int k = 0; k < 64; k++) {
+        unsigned char m[256]; int n = 0;
+        for (int i = 0; i < 256; i++) { st = st * 1664525u + 1013904223u; m[i] = (unsigned char)(((st >> 16) & 3u) != 0u); n += m[i]; }
+        int s[256 * 4 * 3], c = 0;
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+            if (!m[y * 16 + x]) continue;
+            if (x == 0  || !m[y * 16 + x - 1]) { s[c++] = x; s[c++] = y; s[c++] = 0; }
+            if (x == 15 || !m[y * 16 + x + 1]) { s[c++] = x; s[c++] = y; s[c++] = 1; }
+            if (y == 0  || !m[(y - 1) * 16 + x]) { s[c++] = x; s[c++] = y; s[c++] = 2; }
+            if (y == 15 || !m[(y + 1) * 16 + x]) { s[c++] = x; s[c++] = y; s[c++] = 3; }
+        }
+        int ns = c / 3;
+        fnv((uint32_t)(n & 255)); fnv((uint32_t)((n >> 8) & 255)); fnv((uint32_t)(ns & 255)); fnv((uint32_t)((ns >> 8) & 255));
+        for (int i = 0; i < c; i++) fnv((uint32_t)s[i]);
+    }
+    printf("%08x\n", H);
+    return 0;
+}
+'''
+V10_JS_TAIL = r'''
+console.log(v10SelfTest().toString(16).padStart(8, "0"));
+'''
+
+
+def v10_sides(m):
+    out = []
+    for y in range(16):
+        for x in range(16):
+            if not m[y * 16 + x]:
+                continue
+            if x == 0 or not m[y * 16 + x - 1]:
+                out += [x, y, 0]
+            if x == 15 or not m[y * 16 + x + 1]:
+                out += [x, y, 1]
+            if y == 0 or not m[(y - 1) * 16 + x]:
+                out += [x, y, 2]
+            if y == 15 or not m[(y + 1) * 16 + x]:
+                out += [x, y, 3]
+    return out
+
+
+def v10_fnv(vals, h=0x811C9DC5):
+    for v in vals:
+        h ^= v & 255
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def v10_selftest():
+    st, h = 12345, 0x811C9DC5
+    for _ in range(64):
+        m, n = [0] * 256, 0
+        for i in range(256):
+            st = (st * 1664525 + 1013904223) & 0xFFFFFFFF
+            m[i] = 1 if ((st >> 16) & 3) != 0 else 0
+            n += m[i]
+        s = v10_sides(m)
+        ns = len(s) // 3
+        h = v10_fnv([n & 255, (n >> 8) & 255, ns & 255, (ns >> 8) & 255], h)
+        h = v10_fnv(s, h)
+    return h
+
+
+def stage_v10(log, work, tools, out):
+    """v10: Python twin of the item extruder (always runs, also in the browser simulator) + C <-> JS audit when gcc and node exist."""
+    t0 = time.time()
+    py = v10_selftest()
+    V10_STATE["fnv"] = py
+    log.stage("Python", "item extruder twin (v10)", (time.time() - t0) * 1000, True, "fnv %08x  -> the page recomputes it with the JS extruder before it enables 3-D items / hand" % py)
+    t0 = time.time()
+    try:
+        m = re.search(r"/\*MK10-EXTRUDE-BEGIN\*/(.*?)/\*MK10-EXTRUDE-END\*/", GAME_TEMPLATE, re.S)
+        if not (tools.get("cc") and tools.get("node") and m):
+            log.stage("C", "item_check.c  (v10 extruder audit)", 0, False, "needs gcc + node -> Python == JS is still verified inside the page")
+            return
+        write(os.path.join(work, "item_check.c"), V10_C_SOURCE)
+        write(os.path.join(work, "item_check.js"), m.group(1) + V10_JS_TAIL)
+        exe = os.path.join(work, "item_check")
+        r = run([tools["cc"], "-O2", "-o", exe, os.path.join(work, "item_check.c")], timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError("gcc: " + r.stdout[-200:])
+        c_out = run([exe], timeout=60).stdout.strip()
+        j_out = run([tools["node"], os.path.join(work, "item_check.js")], timeout=60).stdout.strip()
+        ok = bool(c_out) and c_out == j_out == ("%08x" % py)
+        log.stage("C", "item_check.c  (Python == C == JS)", (time.time() - t0) * 1000, ok,
+                  "fnv py %08x | C %s | JS %s%s" % (py, c_out, j_out, "" if ok else "  MISMATCH - the page will keep the v9 boxes"))
+        if not ok:
+            V10_STATE["fnv"] = (py ^ 0xFFFFFFFF)          # guarantees the page-side check fails -> exact v9 look
+    except Exception as e:
+        log.stage("C", "item_check.c  (v10 extruder audit)", 0, False, "skipped: %s" % str(e)[:120])
+
+
 def build_page(meta, world_b64, biomes_b64, bake, flags, photo_js=""):
-    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags,
+    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags, "v10": {"fnv": V10_STATE["fnv"]},
             "net": {"enabled": bool(CONFIG.get("MULTIPLAYER", True)), "room": str(CONFIG.get("ROOM", "") or ""), "name": str(CONFIG.get("PLAYER_NAME", "") or ""),
                     "brokers": [str(x) for x in (CONFIG.get("BROKERS") or [])], "ice": list(CONFIG.get("ICE") or [])}}
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
@@ -5791,7 +6259,7 @@ def main():
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v9  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v10  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     if sys.platform == "emscripten":
         log.say("browser simulator detected (Pyodide / WebAssembly): gcc / g++ / rustc cannot exist inside a tab -> the bit-identical JS twin builds the SAME world; all v6 light + motion features and the v7/v8 crafting engine are unaffected")
     out = out_dir()
@@ -5806,6 +6274,7 @@ def main():
     photo_js = stage_ts(log, work, tools)
     stage_recipes(log, work, tools)
     stage_v9(log, work, tools, out)
+    stage_v10(log, work, tools, out)
     write(os.path.join(work, "build.sh"), BUILD_SH)
     pre_ex = None
     if CONFIG.get("PARALLEL_BUILD", True) and (tools["rustc"] or tools["cxx"]):
@@ -5820,7 +6289,7 @@ def main():
         except Exception:
             PRE.clear()
 
-    flags = {"terrain": False, "decor": False}
+    flags = {"terrain": False, "decor": False, "v10": bool(CONFIG.get("CINEMA", True))}
     meta = {"seed": seed, "size": "%dx%d" % (n * 16, n * 16), "stages": [], "stats": {}}
     bake, world_b64, biomes_b64 = None, None, None
     c = stage_c(log, work, seed, n, tools, threads)
@@ -5856,20 +6325,20 @@ def main():
     meta["stages"] = log.stages
 
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v9.html")
+    path = os.path.join(out, "minekaggle_v10.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         log.say("standalone page written: %s (%.0f KB)  -> download it and open in any browser for fullscreen" % (path, len(page) / 1024.0))
     except Exception as e:
         log.say("could not write html: %s" % e)
-    log.say("v9 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
+    log.say("v10 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
     log.say("pipeline: %s" % meta["pipeline"])
     if CONFIG.get("MULTIPLAYER", True):
         room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
         log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
-    info = ("<b style='color:#7CFC9A'>MineKaggle v9 Photon</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v9.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v10 Cinema</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; 3-D items + hand (v10) &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v10.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
