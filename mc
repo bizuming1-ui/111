@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v3   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v4   -   infinite voxel world for a CPU-only Kaggle notebook
 # -------------------------------------------------------------------------------------
+#  v4 "Zenith": SAME world, SAME saves, SAME controls - deeper, not bigger.
+#     * multiplayer with zero servers: everybody pastes THIS cell -> same seed -> same room -> WebRTC mesh
+#       (signalling over public MQTT + BroadcastChannel, manual copy/paste pairing as the last resort)
+#     * chiselled-edge bevel normals, warm ground-bounce light, gust-driven foliage, cirrus layer, glitter water
+#     * humanoid avatars with walk / sneak / head-pitch animation, contact blob shadows for every entity
+#     * parallel toolchain bootstrap (apt + rustup at the same time), -fno-math-errno -funroll-loops native flags
 #  v3 "Noyron": native -O3/-march=native + multi-core bake, node/TS cross-checks, HDR + soft-shadow + bump-mapped
 #  HD atlas renderer, 8K supersampling tier, F9 = tiled 16K photo mode.  Same world, same saves, same controls as v2.
 #  Paste this WHOLE file into ONE Kaggle code cell and press Run (no GPU, no internet,
@@ -33,10 +39,16 @@ CONFIG = {
     "VERIFY_JS": True,           # let node run gen.js and prove it is byte-identical to the C / Rust output
     "IFRAME_HEIGHT": 820,        # height of the game window inside the notebook
     "SHOW": True,                # display the game inside the notebook output
+    # ---- v4 multiplayer: every player pastes the SAME cell. Same SEED (+ same ROOM) = same world = same room.
+    "MULTIPLAYER": True,         # WebRTC peer-to-peer mesh created in the players' browsers (nothing to host)
+    "ROOM": "",                  # "" -> room is derived from SEED. Set a secret string for a private room (everybody must use the same one)
+    "PLAYER_NAME": "",           # "" -> random name such as Player-A3F
+    "BROKERS": [],               # [] -> built-in public MQTT-over-WebSocket signalling brokers; or list your own wss:// URLs
+    "ICE": [],                   # [] -> public STUN. For strict NATs add TURN: [{"urls": "turn:host:3478", "username": "u", "credential": "p"}]
 }
 
 C_SOURCE = r'''/* ============================================================
- *  MineKaggle v3  -  terrain.c   (C99, libm only)
+ *  MineKaggle v4  -  terrain.c   (C99, libm only)
  *  Stage 1 of the world pipeline.  Chunk-addressable: every voxel is a pure
  *  function of (seed, x, y, z) - it is bit-identical to gen.js (JavaScript).
  *  Build:  gcc -O2 -ffp-contract=off -shared -fPIC terrain.c -lm
@@ -228,7 +240,7 @@ uint32_t fnv1a(const uint8_t *p, size_t n) { uint32_t h = 0x811C9DC5u; for (size
 '''
 
 CPP_SOURCE = r'''// ============================================================
-//  MineKaggle v3 - relief.cpp   (C++17, std only)
+//  MineKaggle v4 - relief.cpp   (C++17, std only)
 //  Stage 3: turns the column map of the spawn region into a hill-shaded relief
 //  map (bilinear height field, Lambert + slope shading, bathymetry, contour lines,
 //  chunk grid).  Called from Python through ctypes; returns raw RGB.
@@ -318,7 +330,7 @@ int render_relief(int w, int h, int scale, const uint8_t* cols, uint8_t* rgb) {
 '''
 
 RUST_SOURCE = r'''// ============================================================
-//  MineKaggle v3 - decor.rs   (Rust, std only)
+//  MineKaggle v4 - decor.rs   (Rust, std only)
 //  Stage 2 of the world pipeline: trees, cacti, ground cover, cabins,
 //  ruined towers and cave worms.  Chunk-addressable: every feature is derived
 //  from hashes of its cell, so the output is bit-identical to gen.js.
@@ -771,7 +783,7 @@ GAME_TEMPLATE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MineKaggle v3</title>
+<title>MineKaggle v4</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none;-webkit-user-select:none}
@@ -872,7 +884,7 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
   <div id="cursor"></div>
   <div id="menu"></div>
   <div id="loading">
-    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v3</small></div>
+    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v4</small></div>
     <div id="lbarw"><div id="lbar"></div></div>
     <div id="lt">启动中…</div>
   </div>
@@ -883,7 +895,7 @@ window.__MK = /*__MK_DATA__*/null;
 <script>/*__MK_PHOTO__*/</script>
 <script id="mk-gen-src" type="text/plain">
 /* ============================================================================
- *  MineKaggle v3  -  gen.js   (chunk-addressable infinite world generator)
+ *  MineKaggle v4  -  gen.js   (chunk-addressable infinite world generator)
  *
  *  Every voxel of the infinite world is a PURE FUNCTION of (seed, x, y, z).
  *  There is no global state, no sequential RNG shared between chunks, so
@@ -1500,7 +1512,7 @@ function recipeNeeds(r) {
 
 /* ---- 02_stream.js ---- */
 'use strict';
-/* ================= MineKaggle v3 :: infinite-world streaming =================
+/* ================= MineKaggle v4 :: infinite-world streaming =================
  * The renderer/physics/lighting code works on a finite WINDOW of CC x CC chunks.
  * The window slides over the infinite world (floating origin): whenever the player
  * strays too far from its centre the arrays are rolled by whole chunks, all entities
@@ -2066,6 +2078,7 @@ class World {
     const ck = chunkKey(this.gcx0 + (x >> 4), this.gcz0 + (z >> 4)); let m = this.editsG.get(ck);
     if (!m) { m = new Map(); this.editsG.set(ck, m); }
     const li = ((x & 15) * 16 + (z & 15)) * this.ny + y; if (!m.has(li)) this.editN++; m.set(li, id | (meta << 8));
+    if (this.onEdit && !this.netApply) this.onEdit(x + this.ox, y, z + this.oz, id, meta | 0);   /* v4: multiplayer hook */
   }
   serializeEdits() { const a = []; for (const [ck, m] of this.editsG) { const gcx = Math.floor(ck / 67108864) - 33554432, gcz = ck % 67108864 - 33554432; for (const [li, v] of m) a.push(gcx, gcz, li, v); } return a; }
   applyEdits(a) { for (let k = 0; k + 3 < a.length; k += 4) { const ck = chunkKey(a[k], a[k + 1]); let m = this.editsG.get(ck); if (!m) { m = new Map(); this.editsG.set(ck, m); } if (!m.has(a[k + 2])) this.editN++; m.set(a[k + 2], a[k + 3]); } }
@@ -2143,7 +2156,7 @@ class World {
 
 /* ---- 05_render.js ---- */
 'use strict';
-/* ================= MineKaggle v3 :: WebGL renderer =================
+/* ================= MineKaggle v4 :: WebGL renderer =================
  *  chunk-relative meshes (cheap floating-origin shifts), nearest-first time-sliced meshing,
  *  sun shadow map (PCF), water fresnel + sun glitter, in-scattering fog,
  *  scene -> FBO at 0.5x..2x resolution (dynamic resolution scaling up to 4K),
@@ -2247,7 +2260,8 @@ varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN,
 void main(){ vec3 p=aPos+uMO; float f=floor(aL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
  vec3 gp=p+vec3(uOrg.x,0.0,uOrg.y);
  if(fl>0.5&&fl<1.5){ p.y+=sin(gp.x*1.7+uTime*1.8)*0.03+sin(gp.z*1.3+uTime*1.4)*0.03-0.025; }
- else if(fl>2.5){ p.x+=sin(uTime*2.0+p.y*3.0+gp.z)*0.035; p.z+=cos(uTime*1.7+p.y*2.0+gp.x)*0.035; }
+ else if(fl>2.5){ float gu=0.65+0.35*sin(gp.x*0.09+gp.z*0.06+uTime*0.55); float gm=0.035+0.03*gu*gu;
+   p.x+=(sin(uTime*2.0+p.y*3.0+gp.z)+0.45*gu*sin(uTime*5.3+gp.x*1.7+p.y*6.0))*gm; p.z+=(cos(uTime*1.7+p.y*2.0+gp.x)+0.4*cos(uTime*4.7+gp.z*1.9))*gm; }
  vec3 n=vec3(0.0,1.0,0.0);
  if(fa<0.5) n=vec3(1.0,0.0,0.0); else if(fa<1.5) n=vec3(-1.0,0.0,0.0); else if(fa<3.5&&fa>2.5) n=vec3(0.0,-1.0,0.0); else if(fa>3.5&&fa<4.5) n=vec3(0.0,0.0,1.0); else if(fa>4.5&&fa<5.5) n=vec3(0.0,0.0,-1.0);
  vN=n; vUV=aUV; vL=aL; vW=vec3(gp.x,p.y,gp.z); vP=p; vDist=length(p-uCam);
@@ -2258,7 +2272,7 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-uniform sampler2D uTex, uShadow, uNrm; uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump;
+uniform sampler2D uTex, uShadow, uNrm; uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump, uBevel;
 uniform vec3 uSkyTint, uFog, uSunDir, uSunCol, uCam, uHorC, uZenC; uniform vec2 uFogR, uShTexel;
 varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
 float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
@@ -2290,13 +2304,19 @@ mat3 cotFrame(vec3 N, vec3 p, vec2 uv){ vec3 dp1=dFdx(p), dp2=dFdy(p); vec2 du1=
 #endif
 void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
  if(uPass<0.5&&t.a<0.5) discard;
- vec3 vd=normalize(vP-uCam); vec3 alb=t.rgb; vec3 N=vN; float shiny=0.0; float rel=1.0;
+ vec3 vd=normalize(vP-uCam); vec3 alb=t.rgb; vec3 N=vN; float shiny=0.0; float rel=1.0; float bevA=0.0;
 #ifdef HQ
  if(uBump>0.5&&uPass<0.5&&fa<5.5&&(fl<0.5||fl>2.5)){
    vec4 nm=texture2D(uNrm,vUV); vec3 tn=nm.xyz*2.0-1.0;
    float fw=max(fwidth(vUV.x),fwidth(vUV.y))*21.3333; float dk=smoothstep(0.02,0.004,fw);
    if(dk>0.001){ vec2 q=vUV*1024.0; float n=vn2(q)*0.6+vn2(q*2.3+7.1)*0.4; alb*=1.0+(n-0.5)*0.24*dk; tn.xy+=(vec2(vn2(q+3.7),vn2(q+11.3))-0.5)*0.7*dk; }
    N=normalize(cotFrame(vN,vP,vUV)*normalize(tn)); shiny=nm.a; rel=clamp(dot(N,vN),0.0,1.0);
+   if(uBevel>0.01&&fl<0.5){
+     vec3 fp=fract(vP); vec3 e3=mix(min(fp,1.0-fp),vec3(1.0),abs(vN)); float ee=min(e3.x,min(e3.y,e3.z)); vec3 dv=vec3(0.0);
+     if(e3.x<=e3.y&&e3.x<=e3.z) dv.x=fp.x<0.5?-1.0:1.0; else if(e3.y<=e3.z) dv.y=fp.y<0.5?-1.0:1.0; else dv.z=fp.z<0.5?-1.0:1.0;
+     float vis=(1.0-smoothstep(0.03,0.09,fwidth(ee)))*(1.0-smoothstep(36.0,64.0,vDist))*uBevel;
+     bevA=(1.0-smoothstep(0.0,0.085,ee))*vis; N=normalize(N+dv*bevA*0.9);
+   }
  }
 #endif
  float sk=pow(vL.x,1.55)*uDay; float bl=pow(vL.y,1.9);
@@ -2305,19 +2325,22 @@ void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa
  float sh=1.0; if(uSh>0.5&&ndlG>0.0&&open>0.0) sh=shadowAt(vSM,ndlG);
  vec3 sun=uSunCol*(ndl*open*sh)*uSunI;
  vec3 lc=max(uSkyTint*sk*0.80+sun*0.62, vec3(1.18,0.9,0.62)*bl)+0.02;
+ lc+=vec3(0.50,0.40,0.26)*(1.0-abs(N.y)*0.6+max(-N.y,0.0)*0.5)*sk*uSunI*0.045*step(uPass,0.5);   /* v4: warm ground-bounce */
  lc*=mix(0.84,1.04,rel);
- vec3 c=alb*lc*vL.z; float a=1.0;
+ vec3 c=alb*lc*vL.z*(1.0-bevA*0.12); float a=1.0;
  if(shiny>0.05){ vec3 H=normalize(uSunDir-vd); float nh=max(dot(N,H),0.0); c+=uSunCol*alb*pow(nh,36.0)*shiny*0.9*uSunI*sh*open*ndlG*(1.0+uHDR*1.5); }
  if(fl>1.5&&fl<2.5){ float shm=0.85+0.15*sin(vW.x*3.0+uTime*2.0)*sin(vW.z*3.0+uTime*1.6); c=alb*shm*1.15*(1.0+0.5*uHDR); }
  if(uPass>0.5){
    c*=0.9+0.1*sin(vW.x*2.3+uTime*1.3)*sin(vW.z*2.1+uTime*1.1);
    vec2 wp=vW.xz; float tm=uTime;
    vec2 g=vec2(cos(wp.x*1.9+tm*1.7)*0.9+cos((wp.x+wp.y)*3.1-tm*2.3)*0.45+cos(wp.x*7.3+tm*3.1)*0.12, cos(wp.y*2.2-tm*1.5)*0.9+cos((wp.x+wp.y)*3.1-tm*2.3)*0.45+cos(wp.y*8.1-tm*2.9)*0.12)*0.04*step(0.5,vN.y);
-   vec3 Nw=normalize(vN+vec3(g.x,0.0,g.y));
+   vec2 g2=vec2(cos(wp.x*5.7+wp.y*2.9+tm*2.6)+cos(wp.x*11.3-wp.y*7.1-tm*3.4)*0.6, cos(wp.y*6.1-wp.x*3.3-tm*2.2)+cos(wp.y*12.9+wp.x*5.3+tm*3.7)*0.6)*0.012*step(0.5,vN.y);
+   vec3 Nw=normalize(vN+vec3(g.x+g2.x,0.0,g.y+g2.y));
    float fr=pow(1.0-clamp(dot(-vd,Nw),0.0,1.0),5.0)*0.96+0.04;
    vec3 R=reflect(vd,Nw); vec3 skyc=mix(uHorC,uZenC,pow(clamp(R.y,0.0,1.0),0.5))*max(uDay,0.2);
    float rs=max(dot(R,uSunDir),0.0);
-   float spec=(pow(rs,160.0)*0.55+pow(rs,900.0)*2.4)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y);
+   float glit=pow(max(dot(R,uSunDir),0.0),60.0)*smoothstep(0.55,0.95,cos(wp.x*21.0+tm*3.1)*cos(wp.y*19.0-tm*2.7)*0.5+0.5)*0.9;
+   float spec=(pow(rs,160.0)*0.55+pow(rs,900.0)*2.4+glit)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y);
    c=mix(c,skyc,fr)+uSunCol*spec*(1.0+uHDR*2.2); a=mix(0.72,0.94,fr);
  }
  float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); fg=fg*fg*(3.0-2.0*fg);
@@ -2354,6 +2377,8 @@ void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);
    vec3 cc=mix(uHor,vec3(1.0),0.6)*uCloudL; cc*=(0.86+0.2*smoothstep(0.5,0.8,fbm(uv*1.7+3.1)))*mix(0.78,1.12,lit);
    cc+=vec3(1.0,0.85,0.65)*pow(sd,6.0)*0.35*uDayF*(1.0-cov*0.5)*(0.5+uHDR*0.5)*lit;
    c=mix(c,cc,cov*0.88); }
+ if(d.y>0.03){ vec2 cu=d.xz/(d.y+0.22)*2.6+vec2(uTime*0.0035,uTime*0.0012); float ci=fbm(vec2(cu.x*0.45,cu.y*2.4)+3.7); float cir=smoothstep(0.52,0.82,ci)*smoothstep(0.03,0.30,d.y)*0.42;
+   vec3 cc2=mix(uHor,vec3(1.0),0.8)*uCloudL*1.04+vec3(1.0,0.78,0.55)*pow(sd,5.0)*0.30*uDayF*uDusk; c=mix(c,cc2,cir); }
  gl_FragColor=vec4(c,0.0); }`;
 const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
 void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); vLP=aPos; vLN=aNor; gl_Position=uVP*w; }`;
@@ -2417,9 +2442,9 @@ void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;
 const QUALITY = [
   {name: '低', scaleMax: 0.8, scale: 0.7, min: 0.5, shadow: false, bloom: false, fxaa: true, rays: false, cell: 64, bump: 0, hdr: false, aniso: 2},
   {name: '中', scaleMax: 1.0, scale: 1.0, min: 0.6, shadow: false, bloom: true, fxaa: true, rays: true, cell: 64, bump: 1, hdr: false, aniso: 4},
-  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, shRes: 2048, bloom: true, fxaa: true, rays: true, cell: 128, bump: 1, hdr: true, aniso: 8, sharp: 0.5},
-  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 64, shRes: 3072, bloom: true, fxaa: true, rays: true, tw: 3840, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.6},
-  {name: '电影 8K', scaleMax: 4.0, scale: 2.0, min: 0.7, shadow: true, shE: 72, shRes: 4096, bloom: true, fxaa: true, rays: true, tw: 7680, start: 2.0, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.7}
+  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, shRes: 2048, bloom: true, fxaa: true, rays: true, cell: 128, bump: 1, hdr: true, aniso: 8, sharp: 0.5, bev: 0.6},
+  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 64, shRes: 3072, bloom: true, fxaa: true, rays: true, tw: 3840, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.6, bev: 1},
+  {name: '电影 8K', scaleMax: 4.0, scale: 2.0, min: 0.7, shadow: true, shE: 72, shRes: 4096, bloom: true, fxaa: true, rays: true, tw: 7680, start: 2.0, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.7, bev: 1}
 ];
 
 class Renderer {
@@ -2465,7 +2490,7 @@ class Renderer {
   /* ---------------- quality / resolution ---------------- */
   setQuality(q) {
     q = Math.max(0, Math.min(QUALITY.length - 1, q | 0)); if (this.q === q && this.qp) return; this.q = q; const P = this.qp = QUALITY[q];
-    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays; this.bump = this.hq ? P.bump : 0;
+    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays; this.bump = this.hq ? P.bump : 0; this.bevel = this.hq ? (P.bev || 0) : 0;
     const cw = Math.max(1, this.canvas.clientWidth), dpr = Math.min(window.devicePixelRatio || 1, 2), want = P.tw ? Math.max(1, P.tw / (cw * dpr)) : P.scale;
     this.scale = Math.max(this.scaleMin, Math.min(this.scaleMax, P.start ? Math.min(want, P.start) : want)); this.ceil = 9; this.good = this.bad = 0;
     this.hdr = !!(P.hdr && this.postOn && this.hdrOK()); this.grade = P.grade || 0; this.sharp = P.sharp || 0;
@@ -2784,7 +2809,7 @@ class Renderer {
     gl.uniform3f(W.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(W.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(W.uSunI, sunI);
     gl.uniform3f(W.uHorC, sp.hor[0], sp.hor[1], sp.hor[2]); gl.uniform3f(W.uZenC, sp.zen[0], sp.zen[1], sp.zen[2]);
     gl.uniform1f(W.uSh, useSh ? 1 : 0); const ss = this.sh ? 1 / this.sh.size : 0; gl.uniform2f(W.uShTexel, ss, ss);
-    gl.uniform1f(W.uPass, 0); gl.uniform3f(W.uMO, 0, 0, 0); gl.uniform1f(W.uUnder, fr.under ? 1 : 0); gl.uniform1f(W.uHDR, this.hdr ? 1 : 0); gl.uniform1f(W.uBump, this.bump ? 1 : 0);
+    gl.uniform1f(W.uPass, 0); gl.uniform3f(W.uMO, 0, 0, 0); gl.uniform1f(W.uUnder, fr.under ? 1 : 0); gl.uniform1f(W.uHDR, this.hdr ? 1 : 0); gl.uniform1f(W.uBump, this.bump ? 1 : 0); gl.uniform1f(W.uBevel, this.bump ? (this.bevel || 0) : 0);
     for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
     const bindV = vb => { gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 24, 20); };
     let tris = 0;
@@ -2806,7 +2831,7 @@ class Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.cubeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
     gl.uniform1f(E.uFlat, 0); gl.uniform1f(E.uAlpha, 1); gl.uniform4f(E.uFlash, 0, 0, 0, 0);
     this.lightMul = dayMul; this.skyTint = sp.tint;
-    if (drawEntities) drawEntities(this);
+    this.vpNow = vp; if (drawEntities) drawEntities(this);
     if (fr.sel) {
       gl.disable(gl.CULL_FACE); gl.uniform1f(E.uFlat, 1); gl.uniform3f(E.uColor, 0, 0, 0); gl.uniform3f(E.uLight, 1, 1, 1); gl.uniform1f(E.uAlpha, 0.85);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
@@ -2901,6 +2926,15 @@ class Renderer {
     gl.uniformMatrix4fv(E.uM, false, model); gl.uniform3f(E.uColor, color[0], color[1], color[2]); gl.uniform3f(E.uLight, light[0], light[1], light[2]);
     gl.uniform4f(E.uFlash, flash ? flash[0] : 0, flash ? flash[1] : 0, flash ? flash[2] : 0, flash ? flash[3] : 0); gl.uniform1f(E.uAlpha, alpha === undefined ? 1 : alpha);
     gl.drawArrays(gl.TRIANGLES, 0, 36);
+  }
+  /* v4: soft contact shadow under an entity (fades with height above the ground) */
+  blob(x, y, z, rad) {
+    const w = this.w, ix = Math.floor(x), iz = Math.floor(z); let gy = Math.floor(y + 0.3), n = 0;
+    while (gy > 0 && n < 8 && !w.solid(ix, gy - 1, iz)) { gy--; n++; }
+    if (n >= 8) return; const k = Math.max(0, 1 - Math.max(0, y - gy) / 5); if (k <= 0.03) return;
+    const gl = this.gl, s = rad * 2 * (0.72 + 0.28 * k); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    this.box(M4.mul(M4.trans(x, gy + 0.02, z), M4.scale(s, 0.01, s)), [0, 0, 0], [1, 1, 1], null, 0.36 * k);
+    gl.depthMask(true); gl.disable(gl.BLEND);
   }
   /* brightness an entity should have at a world position */
   lightAt(x, y, z) {
@@ -3097,6 +3131,7 @@ class Mob {
   }
   draw(r) {
     const parts = MOB_PARTS[this.type], lt = r.lightAt(this.x, this.y + 0.5, this.z);
+    if (!this.dead) r.blob(this.x, this.y, this.z, Math.max(this.hw, 0.32) * 1.2);
     const sw = Math.sin(this.walk) * Math.min(1, Math.hypot(this.vx, this.vz) / 2) * 0.9;
     let flash = this.flash > 0 ? [1, 0.1, 0.1, 0.55] : null;
     if (this.fuse >= 0) { const f = Math.sin(this.fuse * 28) > 0 ? 0.65 : 0; flash = [1, 1, 1, f]; }
@@ -3291,7 +3326,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v3  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v4  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -3492,7 +3527,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v3 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v4 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -3617,7 +3652,7 @@ async function boot() {
     let sp = world.findSpawn(lx, lz); if (!sp) { const h = world.hmap[lx * world.nz + lz]; sp = [lx + 0.5, Math.min(h, NY - 3), lz + 0.5]; }
     G.spawn = sp; G.player.teleport(sp); G.player.spawn = [sp[0] + world.ox, sp[1], sp[2] + world.oz];
     loadStatus('完成!', 1); await new Promise(r => setTimeout(r, 150));
-    $('loading').style.display = 'none'; G.booted = true; initInput(); requestAnimationFrame(loop); MENU.title();
+    $('loading').style.display = 'none'; G.booted = true; initInput(); requestAnimationFrame(loop); try { Net.start(); } catch (e) { console.warn('net', e); } MENU.title();
   } catch (e) {
     console.error(e); $('lt').innerHTML = '<span style="color:#ff6b6b">启动失败: ' + (e && e.message || e) + '<br>请确认浏览器支持 WebGL。</span>';
   }
@@ -3658,7 +3693,7 @@ G.startGame = async (mode, load) => {
     G.spawnInitialMobs();
     HUD.toast(p.creative ? '创造模式：双击空格飞行 · E 打开全部物品' : '生存模式：对准树木按住左键砍树 → 按 E 合成木板、工作台和工具', 6000);
   }
-  G.playing = true; G.paused = false; MENU.hide(); HUD.refreshHotbar(); G.applySettings(); if (!awaited) G.requestLock(); else HUD.toast('存档已载入 · 点击画面锁定鼠标', 3500); $('hud').style.display = 'block'; G.saveT = 0;
+  G.playing = true; G.paused = false; MENU.hide(); HUD.refreshHotbar(); G.applySettings(); if (!awaited) G.requestLock(); else HUD.toast('存档已载入 · 点击画面锁定鼠标', 3500); $('hud').style.display = 'block'; G.saveT = 0; try { Net.reapply(); } catch (e) {}
 };
 G.save = (toast) => {
   if (!G.playing) return; const p = G.player, w = G.world;
@@ -3796,7 +3831,7 @@ function spawnTick() {
 function initInput() {
   const cv = $('gl'), k = G.keys;
   const down = e => {
-    if (!G.playing) return; if (e.repeat && e.code !== 'Space') { e.preventDefault(); return; }
+    if (!G.playing) return; if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '')) return; if (e.repeat && e.code !== 'Space') { e.preventDefault(); return; }
     const c = e.code; if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(c)) e.preventDefault();
     if (c === 'Escape') { if (G.screenOpen) SCR.close(); else if (G.paused) G.resume(); else if (G.noLock || !document.pointerLockElement) G.pause(); return; }
     if (G.paused || G.player.dead) return;
@@ -3856,7 +3891,7 @@ function loop(now) {
     p.update(dt, input);
     p.headIn = w.get(Math.floor(p.x), Math.floor(p.eye()), Math.floor(p.z)); p.headIn = isWater(p.headIn) ? 'water' : p.headIn === B.LAVA ? 'lava' : null;
     if (p.inWater !== G.wasWater) { if (p.inWater && p.vy < -1) G.sfx('splash', 0.5); G.wasWater = p.inWater; }
-    G.dayTime = (G.dayTime + dt * 20) % 24000;
+    G.dayTime = (G.dayTime + dt * 20) % 24000; Net.tick(dt);
     if (!G.screenOpen) interact(dt);
     w.update(dt); updateFurnaces(dt);
     G.spawnT += dt; if (G.spawnT > 1.6) { G.spawnT = 0; spawnTick(); }
@@ -3883,7 +3918,7 @@ function loop(now) {
   const fr = {cam, dt, dayTime: G.dayTime, time: G.time, under: G.playing ? p.headIn : null, sel: null, crack: null};
   if (G.playing && G.target && !G.screenOpen && !p.dead) { const t = G.target; fr.sel = {x: t.x, y: t.y, z: t.z, h: SHAPE[t.id] === SH.SLAB ? HH[t.id] : 1}; }
   if (G.mine && G.mine.progress > 0.02) fr.crack = {x: G.mine.x, y: G.mine.y, z: G.mine.z, stage: Math.min(9, Math.floor(G.mine.progress * 10))};
-  r.render(fr, rr => { for (const m of G.mobs) m.draw(rr); for (const d of G.drops) d.draw(rr); for (const t of G.tnts) t.draw(rr); for (const q of G.parts) q.draw(rr); });
+  r.render(fr, rr => { Net.draw(rr); for (const m of G.mobs) m.draw(rr); for (const d of G.drops) d.draw(rr); for (const t of G.tnts) t.draw(rr); for (const q of G.parts) q.draw(rr); });
   G.dayF = r.sp ? r.sp.dayF : 1;
   if (G.playing && !p.dead) HUD.update(dt, p, G.dayTime);
 }
@@ -3907,6 +3942,308 @@ function interact(dt) {
   if (md[2] && !G.screenOpen) { if (G.rightPress || G.placeCd <= 0) { const wasPress = G.rightPress; useItemOrPlace(); G.placeCd = 0.22; if (wasPress && ent == null) {} } }
   G.rightPress = false;
 }
+
+/* ============================================================================
+ *  v4 :: MKNet  -  serverless peer-to-peer multiplayer (WebRTC mesh)
+ *
+ *  "Copy the same Kaggle code" works because the world is a pure function of the seed:
+ *    - every player runs the same notebook  ->  same seed  ->  same world, same room code;
+ *    - only the DIFFERENCES travel over the network: player poses (20 Hz), block edits, chat, clock;
+ *    - signalling (finding each other) uses free public MQTT-over-WebSocket brokers AND BroadcastChannel
+ *      at the same time (all in the BROWSER, so the Kaggle kernel never needs inbound networking);
+ *    - game traffic itself is a direct WebRTC DataChannel mesh (STUN, optional TURN);
+ *    - last resort: manual copy/paste pairing (no broker needed at all).
+ * ========================================================================== */
+const Net = (() => {
+  const cfg = Object.assign({enabled: true, room: '', name: '', brokers: [], ice: []}, (MK && MK.net) || {});
+  const rnd = n => { let s = ''; while (s.length < n) s += Math.random().toString(36).slice(2); return s.slice(0, n); };
+  const hash53 = str => { let h1 = 0xdeadbeef, h2 = 0x41c6ce57; for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909); h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909); return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36); };
+  const DEFAULT_ICE = [{urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478']}];
+  const DEFAULT_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081'];
+  const N = {cfg, id: rnd(10), name: '', room: '', topic: '', seedKey: '', peers: new Map(), log: new Map(), out: [], buses: [], seen: new Set(), early: new Map(),
+    on: false, acc: 0, flushT: 0, timeT: 0, manualP: null, started: false, tags: null};
+  const colorOf = id => { const h = parseInt(hash53(id).slice(0, 4), 36) % 360; const f = (n, k = (n + h / 30) % 12) => 0.5 - 0.35 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); return [f(0), f(8), f(4)]; };
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+
+  /* ------------------------------------------------ minimal MQTT 3.1.1 client (QoS 0) over WebSocket */
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const mstr = s => { const b = enc.encode(s); const o = new Uint8Array(2 + b.length); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; };
+  const cat = (...a) => { let n = 0; for (const x of a) n += x.length; const o = new Uint8Array(n); let k = 0; for (const x of a) { o.set(x, k); k += x.length; } return o; };
+  const mpkt = (hdr, body) => { const r = []; let n = body.length; do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; r.push(d); } while (n > 0); return cat(new Uint8Array([hdr]), new Uint8Array(r), body); };
+  class Mqtt {
+    constructor(url, topic, onMsg) { this.url = url; this.topic = topic; this.onMsg = onMsg; this.ws = null; this.ok = false; this.buf = new Uint8Array(0); this.backoff = 1500; this.dead = false; this.label = url.replace(/^wss?:\/\//, '').split(/[\/:]/)[0]; this.connect(); }
+    connect() {
+      if (this.dead) return; let ws; try { ws = new WebSocket(this.url, 'mqtt'); } catch (e) { return this.retry(); }
+      ws.binaryType = 'arraybuffer'; this.ws = ws; this.buf = new Uint8Array(0);
+      ws.onopen = () => ws.send(mpkt(0x10, cat(mstr('MQTT'), new Uint8Array([4, 2, 0, 60]), mstr('mk4-' + rnd(12)))));
+      ws.onmessage = e => this.data(new Uint8Array(e.data));
+      ws.onclose = ws.onerror = () => { if (this.ws !== ws) return; this.ok = false; this.ws = null; this.retry(); };
+      clearInterval(this.pi); this.pi = setInterval(() => { if (this.ok && this.ws && this.ws.readyState === 1) try { this.ws.send(new Uint8Array([0xC0, 0])); } catch (e) {} }, 25000);
+    }
+    retry() { if (this.dead) return; setTimeout(() => this.connect(), this.backoff); this.backoff = Math.min(30000, this.backoff * 1.7); }
+    data(u) {
+      this.buf = this.buf.length ? cat(this.buf, u) : u;
+      for (;;) {
+        const b = this.buf; if (b.length < 2) return; let i = 1, mul = 1, len = 0, d;
+        do { if (i >= b.length) return; d = b[i++]; len += (d & 127) * mul; mul *= 128; } while (d & 128);
+        if (b.length < i + len) return; const body = b.subarray(i, i + len), hdr = b[0]; this.buf = b.slice(i + len);
+        const type = hdr >> 4;
+        if (type === 2) { if (body[1] === 0) { this.ok = true; this.backoff = 1500; this.ws.send(mpkt(0x82, cat(new Uint8Array([0, 1]), mstr(this.topic), new Uint8Array([0])))); } else { try { this.ws.close(); } catch (e) {} } }
+        else if (type === 3) { const tl = (body[0] << 8) | body[1], off = 2 + tl + (((hdr >> 1) & 3) ? 2 : 0); try { this.onMsg(dec.decode(body.subarray(off))); } catch (e) {} }
+      }
+    }
+    send(str) { if (this.ok && this.ws && this.ws.readyState === 1) try { this.ws.send(mpkt(0x30, cat(mstr(this.topic), enc.encode(str)))); } catch (e) {} }
+    get state() { return this.ok ? 'ok' : (this.ws ? 'connecting' : 'down'); }
+  }
+
+  /* ------------------------------------------------ signalling */
+  function sig(msg) { msg.f = N.id; msg.m = rnd(8); N.seen.add(msg.m); const s = JSON.stringify(msg); for (const b of N.buses) b.send(s); }
+  function onSig(raw) {
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
+    if (!m || m.f === N.id || N.seen.has(m.m) || (m.to && m.to !== N.id)) return;
+    N.seen.add(m.m); if (N.seen.size > 600) N.seen = new Set([...N.seen].slice(-200));
+    try {
+      if (m.t === 'hi') { const P = N.peers.get(m.f); if (P && (P.open || performance.now() - P.born < 20000)) return; if (P) drop(P, null); if (!m.re) sig({t: 'hi', re: 1, to: m.f}); if (N.id > m.f) connectTo(m.f); }
+      else if (m.t === 'o') handleOffer(m);
+      else if (m.t === 'a') handleAnswer(m);
+      else if (m.t === 'c') { const P = N.peers.get(m.f); if (P && P.rdesc) P.pc.addIceCandidate(m.c).catch(() => {}); else { const a = N.early.get(m.f) || []; a.push(m.c); N.early.set(m.f, a); } }
+    } catch (e) { console.warn('signal', e); }
+  }
+  function flushCand(P) { P.rdesc = true; const a = N.early.get(P.id); if (a) { N.early.delete(P.id); for (const c of a) P.pc.addIceCandidate(c).catch(() => {}); } }
+
+  /* ------------------------------------------------ peers */
+  function mkPeer(rid, initiator) {
+    const pc = new RTCPeerConnection({iceServers: cfg.ice.length ? cfg.ice : DEFAULT_ICE});
+    const P = {id: rid, name: '玩家', pc, dc: null, open: false, hello: false, init: initiator, rdesc: false, born: performance.now(), seen: performance.now(), has: false, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, tx: 0, ty: 0, tz: 0, ta: 0, tb: 0, walk: 0, spd: 0, held: 0, sneak: false, fly: false, color: colorOf(rid), tag: null, rtt: 0};
+    pc.onicecandidate = e => { if (e.candidate && !P.manual) sig({t: 'c', to: P.id, c: e.candidate.toJSON()}); };
+    pc.onconnectionstatechange = () => { const s = pc.connectionState; if (s === 'failed' || s === 'closed') drop(P, '连接中断'); else if (s === 'disconnected') setTimeout(() => { if (pc.connectionState === 'disconnected') drop(P, '连接丢失'); }, 7000); };
+    pc.ondatachannel = e => bindDC(P, e.channel);
+    if (initiator) bindDC(P, pc.createDataChannel('mk', {ordered: true}));
+    N.peers.set(rid, P); return P;
+  }
+  function bindDC(P, dc) {
+    P.dc = dc;
+    dc.onopen = () => { P.open = true; P.seen = performance.now(); sendTo(P, {k: 'hello', id: N.id, n: N.name, sd: N.seedKey}); };
+    dc.onclose = () => drop(P, '已离开'); dc.onmessage = e => onData(P, e.data);
+  }
+  async function connectTo(rid) {
+    if (N.peers.has(rid)) return; const P = mkPeer(rid, true);
+    const off = await P.pc.createOffer(); await P.pc.setLocalDescription(off); sig({t: 'o', to: rid, d: {type: off.type, sdp: off.sdp}});
+  }
+  async function handleOffer(m) {
+    const old = N.peers.get(m.f); if (old) { if (old.open) return; drop(old, null); }
+    const P = mkPeer(m.f, false); await P.pc.setRemoteDescription(m.d); flushCand(P);
+    const ans = await P.pc.createAnswer(); await P.pc.setLocalDescription(ans); sig({t: 'a', to: m.f, d: {type: ans.type, sdp: ans.sdp}});
+  }
+  async function handleAnswer(m) { const P = N.peers.get(m.f); if (!P || !P.init || P.rdesc) return; await P.pc.setRemoteDescription(m.d); flushCand(P); }
+  function drop(P, why) {
+    if (P.dead) return; P.dead = true; if (N.peers.get(P.id) === P) N.peers.delete(P.id);
+    try { P.pc.close(); } catch (e) {} if (P.tag) { P.tag.remove(); P.tag = null; }
+    if (P.hello && why) addChat('', P.name + ' 离开了游戏 (' + why + ')', true); refreshPanel();
+  }
+  function sendTo(P, m) { if (P.open && P.dc && P.dc.readyState === 'open') { try { P.dc.send(JSON.stringify(m)); } catch (e) {} } }
+  function broadcast(m, lossy) { const s = JSON.stringify(m); for (const P of N.peers.values()) if (P.open && P.hello && P.dc && P.dc.readyState === 'open') { if (lossy && P.dc.bufferedAmount > 65536) continue; try { P.dc.send(s); } catch (e) {} } }
+
+  function onData(P, raw) {
+    let m; try { m = JSON.parse(raw); } catch (e) { return; } P.seen = performance.now();
+    switch (m.k) {
+      case 'hello': {
+        if (m.sd !== N.seedKey) { HUD.toast('⚠ ' + (m.n || '玩家') + ' 的世界种子不同, 已拒绝连接', 4000); drop(P, null); return; }
+        if (m.id !== P.id) { const o = N.peers.get(m.id); if (o && o !== P) { if (o.open && o.hello) { P.dead = true; try { P.pc.close(); } catch (e) {} N.peers.delete(P.id); return; } drop(o, null); } N.peers.delete(P.id); P.id = m.id; N.peers.set(P.id, P); P.color = colorOf(P.id); }
+        const first = !P.hello; P.name = String(m.n || '玩家').slice(0, 20); P.hello = true;
+        if (first) { addChat('', P.name + ' 加入了游戏', true); HUD.toast('🌐 ' + P.name + ' 加入了游戏', 2500); const all = [...N.log.values()]; for (let i = 0; i < all.length; i += 300) sendTo(P, {k: 'b', e: all.slice(i, i + 300)}); sendState(true); if (isAuth()) sendTime(P); }
+        refreshPanel(); break; }
+      case 's': { if (!G.world) break; P.tx = m.x; P.ty = m.y; P.tz = m.z; P.ta = m.a; P.tb = m.b; P.spd = m.v || 0; P.held = m.h | 0; P.sneak = !!m.sn; P.fly = !!m.fl;
+        if (!P.has || Math.hypot(P.x - P.tx, P.z - P.tz) > 10) { P.x = P.tx; P.y = P.ty; P.z = P.tz; P.yaw = P.ta; P.pitch = P.tb; P.has = true; } break; }
+      case 'b': if (Array.isArray(m.e)) for (const e of m.e) applyEdit(e); break;
+      case 't': if (m.id < N.id) { const d = m.d, cur = G.dayTime, diff = ((d - cur + 36000) % 24000) - 12000; if (Math.abs(diff) > 120) G.dayTime = (d + 24000) % 24000; else G.dayTime = (cur + diff * 0.25 + 24000) % 24000; } break;
+      case 'c': addChat(P.name, String(m.t).slice(0, 200)); break;
+      case 'pi': sendTo(P, {k: 'po', t: m.t}); break;
+      case 'po': P.rtt = Math.round(performance.now() - m.t); break;
+    }
+  }
+  function isAuth() { let min = N.id; for (const P of N.peers.values()) if (P.open && P.hello && P.id < min) min = P.id; return min === N.id; }
+  function sendTime(P) { const m = {k: 't', id: N.id, d: G.dayTime}; if (P) sendTo(P, m); else broadcast(m); }
+
+  /* ------------------------------------------------ block edits (last-writer-wins, global coordinates) */
+  function localEdit(gx, y, gz, id, meta) {
+    if (!N.on) return; const key = gx + ',' + y + ',' + gz, cur = N.log.get(key);
+    if (cur && cur[3] === id && cur[4] === meta) return;
+    const e = [gx, y, gz, id, meta, Date.now()]; N.log.set(key, e); N.out.push(e);
+  }
+  function applyEdit(e) {
+    const w = G.world; if (!w || !Array.isArray(e) || e.length < 6) return; const gx = e[0], y = e[1], gz = e[2], id = e[3], meta = e[4], ts = e[5];
+    const key = gx + ',' + y + ',' + gz, cur = N.log.get(key); if (cur && cur[5] > ts) return; N.log.set(key, e);
+    if (y < 0 || y >= w.ny) return; const lx = gx - w.ox, lz = gz - w.oz; w.netApply = true;
+    try {
+      if (w.isReady(lx, lz)) { const old = w.get(lx, y, lz); if (w.set(lx, y, lz, id, meta) && old !== id && old && BL[old] && G.player && Math.hypot(lx - G.player.x, lz - G.player.z) < 36) { try { const c = tileAvgColor(BL[old].t[2]); G.particle(lx + 0.5, y + 0.5, lz + 0.5, c, 0.5); G.particle(lx + 0.5, y + 0.5, lz + 0.5, c, 0.5); } catch (er) {} } }
+      else w.recordEdit(lx, y, lz, id, meta);
+    } finally { w.netApply = false; }
+  }
+  /* after a world reload (load save / respawn) the shared edit log is re-applied so everybody converges again */
+  function reapply() { if (!N.on || !G.world) return; for (const e of [...N.log.values()]) applyEdit([e[0], e[1], e[2], e[3], e[4], e[5] + 0.5]); }
+
+  /* ------------------------------------------------ per-frame */
+  function sendState(force) {
+    const p = G.player, w = G.world; if (!p || !w || !G.playing) return;
+    broadcast({k: 's', x: +(p.x + w.ox).toFixed(2), y: +p.y.toFixed(2), z: +(p.z + w.oz).toFixed(2), a: +p.yaw.toFixed(3), b: +p.pitch.toFixed(3), v: +Math.hypot(p.vx, p.vz).toFixed(2), h: G.inv ? G.inv.held() | 0 : 0, sn: p.sneak ? 1 : 0, fl: p.flying ? 1 : 0}, !force);
+  }
+  function tick(dt) {
+    if (!N.on) return; const p = G.player, mv = Math.hypot(p.vx, p.vz) > 0.1 || Math.abs(p.vy) > 0.1; N.acc += dt; N.flushT += dt; N.timeT += dt;
+    if (N.acc >= (mv ? 0.05 : 0.25)) { N.acc = 0; sendState(false); }
+    if (N.flushT >= 0.06 && N.out.length) { N.flushT = 0; broadcast({k: 'b', e: N.out.splice(0, 400)}); }
+    if (N.timeT >= 3) { N.timeT = 0; if (isAuth()) sendTime(); }
+  }
+
+  /* ------------------------------------------------ avatars (humanoid built from the engine's box primitive) */
+  const SKIN = [0.93, 0.74, 0.58], DARK = [0.08, 0.08, 0.12], HAIR = [0.24, 0.16, 0.1];
+  const angLerp = (a, b, t) => { const d = ((b - a + Math.PI * 3) % (Math.PI * 2)) - Math.PI; return a + d * t; };
+  function projectTags(r, list) {
+    const vp = r.vpNow; if (!vp || !N.tags) return;
+    for (const P of list) {
+      const x = P.lx, y = P.y + 2.25, z = P.lz, cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+      let ok = cw > 0.2 && P.dist < 80;
+      if (ok) { const nx = (vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) / cw, ny = (vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) / cw; ok = Math.abs(nx) < 1.1 && Math.abs(ny) < 1.1;
+        if (ok) { if (!P.tag) { P.tag = el('div', 'mk-tag'); N.tags.appendChild(P.tag); } P.tag.textContent = P.name; P.tag.style.display = 'block'; P.tag.style.left = ((nx * 0.5 + 0.5) * 100).toFixed(2) + '%'; P.tag.style.top = ((1 - (ny * 0.5 + 0.5)) * 100).toFixed(2) + '%'; P.tag.style.opacity = String(Math.max(0.35, Math.min(1, 1.4 - P.dist / 60))); } }
+      if (!ok && P.tag) P.tag.style.display = 'none';
+    }
+  }
+  function draw(r) {
+    const w = G.world; if (!w || !N.on || !N.peers.size) return; const dt = Math.min(0.1, G.dtS || 0.016), k = 1 - Math.exp(-dt * 14), vis = [];
+    for (const P of N.peers.values()) {
+      if (!P.open || !P.hello || !P.has) continue;
+      const px = P.x, pz = P.z; P.x += (P.tx - P.x) * k; P.y += (P.ty - P.y) * k; P.z += (P.tz - P.z) * k; P.yaw = angLerp(P.yaw, P.ta, k); P.pitch += (P.tb - P.pitch) * k;
+      const mvd = Math.hypot(P.x - px, P.z - pz) / Math.max(dt, 1e-3), spd = Math.max(0, Math.min(8, mvd * 0.5 + P.spd * 0.5)); P.walk += dt * spd * 1.7; P.amp = (P.amp || 0) + (Math.min(1, spd / 2.6) - (P.amp || 0)) * Math.min(1, dt * 10);
+      P.lx = P.x - w.ox; P.lz = P.z - w.oz; P.dist = Math.hypot(P.lx - G.player.x, P.lz - G.player.z); if (P.dist > 140) continue; vis.push(P);
+      r.blob(P.lx, P.y, P.lz, 0.5); const lt = r.lightAt(P.lx, P.y + 0.9, P.lz), t = performance.now() / 1000, sw = Math.sin(P.walk) * P.amp * 0.95, crouch = P.sneak ? 1 : 0;
+      const base = M4.mul(M4.trans(P.lx, P.y - (crouch ? 0.08 : 0), P.lz), M4.rotY(P.yaw + Math.PI)), sc = P.color, shirt = sc, sleeve = [sc[0] * 0.9, sc[1] * 0.9, sc[2] * 0.9], pants = [0.2, 0.24, 0.42];
+      const part = (qx, qy, qz, ox, oy, oz, sx, sy, sz, col, rx, rz) => { let m = M4.mul(base, M4.trans(qx, qy, qz)); if (rx) m = M4.mul(m, M4.rotX(rx)); if (rz) m = M4.mul(m, M4.rotZ(rz)); m = M4.mul(m, M4.trans(ox, oy, oz)); r.box(M4.mul(m, M4.scale(sx, sy, sz)), col, lt); };
+      part(0, 1.125, 0, 0, 0, 0, 0.5, 0.75, 0.25, shirt, 0, 0);
+      const hp = -P.pitch * 0.9 + crouch * 0.18;
+      part(0, 1.5, 0, 0, 0.25, 0, 0.5, 0.5, 0.5, SKIN, hp, 0);
+      part(0, 1.5, 0, 0, 0.5, 0, 0.53, 0.13, 0.53, HAIR, hp, 0); part(0, 1.5, 0, 0, 0.3, -0.22, 0.53, 0.5, 0.1, HAIR, hp, 0);
+      part(0, 1.5, 0, -0.12, 0.3, 0.253, 0.1, 0.07, 0.02, DARK, hp, 0); part(0, 1.5, 0, 0.12, 0.3, 0.253, 0.1, 0.07, 0.02, DARK, hp, 0);
+      const breathe = Math.sin(t * 1.7) * 0.03;
+      for (const sd of [-1, 1]) {
+        const a = sd * sw * 1.1, z = sd * (0.06 + breathe);
+        part(sd * 0.375, 1.45, 0, 0, -0.2, 0, 0.25, 0.4, 0.25, sleeve, a, z); part(sd * 0.375, 1.45, 0, 0, -0.575, 0, 0.25, 0.35, 0.25, SKIN, a, z);
+        const l = -sd * sw * 1.05;
+        part(sd * 0.125, 0.75, 0, 0, -0.375, 0, 0.25, 0.75, 0.25, pants, l, 0); part(sd * 0.125, 0.75, 0, 0, -0.69, 0.015, 0.265, 0.12, 0.29, [0.12, 0.11, 0.13], l, 0);
+      }
+      if (P.held > 0) { const c = itemColor(P.held); part(0.375, 1.45, 0, 0, -0.78, 0.2, 0.2, 0.2, P.held < 256 ? 0.2 : 0.05, c, -sw * 1.1 - 0.6, 0); }
+    }
+    projectTags(r, vis);
+  }
+
+  /* ------------------------------------------------ chat + panel UI */
+  function addChat(who, text, sys) {
+    const box = $('mkchat-log'); if (!box) return; const d = el('div', 'mkc' + (sys ? ' sys' : '')); d.innerHTML = (who ? '<b>' + esc(who) + '</b> ' : '') + esc(text); box.appendChild(d);
+    while (box.children.length > 40) box.removeChild(box.firstChild); box.scrollTop = box.scrollHeight; setTimeout(() => d.classList.add('old'), 9000);
+  }
+  function openChat() {
+    const inp = $('mkchat-in'); if (!inp || !G.playing || G.paused || G.screenOpen) return; G.expectUnlock = !!document.pointerLockElement; try { document.exitPointerLock(); } catch (e) {}
+    for (const c in G.keys) G.keys[c] = false; $('mkchat').classList.add('typing'); inp.value = ''; inp.focus();
+  }
+  function closeChat(send) {
+    const inp = $('mkchat-in'), t = inp.value.trim(); $('mkchat').classList.remove('typing'); inp.blur();
+    if (send && t) { if (t[0] === '/') command(t); else { addChat(N.name, t); broadcast({k: 'c', t}); } }
+    if (G.playing && !G.paused) G.requestLock();
+  }
+  function command(t) {
+    const parts = t.slice(1).split(/\s+/), c = parts[0], a = parts.slice(1);
+    if (c === 'time') { const v = {day: 1500, noon: 6000, dusk: 12500, night: 15000}[a[0]]; if (v !== undefined) { G.dayTime = v; sendTime(); addChat('', '时间已设置: ' + a[0], true); } else addChat('', '/time day|noon|dusk|night', true); }
+    else if (c === 'tp') { const P = [...N.peers.values()].find(q => q.hello && q.name === a.join(' ')); if (P && P.has) { G.player.teleport([P.x - G.world.ox, P.y + 0.2, P.z - G.world.oz]); addChat('', '已传送到 ' + P.name, true); } else addChat('', '/tp 玩家名', true); }
+    else if (c === 'list') addChat('', '在线: ' + [N.name + ' (我)'].concat([...N.peers.values()].filter(q => q.hello).map(q => q.name)).join(', '), true);
+    else addChat('', '可用命令: /time /tp /list', true);
+  }
+  function stat() {
+    const peers = [...N.peers.values()].filter(q => q.open && q.hello);
+    return {n: peers.length + 1, peers, buses: N.buses.map(b => ({label: b.label || '本机标签页', st: b.state || 'ok'}))};
+  }
+  function refreshPanel() {
+    const s = stat(), badge = $('mkbadge'); if (badge) { badge.textContent = '🌐 ' + (N.on ? s.n + ' 人在线' : '联机关闭'); badge.className = s.n > 1 ? 'on' : ''; }
+    const pn = $('mkpanel'); if (!pn || pn.style.display !== 'flex') return;
+    $('mkp-st').innerHTML = '房间 <code>' + esc(N.room) + '</code> · 种子 ' + esc(String(G.meta.seed)) + ' · 我的 ID <code>' + N.id.slice(0, 6) + '</code><br>信令通道: ' + s.buses.map(b => '<span class="' + (b.st === 'ok' ? 'g' : b.st === 'connecting' ? 'y' : 'r') + '">' + esc(b.label) + (b.st === 'ok' ? ' ✔' : b.st === 'connecting' ? ' …' : ' ✖') + '</span>').join(' · ');
+    $('mkp-list').innerHTML = '<li><i style="background:#7CFC9A"></i>' + esc(N.name) + ' <small>(你)</small></li>' + s.peers.map(q => '<li><i style="background:rgb(' + q.color.map(v => Math.round(v * 255)).join(',') + ')"></i>' + esc(q.name) + ' <small>' + (q.rtt ? q.rtt + ' ms' : '连接中') + '</small></li>').join('');
+  }
+  function openPanel() { if (G.playing && !G.paused) G.pause(); const pn = $('mkpanel'); if (!pn) return; pn.style.display = 'flex'; refreshPanel(); }
+  const pack = o => 'MK4:' + btoa(unescape(encodeURIComponent(JSON.stringify(o))));
+  const unpack = s => JSON.parse(decodeURIComponent(escape(atob(String(s).trim().replace(/^MK4:/, '')))));
+  const waitIce = pc => new Promise(res => { if (pc.iceGatheringState === 'complete') return res(); const t = setTimeout(res, 6000); pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } }); });
+  async function manualHost() { if (N.manualP) drop(N.manualP, null); const P = mkPeer('m:' + rnd(8), true); P.manual = true; N.manualP = P; const o = await P.pc.createOffer(); await P.pc.setLocalDescription(o); await waitIce(P.pc); return pack({d: P.pc.localDescription}); }
+  async function manualJoin(code) { const o = unpack(code), P = mkPeer('m:' + rnd(8), false); P.manual = true; await P.pc.setRemoteDescription(o.d); const a = await P.pc.createAnswer(); await P.pc.setLocalDescription(a); await waitIce(P.pc); return pack({d: P.pc.localDescription}); }
+  async function manualFinish(code) { const o = unpack(code); if (!N.manualP) throw new Error('请先生成邀请码'); await N.manualP.pc.setRemoteDescription(o.d); }
+
+  function buildUI() {
+    const css = el('style'); css.textContent = `
+#mkbadge{position:absolute;top:8px;right:8px;z-index:26;font:600 12px system-ui,sans-serif;color:#cfe;background:rgba(10,16,24,.62);border:1px solid #345;border-radius:14px;padding:4px 10px;cursor:pointer;backdrop-filter:blur(4px);user-select:none}
+#mkbadge.on{color:#7CFC9A;border-color:#3a7}
+#mkchat{position:absolute;left:10px;bottom:96px;width:min(440px,56%);z-index:14;font:13px/1.45 system-ui,sans-serif;color:#fff;pointer-events:none}
+#mkchat-log{max-height:150px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end}
+#mkchat .mkc{background:rgba(0,0,0,.42);padding:1px 7px;margin-top:1px;text-shadow:1px 1px 0 #000;transition:opacity 1s;border-radius:2px}
+#mkchat .mkc b{color:#9fe}#mkchat .mkc.sys{color:#ffd37a}#mkchat:not(.typing) .mkc.old{opacity:0}
+#mkchat.typing #mkchat-log{overflow:auto}#mkchat.typing .mkc.old{opacity:1}
+#mkchat-in{display:none;width:100%;box-sizing:border-box;margin-top:4px;background:rgba(0,0,0,.7);color:#fff;border:1px solid #6a8;padding:5px 8px;font:13px system-ui,sans-serif;pointer-events:auto;outline:none}
+#mkchat.typing #mkchat-in{display:block}
+#mktags{position:absolute;inset:0;pointer-events:none;z-index:8;overflow:hidden}
+.mk-tag{position:absolute;transform:translate(-50%,-100%);font:600 12px system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.5);padding:1px 7px;border-radius:9px;text-shadow:0 1px 2px #000;white-space:nowrap;display:none}
+#mkpanel{display:none;position:absolute;inset:0;z-index:60;align-items:center;justify-content:center;background:rgba(3,6,12,.72);backdrop-filter:blur(3px)}
+#mkpanel .box{width:min(560px,92%);max-height:92%;overflow:auto;background:#121a26;border:1px solid #3a5;border-radius:12px;padding:16px 18px;color:#dfe;font:13px/1.55 system-ui,sans-serif;pointer-events:auto}
+#mkpanel h3{margin:0 0 6px;font-size:18px;color:#7CFC9A}#mkpanel code{background:#0a0f16;padding:1px 6px;border-radius:4px;color:#ffd37a}
+#mkpanel ul{list-style:none;margin:8px 0;padding:0}#mkpanel li{padding:3px 0}#mkpanel li i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:8px;vertical-align:-2px}
+#mkpanel small{opacity:.6}#mkpanel .g{color:#7CFC9A}#mkpanel .y{color:#ffd37a}#mkpanel .r{color:#ff7b7b}
+#mkpanel textarea{width:100%;box-sizing:border-box;height:54px;background:#0a0f16;color:#bde;border:1px solid #345;border-radius:6px;font:11px monospace;margin:4px 0}
+#mkpanel button{background:#2b6b3f;color:#fff;border:0;border-radius:6px;padding:6px 12px;margin:2px 4px 2px 0;cursor:pointer;font:600 12px system-ui}
+#mkpanel button:hover{background:#38905a}#mkpanel details{margin-top:10px;border-top:1px solid #234;padding-top:8px}#mkpanel summary{cursor:pointer;color:#9cf}`;
+    document.head.appendChild(css); const app = $('app');
+    N.tags = el('div'); N.tags.id = 'mktags'; app.appendChild(N.tags);
+    const badge = el('div'); badge.id = 'mkbadge'; badge.title = '联机面板 (P)'; badge.onclick = e => { e.stopPropagation(); openPanel(); }; app.appendChild(badge);
+    const chat = el('div'); chat.id = 'mkchat'; chat.innerHTML = '<div id="mkchat-log"></div><input id="mkchat-in" maxlength="200" autocomplete="off" placeholder="输入消息, Enter 发送, Esc 取消 · /time /tp /list">'; app.appendChild(chat);
+    const inp = $('mkchat-in'); inp.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); closeChat(true); } else if (e.key === 'Escape') { e.preventDefault(); closeChat(false); } }); inp.addEventListener('keyup', e => e.stopPropagation());
+    const pn = el('div'); pn.id = 'mkpanel'; pn.innerHTML = `<div class="box"><h3>🌐 联机 · Multiplayer</h3>
+<div>所有人 <b>复制同一份 Kaggle 代码并运行</b> → 同一种子 / 同一房间 → 自动互联。只同步玩家姿态、方块修改、聊天与时钟 (世界本身由种子确定, 零流量)。</div>
+<div id="mkp-st" style="margin:8px 0"></div><b>在线玩家</b><ul id="mkp-list"></ul>
+<div style="opacity:.8">按 <b>Enter</b> 聊天 · <b>P</b> 打开本面板 · 命令: /time day|night · /tp 玩家名 · /list</div>
+<details><summary>🔧 手动配对 (信令被网络拦截时的保底方案, 无需任何服务器)</summary>
+<div><b>房主</b>: <button id="mkp-gen">① 生成邀请码</button></div><textarea id="mkp-o" readonly placeholder="邀请码"></textarea>
+<div><b>访客</b>: 粘贴邀请码 → <button id="mkp-join">② 生成应答码</button></div><textarea id="mkp-i" placeholder="粘贴房主的邀请码"></textarea><textarea id="mkp-a" readonly placeholder="应答码 (发回给房主)"></textarea>
+<div><b>房主</b>: 粘贴应答码 → <button id="mkp-fin">③ 完成连接</button></div><textarea id="mkp-f" placeholder="粘贴访客的应答码"></textarea><div id="mkp-msg" class="y"></div></details>
+<div style="margin-top:12px"><button id="mkp-close">关闭</button></div></div>`;
+    app.appendChild(pn); pn.addEventListener('mousedown', e => e.stopPropagation()); pn.addEventListener('keydown', e => e.stopPropagation()); pn.addEventListener('keyup', e => e.stopPropagation());
+    const msg = t => { $('mkp-msg').textContent = t; };
+    $('mkp-close').onclick = () => { pn.style.display = 'none'; };
+    $('mkp-gen').onclick = async () => { msg('正在收集网络候选 (最多 6 秒)…'); try { $('mkp-o').value = await manualHost(); msg('已生成: 把邀请码发给对方, 等对方回传应答码'); } catch (e) { msg('失败: ' + e.message); } };
+    $('mkp-join').onclick = async () => { msg('正在生成应答码…'); try { $('mkp-a').value = await manualJoin($('mkp-i').value); msg('已生成: 把应答码发回房主, 房主点 ③ 即可连通'); } catch (e) { msg('失败: ' + e.message); } };
+    $('mkp-fin').onclick = async () => { try { await manualFinish($('mkp-f').value); msg('已提交, 连接建立中…'); } catch (e) { msg('失败: ' + e.message); } };
+    window.addEventListener('keydown', e => { if (e.code === 'Escape' && pn.style.display === 'flex' && e.target !== inp && !/^(TEXTAREA|INPUT)$/.test(e.target.tagName || '')) { pn.style.display = 'none'; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+    window.addEventListener('keydown', e => {
+      if (!G.playing || e.target === inp || /^(TEXTAREA|INPUT|SELECT)$/.test(e.target.tagName || '')) return;
+      if (e.code === 'Enter' && !G.paused && !G.screenOpen && !G.player.dead) { e.preventDefault(); openChat(); }
+      else if (e.code === 'KeyP' && !e.repeat && pn.style.display !== 'flex') { e.preventDefault(); openPanel(); }
+    });
+    const wrap = (obj, name, fn) => { const o = obj[name].bind(obj); obj[name] = function () { o.apply(obj, arguments); try { fn(); } catch (e) {} }; };
+    const addBtn = (anchor, before) => { const a = $(anchor); if (!a || $('b_mp')) return; const b = el('button', 'big alt', '🌐 联机 (P)'); b.id = 'b_mp'; b.type = 'button'; b.onclick = () => openPanel(); a.parentNode.insertBefore(b, before ? a : a.nextSibling); };
+    wrap(MENU, 'title', () => addBtn('b_crea', false)); wrap(MENU, 'pause', () => addBtn('p_save', true));
+  }
+
+  function start() {
+    if (N.started) return; N.started = true;
+    const seed = String(G.meta.seed >>> 0); N.room = cfg.room || ('seed-' + seed); N.seedKey = seed; N.topic = 'mk4/' + hash53('mk4|' + N.room + '|' + seed);
+    N.name = (cfg.name || '').trim() || ('玩家' + N.id.slice(0, 3).toUpperCase());
+    try { buildUI(); } catch (e) { console.warn('net ui', e); }
+    if (!cfg.enabled || typeof RTCPeerConnection === 'undefined') { const b = $('mkbadge'); if (b) b.textContent = '🌐 联机不可用'; return; }
+    if (G.world) G.world.onEdit = localEdit;
+    try { if (typeof BroadcastChannel !== 'undefined') { const bc = new BroadcastChannel(N.topic); bc.onmessage = e => onSig(e.data); N.buses.push({label: '本机标签页', state: 'ok', send: s => { try { bc.postMessage(s); } catch (e) {} }}); } } catch (e) {}
+    for (const u of (cfg.brokers && cfg.brokers.length ? cfg.brokers : DEFAULT_BROKERS)) { try { N.buses.push(new Mqtt(u, N.topic, onSig)); } catch (e) {} }
+    N.on = true; refreshPanel();
+    const hi = () => { if (N.peers.size < 7) sig({t: 'hi'}); }; setTimeout(hi, 1200); setTimeout(hi, 3500); setInterval(hi, 8000);
+    setInterval(() => { const now = performance.now(); for (const P of [...N.peers.values()]) { if (!P.open && now - P.born > 25000) drop(P, null); else if (P.open && now - P.seen > 20000) drop(P, '超时'); }
+      broadcast({k: 'pi', t: performance.now()}); if (!G.playing) sendState(true); refreshPanel(); }, 1500);
+    addChat('', '联机已启用 · 房间 ' + N.room + ' · 你是 ' + N.name, true);
+  }
+  return Object.assign(N, {start, tick, draw, reapply, openPanel, manualHost, manualJoin, manualFinish, stat});
+})();
 
 boot();
 
@@ -3972,10 +4309,12 @@ def write(path, text):
 
 
 # ---------------------------------------------------------------- toolchain bootstrap (v3)
-INSTALL = bool(CONFIG.get("AUTO_INSTALL", CONFIG.get("TRY_INSTALL_RUST", False)))
+INSTALL = bool(CONFIG.get("AUTO_INSTALL", CONFIG.get("TRY_INSTALL_RUST", False))) and os.environ.get("MK_AUTO_INSTALL", "1").lower() not in ("0", "false", "no")
 EXTRA_RUSTC = ["~/.cargo/bin/rustc", "/usr/local/cargo/bin/rustc", "/opt/rust/bin/rustc"]
-C_FLAGS = [["-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC"], ["-O3", "-ffp-contract=off", "-shared", "-fPIC"], ["-O2", "-ffp-contract=off", "-shared", "-fPIC"]]
-CXX_FLAGS = [["-O3", "-march=native", "-std=c++17", "-shared", "-fPIC"], ["-O2", "-std=c++17", "-shared", "-fPIC"]]
+C_FLAGS = [["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-funroll-loops", "-shared", "-fPIC"],
+           ["-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC"], ["-O3", "-ffp-contract=off", "-shared", "-fPIC"], ["-O2", "-ffp-contract=off", "-shared", "-fPIC"]]
+CXX_FLAGS = [["-O3", "-march=native", "-fno-math-errno", "-funroll-loops", "-std=c++17", "-shared", "-fPIC"],
+            ["-O3", "-march=native", "-std=c++17", "-shared", "-fPIC"], ["-O2", "-std=c++17", "-shared", "-fPIC"]]
 RUST_FLAGS = [["-C", "opt-level=3", "-C", "target-cpu=native", "-C", "codegen-units=1", "--edition", "2021"], ["-O", "--edition", "2021"]]
 
 
@@ -4029,6 +4368,7 @@ def detect_tools(work):
 
 
 def install_missing(log, tools, work):
+    """v4: apt (gcc/g++/node) and rustup run CONCURRENTLY, minimal package sets, every step independent."""
     need = [k for k in ("cc", "cxx", "rustc", "node", "tsc") if not tools[k]]
     if not need or not INSTALL:
         return tools
@@ -4038,23 +4378,36 @@ def install_missing(log, tools, work):
         return tools
     root = getattr(os, "geteuid", lambda: 1)() == 0
     sudo = "" if root else ("sudo -n " if shutil.which("sudo") else "")
-    if not tools["cc"] or not tools["cxx"]:
-        log.say("installing build-essential (gcc/g++) ...")
-        sh("%sapt-get update -qq && %sapt-get install -y -qq build-essential" % (sudo, sudo), 900)
-    if not tools["node"]:
-        log.say("installing nodejs ...")
-        sh("%sapt-get install -y -qq nodejs npm || conda install -y -q -c conda-forge nodejs" % sudo, 900)
-    if not tools["rustc"]:
-        log.say("installing rustc via rustup (minimal profile) ...")
-        sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal", 900)
-        os.environ["PATH"] = os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.cargo/bin")
+
+    def do_apt():
+        if not tools["cc"] or not tools["cxx"]:
+            log.say("apt: installing gcc / g++ (no-recommends) ...")
+            sh("%sapt-get update -qq && %sapt-get install -y -qq --no-install-recommends gcc g++ libc6-dev make" % (sudo, sudo), 900)
+        if not tools["node"]:
+            log.say("apt: installing nodejs ...")
+            code, _ = sh("%sapt-get install -y -qq --no-install-recommends nodejs npm" % sudo, 900)
+            if code != 0 or not shutil.which("node"):
+                sh("conda install -y -q -c conda-forge nodejs", 900)
+
+    def do_rust():
+        if not tools["rustc"]:
+            log.say("rustup: installing rustc (minimal profile) in parallel ...")
+            sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path", 900)
+            os.environ["PATH"] = os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.cargo/bin")
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(2) as ex:
+            list(ex.map(lambda f: f(), (do_apt, do_rust)))
+    except Exception as e:
+        log.say("auto-install error: %s" % e)
     tools = detect_tools(work)
     if tools["node"] and not tools["tsc"] and shutil.which("npm"):
         log.say("installing typescript ...")
         sh("npm install --no-audit --no-fund --prefix '%s' typescript" % work, 400)
         tools = detect_tools(work)
     still = [k for k in need if not tools[k]]
-    log.stage("Setup", "toolchain auto-install", (time.time() - t0) * 1000, not still, "installed: %s" % (", ".join(k for k in need if tools[k]) or "-") + ("  | still missing: " + ",".join(still) if still else ""))
+    log.stage("Setup", "toolchain auto-install (parallel)", (time.time() - t0) * 1000, not still, "installed: %s" % (", ".join(k for k in need if tools[k]) or "-") + (" | still missing: " + ",".join(still) if still else ""))
     return tools
 
 
@@ -4357,7 +4710,9 @@ def analyse(blocks, region_cols):
 
 # ----------------------------------------------------------------------------------- page
 def build_page(meta, world_b64, biomes_b64, bake, flags, photo_js=""):
-    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags}
+    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags,
+            "net": {"enabled": bool(CONFIG.get("MULTIPLAYER", True)), "room": str(CONFIG.get("ROOM", "") or ""), "name": str(CONFIG.get("PLAYER_NAME", "") or ""),
+                    "brokers": [str(x) for x in (CONFIG.get("BROKERS") or [])], "ice": list(CONFIG.get("ICE") or [])}}
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     return GAME_TEMPLATE.replace("/*__MK_DATA__*/null", payload).replace("/*__MK_PHOTO__*/", photo_js.replace("</", "<\\/"))
 
@@ -4380,7 +4735,7 @@ def main():
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v3  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v4  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     out = out_dir()
     work = os.path.join(out, "minekaggle_build")
     try:
@@ -4429,7 +4784,7 @@ def main():
     meta["stages"] = log.stages
 
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v3.html")
+    path = os.path.join(out, "minekaggle_v4.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
@@ -4437,8 +4792,11 @@ def main():
     except Exception as e:
         log.say("could not write html: %s" % e)
     log.say("pipeline: %s" % meta["pipeline"])
-    info = ("<b style='color:#7CFC9A'>MineKaggle v3</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; file: minekaggle_v3.html</span>") % (meta["pipeline"], seed)
+    if CONFIG.get("MULTIPLAYER", True):
+        room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
+        log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
+    info = ("<b style='color:#7CFC9A'>MineKaggle v4</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v4.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
