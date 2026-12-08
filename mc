@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v4   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v5   -   infinite voxel world for a CPU-only Kaggle notebook
 # -------------------------------------------------------------------------------------
+#  v5 "Aurora": SAME world, SAME saves, SAME controls, SAME multiplayer - smoother, brighter, faster to build.
+#     * flowing water (advected 3-layer normals, current-driven glitter), flowing lava (domain-warped crust + pulsing heat),
+#       night-time aurora curtains in the sky, chunk dissolve-in (no more terrain pop-in)
+#     * frame pacing: hitch-resistant dt filter, finer dynamic-resolution steps (0.05) that react faster to overload
+#     * toolchain: 3 parallel install lanes (apt | rustup | node tarball + tsc), rustc and g++ compile WHILE gcc bakes,
+#       hash-keyed build cache (re-runs skip every compiler), finer work-stealing bands for the multi-core C bake
 #  v4 "Zenith": SAME world, SAME saves, SAME controls - deeper, not bigger.
 #     * multiplayer with zero servers: everybody pastes THIS cell -> same seed -> same room -> WebRTC mesh
 #       (signalling over public MQTT + BroadcastChannel, manual copy/paste pairing as the last resort)
@@ -27,7 +33,7 @@
 #  The browser verifies "C/Rust == JS" byte for byte at start-up.  Every native stage has a
 #  fallback, so the game ALWAYS starts, even if gcc / rustc / g++ are missing.
 # =====================================================================================
-import os, sys, re, time, json, zlib, base64, struct, shutil, subprocess, platform, html as _html
+import os, sys, re, time, json, zlib, base64, struct, shutil, subprocess, platform, hashlib, glob, html as _html
 
 CONFIG = {
     "SEED": 20240607,            # world seed (any integer)
@@ -37,6 +43,8 @@ CONFIG = {
     "NATIVE_OPT": True,          # -O3 -march=native (C, C++) and opt-level=3 + target-cpu=native (Rust); falls back to -O2 automatically
     "THREADS": 0,                # worker threads for the C bake (0 = all cores)
     "VERIFY_JS": True,           # let node run gen.js and prove it is byte-identical to the C / Rust output
+    "CACHE": True,               # v5: reuse compiled .so / binaries when source + compiler + CPU are unchanged (re-runs start in ~1 s)
+    "PARALLEL_BUILD": True,      # v5: rustc and g++ compile in the background while gcc builds and bakes the terrain
     "IFRAME_HEIGHT": 820,        # height of the game window inside the notebook
     "SHOW": True,                # display the game inside the notebook output
     # ---- v4 multiplayer: every player pastes the SAME cell. Same SEED (+ same ROOM) = same world = same room.
@@ -783,7 +791,7 @@ GAME_TEMPLATE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MineKaggle v4</title>
+<title>MineKaggle v5</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none;-webkit-user-select:none}
@@ -884,7 +892,7 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
   <div id="cursor"></div>
   <div id="menu"></div>
   <div id="loading">
-    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v4</small></div>
+    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v5</small></div>
     <div id="lbarw"><div id="lbar"></div></div>
     <div id="lt">启动中…</div>
   </div>
@@ -2272,7 +2280,7 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-uniform sampler2D uTex, uShadow, uNrm; uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump, uBevel;
+uniform sampler2D uTex, uShadow, uNrm; uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump, uBevel, uFade;
 uniform vec3 uSkyTint, uFog, uSunDir, uSunCol, uCam, uHorC, uZenC; uniform vec2 uFogR, uShTexel;
 varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
 float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
@@ -2303,6 +2311,7 @@ mat3 cotFrame(vec3 N, vec3 p, vec2 uv){ vec3 dp1=dFdx(p), dp2=dFdy(p); vec2 du1=
   float im=inversesqrt(max(max(dot(T,T),dot(B,B)),1e-12)); return mat3(T*im,B*im,N); }
 #endif
 void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
+ if(uFade<0.999&&ign(gl_FragCoord.xy)>uFade) discard;   /* v5: dissolve-in of fresh chunks */
  if(uPass<0.5&&t.a<0.5) discard;
  vec3 vd=normalize(vP-uCam); vec3 alb=t.rgb; vec3 N=vN; float shiny=0.0; float rel=1.0; float bevA=0.0;
 #ifdef HQ
@@ -2329,13 +2338,21 @@ void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa
  lc*=mix(0.84,1.04,rel);
  vec3 c=alb*lc*vL.z*(1.0-bevA*0.12); float a=1.0;
  if(shiny>0.05){ vec3 H=normalize(uSunDir-vd); float nh=max(dot(N,H),0.0); c+=uSunCol*alb*pow(nh,36.0)*shiny*0.9*uSunI*sh*open*ndlG*(1.0+uHDR*1.5); }
- if(fl>1.5&&fl<2.5){ float shm=0.85+0.15*sin(vW.x*3.0+uTime*2.0)*sin(vW.z*3.0+uTime*1.6); c=alb*shm*1.15*(1.0+0.5*uHDR); }
+ if(fl>1.5&&fl<2.5){ vec2 lq=(abs(vN.y)>0.5)?vW.xz:vec2(vW.x+vW.z,vW.y); float lt=uTime*0.11;
+   vec2 lw=vec2(vn2(lq*1.3+vec2(lt,0.0)),vn2(lq*1.3+vec2(7.7,-lt)))-0.5;
+   float c1=vn2(lq*2.2+lw*2.4+vec2(lt,-lt*0.7)); float c2=vn2(lq*5.1-lw*1.6+vec2(-lt*1.7,lt));
+   float heat=smoothstep(0.34,0.78,c1*0.68+c2*0.32); float pul=0.92+0.08*sin(uTime*1.7+c1*6.0);
+   c=mix(alb*0.62,alb*1.55+vec3(0.18,0.05,0.0),heat)*pul*1.15*(1.0+0.5*uHDR); }
  if(uPass>0.5){
    c*=0.9+0.1*sin(vW.x*2.3+uTime*1.3)*sin(vW.z*2.1+uTime*1.1);
    vec2 wp=vW.xz; float tm=uTime;
    vec2 g=vec2(cos(wp.x*1.9+tm*1.7)*0.9+cos((wp.x+wp.y)*3.1-tm*2.3)*0.45+cos(wp.x*7.3+tm*3.1)*0.12, cos(wp.y*2.2-tm*1.5)*0.9+cos((wp.x+wp.y)*3.1-tm*2.3)*0.45+cos(wp.y*8.1-tm*2.9)*0.12)*0.04*step(0.5,vN.y);
    vec2 g2=vec2(cos(wp.x*5.7+wp.y*2.9+tm*2.6)+cos(wp.x*11.3-wp.y*7.1-tm*3.4)*0.6, cos(wp.y*6.1-wp.x*3.3-tm*2.2)+cos(wp.y*12.9+wp.x*5.3+tm*3.7)*0.6)*0.012*step(0.5,vN.y);
-   vec3 Nw=normalize(vN+vec3(g.x+g2.x,0.0,g.y+g2.y));
+   vec2 q1=wp*0.55+vec2(0.90,0.55)*tm*0.30, q2=wp*1.35*mat2(0.8,-0.6,0.6,0.8)+vec2(-0.70,0.90)*tm*0.42, q3=wp*3.1+vec2(0.40,-1.0)*tm*0.70; const float e0=0.06;
+   float hh=vn2(q1)*0.55+vn2(q2)*0.30+vn2(q3)*0.15;
+   vec2 fg=vec2(vn2(q1+vec2(e0,0.0))*0.55+vn2(q2+vec2(e0,0.0))*0.30+vn2(q3+vec2(e0,0.0))*0.15-hh, vn2(q1+vec2(0.0,e0))*0.55+vn2(q2+vec2(0.0,e0))*0.30+vn2(q3+vec2(0.0,e0))*0.15-hh)*(0.055/e0)*step(0.5,vN.y);
+   c*=0.94+0.12*hh;
+   vec3 Nw=normalize(vN+vec3(g.x+g2.x+fg.x,0.0,g.y+g2.y+fg.y));
    float fr=pow(1.0-clamp(dot(-vd,Nw),0.0,1.0),5.0)*0.96+0.04;
    vec3 R=reflect(vd,Nw); vec3 skyc=mix(uHorC,uZenC,pow(clamp(R.y,0.0,1.0),0.5))*max(uDay,0.2);
    float rs=max(dot(R,uSunDir),0.0);
@@ -2379,6 +2396,10 @@ void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);
    c=mix(c,cc,cov*0.88); }
  if(d.y>0.03){ vec2 cu=d.xz/(d.y+0.22)*2.6+vec2(uTime*0.0035,uTime*0.0012); float ci=fbm(vec2(cu.x*0.45,cu.y*2.4)+3.7); float cir=smoothstep(0.52,0.82,ci)*smoothstep(0.03,0.30,d.y)*0.42;
    vec3 cc2=mix(uHor,vec3(1.0),0.8)*uCloudL*1.04+vec3(1.0,0.78,0.55)*pow(sd,5.0)*0.30*uDayF*uDusk; c=mix(c,cc2,cir); }
+ if(uStars>0.15&&d.y>0.06){ vec2 ap=d.xz/(d.y+0.30)*1.6; float sw=fbm(vec2(ap.x*0.7+uTime*0.025,2.0)); float cen=0.15+0.55*sw;
+   float cur=exp(-pow((ap.y-cen)*2.4,2.0)); float ray=0.55+0.45*vn(vec2(ap.x*11.0+sw*6.0,uTime*0.35)); float pls=0.75+0.25*sin(uTime*0.4+ap.x*1.7);
+   vec3 ac=mix(vec3(0.12,1.0,0.55),vec3(0.62,0.28,0.95),smoothstep(0.0,0.9,ap.y-cen+0.35));
+   c+=ac*cur*ray*pls*smoothstep(0.15,0.55,uStars)*smoothstep(0.06,0.32,d.y)*0.20*(1.0+uHDR*0.7); }
  gl_FragColor=vec4(c,0.0); }`;
 const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
 void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); vLP=aPos; vLN=aNor; gl_Position=uVP*w; }`;
@@ -2576,8 +2597,8 @@ class Renderer {
     this.tAcc += dt; if (this.tAcc < 0.5) return; this.tAcc = 0;
     const tgt = 1000 / Math.min(this.hz, 90), ms = this.ema * 1000; this.ceilT -= 0.5;
     if (ms > tgt * 1.17) { this.bad++; this.good = 0; } else if (ms < tgt * 1.04) { this.good++; this.bad = 0; } else { this.good = 0; this.bad = 0; }
-    if (this.bad >= 2 && this.scale > this.scaleMin + 1e-6) { this.scale = Math.max(this.scaleMin, +(this.scale - 0.1).toFixed(2)); this.ceil = this.scale; this.ceilT = 40; this.bad = 0; this.ema = 0; }
-    else if (this.good >= 6 && this.scale < this.scaleMax - 1e-6 && (this.scale < this.ceil - 1e-6 || this.ceilT <= 0)) { this.scale = Math.min(this.scaleMax, +(this.scale + 0.1).toFixed(2)); if (this.ceilT <= 0) this.ceil = 9; this.good = 0; this.ema = 0; }
+    if (this.bad >= (ms > tgt * 1.6 ? 1 : 2) && this.scale > this.scaleMin + 1e-6) { this.scale = Math.max(this.scaleMin, +(this.scale - (ms > tgt * 1.6 ? 0.15 : 0.05)).toFixed(2)); this.ceil = this.scale; this.ceilT = 40; this.bad = 0; this.ema = 0; }
+    else if (this.good >= 8 && this.scale < this.scaleMax - 1e-6 && (this.scale < this.ceil - 1e-6 || this.ceilT <= 0)) { this.scale = Math.min(this.scaleMax, +(this.scale + 0.05).toFixed(2)); if (this.ceilT <= 0) this.ceil = 9; this.good = 0; this.ema = 0; }
   }
   /* ---------------- chunk meshing ---------------- */
   meshChunk(cx, cz) {
@@ -2671,7 +2692,7 @@ class Renderer {
   buildChunk(cx, cz) {
     const gl = this.gl, k = cx * this.w.ccz + cz, m = this.meshChunk(cx, cz);
     let c = this.chunks[k];
-    if (!c) c = this.chunks[k] = {vb: gl.createBuffer(), wb: gl.createBuffer(), n: 0, wn: 0, cx, cz, d: 0};
+    if (!c) c = this.chunks[k] = {vb: gl.createBuffer(), wb: gl.createBuffer(), n: 0, wn: 0, cx, cz, d: 0, born: performance.now()};
     gl.bindBuffer(gl.ARRAY_BUFFER, c.vb); gl.bufferData(gl.ARRAY_BUFFER, m.o, gl.STATIC_DRAW); c.n = m.on;
     gl.bindBuffer(gl.ARRAY_BUFFER, c.wb); gl.bufferData(gl.ARRAY_BUFFER, m.wt, gl.STATIC_DRAW); c.wn = m.wn;
     this.stats.meshed++;
@@ -2809,12 +2830,13 @@ class Renderer {
     gl.uniform3f(W.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(W.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(W.uSunI, sunI);
     gl.uniform3f(W.uHorC, sp.hor[0], sp.hor[1], sp.hor[2]); gl.uniform3f(W.uZenC, sp.zen[0], sp.zen[1], sp.zen[2]);
     gl.uniform1f(W.uSh, useSh ? 1 : 0); const ss = this.sh ? 1 / this.sh.size : 0; gl.uniform2f(W.uShTexel, ss, ss);
-    gl.uniform1f(W.uPass, 0); gl.uniform3f(W.uMO, 0, 0, 0); gl.uniform1f(W.uUnder, fr.under ? 1 : 0); gl.uniform1f(W.uHDR, this.hdr ? 1 : 0); gl.uniform1f(W.uBump, this.bump ? 1 : 0); gl.uniform1f(W.uBevel, this.bump ? (this.bevel || 0) : 0);
+    gl.uniform1f(W.uPass, 0); gl.uniform1f(W.uFade, 1); gl.uniform3f(W.uMO, 0, 0, 0); gl.uniform1f(W.uUnder, fr.under ? 1 : 0); gl.uniform1f(W.uHDR, this.hdr ? 1 : 0); gl.uniform1f(W.uBump, this.bump ? 1 : 0); gl.uniform1f(W.uBevel, this.bump ? (this.bevel || 0) : 0);
     for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
     const bindV = vb => { gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 24, 20); };
     let tris = 0;
-    for (const c of vis) if (c.n) { gl.uniform3f(W.uMO, c.cx * 16, 0, c.cz * 16); bindV(c.vb); gl.drawArrays(gl.TRIANGLES, 0, c.n); tris += c.n / 3; }
-    gl.uniform3f(W.uMO, 0, 0, 0);
+    const nowMs = performance.now(), fadeOf = tile ? () => 1 : c => { const a = (nowMs - (c.born || 0)) / 650; return a >= 1 ? 1 : a <= 0 ? 0 : a * a * (3 - 2 * a); };
+    for (const c of vis) if (c.n) { gl.uniform1f(W.uFade, fadeOf(c)); gl.uniform3f(W.uMO, c.cx * 16, 0, c.cz * 16); bindV(c.vb); gl.drawArrays(gl.TRIANGLES, 0, c.n); tris += c.n / 3; }
+    gl.uniform1f(W.uFade, 1); gl.uniform3f(W.uMO, 0, 0, 0);
     // crack overlay
     if (fr.crack) {
       const key = fr.crack.x + ',' + fr.crack.y + ',' + fr.crack.z + ',' + fr.crack.stage;
@@ -2844,7 +2866,8 @@ class Renderer {
     p = this.pWorld; gl.useProgram(p); gl.uniform1f(p.u.uPass, 1);
     for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
     if (fr.under === 'water') gl.disable(gl.CULL_FACE);
-    for (let i = vis.length - 1; i >= 0; i--) { const c = vis[i]; if (c.wn) { gl.uniform3f(p.u.uMO, c.cx * 16, 0, c.cz * 16); bindV(c.wb); gl.drawArrays(gl.TRIANGLES, 0, c.wn); tris += c.wn / 3; } }
+    for (let i = vis.length - 1; i >= 0; i--) { const c = vis[i]; if (c.wn) { gl.uniform1f(p.u.uFade, fadeOf(c)); gl.uniform3f(p.u.uMO, c.cx * 16, 0, c.cz * 16); bindV(c.wb); gl.drawArrays(gl.TRIANGLES, 0, c.wn); tris += c.wn / 3; } }
+    gl.uniform1f(p.u.uFade, 1);
     gl.uniform3f(p.u.uMO, 0, 0, 0);
     gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE);
     for (let i = 0; i < 3; i++) gl.disableVertexAttribArray(i);
@@ -3326,7 +3349,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v4  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v5  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -3527,7 +3550,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v4 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v5 · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -3877,7 +3900,7 @@ function initInput() {
 let lastT = performance.now(), fpsAcc = 0, fpsN = 0;
 function loop(now) {
   requestAnimationFrame(loop);
-  const raw = Math.min(0.1, (now - lastT) / 1000); lastT = now; G.dtS = G.dtS ? (Math.abs(raw - G.dtS) > G.dtS * 0.5 ? raw : G.dtS + (raw - G.dtS) * 0.35) : raw; let dt = Math.min(0.05, G.dtS); G.time += dt;   /* v3: de-jittered frame time */
+  const raw = Math.min(0.1, (now - lastT) / 1000); lastT = now; G.dtS = G.dtS ? (Math.abs(raw - G.dtS) > G.dtS * 0.5 ? (raw > G.dtS ? G.dtS * 1.35 : G.dtS * 0.8) : G.dtS + (raw - G.dtS) * 0.35) : raw;   /* v5: a single hitch can no longer teleport the player / jerk the water clock */ let dt = Math.min(0.05, G.dtS); G.time += dt;   /* v3: de-jittered frame time */
   fpsAcc += raw; fpsN++; if (fpsAcc > 0.5) { G.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
   const w = G.world, p = G.player, r = G.renderer, k = G.keys;
   if (G.loading || G.capturing) return;
@@ -4311,7 +4334,8 @@ def write(path, text):
 # ---------------------------------------------------------------- toolchain bootstrap (v3)
 INSTALL = bool(CONFIG.get("AUTO_INSTALL", CONFIG.get("TRY_INSTALL_RUST", False))) and os.environ.get("MK_AUTO_INSTALL", "1").lower() not in ("0", "false", "no")
 EXTRA_RUSTC = ["~/.cargo/bin/rustc", "/usr/local/cargo/bin/rustc", "/opt/rust/bin/rustc"]
-C_FLAGS = [["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-funroll-loops", "-shared", "-fPIC"],
+C_FLAGS = [["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-funroll-loops", "-fomit-frame-pointer", "-fno-semantic-interposition", "-pipe", "-shared", "-fPIC"],
+           ["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-funroll-loops", "-shared", "-fPIC"],
            ["-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC"], ["-O3", "-ffp-contract=off", "-shared", "-fPIC"], ["-O2", "-ffp-contract=off", "-shared", "-fPIC"]]
 CXX_FLAGS = [["-O3", "-march=native", "-fno-math-errno", "-funroll-loops", "-std=c++17", "-shared", "-fPIC"],
             ["-O3", "-march=native", "-std=c++17", "-shared", "-fPIC"], ["-O2", "-std=c++17", "-shared", "-fPIC"]]
@@ -4335,13 +4359,15 @@ def first_line(path, args=("--version",)):
 
 
 def have_internet():
-    try:
-        import socket
-        s = socket.create_connection(("pypi.org", 443), 3)
-        s.close()
-        return True
-    except Exception:
-        return False
+    """v5: probe every host the installers need (any one reachable is enough, 2 s each)"""
+    import socket
+    for host in ("pypi.org", "github.com", "nodejs.org", "static.rust-lang.org"):
+        try:
+            socket.create_connection((host, 443), 2).close()
+            return True
+        except Exception:
+            pass
+    return False
 
 
 def hw_info():
@@ -4362,13 +4388,23 @@ def hw_info():
     return cpus, mem
 
 
+def _path_add(p):
+    if p and os.path.isdir(p) and p not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = p + os.pathsep + os.environ.get("PATH", "")
+
+
 def detect_tools(work):
+    for d in sorted(glob.glob(os.path.join(work, "toolchain", "node-v*", "bin")), reverse=True):
+        _path_add(d)                                   # node tarball unpacked by a previous run / install lane
+    _path_add(os.path.expanduser("~/.cargo/bin"))
+    _path_add(os.path.join(work, "node_modules", ".bin"))
     return {"cc": find_tool(["gcc", "cc", "clang"]), "cxx": find_tool(["g++", "c++", "clang++"]), "rustc": find_tool(["rustc"], EXTRA_RUSTC),
             "node": find_tool(["node", "nodejs"]), "tsc": find_tool(["tsc"], [os.path.join(work, "node_modules", ".bin", "tsc")])}
 
 
 def install_missing(log, tools, work):
-    """v4: apt (gcc/g++/node) and rustup run CONCURRENTLY, minimal package sets, every step independent."""
+    """v5: three INDEPENDENT lanes run concurrently - A: apt (gcc/g++)  B: rustup  C: node tarball + typescript.
+    Nothing shares the dpkg lock except lane A, so the slowest download decides the wall time, not the sum."""
     need = [k for k in ("cc", "cxx", "rustc", "node", "tsc") if not tools[k]]
     if not need or not INSTALL:
         return tools
@@ -4378,85 +4414,183 @@ def install_missing(log, tools, work):
         return tools
     root = getattr(os, "geteuid", lambda: 1)() == 0
     sudo = "" if root else ("sudo -n " if shutil.which("sudo") else "")
+    apt = "DEBIAN_FRONTEND=noninteractive %sapt-get -o DPkg::Lock::Timeout=180 -o Dpkg::Use-Pty=0 " % sudo
+    tc = os.path.join(work, "toolchain")
+    try:
+        os.makedirs(tc, exist_ok=True)
+    except Exception:
+        pass
 
-    def do_apt():
-        if not tools["cc"] or not tools["cxx"]:
-            log.say("apt: installing gcc / g++ (no-recommends) ...")
-            sh("%sapt-get update -qq && %sapt-get install -y -qq --no-install-recommends gcc g++ libc6-dev make" % (sudo, sudo), 900)
+    def lane_c():                                                   # A: C / C++ compilers
+        if tools["cc"] and tools["cxx"]:
+            return
+        log.say("lane A | apt: gcc / g++ ...")
+        pk = "gcc g++ libc6-dev make"
+        code, _ = sh("%sinstall -y -qq --no-install-recommends %s >/dev/null 2>&1" % (apt, pk), 900)       # most images already have package lists
+        if code != 0:
+            sh("%supdate -qq >/dev/null 2>&1; %sinstall -y -qq --no-install-recommends %s >/dev/null 2>&1" % (apt, apt, pk), 900)
+
+    def lane_rust():                                                # B: Rust
+        if tools["rustc"]:
+            return
+        log.say("lane B | rustup: minimal profile ...")
+        sh("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null 2>&1", 900)
+        _path_add(os.path.expanduser("~/.cargo/bin"))
+        if not find_tool(["rustc"], EXTRA_RUSTC):
+            log.say("lane B | rustup failed -> apt rustc")
+            sh("%sinstall -y -qq --no-install-recommends rustc >/dev/null 2>&1" % apt, 900)
+        if not find_tool(["rustc"], EXTRA_RUSTC):
+            sh("conda install -y -q -c conda-forge rust >/dev/null 2>&1", 900)
+
+    def lane_node():                                                # C: node (official tarball, no apt) + TypeScript
         if not tools["node"]:
-            log.say("apt: installing nodejs ...")
-            code, _ = sh("%sapt-get install -y -qq --no-install-recommends nodejs npm" % sudo, 900)
-            if code != 0 or not shutil.which("node"):
-                sh("conda install -y -q -c conda-forge nodejs", 900)
+            log.say("lane C | node: official tarball ...")
+            sh("set -e; cd '%s'; B=https://nodejs.org/dist/latest-v20.x; "
+               "F=$(curl -fsSL $B/SHASUMS256.txt | grep -o 'node-v[0-9.]*-linux-x64\\.tar\\.gz' | head -1); "
+               "curl -fsSL $B/$F -o node.tgz && tar -xzf node.tgz && rm -f node.tgz" % tc, 600)
+            if not detect_tools(work)["node"]:
+                log.say("lane C | tarball failed -> apt / conda nodejs")
+                code, _ = sh("%sinstall -y -qq --no-install-recommends nodejs npm >/dev/null 2>&1" % apt, 900)
+                if code != 0 or not shutil.which("node"):
+                    sh("conda install -y -q -c conda-forge nodejs >/dev/null 2>&1", 900)
+        t = detect_tools(work)
+        if t["node"] and not t["tsc"] and shutil.which("npm"):
+            log.say("lane C | npm: typescript ...")
+            sh("npm install --no-audit --no-fund --silent --prefix '%s' typescript >/dev/null 2>&1" % work, 400)
 
-    def do_rust():
-        if not tools["rustc"]:
-            log.say("rustup: installing rustc (minimal profile) in parallel ...")
-            sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path", 900)
-            os.environ["PATH"] = os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.cargo/bin")
-
+    lanes = (lane_c, lane_rust, lane_node)
     try:
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(2) as ex:
-            list(ex.map(lambda f: f(), (do_apt, do_rust)))
-    except Exception as e:
-        log.say("auto-install error: %s" % e)
+        with ThreadPoolExecutor(3) as ex:
+            for f in [ex.submit(fn) for fn in lanes]:
+                try:
+                    f.result()
+                except Exception as e:
+                    log.say("install lane error: %s" % e)
+    except RuntimeError:
+        for fn in lanes:
+            try:
+                fn()
+            except Exception as e:
+                log.say("install lane error: %s" % e)
     tools = detect_tools(work)
-    if tools["node"] and not tools["tsc"] and shutil.which("npm"):
-        log.say("installing typescript ...")
-        sh("npm install --no-audit --no-fund --prefix '%s' typescript" % work, 400)
-        tools = detect_tools(work)
     still = [k for k in need if not tools[k]]
-    log.stage("Setup", "toolchain auto-install (parallel)", (time.time() - t0) * 1000, not still, "installed: %s" % (", ".join(k for k in need if tools[k]) or "-") + (" | still missing: " + ",".join(still) if still else ""))
+    log.stage("Setup", "toolchain auto-install (3 parallel lanes)", (time.time() - t0) * 1000, not still,
+              "installed: %s" % (", ".join(k for k in need if tools[k]) or "-") + (" | still missing: " + ",".join(still) if still else ""))
     return tools
 
 
+def _cpu_tag():
+    tag = platform.machine()
+    try:
+        with open("/proc/cpuinfo") as f:
+            for ln in f:
+                if ln.startswith("model name"):
+                    tag += ln.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
+    return tag
+
+
 def build_native(cc, flag_sets, src, lib, tail, timeout):
+    """v5: hash-keyed cache (source + compiler + flags + CPU model). A hit returns instantly, flags are prefixed with '(cached)'."""
+    key, kf = None, lib + ".key"
+    if CONFIG.get("CACHE", True):
+        try:
+            h = hashlib.sha1()
+            with open(src, "rb") as f:
+                h.update(f.read())
+            h.update(repr((cc, flag_sets, tail, _cpu_tag(), first_line(cc))).encode())
+            key = h.hexdigest()
+            if os.path.isfile(lib) and os.path.isfile(kf):
+                with open(kf) as f:
+                    k, fl = json.load(f)
+                if k == key:
+                    return ["(cached)"] + fl
+        except Exception:
+            key = None
     last = ""
     for fl in flag_sets:
         r = run([cc] + fl + ["-o", lib, src] + tail, timeout)
         if r.returncode == 0:
+            if key:
+                try:
+                    with open(kf, "w") as f:
+                        json.dump([key, fl], f)
+                except Exception:
+                    pass
             return fl
         last = r.stdout
     raise RuntimeError("compile failed: " + last[-700:])
 
 
+PRE = {}      # name -> Future of a background compile (rust / cpp)
+
+
+def pre(name, fn):
+    f = PRE.get(name)
+    return f.result() if f is not None else fn()
+
+
+def compile_rust(work, rc):
+    t = time.time()
+    src, exe = os.path.join(work, "decor.rs"), os.path.join(work, "decor_bin")
+    write(src, RUST_SOURCE)
+    fl = build_native(rc, RUST_FLAGS if CONFIG.get("NATIVE_OPT", True) else RUST_FLAGS[-1:], src, exe, [], 400)
+    return fl, (time.time() - t) * 1000
+
+
+def compile_cpp(work, cxx):
+    t = time.time()
+    src, lib = os.path.join(work, "relief.cpp"), os.path.join(work, "librelief.so")
+    write(src, CPP_SOURCE)
+    fl = build_native(cxx, CXX_FLAGS if CONFIG.get("NATIVE_OPT", True) else CXX_FLAGS[-1:], src, lib, [], 240)
+    return fl, (time.time() - t) * 1000
+
+
+def _bands(total, threads):
+    nb = max(1, min(total, threads * 4))          # 4 bands per core: cheap ocean bands free a core for expensive mountain bands
+    return [total * k // nb for k in range(nb + 1)]
+
+
+def _pool_map(fn, items, threads):
+    if threads > 1 and len(items) > 1:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(threads) as ex:
+                list(ex.map(fn, items))
+            return threads
+        except RuntimeError:
+            pass                                   # no threads available (e.g. Pyodide) -> sequential below
+    for i in items:
+        fn(i)
+    return 1
+
+
 def gen_parallel(dll, seed, cx0, cz0, n, blocks, biomes, heights, threads):
-    """ctypes releases the GIL: the n x n chunk square is cut into contiguous bands that run on separate cores"""
+    """ctypes releases the GIL: the n x n chunk square is cut into contiguous bands that a thread pool drains dynamically"""
     import ctypes
-    from concurrent.futures import ThreadPoolExecutor
     bb, bi, bh = ctypes.addressof(blocks), ctypes.addressof(biomes), ctypes.addressof(heights)
-    t = max(1, min(threads, n))
-    edges = [n * k // t for k in range(t + 1)]
+    edges = _bands(n, threads)
 
     def job(k):
         i0, i1 = edges[k], edges[k + 1]
         if i1 > i0:
             dll.gen_region(seed, cx0 + i0, cz0, i1 - i0, n, bb + i0 * n * 16384, bi + i0 * n * 256, bh + i0 * n * 256)
-    if t == 1:
-        job(0)
-    else:
-        with ThreadPoolExecutor(t) as ex:
-            list(ex.map(job, range(t)))
-    return t
+    return _pool_map(job, list(range(len(edges) - 1)), max(1, min(threads, n)))
 
 
 def columns_parallel(dll, seed, x0, z0, w, cols, threads):
     import ctypes
-    from concurrent.futures import ThreadPoolExecutor
     base = ctypes.addressof(cols)
-    t = max(1, min(threads, w))
-    edges = [w * k // t for k in range(t + 1)]
+    edges = _bands(w, threads)
 
     def job(k):
         i0, i1 = edges[k], edges[k + 1]
         if i1 > i0:
             dll.gen_columns(seed, x0 + i0, z0, i1 - i0, w, base + i0 * w * 3)
-    if t == 1:
-        job(0)
-    else:
-        with ThreadPoolExecutor(t) as ex:
-            list(ex.map(job, range(t)))
+    _pool_map(job, list(range(len(edges) - 1)), max(1, min(threads, w)))
 
 
 # ------------------------------------------------------------------------- TypeScript stage
@@ -4611,11 +4745,8 @@ def stage_rust(log, work, seed, n, c, tools):
         log.stage("Rust", "decor.rs  (rustc not found)", 0, False, "-> the JS twin decorates the baked chunks in the browser")
         return None
     try:
-        src, exe = os.path.join(work, "decor.rs"), os.path.join(work, "decor_bin")
-        write(src, RUST_SOURCE)
-        tc = time.time()
-        fl = build_native(rc, RUST_FLAGS if CONFIG.get("NATIVE_OPT", True) else RUST_FLAGS[-1:], src, exe, [], 400)
-        tc = (time.time() - tc) * 1000
+        exe = os.path.join(work, "decor_bin")
+        fl, tc = pre("rust", lambda: compile_rust(work, rc))
         win, cin, wout = [os.path.join(work, x) for x in ("w_in.bin", "c_in.bin", "w_out.bin")]
         with open(win, "wb") as f:
             f.write(c["blocks"])
@@ -4675,9 +4806,8 @@ def stage_cpp(log, work, c, n, tools):
     if cxx:
         try:
             import ctypes
-            src, lib = os.path.join(work, "relief.cpp"), os.path.join(work, "librelief.so")
-            write(src, CPP_SOURCE)
-            fl = build_native(cxx, CXX_FLAGS if CONFIG.get("NATIVE_OPT", True) else CXX_FLAGS[-1:], src, lib, [], 240)
+            lib = os.path.join(work, "librelief.so")
+            fl, _ = pre("cpp", lambda: compile_cpp(work, cxx))
             dll = ctypes.CDLL(lib)
             dll.render_relief.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p]
             out = (ctypes.c_uint8 * (w * scale * w * scale * 3))()
@@ -4735,7 +4865,7 @@ def main():
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v4  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v5  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     out = out_dir()
     work = os.path.join(out, "minekaggle_build")
     try:
@@ -4747,6 +4877,18 @@ def main():
     log.stage("Setup", "toolchains", 0, True, "gcc %s | g++ %s | rustc %s | node %s | tsc %s" % tuple(("ok" if vers[k] else "-") for k in ("cc", "cxx", "rustc", "node", "tsc")))
     photo_js = stage_ts(log, work, tools)
     write(os.path.join(work, "build.sh"), BUILD_SH)
+    pre_ex = None
+    if CONFIG.get("PARALLEL_BUILD", True) and (tools["rustc"] or tools["cxx"]):
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            pre_ex = ThreadPoolExecutor(2)
+            if tools["rustc"]:
+                PRE["rust"] = pre_ex.submit(compile_rust, work, tools["rustc"])
+            if tools["cxx"]:
+                PRE["cpp"] = pre_ex.submit(compile_cpp, work, tools["cxx"])
+            log.say("overlap: rustc + g++ compile in the background while gcc builds and bakes the terrain")
+        except Exception:
+            PRE.clear()
 
     flags = {"terrain": False, "decor": False}
     meta = {"seed": seed, "size": "%dx%d" % (n * 16, n * 16), "stages": [], "stats": {}}
@@ -4784,19 +4926,20 @@ def main():
     meta["stages"] = log.stages
 
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v4.html")
+    path = os.path.join(out, "minekaggle_v5.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         log.say("standalone page written: %s (%.0f KB)  -> download it and open in any browser for fullscreen" % (path, len(page) / 1024.0))
     except Exception as e:
         log.say("could not write html: %s" % e)
+    log.say("v5 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
     log.say("pipeline: %s" % meta["pipeline"])
     if CONFIG.get("MULTIPLAYER", True):
         room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
         log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
-    info = ("<b style='color:#7CFC9A'>MineKaggle v4</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v4.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v5</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v5.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
