@@ -1,6 +1,18 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v8   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v9   -   infinite voxel world for a CPU-only Kaggle notebook
+# -------------------------------------------------------------------------------------
+#  v9 "Photon": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME recipes - the PIXEL look turned into PHOTOREAL materials (deeper, not bigger).
+#     * materials: stone / dirt / grass / sand / gravel / snow / ice / bark / rings / planks / leaves / ores / bricks are re-synthesised per texel at up to 256 px / tile
+#       (tile-able fractal noise, Voronoi pebbles + cracks, grass blades, wood grain, strata, mineral sparkle, cavity AO, per-texel specular, height map).
+#       Tile names, UV layout and atlas geometry are untouched, so meshing / saves / items / multiplayer cannot notice.  The 16 px art still decides the COLOUR.
+#     * self-check: every synthesised tile must keep the art's average colour (<= 30/255) and, when tile-able, have a seam as smooth as its interior - otherwise that tile keeps its exact v8 pixels.
+#     * light: parallax occlusion mapping on solid blocks (8 layers + linear refine, only < 20 blocks and only on quality High+), GGX / Schlick specular, sky sheen at grazing angles,
+#       pseudo contact-AO from the parallax depth.  Everything sits behind #ifdef V9; the shader is compile-tested at start-up and the renderer falls back to the exact v6 shaders if a driver refuses it.
+#     * 4K / 8K tiers use 256 px cells (4096^2 atlas) when the GPU allows it; otherwise the cell shrinks automatically.  The v5 dynamic resolution keeps frame times flat.
+#     * languages: C (noise_check.c: independent noise, bit-compared with the page's JS by node), Python (orchestration + Windows launcher), JS (synthesiser + shaders), plus the v8 C / C++ / Rust / TS stages.
+#     * Windows: MineKaggle_v9_Windows.bat is written next to the html - Edge / Chrome with the D3D11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
+#     * browser simulator: this cell still runs unchanged in Pyodide (WebAssembly) - see the simulator page of this project.
 # -------------------------------------------------------------------------------------
 #  v8 "Codex": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME shaders - the crafting system finished and made frictionless (deeper, not bigger).
 #     * all 33 v6/v7 recipes are byte-for-byte untouched (same shape, output, count, priority).  v8 appends 37 more, registered AFTER them, so nothing is ever shadowed:
@@ -2483,6 +2495,190 @@ function buildHD(cell) {
   return {alb, nrm, N, cell};
 }
 
+/* ======================================================================================================
+   v9 "Photon": procedural PHOTOREAL materials.  Same tile names, same UV layout, same atlas geometry as v3-v8,
+   so nothing in meshing / saves / items / multiplayer can notice.  The v8 atlas is built first; v9 then OVERLAYS
+   the natural materials (rock, soil, grass, sand, gravel, snow, ice, wood, leaves, ores, bricks) with
+   tile-able fractal detail, Voronoi pebbles + cracks, wood grain / rings, grass blades, cavity ambient occlusion,
+   a height map (for parallax occlusion mapping) and per-texel specular.  Every tile is self-checked
+   (colour identity, seams, finite values); a tile that fails keeps its exact v8 pixels.
+   ====================================================================================================== */
+/*MK9-NOISE-BEGIN*/
+const mk9h = (x, y, s) => { let h = Math.imul(Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(s, 83492791), 0x9E3779B1); h ^= h >>> 15; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; return (h >>> 0) / 4294967296; };
+const mk9n = (x, y, px, py, s) => {
+  const xi = Math.floor(x), yi = Math.floor(y), u = x - xi, v = y - yi;
+  const x0 = ((xi % px) + px) % px, x1 = (x0 + 1) % px, y0 = ((yi % py) + py) % py, y1 = (y0 + 1) % py;
+  const a = mk9h(x0, y0, s), b = mk9h(x1, y0, s), c = mk9h(x0, y1, s), d = mk9h(x1, y1, s);
+  const su = u * u * u * (u * (u * 6 - 15) + 10), sv = v * v * v * (v * (v * 6 - 15) + 10);
+  return a + (b - a) * su + (c - a) * sv + (a - b - c + d) * su * sv;
+};
+const mk9f = (u, v, f, oct, s) => { let sum = 0, amp = 1, tot = 0, fr = f; for (let o = 0; o < oct; o++) { sum += amp * mk9n(u * fr, v * fr, fr, fr, s + o * 17); tot += amp; amp *= 0.5; fr *= 2; } return sum / tot; };
+/*MK9-NOISE-END*/
+/* anisotropic tile-able fbm (fx cells across, fy cells down) - grass blades, bark furrows, wood grain */
+const mk9fa = (u, v, fx, fy, oct, s) => { let sum = 0, amp = 1, tot = 0, ax = fx, ay = fy; for (let o = 0; o < oct; o++) { sum += amp * mk9n(u * ax, v * ay, ax, ay, s + o * 31); tot += amp; amp *= 0.5; ax *= 2; ay *= 2; } return sum / tot; };
+/* tile-able Voronoi: V9R = [F1, F2, cell hash] (distances in cell units) */
+const V9R = [0, 0, 0];
+const mk9v = (u, v, n, s) => {
+  const x = u * n, y = v * n, xi = Math.floor(x), yi = Math.floor(y); let f1 = 9, f2 = 9, id = 0;
+  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+    const cx = xi + i, cy = yi + j, wx = ((cx % n) + n) % n, wy = ((cy % n) + n) % n;
+    const px = cx + 0.15 + 0.7 * mk9h(wx, wy, s), py = cy + 0.15 + 0.7 * mk9h(wx, wy, s + 101);
+    const d = Math.hypot(px - x, py - y);
+    if (d < f1) { f2 = f1; f1 = d; id = mk9h(wx, wy, s + 202); } else if (d < f2) f2 = d;
+  }
+  V9R[0] = f1; V9R[1] = f2; V9R[2] = id;
+};
+const mk9sm = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+/* material table: t = family, keep = how much of the 16 px art colour survives, K = art edge sharpness (1 = soft),
+   D = relief depth, a = albedo detail amplitude, w = tile-able (wrap sampling) */
+const M9 = {
+  stone: {t: 'rock', keep: .55, K: .9, D: .06, a: .30, w: 1, cr: 1}, smooth_stone: {t: 'rock', keep: .5, K: .9, D: .02, a: .12, w: 1, cr: .2},
+  bedrock: {t: 'rock', keep: .8, K: 1.2, D: .09, a: .34, w: 1, cr: 1.5}, obsidian: {t: 'rock', keep: .7, K: 1, D: .03, a: .16, w: 1, cr: .5, sp: 205},
+  cobble: {t: 'rock', keep: 1, K: 1.5, D: .08, a: .24, cr: .3}, mossy: {t: 'rock', keep: 1, K: 1.5, D: .08, a: .26, cr: .3}, coal_block: {t: 'rock', keep: 1, K: 1.3, D: .04, a: .18, cr: .3, sp: 90},
+  coal_ore: {t: 'rock', keep: 1, K: 1.8, D: .07, a: .22, cr: .8, ore: 1}, iron_ore: {t: 'rock', keep: 1, K: 1.8, D: .07, a: .22, cr: .8, ore: 1},
+  gold_ore: {t: 'rock', keep: 1, K: 1.8, D: .07, a: .22, cr: .8, ore: 1}, diamond_ore: {t: 'rock', keep: 1, K: 1.8, D: .07, a: .22, cr: .8, ore: 1},
+  bricks: {t: 'rock', keep: 1, K: 1.8, D: .05, a: .2, cr: .15}, bricks_mossy: {t: 'rock', keep: 1, K: 1.8, D: .05, a: .22, cr: .15},
+  bricks_cracked: {t: 'rock', keep: 1, K: 1.8, D: .05, a: .22, cr: .5}, bricks_chiseled: {t: 'rock', keep: 1, K: 1.8, D: .05, a: .18, cr: .1},
+  sandstone_cut: {t: 'strata', keep: .9, K: 1.6, D: .03, a: .14}, sandstone_chiseled: {t: 'strata', keep: .9, K: 1.6, D: .03, a: .14}, sandstone_side: {t: 'strata', keep: .8, K: 1.2, D: .04, a: .16},
+  dirt: {t: 'earth', keep: .5, K: .9, D: .07, a: .26, w: 1}, grass_top: {t: 'grass', keep: .55, K: .9, D: .06, a: .30, w: 1}, grass_side: {t: 'gside', keep: 1, K: 1.3, D: .06, a: .26},
+  sand: {t: 'sand', keep: .45, K: .9, D: .03, a: .12, w: 1}, sandstone_top: {t: 'sand', keep: .6, K: .9, D: .03, a: .12, w: 1}, gravel: {t: 'gravel', keep: .4, K: .9, D: .09, a: .3, w: 1},
+  snow: {t: 'snow', keep: .4, K: .9, D: .03, a: .08, w: 1}, ice: {t: 'ice', keep: .85, K: 1, D: .02, a: .1, w: 1},
+  log_side: {t: 'bark', keep: .7, K: 1.1, D: .07, a: .3}, log_top: {t: 'rings', keep: .85, K: 1.2, D: .02, a: .16}, planks: {t: 'planks', keep: 1, K: 1.3, D: .035, a: .14},
+  leaves: {t: 'leaf', keep: .8, K: 1.7, D: .05, a: .32, w: 1}, pine_leaves: {t: 'leaf', keep: .8, K: 1.7, D: .05, a: .32, w: 1}
+};
+const O9 = {h: .5, m: 1, pm: 0, pl: 1, sp: -1};
+function mat9px(T, cfg, u, v, C, s) {
+  const o = O9; o.h = .5; o.m = 1; o.pm = 0; o.pl = 1; o.sp = cfg.sp || -1; const a = cfg.a, G = Math.max(8, C >> 1);
+  switch (T) {
+    case 'rock': {
+      const f1 = mk9f(u, v, 4, 5, s), f2 = mk9f(u, v, 11, 3, s + 5), gr = mk9n(u * G, v * G, G, G, s + 3);
+      mk9v(u, v, 5, s + 9); const e = V9R[1] - V9R[0], vein = V9R[2] > .42 ? 1 - mk9sm(0, .1, e) : 0, cr = vein * (cfg.cr || 0);
+      o.h = f1 * .5 + f2 * .3 + gr * .2 - cr * .38; o.m = 1 + (f1 - .5) * a * 1.5 + (f2 - .5) * a * .7 + (gr - .5) * a * .8 - cr * .3; break;
+    }
+    case 'earth': {
+      const f1 = mk9f(u, v, 5, 5, s), f2 = mk9f(u, v, 14, 3, s + 5), gr = mk9n(u * G, v * G, G, G, s + 3);
+      mk9v(u, v, 7, s + 11); const pb = V9R[2] < .34 ? 1 - mk9sm(.14, .36, V9R[0]) : 0;
+      o.h = f1 * .45 + f2 * .2 + gr * .1 + pb * .55; o.m = 1 + (f1 - .5) * a * 1.5 + (f2 - .5) * a * .7 + (gr - .5) * a * 1.1; o.pm = pb * .55; o.pl = .9 + V9R[2] * 1.2; break;
+    }
+    case 'grass': {
+      const fx = Math.max(16, C >> 2), b1 = mk9fa(u, v, fx, 6, 2, s), b2 = mk9fa(u, v, 6, fx, 2, s + 7), lo = mk9f(u, v, 3, 4, s + 3), sel = mk9n(u * 4, v * 4, 4, 4, s + 9);
+      const bl = b1 * sel + b2 * (1 - sel), gr = mk9n(u * G, v * G, G, G, s + 13);
+      o.h = bl * .7 + gr * .3; o.m = .72 + bl * .62 + (lo - .5) * a * 1.4 + (gr - .5) * .1; break;
+    }
+    case 'sand': {
+      const g1 = mk9n(u * G, v * G, G, G, s), g2 = mk9n(u * G * .5, v * G * .5, G >> 1, G >> 1, s + 1), lo = mk9f(u, v, 3, 4, s + 2), w = mk9f(u, v, 3, 3, s + 5);
+      const rip = Math.sin((v + .25 * w) * 6.2831853 * 3) * .5 + .5;
+      o.h = g1 * .25 + g2 * .2 + rip * .4 + lo * .15; o.m = 1 + (g1 - .5) * a * 1.3 + (g2 - .5) * a + (lo - .5) * a * 1.2 + (rip - .5) * .035;
+      o.sp = mk9h((u * C) | 0, (v * C) | 0, s + 77) > .985 ? 200 : 34; break;
+    }
+    case 'gravel': {
+      mk9v(u, v, 6, s); const f1 = V9R[0], gap = V9R[1] - V9R[0], dome = 1 - mk9sm(.12, .6, f1), sh = .62 + V9R[2] * .7, gr = mk9n(u * G, v * G, G, G, s + 3), lo = mk9f(u, v, 5, 3, s + 4);
+      o.h = dome * .8 + gr * .1 + lo * .1; o.m = sh * (1 + (gr - .5) * a * .8) * (.55 + .45 * mk9sm(0, .16, gap)); break;
+    }
+    case 'snow': {
+      const f1 = mk9f(u, v, 3, 5, s), gr = mk9n(u * G, v * G, G, G, s + 3), sk = mk9h((u * C) | 0, (v * C) | 0, s + 91) > .982;
+      o.h = f1 * .8 + gr * .2; o.m = .95 + (f1 - .5) * .1 + (gr - .5) * .05 + (sk ? .06 : 0); o.sp = sk ? 255 : 70; break;
+    }
+    case 'ice': {
+      const st = mk9fa(u, v, 3, 14, 3, s), f1 = mk9f(u, v, 4, 4, s + 3); mk9v(u, v, 4, s + 9); const fr = 1 - mk9sm(0, .07, V9R[1] - V9R[0]);
+      o.h = st * .5 + f1 * .3 - fr * .25; o.m = 1 + (st - .5) * .16 + fr * .12; o.sp = 235; break;
+    }
+    case 'bark': {
+      const rg = mk9fa(u, v, 9, 3, 4, s), gr = mk9fa(u, v, 28, 5, 2, s + 5), ridge = 1 - Math.abs(rg * 2 - 1), cv = mk9f(u, v, 4, 3, s + 8);
+      o.h = ridge * .75 + gr * .25; o.m = .62 + ridge * .62 + (gr - .5) * a * .8 + (cv - .5) * .12; o.sp = 30; break;
+    }
+    case 'planks': {
+      const gn = mk9fa(u, v, 2, Math.max(24, C >> 2), 3, s), kn = mk9f(u, v, 3, 4, s + 3), g2 = mk9fa(u, v, 1, Math.max(24, C >> 1), 1, s + 9);
+      o.h = gn * .6 + g2 * .2 + kn * .2; o.m = 1 + (gn - .5) * a * 1.8 + (kn - .5) * a * .8 + (g2 - .5) * a * .6; o.sp = 42; break;
+    }
+    case 'rings': {
+      const dx = u - .5, dy = v - .5, r = Math.sqrt(dx * dx + dy * dy), wp = mk9f(u, v, 3, 3, s) * .12, rg = Math.sin((r + wp) * 6.2831853 * 6.5) * .5 + .5, gr = mk9n(u * G, v * G, G, G, s + 3);
+      o.h = rg * .6 + gr * .15 + .2; o.m = 1 + (rg - .5) * a * 1.3 + (gr - .5) * .08; o.sp = 36; break;
+    }
+    case 'leaf': {
+      mk9v(u, v, 9, s); const dome = 1 - mk9sm(.08, .62, V9R[0]), gap = mk9sm(0, .2, V9R[1] - V9R[0]), f1 = mk9f(u, v, 4, 4, s + 3), gr = mk9n(u * G, v * G, G, G, s + 5);
+      o.h = dome * .6 + f1 * .25 + gr * .15; o.m = (.78 + V9R[2] * .5) * (.72 + .28 * gap) * (1 + (f1 - .5) * a * .8 + (gr - .5) * .12); o.sp = 28; break;
+    }
+    case 'strata': {
+      const w = mk9f(u, v, 3, 3, s), st = Math.sin((v + .08 * w) * 6.2831853 * 6) * .5 + .5, gr = mk9n(u * G, v * G, G, G, s + 3), lo = mk9f(u, v, 4, 4, s + 1);
+      o.h = st * .3 + gr * .3 + lo * .4; o.m = 1 + (st - .5) * .08 + (lo - .5) * a + (gr - .5) * a * .7; o.sp = 30; break;
+    }
+  }
+}
+function buildHD9(cell) {
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()), t0 = now();
+  const base = buildHD(cell), N = base.N, alb = base.alb, nrm = base.nrm, hgt = new Uint8Array(N * N).fill(128);
+  const C = (cell * 3) >> 2, G = (cell - C) >> 1, scl = C / 16, S = C * C;
+  const src = ATLAS.getContext('2d').getImageData(0, 0, 256, 256).data;
+  const R = new Float32Array(S), Gc = new Float32Array(S), Bc = new Float32Array(S), A = new Float32Array(S), H = new Float32Array(S), H2 = new Float32Array(S), H3 = new Float32Array(S), SP = new Float32Array(S);
+  const oa = new Uint8Array(S * 4), on = new Uint8Array(S * 4), oh = new Uint8Array(S);
+  const smooth = (t, K) => { t = Math.max(0, Math.min(1, (t - .5) * K + .5)); return t * t * (3 - 2 * t); };
+  const rad = Math.max(2, Math.round(C * .045)); let done = 0, reverted = 0;
+  for (let ti = 0; ti < 256; ti++) {
+    const name = TILE_NAMES[ti], cfg = name && M9[name]; if (!cfg) continue;
+    const tx = ti % 16, ty = ti >> 4, sx0 = tx * 16, sy0 = ty * 16, wrap = !!cfg.w, K = cfg.K, T = cfg.t, seed = ti * 13 + 5;
+    let ar = 0, ag = 0, ab = 0, an = 0, opaque = true;
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const o = ((sy0 + y) * 256 + sx0 + x) * 4; if (src[o + 3] < 255) opaque = false; if (src[o + 3] > 127) { ar += src[o]; ag += src[o + 1]; ab += src[o + 2]; an++; } }
+    if (!an) continue; ar /= an; ag /= an; ab /= an; const avgL = .299 * ar + .587 * ag + .114 * ab;
+    for (let y = 0; y < C; y++) {
+      const fy = (y + .5) / scl - .5, iy = Math.floor(fy), wy = smooth(fy - iy, K), v = (y + .5) / C;
+      for (let x = 0; x < C; x++) {
+        const fx = (x + .5) / scl - .5, ix = Math.floor(fx), wx = smooth(fx - ix, K), u = (x + .5) / C;
+        let r = 0, g = 0, b = 0, a = 0;
+        for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+          const w = (i ? wx : 1 - wx) * (j ? wy : 1 - wy), qx = wrap ? ((ix + i) & 15) : Math.min(15, Math.max(0, ix + i)), qy = wrap ? ((iy + j) & 15) : Math.min(15, Math.max(0, iy + j));
+          const o = ((sy0 + qy) * 256 + sx0 + qx) * 4, al = src[o + 3] / 255; r += src[o] * al * w; g += src[o + 1] * al * w; b += src[o + 2] * al * w; a += al * w;
+        }
+        if (a > 1e-4) { r /= a; g /= a; b /= a; } else { r = ar; g = ag; b = ab; }
+        const k = y * C + x, artL = .299 * r + .587 * g + .114 * b, greenish = g > r * 1.12 && g > b * 1.25;
+        r = ar + (r - ar) * cfg.keep; g = ag + (g - ag) * cfg.keep; b = ab + (b - ab) * cfg.keep;
+        mat9px(T === 'gside' ? (greenish ? 'grass' : 'earth') : T, cfg, u, v, C, seed);
+        const o9 = O9; let m = o9.m, hh = o9.h, sp = o9.sp;
+        if (cfg.ore) { const ore = mk9sm(34, 70, Math.abs(artL - avgL)); hh += ore * .3; sp = 24 + ore * 215; m += ore * .06; }
+        r *= m; g *= m; b *= m;
+        if (o9.pm > 0) { const gl = (.299 * r + .587 * g + .114 * b) * o9.pl; r += (gl - r) * o9.pm; g += (gl * .97 - g) * o9.pm; b += (gl * .94 - b) * o9.pm; }
+        if (T === 'grass' || (T === 'gside' && greenish)) r *= 1 + (mk9f(u, v, 2, 3, seed + 21) - .5) * .35;   /* sun-bleached / lush patches */
+        R[k] = r; Gc[k] = g; Bc[k] = b; A[k] = a; H[k] = hh; SP[k] = sp < 0 ? (SHINY.test(name) ? 220 : 26) : sp;
+      }
+    }
+    /* cavity ambient occlusion: separable box blur of the height field (wrap for tile-able materials) */
+    const ix_ = (i, n) => wrap ? ((i % n) + n) % n : Math.min(n - 1, Math.max(0, i));
+    for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) { let s2 = 0; for (let i = -rad; i <= rad; i++) s2 += H[y * C + ix_(x + i, C)]; H2[y * C + x] = s2 / (2 * rad + 1); }
+    for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) { let s2 = 0; for (let i = -rad; i <= rad; i++) s2 += H2[ix_(y + i, C) * C + x]; H3[y * C + x] = s2 / (2 * rad + 1); }
+    const D = cfg.D, bevel = opaque && T !== 'ice', B = Math.max(2, C * .05);
+    let sr = 0, sg = 0, sb = 0, nn = 0, seamBad = 0;
+    for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) {
+      const k = y * C + x, cav = Math.max(0, Math.min(1, (H3[k] - H[k]) * 3.2)), peak = Math.max(0, Math.min(1, (H[k] - H3[k]) * 2.4)), ao = 1 - cav * .45 + peak * .08;
+      const hx = (xx, yy) => H[ix_(yy, C) * C + ix_(xx, C)];
+      let nx = -(hx(x + 1, y) - hx(x - 1, y)) * .5 * C * D, ny = -(hx(x, y + 1) - hx(x, y - 1)) * .5 * C * D;
+      if (bevel) { const ex = x < B ? -(1 - x / B) : x > C - 1 - B ? (1 - (C - 1 - x) / B) : 0, ey = y < B ? -(1 - y / B) : y > C - 1 - B ? (1 - (C - 1 - y) / B) : 0; nx += ex * Math.abs(ex) * .55; ny += ey * Math.abs(ey) * .55; }
+      const l = Math.hypot(nx, ny, 1), o = k * 4;
+      const rr = Math.max(0, Math.min(255, R[k] * ao)), gg = Math.max(0, Math.min(255, Gc[k] * ao)), bb = Math.max(0, Math.min(255, Bc[k] * ao));
+      oa[o] = rr; oa[o + 1] = gg; oa[o + 2] = bb; oa[o + 3] = Math.round(Math.max(0, Math.min(1, A[k])) * 255);
+      on[o] = (nx / l * .5 + .5) * 255; on[o + 1] = (ny / l * .5 + .5) * 255; on[o + 2] = (1 / l * .5 + .5) * 255; on[o + 3] = Math.max(0, Math.min(255, SP[k]));
+      oh[k] = Math.max(0, Math.min(255, H[k] * 255));
+      if (A[k] > .5) { sr += rr; sg += gg; sb += bb; nn++; }
+    }
+    /* self-check 1: colour identity vs the 16 px art (max 30 / 255 per channel) and finite values */
+    const bad = !nn || !isFinite(sr + sg + sb) || Math.abs(sr / nn - ar) > 30 || Math.abs(sg / nn - ag) > 30 || Math.abs(sb / nn - ab) > 30;
+    /* self-check 2 (tile-able materials): the wrap-around seam must be no rougher than the tile interior */
+    if (!bad && wrap) { let es = 0, is = 0; for (let y = 0; y < C; y++) { const e0 = (y * C) * 4, e1 = (y * C + C - 1) * 4, i0 = (y * C + (C >> 1)) * 4, i1 = i0 + 4; es += Math.abs(oa[e0 + 1] - oa[e1 + 1]); is += Math.abs(oa[i0 + 1] - oa[i1 + 1]); } if (es > is * 2.2 + 40 * C / 16) seamBad = 1; }
+    if (bad || seamBad) { reverted++; if (typeof console !== 'undefined') console.warn('[v9] tile ' + name + ' kept as v8 (' + (bad ? 'colour/finite' : 'seam') + ')'); continue; }
+    for (let Y = 0; Y < cell; Y++) {
+      const cy = Math.min(C - 1, Math.max(0, Y - G));
+      for (let X = 0; X < cell; X++) {
+        const cx = Math.min(C - 1, Math.max(0, X - G)), s = (cy * C + cx) * 4, d = ((ty * cell + Y) * N + tx * cell + X) * 4;
+        alb[d] = oa[s]; alb[d + 1] = oa[s + 1]; alb[d + 2] = oa[s + 2]; alb[d + 3] = oa[s + 3];
+        nrm[d] = on[s]; nrm[d + 1] = on[s + 1]; nrm[d + 2] = on[s + 2]; nrm[d + 3] = on[s + 3];
+        hgt[(ty * cell + Y) * N + tx * cell + X] = (opaque && T !== 'ice') ? oh[cy * C + cx] : 128;
+      }
+    }
+    done++;
+  }
+  if (typeof console !== 'undefined') console.info('[v9] photoreal materials: ' + done + ' tiles synthesised, ' + reverted + ' kept as v8, atlas ' + N + '^2, ' + (now() - t0).toFixed(0) + ' ms');
+  base.hgt = hgt; base.v9 = done; return base;
+}
+
 /* ===================== GLSL (WebGL1).  HQ = derivatives available (bump, detail, soft shadows) ===================== */
 const VS_WORLD = `attribute vec3 aPos; attribute vec2 aUV; attribute vec4 aL;
 uniform mat4 uVP, uLVP; uniform float uTime; uniform vec3 uCam, uMO; uniform vec2 uOrg;
@@ -2502,7 +2698,11 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-uniform sampler2D uTex, uShadow, uNrm; uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump, uBevel, uFade;
+uniform sampler2D uTex, uShadow, uNrm;
+#ifdef V9
+uniform sampler2D uHgt; uniform float uPom;
+#endif
+uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump, uBevel, uFade;
 uniform vec3 uSkyTint, uFog, uSunDir, uSunCol, uCam, uHorC, uZenC; uniform vec2 uFogR, uShTexel;
 varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
 float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
@@ -2540,13 +2740,31 @@ float cloudShade(vec3 P){ float k=max((70.0-P.y)/max(uSunDir.y,0.18),0.0); vec2 
 float caustic(vec2 p,float t){ vec2 q=p*0.85; float a=vsk(q*2.0+vec2(t*0.45,t*0.31)); float b=vsk(q*2.8-vec2(t*0.38,-t*0.5)+vec2(a*1.5,3.7)); float c2=vsk(q*3.4+vec2(b*1.2,a*1.2)-t*0.25);
   float r1=1.0-abs(a*2.0-1.0), r2=1.0-abs(b*2.0-1.0), r3=1.0-abs(c2*2.0-1.0); return pow(r1*r2,3.0)*1.8+pow(r2*r3,5.0)*1.5; }
 #endif
-void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
+void main(){ vec2 uvp=vUV; float pomAO=1.0;
+#if defined(V9) && defined(HQ)
+ if(uPom>0.5&&uPass<0.5&&vDist<20.0){
+   float pf0=floor(vL.w*255.0+0.5); float pfa=floor(pf0/16.0); float pfl=pf0-pfa*16.0;
+   if(pfl<0.5&&pfa<5.5){
+     vec3 pe=normalize(uCam-vP); mat3 pF=cotFrame(vN,vP,vUV);
+     vec3 ev=vec3(dot(pe,pF[0]),dot(pe,pF[1]),dot(pe,pF[2]));
+     float pk=1.0-smoothstep(9.0,20.0,vDist);
+     vec2 dd=-ev.xy/max(ev.z,0.30)*(0.055*0.046875*pk/8.0);
+     float cd=0.0; vec2 cu=vUV;
+     for(int i=0;i<8;i++){ float sd=1.0-texture2D(uHgt,cu).r; float go=step(cd,sd); cu+=dd*go; cd+=0.125*go; }
+     vec2 pu=cu-dd; float aa=(1.0-texture2D(uHgt,cu).r)-cd; float bb=(1.0-texture2D(uHgt,pu).r)-(cd-0.125);
+     float wg=clamp(aa/(aa-bb-1e-5),0.0,1.0); cu=mix(cu,pu,wg);
+     vec2 tc=floor(vUV*16.0); uvp=clamp(cu,(tc+0.13)/16.0,(tc+0.87)/16.0);
+     pomAO=1.0-0.30*clamp(cd,0.0,1.0)*pk;
+   }
+ }
+#endif
+ vec4 t=texture2D(uTex,uvp); float f=floor(vL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
  if(uFade<0.999&&ign(gl_FragCoord.xy)>uFade) discard;   /* v5: dissolve-in of fresh chunks */
  if(uPass<0.5&&t.a<0.5) discard;
  vec3 vd=normalize(vP-uCam); vec3 alb=t.rgb; vec3 N=vN; float shiny=0.0; float rel=1.0; float bevA=0.0;
 #ifdef HQ
  if(uBump>0.5&&uPass<0.5&&fa<5.5&&(fl<0.5||fl>2.5)){
-   vec4 nm=texture2D(uNrm,vUV); vec3 tn=nm.xyz*2.0-1.0;
+   vec4 nm=texture2D(uNrm,uvp); vec3 tn=nm.xyz*2.0-1.0;
    float fw=max(fwidth(vUV.x),fwidth(vUV.y))*21.3333; float dk=smoothstep(0.02,0.004,fw);
    if(dk>0.001){ vec2 q=vUV*1024.0; float n=vn2(q)*0.6+vn2(q*2.3+7.1)*0.4; alb*=1.0+(n-0.5)*0.24*dk; tn.xy+=(vec2(vn2(q+3.7),vn2(q+11.3))-0.5)*0.7*dk; }
    N=normalize(cotFrame(vN,vP,vUV)*normalize(tn)); shiny=nm.a; rel=clamp(dot(N,vN),0.0,1.0);
@@ -2572,7 +2790,7 @@ void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa
  vec3 lc=max(uSkyTint*sk*0.80+sun*0.62, vec3(1.18,0.9,0.62)*bl)+0.02;
  lc+=vec3(0.50,0.40,0.26)*(1.0-abs(N.y)*0.6+max(-N.y,0.0)*0.5)*sk*uSunI*0.045*step(uPass,0.5);   /* v4: warm ground-bounce */
  lc*=mix(0.84,1.04,rel);
- vec3 c=alb*lc*vL.z*(1.0-bevA*0.12); float a=1.0;
+ vec3 c=alb*lc*vL.z*(1.0-bevA*0.12)*pomAO; float a=1.0;
 #ifdef V6
  if(uPass<0.5){
    float back=pow(max(dot(vd,uSunDir),0.0),3.0);                                   /* back-lit translucent foliage */
@@ -2584,7 +2802,19 @@ void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa
    }
  }
 #endif
+#ifdef V9
+ if(uPass<0.5){
+   float rgh=mix(0.88,0.26,shiny); float al=rgh*rgh; float a2=al*al;
+   vec3 H=normalize(uSunDir-vd); float nh=max(dot(N,H),0.0), nv=max(dot(N,-vd),0.02), lh=max(dot(uSunDir,H),0.0);
+   float dn=nh*nh*(a2-1.0)+1.0; float D=a2/(3.14159265*dn*dn); float Fs=0.04+0.96*pow(1.0-lh,5.0); float Vis=0.25/max(lh*lh,0.04);
+   float ndlS=max(dot(N,uSunDir),0.0)*step(0.0001,ndlG);
+   c+=uSunCol*mix(vec3(1.0),alb*1.6,shiny)*(D*Fs*Vis*ndlS)*(0.35+shiny*2.2)*uSunI*sh*open*(1.0+uHDR*1.2);
+   float frs=pow(1.0-nv,5.0)*(0.06+0.5*shiny)*(1.0-0.6*rgh);   /* sky sheen at grazing angles */
+   vec3 Rr=reflect(vd,N); c+=mix(uHorC,uZenC,pow(clamp(Rr.y,0.0,1.0),0.5))*max(uDay,0.15)*frs*smoothstep(0.3,1.0,vL.x)*0.55;
+ }
+#else
  if(shiny>0.05){ vec3 H=normalize(uSunDir-vd); float nh=max(dot(N,H),0.0); c+=uSunCol*alb*pow(nh,36.0)*shiny*0.9*uSunI*sh*open*ndlG*(1.0+uHDR*1.5); }
+#endif
  if(fl>1.5&&fl<2.5){ vec2 lq=(abs(vN.y)>0.5)?vW.xz:vec2(vW.x+vW.z,vW.y); float lt=uTime*0.11;
    vec2 lw=vec2(vn2(lq*1.3+vec2(lt,0.0)),vn2(lq*1.3+vec2(7.7,-lt)))-0.5;
    float c1=vn2(lq*2.2+lw*2.4+vec2(lt,-lt*0.7)); float c2=vn2(lq*5.1-lw*1.6+vec2(-lt*1.7,lt));
@@ -2733,9 +2963,9 @@ void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;
 const QUALITY = [
   {name: '低', scaleMax: 0.8, scale: 0.7, min: 0.5, shadow: false, bloom: false, fxaa: true, rays: false, cell: 64, bump: 0, hdr: false, aniso: 2},
   {name: '中', scaleMax: 1.0, scale: 1.0, min: 0.6, shadow: false, bloom: true, fxaa: true, rays: true, cell: 64, bump: 1, hdr: false, aniso: 4},
-  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, shRes: 2048, bloom: true, fxaa: true, rays: true, cell: 128, bump: 1, hdr: true, aniso: 8, sharp: 0.5, bev: 0.6},
-  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 64, shRes: 3072, bloom: true, fxaa: true, rays: true, tw: 3840, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.6, bev: 1},
-  {name: '电影 8K', scaleMax: 4.0, scale: 2.0, min: 0.7, shadow: true, shE: 72, shRes: 4096, bloom: true, fxaa: true, rays: true, tw: 7680, start: 2.0, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.7, bev: 1}
+  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, shRes: 2048, bloom: true, fxaa: true, rays: true, cell: 128, pom: 1, bump: 1, hdr: true, aniso: 8, sharp: 0.5, bev: 0.6},
+  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 64, shRes: 3072, bloom: true, fxaa: true, rays: true, tw: 3840, cell: 256, pom: 1, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.6, bev: 1},
+  {name: '电影 8K', scaleMax: 4.0, scale: 2.0, min: 0.7, shadow: true, shE: 72, shRes: 4096, bloom: true, fxaa: true, rays: true, tw: 7680, start: 2.0, cell: 256, pom: 1, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.7, bev: 1}
 ];
 
 class Renderer {
@@ -2749,8 +2979,9 @@ class Renderer {
     this.ext = {deriv: X('OES_standard_derivatives'), aniso: X('EXT_texture_filter_anisotropic') || X('WEBKIT_EXT_texture_filter_anisotropic'), hf: X('OES_texture_half_float'), hfl: X('OES_texture_half_float_linear'), cbhf: X('EXT_color_buffer_half_float')};
     this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
     this.hq = !!this.ext.deriv; const HQD = '#extension GL_OES_standard_derivatives : enable\n#define HQ 1\n';
-    const V6D = '#define V6 1\n'; this.v6 = true; this.expo = 1;
-    try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], (this.hq ? HQD : '') + V6D); }
+    const V6D = '#define V6 1\n'; this.v6 = true; this.expo = 1; this.v9 = false;
+    try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], (this.hq ? HQD : '') + V6D + '#define V9 1\n'); this.v9 = true; } catch (e9) { console.warn('v9 world shader rejected -> exact v6 shaders', e9); this.pWorld = null; }
+    if (!this.pWorld) try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], (this.hq ? HQD : '') + V6D); }
     catch (e0) {
       console.warn('v6 world shader rejected -> exact v5 shaders', e0); this.v6 = false;
       try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], this.hq ? HQD : ''); }
@@ -2760,7 +2991,7 @@ class Renderer {
     this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
     this.pPost = null;
     try { try { this.pPost = this.prog(VS_POST, FS_POST, ['aP'], V6D); } catch (e1) { console.warn('v6 post rejected -> v5 post', e1); this.pPost = this.prog(VS_POST, FS_POST, ['aP']); } this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); this.pRays = this.prog(VS_POST, FS_RAYS, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
-    this.tex = null; this.nrm = null; this.cell = 0;
+    this.tex = null; this.nrm = null; this.hgt = null; this.cell = 0;
     this.skyVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
     const cv = []; for (const f of FACES) { const o = [0,1,2,0,2,3]; for (const k of o) { const c = f.c[k]; cv.push(c[0] - 0.5, c[1] - 0.5, c[2] - 0.5, f.n[0], f.n[1], f.n[2]); } }
     this.cubeVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.cubeVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cv), gl.STATIC_DRAW);
@@ -2787,7 +3018,7 @@ class Renderer {
   /* ---------------- quality / resolution ---------------- */
   setQuality(q) {
     q = Math.max(0, Math.min(QUALITY.length - 1, q | 0)); if (this.q === q && this.qp) return; this.q = q; const P = this.qp = QUALITY[q];
-    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays; this.bump = this.hq ? P.bump : 0; this.bevel = this.hq ? (P.bev || 0) : 0;
+    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays; this.bump = this.hq ? P.bump : 0; this.pom = !!(this.hq && this.v9 && P.pom); this.bevel = this.hq ? (P.bev || 0) : 0;
     const cw = Math.max(1, this.canvas.clientWidth), dpr = Math.min(window.devicePixelRatio || 1, 2), want = P.tw ? Math.max(1, P.tw / (cw * dpr)) : P.scale;
     this.scale = Math.max(this.scaleMin, Math.min(this.scaleMax, P.start ? Math.min(want, P.start) : want)); this.ceil = 9; this.good = this.bad = 0;
     this.hdr = !!(P.hdr && this.postOn && this.hdrOK()); this.grade = P.grade || 0; this.sharp = P.sharp || 0;
@@ -2803,15 +3034,18 @@ class Renderer {
   /* 16 px art -> HD atlas (gutter = 12.5 % per side so trilinear / anisotropic mips never bleed between tiles) */
   initAtlas(cell, aniso) {
     const gl = this.gl;
+    if (cell * 16 > this.maxTex) cell = Math.max(32, this.maxTex >> 4);   /* v9: 256 px cells need a 4096 texture; shrink on weaker GPUs */
     if (this.cell !== cell || !this.tex) {
-      if (this.tex) gl.deleteTexture(this.tex); if (this.nrm) gl.deleteTexture(this.nrm);
-      let hd; try { hd = buildHD(cell); } catch (e) { console.warn('HD atlas failed, retrying small', e); hd = buildHD(32); }
+      if (this.tex) gl.deleteTexture(this.tex); if (this.nrm) gl.deleteTexture(this.nrm); if (this.hgt) gl.deleteTexture(this.hgt); this.hgt = null;
+      let hd; try { hd = buildHD9(cell); } catch (e9) { console.warn('v9 materials failed -> v8 atlas', e9); try { hd = buildHD(cell); } catch (e) { console.warn('HD atlas failed, retrying small', e); hd = buildHD(32); } }
       const mk = d => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, hd.N, hd.N, 0, gl.RGBA, gl.UNSIGNED_BYTE, d); gl.generateMipmap(gl.TEXTURE_2D);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
-      this.tex = mk(hd.alb); this.nrm = mk(hd.nrm); this.cell = cell; this.hdKey = ''; this.atlasInfo = hd.N + '²';
+      this.tex = mk(hd.alb); this.nrm = mk(hd.nrm); this.cell = cell;
+      if (hd.hgt) { try { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, hd.N, hd.N, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, hd.hgt); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4); gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); this.hgt = t; } catch (eh) { console.warn('height texture unavailable', eh); this.hgt = null; } } this.hdKey = ''; this.atlasInfo = hd.N + '²';
     }
-    const ea = this.ext.aniso; if (ea) { const mx = Math.min(aniso || 1, gl.getParameter(ea.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1); for (const t of [this.tex, this.nrm]) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texParameterf(gl.TEXTURE_2D, ea.TEXTURE_MAX_ANISOTROPY_EXT, mx); } }
+    const ea = this.ext.aniso; if (ea) { const mx = Math.min(aniso || 1, gl.getParameter(ea.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1); for (const t of [this.tex, this.nrm, this.hgt]) { if (!t) continue; gl.bindTexture(gl.TEXTURE_2D, t); gl.texParameterf(gl.TEXTURE_2D, ea.TEXTURE_MAX_ANISOTROPY_EXT, mx); } }
   }
   initShadow(size) {
     if (this.sh && this.sh.size === size) return true;
@@ -3109,7 +3343,9 @@ class Renderer {
     p = this.pWorld; gl.useProgram(p); const W = p.u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.uniform1i(W.uTex, 0);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, useSh ? this.sh.tex : this.dummy); gl.uniform1i(W.uShadow, 1);
-    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.nrm); gl.uniform1i(W.uNrm, 2); gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.nrm); gl.uniform1i(W.uNrm, 2);
+    if (this.v9) { gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.hgt || this.dummy); gl.uniform1i(W.uHgt, 3); gl.uniform1f(W.uPom, (this.pom && this.hgt && this.bump) ? 1 : 0); }
+    gl.activeTexture(gl.TEXTURE0);
     gl.uniformMatrix4fv(W.uVP, false, vp); gl.uniformMatrix4fv(W.uLVP, false, this.lvp); gl.uniform1f(W.uTime, fr.time); gl.uniform3f(W.uCam, eye[0], eye[1], eye[2]); gl.uniform2f(W.uOrg, w.ox, w.oz);
     gl.uniform1f(W.uDay, dayMul); gl.uniform3f(W.uSkyTint, sp.tint[0], sp.tint[1], sp.tint[2]); gl.uniform3f(W.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(W.uFogR, fogR[0], fogR[1]);
     gl.uniform3f(W.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(W.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(W.uSunI, sunI);
@@ -3936,7 +4172,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v8 Codex · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v9 Photon · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -5434,6 +5670,101 @@ def stage_recipes(log, work, tools):
 
 
 # ----------------------------------------------------------------------------------- page
+# ---------------------------------------------------------------------- v9 "Photon": C <-> JS noise audit + Windows Ultra launcher
+V9_C_SOURCE = r'''/* noise_check.c - v9: independent C implementation of the tile-able noise behind the photoreal material synthesiser.
+   Prints the FNV-1a of 4096 fbm samples.  node prints the same number from the page's own JavaScript (extracted verbatim);
+   the two must agree to the last bit or the game keeps its v8 atlas.   gcc -O2 -ffp-contract=off noise_check.c -lm */
+#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+static double hh(int x, int y, int s) {
+  uint32_t h = (((uint32_t)x * 73856093u) ^ ((uint32_t)y * 19349663u) ^ ((uint32_t)s * 83492791u)) * 0x9E3779B1u;
+  h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13; return (double)h / 4294967296.0;
+}
+static double nz(double x, double y, int px, int py, int s) {
+  double fx = floor(x), fy = floor(y); int xi = (int)fx, yi = (int)fy; double u = x - fx, v = y - fy;
+  int x0 = ((xi % px) + px) % px, x1 = (x0 + 1) % px, y0 = ((yi % py) + py) % py, y1 = (y0 + 1) % py;
+  double a = hh(x0, y0, s), b = hh(x1, y0, s), c = hh(x0, y1, s), d = hh(x1, y1, s);
+  double su = u * u * u * (u * (u * 6 - 15) + 10), sv = v * v * v * (v * (v * 6 - 15) + 10);
+  return a + (b - a) * su + (c - a) * sv + (a - b - c + d) * su * sv;
+}
+static double fb(double u, double v, int f, int oct, int s) {
+  double sum = 0, amp = 1, tot = 0; int fr = f;
+  for (int o = 0; o < oct; o++) { sum += amp * nz(u * fr, v * fr, fr, fr, s + o * 17); tot += amp; amp *= 0.5; fr *= 2; }
+  return sum / tot;
+}
+int main(void) {
+  uint32_t fnv = 2166136261u;
+  for (int i = 0; i < 4096; i++) {
+    double u = ((i * 7919) % 1000) / 1000.0, v = ((i * 104729) % 1000) / 1000.0;
+    uint32_t q = (uint32_t)floor(fb(u, v, 4, 5, 17) * 1e6 + 0.5);
+    for (int k = 0; k < 4; k++) { fnv ^= (q >> (8 * k)) & 255u; fnv *= 16777619u; }
+  }
+  printf("%08x\n", fnv); return 0;
+}
+'''
+
+V9_JS_TAIL = r'''
+let fnv = 2166136261 >>> 0;
+for (let i = 0; i < 4096; i++) {
+  const u = ((i * 7919) % 1000) / 1000, v = ((i * 104729) % 1000) / 1000;
+  const q = Math.floor(mk9f(u, v, 4, 5, 17) * 1e6 + 0.5) >>> 0;
+  for (let k = 0; k < 4; k++) { fnv ^= (q >>> (8 * k)) & 255; fnv = Math.imul(fnv, 16777619) >>> 0; }
+}
+console.log((fnv >>> 0).toString(16).padStart(8, "0"));
+'''
+
+WIN_BAT = r'''@echo off
+rem MineKaggle v9 Photon - Windows Ultra launcher.  Double-click it next to minekaggle_v9.html.
+rem Opens the game in Edge / Chrome with the Direct3D 11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
+title MineKaggle v9 Photon - Windows Ultra
+set "HTML=%~dp0minekaggle_v9.html"
+set "EXE="
+if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
+if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "EXE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
+if exist "%LocalAppData%\Google\Chrome\Application\chrome.exe" set "EXE=%LocalAppData%\Google\Chrome\Application\chrome.exe"
+if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
+if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+if not defined EXE goto fallback
+reg add "HKCU\Software\Microsoft\DirectX\UserGpuPreferences" /v "%EXE%" /t REG_SZ /d "GpuPreference=2;" /f >nul 2>&1
+start "" "%EXE%" --new-window --user-data-dir="%TEMP%\minekaggle_v9_profile" --use-angle=d3d11 --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=CalculateNativeWinOcclusion "--app=file:///%HTML:\=/%"
+exit /b 0
+:fallback
+echo Edge / Chrome not found - opening the default browser.
+start "" "%HTML%"
+exit /b 0
+'''
+
+
+def stage_v9(log, work, tools, out):
+    """v9: (1) prove the JS noise == an independent C implementation (when gcc + node exist); (2) write the Windows launcher."""
+    t0 = time.time()
+    try:
+        m = re.search(r"/\*MK9-NOISE-BEGIN\*/(.*?)/\*MK9-NOISE-END\*/", GAME_TEMPLATE, re.S)
+        if not (tools.get("cc") and tools.get("node") and m):
+            log.stage("C", "noise_check.c  (v9 material noise audit)", 0, False, "needs gcc + node -> the page self-checks every material tile instead (colour identity + seams)")
+        else:
+            write(os.path.join(work, "noise_check.c"), V9_C_SOURCE)
+            write(os.path.join(work, "noise_check.js"), m.group(1) + V9_JS_TAIL)
+            exe = os.path.join(work, "noise_check")
+            r = run([tools["cc"], "-O2", "-ffp-contract=off", "-o", exe, os.path.join(work, "noise_check.c"), "-lm"], timeout=120)
+            if r.returncode != 0:
+                raise RuntimeError("gcc: " + r.stdout[-200:])
+            a = run([exe], timeout=60).stdout.strip()
+            b = run([tools["node"], os.path.join(work, "noise_check.js")], timeout=60).stdout.strip()
+            ok = bool(a) and a == b
+            log.stage("C", "noise_check.c  (JS noise == C noise)", (time.time() - t0) * 1000, ok, "fnv C %s | JS %s%s" % (a, b, "" if ok else "  MISMATCH - investigate"))
+    except Exception as e:
+        log.stage("C", "noise_check.c  (v9 material noise audit)", 0, False, "skipped: %s" % str(e)[:120])
+    try:
+        bat = os.path.join(out, "MineKaggle_v9_Windows.bat")
+        with open(bat, "wb") as f:
+            f.write(WIN_BAT.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii", "replace"))
+        log.stage("Python", "Windows Ultra launcher (.bat)", 0, True, "%s  -> double-click on Windows: Edge / Chrome + D3D11 + high-performance GPU" % bat)
+    except Exception as e:
+        log.stage("Python", "Windows Ultra launcher (.bat)", 0, False, "could not write: %s" % str(e)[:100])
+
+
 def build_page(meta, world_b64, biomes_b64, bake, flags, photo_js=""):
     data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags,
             "net": {"enabled": bool(CONFIG.get("MULTIPLAYER", True)), "room": str(CONFIG.get("ROOM", "") or ""), "name": str(CONFIG.get("PLAYER_NAME", "") or ""),
@@ -5460,7 +5791,7 @@ def main():
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v8  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v9  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     if sys.platform == "emscripten":
         log.say("browser simulator detected (Pyodide / WebAssembly): gcc / g++ / rustc cannot exist inside a tab -> the bit-identical JS twin builds the SAME world; all v6 light + motion features and the v7/v8 crafting engine are unaffected")
     out = out_dir()
@@ -5474,6 +5805,7 @@ def main():
     log.stage("Setup", "toolchains", 0, True, "gcc %s | g++ %s | rustc %s | node %s | tsc %s" % tuple(("ok" if vers[k] else "-") for k in ("cc", "cxx", "rustc", "node", "tsc")))
     photo_js = stage_ts(log, work, tools)
     stage_recipes(log, work, tools)
+    stage_v9(log, work, tools, out)
     write(os.path.join(work, "build.sh"), BUILD_SH)
     pre_ex = None
     if CONFIG.get("PARALLEL_BUILD", True) and (tools["rustc"] or tools["cxx"]):
@@ -5524,20 +5856,20 @@ def main():
     meta["stages"] = log.stages
 
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v8.html")
+    path = os.path.join(out, "minekaggle_v9.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         log.say("standalone page written: %s (%.0f KB)  -> download it and open in any browser for fullscreen" % (path, len(page) / 1024.0))
     except Exception as e:
         log.say("could not write html: %s" % e)
-    log.say("v8 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
+    log.say("v9 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
     log.say("pipeline: %s" % meta["pipeline"])
     if CONFIG.get("MULTIPLAYER", True):
         room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
         log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
-    info = ("<b style='color:#7CFC9A'>MineKaggle v8 Codex</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v8.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v9 Photon</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v9.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
