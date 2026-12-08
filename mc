@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v2   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v3   -   infinite voxel world for a CPU-only Kaggle notebook
 # -------------------------------------------------------------------------------------
+#  v3 "Noyron": native -O3/-march=native + multi-core bake, node/TS cross-checks, HDR + soft-shadow + bump-mapped
+#  HD atlas renderer, 8K supersampling tier, F9 = tiled 16K photo mode.  Same world, same saves, same controls as v2.
 #  Paste this WHOLE file into ONE Kaggle code cell and press Run (no GPU, no internet,
 #  no pip install needed).  Five languages cooperate:
 #
@@ -9,6 +11,7 @@
 #     C       - terrain.c : continents, biomes, caves, ores   (gcc -O2 -ffp-contract=off + ctypes)
 #     Rust    - decor.rs  : forests, cacti, cabins, ruined towers, cave worms   (rustc -O)
 #     C++     - relief.cpp: hill-shaded relief map of the spawn region          (g++ -O2 -std=c++17)
+#     TS      - photo.ts : 16K tile planner (compiled by tsc when present, type-stripped otherwise)
 #     JS      - the game: infinite chunk streaming (Web Workers), floating origin, WebGL2-grade
 #               lighting (sun shadow map, water fresnel, bloom, god rays, FXAA), dynamic
 #               resolution up to 4K, survival, crafting, furnaces, mobs, TNT, day/night, saves
@@ -18,19 +21,22 @@
 #  The browser verifies "C/Rust == JS" byte for byte at start-up.  Every native stage has a
 #  fallback, so the game ALWAYS starts, even if gcc / rustc / g++ are missing.
 # =====================================================================================
-import os, sys, time, json, zlib, base64, struct, shutil, subprocess, platform, html as _html
+import os, sys, re, time, json, zlib, base64, struct, shutil, subprocess, platform, html as _html
 
 CONFIG = {
     "SEED": 20240607,            # world seed (any integer)
     "BAKE_CHUNKS": 16,           # natively pre-baked square around the spawn, in chunks (8..24); the world is infinite anyway
     "RELIEF_SCALE": 4,           # pixels per block of the C++ relief map
-    "TRY_INSTALL_RUST": False,   # True: try to install rustc via rustup when it is missing (needs internet)
-    "IFRAME_HEIGHT": 780,        # height of the game window inside the notebook
+    "AUTO_INSTALL": True,        # try apt / rustup / npm for missing gcc, g++, rustc, node, tsc (needs Internet; silently skipped offline)
+    "NATIVE_OPT": True,          # -O3 -march=native (C, C++) and opt-level=3 + target-cpu=native (Rust); falls back to -O2 automatically
+    "THREADS": 0,                # worker threads for the C bake (0 = all cores)
+    "VERIFY_JS": True,           # let node run gen.js and prove it is byte-identical to the C / Rust output
+    "IFRAME_HEIGHT": 820,        # height of the game window inside the notebook
     "SHOW": True,                # display the game inside the notebook output
 }
 
 C_SOURCE = r'''/* ============================================================
- *  MineKaggle v2  -  terrain.c   (C99, libm only)
+ *  MineKaggle v3  -  terrain.c   (C99, libm only)
  *  Stage 1 of the world pipeline.  Chunk-addressable: every voxel is a pure
  *  function of (seed, x, y, z) - it is bit-identical to gen.js (JavaScript).
  *  Build:  gcc -O2 -ffp-contract=off -shared -fPIC terrain.c -lm
@@ -222,7 +228,7 @@ uint32_t fnv1a(const uint8_t *p, size_t n) { uint32_t h = 0x811C9DC5u; for (size
 '''
 
 CPP_SOURCE = r'''// ============================================================
-//  MineKaggle v2 - relief.cpp   (C++17, std only)
+//  MineKaggle v3 - relief.cpp   (C++17, std only)
 //  Stage 3: turns the column map of the spawn region into a hill-shaded relief
 //  map (bilinear height field, Lambert + slope shading, bathymetry, contour lines,
 //  chunk grid).  Called from Python through ctypes; returns raw RGB.
@@ -312,7 +318,7 @@ int render_relief(int w, int h, int scale, const uint8_t* cols, uint8_t* rgb) {
 '''
 
 RUST_SOURCE = r'''// ============================================================
-//  MineKaggle v2 - decor.rs   (Rust, std only)
+//  MineKaggle v3 - decor.rs   (Rust, std only)
 //  Stage 2 of the world pipeline: trees, cacti, ground cover, cabins,
 //  ruined towers and cave worms.  Chunk-addressable: every feature is derived
 //  from hashes of its cell, so the output is bit-identical to gen.js.
@@ -765,7 +771,7 @@ GAME_TEMPLATE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MineKaggle v2</title>
+<title>MineKaggle v3</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none;-webkit-user-select:none}
@@ -866,7 +872,7 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
   <div id="cursor"></div>
   <div id="menu"></div>
   <div id="loading">
-    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v2</small></div>
+    <div class="logo">MINE<span>KAGGLE</span><small style="font-size:20px;letter-spacing:2px;color:#8fd"> v3</small></div>
     <div id="lbarw"><div id="lbar"></div></div>
     <div id="lt">启动中…</div>
   </div>
@@ -874,9 +880,10 @@ button.big:hover{background:linear-gradient(#6f8fe0,#4a62b5)}button.big.alt{back
 <script>
 window.__MK = /*__MK_DATA__*/null;
 </script>
+<script>/*__MK_PHOTO__*/</script>
 <script id="mk-gen-src" type="text/plain">
 /* ============================================================================
- *  MineKaggle v2  -  gen.js   (chunk-addressable infinite world generator)
+ *  MineKaggle v3  -  gen.js   (chunk-addressable infinite world generator)
  *
  *  Every voxel of the infinite world is a PURE FUNCTION of (seed, x, y, z).
  *  There is no global state, no sequential RNG shared between chunks, so
@@ -1493,7 +1500,7 @@ function recipeNeeds(r) {
 
 /* ---- 02_stream.js ---- */
 'use strict';
-/* ================= MineKaggle v2 :: infinite-world streaming =================
+/* ================= MineKaggle v3 :: infinite-world streaming =================
  * The renderer/physics/lighting code works on a finite WINDOW of CC x CC chunks.
  * The window slides over the infinite world (floating origin): whenever the player
  * strays too far from its centre the arrays are rolled by whole chunks, all entities
@@ -2136,7 +2143,7 @@ class World {
 
 /* ---- 05_render.js ---- */
 'use strict';
-/* ================= MineKaggle v2 :: WebGL renderer =================
+/* ================= MineKaggle v3 :: WebGL renderer =================
  *  chunk-relative meshes (cheap floating-origin shifts), nearest-first time-sliced meshing,
  *  sun shadow map (PCF), water fresnel + sun glitter, in-scattering fog,
  *  scene -> FBO at 0.5x..2x resolution (dynamic resolution scaling up to 4K),
@@ -2176,10 +2183,64 @@ class MeshBuf {
 }
 /* packed vertex light: sky, block, shade, flags (bits 0-3 effect, bits 4-6 face normal id) */
 const pack = (sky, blk, shade, flag) => ((Math.max(0, Math.min(255, sky | 0))) | (Math.max(0, Math.min(255, blk | 0)) << 8) | (Math.max(0, Math.min(255, shade | 0)) << 16) | (flag << 24)) >>> 0;
-const TS = 1 / 16, EPS = 0.0008;
-const tileUV = (tile, u) => ((tile % 16) + u * (1 - 2 * EPS * 16) + EPS * 16) * TS;
-const tileV = (tile, v) => ((tile >> 4) + v * (1 - 2 * EPS * 16) + EPS * 16) * TS;
+const TS = 1 / 16, GUT = 0.125, CNT = 0.75;   /* v3 HD atlas: content = 75 % of a cell, 12.5 % gutter on each side */
+const tileUV = (tile, u) => ((tile % 16) + GUT + u * CNT) * TS;
+const tileV = (tile, v) => ((tile >> 4) + GUT + v * CNT) * TS;
 
+/* ---- v3: HD atlas synthesis (16 px art -> cell x cell texels + tangent normal / specular atlas) ---- */
+const SHINY = /ore|diamond|gold|iron|ice|glass|obsidian|snow/;
+function buildHD(cell) {
+  const C = (cell * 3) >> 2, G = (cell - C) >> 1, N = cell * 16, scl = C / 16, K = 2.3;
+  const src = ATLAS.getContext('2d').getImageData(0, 0, 256, 256).data;
+  const alb = new Uint8Array(N * N * 4), nrm = new Uint8Array(N * N * 4);
+  const pa = new Float32Array(C * C * 4), hg = new Float32Array(C * C), hb = new Float32Array(C * C), nb = new Uint8Array(C * C * 4);
+  const sharp = t => { t = Math.max(0, Math.min(1, (t - 0.5) * K + 0.5)); return t * t * (3 - 2 * t); };
+  const R = Math.max(1, Math.round(scl * 0.45));
+  for (let ti = 0; ti < 256; ti++) {
+    const name = TILE_NAMES[ti]; if (!name) continue;
+    const tx = ti % 16, ty = ti >> 4, sx0 = tx * 16, sy0 = ty * 16;
+    let opaque = true, ar = 0, ag = 0, ab = 0, an = 0;
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const o = ((sy0 + y) * 256 + sx0 + x) * 4; if (src[o + 3] < 255) opaque = false; if (src[o + 3] > 127) { ar += src[o]; ag += src[o + 1]; ab += src[o + 2]; an++; } }
+    if (an) { ar /= an; ag /= an; ab /= an; }
+    const soft = name === 'water' || name === 'glass', crack = name.startsWith('crack'), amp = crack ? 0 : soft ? 0.025 : 0.085;
+    const bevel = opaque && name !== 'lava' && !crack, spec = SHINY.test(name) ? 220 : name === 'water' ? 170 : 24, str = soft ? 0.25 : 1;
+    for (let y = 0; y < C; y++) {
+      const fy = (y + 0.5) / scl - 0.5, iy = Math.floor(fy), wy = sharp(fy - iy);
+      for (let x = 0; x < C; x++) {
+        const fx = (x + 0.5) / scl - 0.5, ix = Math.floor(fx), wx = sharp(fx - ix);
+        let r = 0, g = 0, b = 0, a = 0;
+        for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+          const w = (i ? wx : 1 - wx) * (j ? wy : 1 - wy), px = Math.min(15, Math.max(0, ix + i)), py = Math.min(15, Math.max(0, iy + j)), o = ((sy0 + py) * 256 + sx0 + px) * 4, al = src[o + 3] / 255;
+          r += src[o] * al * w; g += src[o + 1] * al * w; b += src[o + 2] * al * w; a += al * w;
+        }
+        if (a > 1e-4) { r /= a; g /= a; b /= a; } else { r = ar; g = ag; b = ab; }
+        const n = vnoise(x * 0.31, y * 0.31, ti * 5 + 1) * 0.6 + vnoise(x * 0.83, y * 0.83, ti * 5 + 2) * 0.4, d = 1 + (n - 0.5) * 2 * amp + (hsh(x, y, ti + 77) - 0.5) * amp * 0.5;
+        r *= d; g *= d; b *= d; const k = y * C + x;
+        pa[k * 4] = r; pa[k * 4 + 1] = g; pa[k * 4 + 2] = b; pa[k * 4 + 3] = a; hg[k] = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      }
+    }
+    for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) { let s = 0, c = 0; for (let i = -R; i <= R; i++) { const xx = Math.min(C - 1, Math.max(0, x + i)); s += hg[y * C + xx]; c++; } hb[y * C + x] = s / c; }
+    for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) { let s = 0, c = 0; for (let i = -R; i <= R; i++) { const yy = Math.min(C - 1, Math.max(0, y + i)); s += hb[yy * C + x]; c++; } hg[y * C + x] = s / c; }
+    const H = (x, y) => hg[Math.min(C - 1, Math.max(0, y)) * C + Math.min(C - 1, Math.max(0, x))], B = Math.max(2, C * 0.06);
+    for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) {
+      let nx = -(H(x + 1, y) - H(x - 1, y)) * 0.5 * scl * 2.2 * str, ny = -(H(x, y + 1) - H(x, y - 1)) * 0.5 * scl * 2.2 * str;
+      if (bevel) { const ex = x < B ? -(1 - x / B) : x > C - 1 - B ? (1 - (C - 1 - x) / B) : 0, ey = y < B ? -(1 - y / B) : y > C - 1 - B ? (1 - (C - 1 - y) / B) : 0; nx += ex * Math.abs(ex) * 0.9; ny += ey * Math.abs(ey) * 0.9; }
+      const l = Math.hypot(nx, ny, 1), o = (y * C + x) * 4;
+      nb[o] = (nx / l * 0.5 + 0.5) * 255; nb[o + 1] = (ny / l * 0.5 + 0.5) * 255; nb[o + 2] = (1 / l * 0.5 + 0.5) * 255; nb[o + 3] = spec;
+    }
+    for (let Y = 0; Y < cell; Y++) {
+      const cy = Math.min(C - 1, Math.max(0, Y - G));
+      for (let X = 0; X < cell; X++) {
+        const cx = Math.min(C - 1, Math.max(0, X - G)), s = (cy * C + cx) * 4, o = ((ty * cell + Y) * N + tx * cell + X) * 4;
+        alb[o] = Math.min(255, pa[s]); alb[o + 1] = Math.min(255, pa[s + 1]); alb[o + 2] = Math.min(255, pa[s + 2]); alb[o + 3] = Math.round(pa[s + 3] * 255);
+        nrm[o] = nb[s]; nrm[o + 1] = nb[s + 1]; nrm[o + 2] = nb[s + 2]; nrm[o + 3] = nb[s + 3];
+      }
+    }
+  }
+  return {alb, nrm, N, cell};
+}
+
+/* ===================== GLSL (WebGL1).  HQ = derivatives available (bump, detail, soft shadows) ===================== */
 const VS_WORLD = `attribute vec3 aPos; attribute vec2 aUV; attribute vec4 aL;
 uniform mat4 uVP, uLVP; uniform float uTime; uniform vec3 uCam, uMO; uniform vec2 uOrg;
 varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
@@ -2197,58 +2258,109 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-uniform sampler2D uTex, uShadow; uniform float uDay, uTime, uPass, uSh, uSunI; uniform vec3 uSkyTint, uFog, uSunDir, uSunCol, uCam, uHorC, uZenC; uniform vec2 uFogR, uShTexel;
+uniform sampler2D uTex, uShadow, uNrm; uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump;
+uniform vec3 uSkyTint, uFog, uSunDir, uSunCol, uCam, uHorC, uZenC; uniform vec2 uFogR, uShTexel;
 varying vec2 vUV; varying vec4 vL; varying float vDist; varying vec3 vW, vP, vN, vSM;
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float vn2(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h21(i),h21(i+vec2(1.0,0.0)),f.x),mix(h21(i+vec2(0.0,1.0)),h21(i+vec2(1.0,1.0)),f.x),f.y); }
+float ign(vec2 p){ return fract(52.9829189*fract(dot(p,vec2(0.06711056,0.00583715)))); }
 float shadowAt(vec3 s, float ndl){
   float e=min(min(s.x,1.0-s.x),min(s.y,1.0-s.y));
   if(e<0.0||s.z>1.0) return 1.0;
-  float bias=0.0010+0.0018*(1.0-ndl); float lit=0.0;
+  float bias=0.0010+0.0018*(1.0-ndl);
+#ifdef HQ
+  float ang=ign(gl_FragCoord.xy)*6.2831853; float bs=0.0, bn=0.0;
+  for(int i=0;i<8;i++){ float fi=float(i); float r=sqrt((fi+0.5)/8.0)*4.5; float a=fi*2.39996+ang;
+    float d=texture2D(uShadow,s.xy+vec2(cos(a),sin(a))*r*uShTexel).r; if(d<s.z-bias){ bs+=d; bn+=1.0; } }
+  if(bn<0.5) return 1.0;
+  float pen=clamp((s.z-bs/bn)*360.0*0.08,0.9,5.5); float lit=0.0;
+  for(int i=0;i<16;i++){ float fi=float(i); float r=sqrt((fi+0.5)/16.0)*pen; float a=fi*2.39996+ang;
+    lit+=(s.z-bias<=texture2D(uShadow,s.xy+vec2(cos(a),sin(a))*r*uShTexel).r)?1.0:0.0; }
+  return mix(1.0,lit/16.0,smoothstep(0.0,0.05,e));
+#else
+  float lit=0.0;
   for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++){ float d=texture2D(uShadow,s.xy+vec2(float(i),float(j))*uShTexel*1.2).r; lit+=(s.z-bias<=d)?1.0:0.0; }
   return mix(1.0,lit/9.0,smoothstep(0.0,0.06,e));
+#endif
 }
-void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fl=f-floor(f/16.0)*16.0;
+#ifdef HQ
+mat3 cotFrame(vec3 N, vec3 p, vec2 uv){ vec3 dp1=dFdx(p), dp2=dFdy(p); vec2 du1=dFdx(uv), du2=dFdy(uv);
+  vec3 p2=cross(dp2,N), p1=cross(N,dp1); vec3 T=p2*du1.x+p1*du2.x; vec3 B=p2*du1.y+p1*du2.y;
+  float im=inversesqrt(max(max(dot(T,T),dot(B,B)),1e-12)); return mat3(T*im,B*im,N); }
+#endif
+void main(){ vec4 t=texture2D(uTex,vUV); float f=floor(vL.w*255.0+0.5); float fa=floor(f/16.0); float fl=f-fa*16.0;
  if(uPass<0.5&&t.a<0.5) discard;
+ vec3 vd=normalize(vP-uCam); vec3 alb=t.rgb; vec3 N=vN; float shiny=0.0; float rel=1.0;
+#ifdef HQ
+ if(uBump>0.5&&uPass<0.5&&fa<5.5&&(fl<0.5||fl>2.5)){
+   vec4 nm=texture2D(uNrm,vUV); vec3 tn=nm.xyz*2.0-1.0;
+   float fw=max(fwidth(vUV.x),fwidth(vUV.y))*21.3333; float dk=smoothstep(0.02,0.004,fw);
+   if(dk>0.001){ vec2 q=vUV*1024.0; float n=vn2(q)*0.6+vn2(q*2.3+7.1)*0.4; alb*=1.0+(n-0.5)*0.24*dk; tn.xy+=(vec2(vn2(q+3.7),vn2(q+11.3))-0.5)*0.7*dk; }
+   N=normalize(cotFrame(vN,vP,vUV)*normalize(tn)); shiny=nm.a; rel=clamp(dot(N,vN),0.0,1.0);
+ }
+#endif
  float sk=pow(vL.x,1.55)*uDay; float bl=pow(vL.y,1.9);
- float ndl=max(dot(vN,uSunDir),0.0); float open=smoothstep(0.55,1.0,vL.x);
- float sh=1.0; if(uSh>0.5&&ndl>0.0&&open>0.0) sh=shadowAt(vSM,ndl);
+ float ndlG=max(dot(vN,uSunDir),0.0); float ndl=max(dot(N,uSunDir),0.0)*mix(1.0,smoothstep(0.0,0.12,ndlG),step(0.5,uBump));
+ float open=smoothstep(0.55,1.0,vL.x);
+ float sh=1.0; if(uSh>0.5&&ndlG>0.0&&open>0.0) sh=shadowAt(vSM,ndlG);
  vec3 sun=uSunCol*(ndl*open*sh)*uSunI;
  vec3 lc=max(uSkyTint*sk*0.80+sun*0.62, vec3(1.18,0.9,0.62)*bl)+0.02;
- vec3 c=t.rgb*lc*vL.z; float a=1.0;
- vec3 vd=normalize(vP-uCam);
- if(fl>1.5&&fl<2.5){ float shm=0.85+0.15*sin(vW.x*3.0+uTime*2.0)*sin(vW.z*3.0+uTime*1.6); c=t.rgb*shm*1.15; }
+ lc*=mix(0.84,1.04,rel);
+ vec3 c=alb*lc*vL.z; float a=1.0;
+ if(shiny>0.05){ vec3 H=normalize(uSunDir-vd); float nh=max(dot(N,H),0.0); c+=uSunCol*alb*pow(nh,36.0)*shiny*0.9*uSunI*sh*open*ndlG*(1.0+uHDR*1.5); }
+ if(fl>1.5&&fl<2.5){ float shm=0.85+0.15*sin(vW.x*3.0+uTime*2.0)*sin(vW.z*3.0+uTime*1.6); c=alb*shm*1.15*(1.0+0.5*uHDR); }
  if(uPass>0.5){
    c*=0.9+0.1*sin(vW.x*2.3+uTime*1.3)*sin(vW.z*2.1+uTime*1.1);
-   vec3 Nw=normalize(vN+vec3(0.07*sin(vW.x*3.1+uTime*1.7)*sin(vW.z*2.9+uTime*1.3),0.0,0.07*cos(vW.x*2.3+vW.z*2.7+uTime*1.5)));
-   float fr=pow(1.0-clamp(dot(-vd,Nw),0.0,1.0),4.0)*0.8+0.04;
+   vec2 wp=vW.xz; float tm=uTime;
+   vec2 g=vec2(cos(wp.x*1.9+tm*1.7)*0.9+cos((wp.x+wp.y)*3.1-tm*2.3)*0.45+cos(wp.x*7.3+tm*3.1)*0.12, cos(wp.y*2.2-tm*1.5)*0.9+cos((wp.x+wp.y)*3.1-tm*2.3)*0.45+cos(wp.y*8.1-tm*2.9)*0.12)*0.04*step(0.5,vN.y);
+   vec3 Nw=normalize(vN+vec3(g.x,0.0,g.y));
+   float fr=pow(1.0-clamp(dot(-vd,Nw),0.0,1.0),5.0)*0.96+0.04;
    vec3 R=reflect(vd,Nw); vec3 skyc=mix(uHorC,uZenC,pow(clamp(R.y,0.0,1.0),0.5))*max(uDay,0.2);
-   float spec=pow(max(dot(R,uSunDir),0.0),160.0)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y);
-   c=mix(c,skyc,fr)+uSunCol*spec*1.6; a=mix(0.72,0.94,fr);
+   float rs=max(dot(R,uSunDir),0.0);
+   float spec=(pow(rs,160.0)*0.55+pow(rs,900.0)*2.4)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y);
+   c=mix(c,skyc,fr)+uSunCol*spec*(1.0+uHDR*2.2); a=mix(0.72,0.94,fr);
  }
  float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); fg=fg*fg*(3.0-2.0*fg);
  float sc=pow(max(dot(vd,uSunDir),0.0),6.0)*0.4*uSunI;
- c=mix(c,uFog+uSunCol*sc*0.5,fg); gl_FragColor=vec4(c,a); }`;
-const VS_SKY = `attribute vec2 aP; varying vec2 vN; void main(){ vN=aP; gl_Position=vec4(aP,0.9999,1.0); }`;
+ vec3 fogC=uUnder>0.5?uFog:mix(uFog,uZenC*max(uDay,0.2),clamp(vd.y,0.0,1.0)*0.3);
+ c=mix(c,fogC+uSunCol*sc*0.5,fg); gl_FragColor=vec4(c,a); }`;
+const VS_SKY = `attribute vec2 aP; uniform vec4 uWin; varying vec2 vN; void main(){ vN=aP*uWin.zw+uWin.xy; gl_Position=vec4(aP,0.9999,1.0); }`;
 const FS_SKY = `precision highp float; varying vec2 vN;
-uniform vec3 uF,uR,uU,uSun,uMoon,uZen,uHor,uCam; uniform vec2 uOrg; uniform float uDusk,uNight,uStars,uTime,uCloudY,uCloudL,uDayF;
+uniform vec3 uF,uR,uU,uSun,uMoon,uZen,uHor,uCam; uniform vec2 uOrg; uniform float uDusk,uNight,uStars,uTime,uCloudY,uCloudL,uDayF,uHDR;
 float h21(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
 float h31(vec3 p){ return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453); }
 float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y); }
 float fbm(vec2 p){ return vn(p)*0.55+vn(p*2.1)*0.28+vn(p*4.3)*0.17; }
 void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);
  float h=clamp(d.y,0.0,1.0); vec3 c=mix(uHor,uZen,pow(h,0.5));
+ c=mix(c,uHor*1.05,pow(1.0-h,4.0)*0.25*uDayF);
  if(d.y<0.0) c=mix(uHor,uHor*0.75,clamp(-d.y*4.0,0.0,1.0));
  float sd=max(dot(d,uSun),0.0);
  c+=vec3(1.0,0.5,0.2)*pow(sd,5.0)*uDusk*0.7*(1.0-h*0.6);
  c+=vec3(1.0,0.9,0.7)*pow(sd,48.0)*0.5*uDayF + vec3(1.0,0.85,0.6)*pow(sd,8.0)*0.12*uDayF;
- float disk=smoothstep(0.9988,0.9994,dot(d,uSun)); c=mix(c,vec3(1.0,0.96,0.8),disk*uDayF);
- float md=dot(d,uMoon); c=mix(c,vec3(0.92,0.95,1.0),smoothstep(0.9990,0.9995,md)*uNight);
- if(d.y>0.0){ vec3 sp=d*70.0; float r=h31(floor(sp)); float tw=0.6+0.4*sin(uTime*2.0+r*40.0); c+=vec3(1.0)*step(0.9965,r)*uStars*tw*smoothstep(0.0,0.2,d.y); }
- if(d.y>0.015){ vec2 uv=(uCam.xz+uOrg+d.xz*((uCloudY-uCam.y)/d.y))*0.011+vec2(uTime*0.006,uTime*0.002); float n=fbm(uv); float cov=smoothstep(0.50,0.68,n)*smoothstep(0.015,0.16,d.y); vec3 cc=mix(uHor,vec3(1.0),0.6)*uCloudL; cc*=0.86+0.2*smoothstep(0.5,0.8,fbm(uv*1.7+3.1)); c=mix(c,cc,cov*0.88); }
+ c+=vec3(1.0,0.8,0.5)*pow(sd,400.0)*uDayF*(0.4+uHDR*2.0);
+ float disk=smoothstep(0.9988,0.9994,dot(d,uSun)); c=mix(c,vec3(1.0,0.96,0.8)*(1.0+uHDR*7.0),disk*uDayF);
+ float md=dot(d,uMoon); vec3 mr=normalize(cross(uMoon,vec3(0.0,1.0,0.0))); vec3 mu=cross(mr,uMoon);
+ vec2 mp=vec2(dot(d,mr),dot(d,mu))*420.0; float crat=0.82+0.18*fbm(mp*0.5)-0.10*smoothstep(0.55,0.75,vn(mp*0.9+4.0));
+ c=mix(c,vec3(0.92,0.95,1.0)*crat*(1.0+uHDR*0.6),smoothstep(0.9990,0.9995,md)*uNight);
+ c+=vec3(0.5,0.6,0.9)*pow(max(md,0.0),220.0)*0.12*uNight;
+ if(d.y>0.0){ vec3 sp=d*70.0; float r=h31(floor(sp)); float tw=0.6+0.4*sin(uTime*2.0+r*40.0);
+   vec3 sc=mix(vec3(1.0,0.85,0.7),vec3(0.75,0.85,1.0),h31(floor(sp)+3.0));
+   c+=sc*step(0.9965,r)*uStars*tw*smoothstep(0.0,0.2,d.y)*(1.0+uHDR*0.8);
+   float band=1.0-smoothstep(0.0,0.35,abs(dot(d,normalize(vec3(0.35,0.75,0.55))))); c+=vec3(0.35,0.4,0.65)*band*fbm(d.xz*9.0+d.y*6.0)*0.16*uStars; }
+ if(d.y>0.015){ vec2 uv=(uCam.xz+uOrg+d.xz*((uCloudY-uCam.y)/d.y))*0.011+vec2(uTime*0.006,uTime*0.002);
+   float n=fbm(uv); vec2 sl=normalize(uSun.xz+vec2(0.001))*0.035; float lit=clamp(0.5+(n-fbm(uv+sl))*4.0,0.0,1.0);
+   float cov=smoothstep(0.50,0.68,n)*smoothstep(0.015,0.16,d.y);
+   vec3 cc=mix(uHor,vec3(1.0),0.6)*uCloudL; cc*=(0.86+0.2*smoothstep(0.5,0.8,fbm(uv*1.7+3.1)))*mix(0.78,1.12,lit);
+   cc+=vec3(1.0,0.85,0.65)*pow(sd,6.0)*0.35*uDayF*(1.0-cov*0.5)*(0.5+uHDR*0.5)*lit;
+   c=mix(c,cc,cov*0.88); }
  gl_FragColor=vec4(c,0.0); }`;
-const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist;
-void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); gl_Position=uVP*w; }`;
-const FS_ENT = `precision mediump float; uniform vec3 uColor,uLight,uFog; uniform vec2 uFogR; uniform vec4 uFlash; uniform float uFlat,uAlpha; varying float vSh; varying float vDist;
-void main(){ vec3 c=uColor*uLight*(uFlat>0.5?1.0:vSh); c=mix(c,uFlash.rgb,uFlash.a); float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); c=mix(c,uFog,fg*fg); gl_FragColor=vec4(c,uAlpha); }`;
+const VS_ENT = `attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
+void main(){ vec4 w=uM*vec4(aPos,1.0); vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*aNor+vec3(0.0001)); vSh=n.y>0.5?1.0:(n.y<-0.5?0.55:(abs(n.x)>0.5?0.82:0.68)); vDist=length(w.xyz-uCam); vLP=aPos; vLN=aNor; gl_Position=uVP*w; }`;
+const FS_ENT = `precision mediump float; uniform vec3 uColor,uLight,uFog; uniform vec2 uFogR; uniform vec4 uFlash; uniform float uFlat,uAlpha; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN;
+void main(){ vec3 a=abs(vLP); vec3 m=vec3(1.0)-abs(vLN); float e=max(max(a.x*m.x,a.y*m.y),a.z*m.z); float edge=smoothstep(0.40,0.5,e);
+ float k=uFlat>0.5?1.0:vSh*(1.0-0.16*edge)*(0.92+0.16*(vLP.y+0.5));
+ vec3 c=uColor*uLight*k; c=mix(c,uFlash.rgb,uFlash.a); float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0); c=mix(c,uFog,fg*fg); gl_FragColor=vec4(c,uAlpha); }`;
 /* shadow map */
 const VS_SHADOW = `attribute vec3 aPos; attribute vec2 aUV; uniform mat4 uLVP; uniform vec3 uMO; varying vec2 vUV; void main(){ vUV=aUV; gl_Position=uLVP*vec4(aPos+uMO,1.0); }`;
 const FS_SHADOW = `precision mediump float; uniform sampler2D uTex; varying vec2 vUV; void main(){ if(texture2D(uTex,vUV).a<0.5) discard; gl_FragColor=vec4(1.0); }`;
@@ -2256,15 +2368,22 @@ const FS_SHADOW = `precision mediump float; uniform sampler2D uTex; varying vec2
 const VS_POST = `attribute vec2 aP; varying vec2 vUV; void main(){ vUV=aP*0.5+0.5; gl_Position=vec4(aP,0.0,1.0); }`;
 const FS_BRIGHT = `precision mediump float; uniform sampler2D uScene; uniform vec2 uTexel; varying vec2 vUV;
 void main(){ vec3 c=texture2D(uScene,vUV+uTexel*vec2(-1.5,-1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(1.5,-1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(-1.5,1.5)).rgb+texture2D(uScene,vUV+uTexel*vec2(1.5,1.5)).rgb; c*=0.25;
- float l=dot(c,vec3(0.299,0.587,0.114)); gl_FragColor=vec4(c*smoothstep(0.62,1.1,l)*1.3,1.0); }`;
+ float l=dot(c,vec3(0.299,0.587,0.114)); gl_FragColor=vec4(min(c,vec3(12.0))*smoothstep(0.62,1.1,l)*1.3,1.0); }`;
 const FS_BLUR = `precision mediump float; uniform sampler2D uScene; uniform vec2 uDir; varying vec2 vUV;
 void main(){ vec3 c=texture2D(uScene,vUV).rgb*0.2270; c+=(texture2D(uScene,vUV+uDir*1.3846).rgb+texture2D(uScene,vUV-uDir*1.3846).rgb)*0.3162; c+=(texture2D(uScene,vUV+uDir*3.2308).rgb+texture2D(uScene,vUV-uDir*3.2308).rgb)*0.0703; gl_FragColor=vec4(c,1.0); }`;
-const FS_POST = `precision highp float; uniform sampler2D uScene, uBloom; uniform vec2 uTexel; uniform vec3 uSun; uniform float uBloomI, uExposure, uTime, uFxaa, uVig, uSat, uRays;
+const FS_RAYS = `precision highp float; uniform sampler2D uScene; uniform vec3 uSun; uniform float uHDR; varying vec2 vUV;
+void main(){ if(uSun.z<0.002){ gl_FragColor=vec4(0.0,0.0,0.0,1.0); return; }
+ vec2 d=uSun.xy-vUV; float len=length(d); vec2 stp=d/20.0*min(1.0,0.45/max(len,0.001));
+ float j=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715)))); vec2 p=vUV+stp*j; float acc=0.0, w=1.0;
+ for(int i=0;i<20;i++){ p+=stp; acc+=(1.0-texture2D(uScene,p).a)*w; w*=0.94; }
+ gl_FragColor=vec4(vec3(1.0,0.82,0.55)*acc/20.0*uSun.z*0.55*(1.0+uHDR*0.8),1.0); }`;
+const FS_POST = `precision highp float; uniform sampler2D uScene, uBloom, uBloom2, uRaysT;
+uniform vec2 uTexel, uRes; uniform vec4 uTile;
+uniform float uBloomI, uBloom2I, uExposure, uTime, uFxaa, uVig, uSat, uRays, uSS, uGrade, uNight, uSharp;
 varying vec2 vUV;
 float luma(vec3 c){ return dot(c,vec3(0.299,0.587,0.114)); }
 float hsh(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
-void main(){ vec2 uv=vUV; vec3 col=texture2D(uScene,uv).rgb;
- if(uFxaa>0.5){
+vec3 fxaa(vec2 uv, vec3 col){
   vec3 nw=texture2D(uScene,uv+vec2(-1.0,-1.0)*uTexel).rgb, ne=texture2D(uScene,uv+vec2(1.0,-1.0)*uTexel).rgb, sw=texture2D(uScene,uv+vec2(-1.0,1.0)*uTexel).rgb, se=texture2D(uScene,uv+vec2(1.0,1.0)*uTexel).rgb;
   float lnw=luma(nw),lne=luma(ne),lsw=luma(sw),lse=luma(se),lm=luma(col);
   float lmin=min(lm,min(min(lnw,lne),min(lsw,lse))), lmax=max(lm,max(max(lnw,lne),max(lsw,lse)));
@@ -2273,43 +2392,53 @@ void main(){ vec2 uv=vUV; vec3 col=texture2D(uScene,uv).rgb;
   dir=clamp(dir*rcp,vec2(-8.0),vec2(8.0))*uTexel;
   vec3 a=0.5*(texture2D(uScene,uv+dir*(1.0/3.0-0.5)).rgb+texture2D(uScene,uv+dir*(2.0/3.0-0.5)).rgb);
   vec3 b=a*0.5+0.25*(texture2D(uScene,uv+dir*-0.5).rgb+texture2D(uScene,uv+dir*0.5).rgb);
-  float lb=luma(b); col=(lb<lmin||lb>lmax)?a:b;
- }
- if(uRays>0.5&&uSun.z>0.002){
-  vec2 d=(uSun.xy-uv); float len=length(d); vec2 stp=d/16.0*min(1.0,0.45/max(len,0.001)); vec2 p=uv; float acc=0.0, w=1.0;
-  for(int i=0;i<16;i++){ p+=stp; acc+=(1.0-texture2D(uScene,p).a)*w; w*=0.93; }
-  col+=vec3(1.0,0.82,0.55)*acc/16.0*uSun.z*0.55;
- }
- col+=texture2D(uBloom,uv).rgb*uBloomI;
+  float lb=luma(b); return (lb<lmin||lb>lmax)?a:b; }
+void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;
+ if(uSS>1.45){ vec3 acc=vec3(0.0); float ws=0.0;
+   for(int i=0;i<4;i++) for(int j=0;j<4;j++){ vec2 o=(vec2(float(i),float(j))+0.5)/4.0-0.5; float w=exp(-dot(o,o)*3.0); acc+=texture2D(uScene,uv+o*uTexel*uSS).rgb*w; ws+=w; }
+   col=acc/ws; }
+ else { col=texture2D(uScene,uv).rgb; if(uFxaa>0.5) col=fxaa(uv,col);
+   if(uGrade>0.5){ vec2 dv=g-0.5; float k=dot(dv,dv)*0.0035; col.r=texture2D(uScene,uv-dv*k).r; col.b=texture2D(uScene,uv+dv*k).b; } }
+ if(uSharp>0.0){ vec2 st=uTexel*max(uSS,1.0);
+   vec3 bl=(texture2D(uScene,uv+vec2(st.x,0.0)).rgb+texture2D(uScene,uv-vec2(st.x,0.0)).rgb+texture2D(uScene,uv+vec2(0.0,st.y)).rgb+texture2D(uScene,uv-vec2(0.0,st.y)).rgb)*0.25;
+   col+=clamp(col-bl,-0.06,0.06)*uSharp; }
+ if(uRays>0.5) col+=texture2D(uRaysT,g).rgb;
+ col+=texture2D(uBloom,g).rgb*uBloomI+texture2D(uBloom2,g).rgb*uBloom2I;
  col*=uExposure;
  vec3 hi=max(col-0.75,0.0); col=min(col,vec3(0.75))+0.25*(1.0-exp(-hi*4.0));
- col=mix(vec3(luma(col)),col,uSat); col=(col-0.5)*1.05+0.5;
- col*=1.0-uVig*smoothstep(0.38,1.05,length(uv-0.5)*1.3);
- col+=(hsh(gl_FragCoord.xy+fract(uTime))-0.5)/255.0;
- gl_FragColor=vec4(col,1.0); }`;
+ col=mix(vec3(luma(col)),col,uSat);
+ col=(col-0.5)*1.05+0.5;
+ if(uGrade>0.5){ float l=luma(col); col+=mix(vec3(-0.010,0.006,0.016),vec3(0.018,0.008,-0.016),smoothstep(0.2,0.8,l));
+   col=mix(col,vec3(l)*vec3(0.86,0.96,1.18),uNight*0.22); col=mix(col,col*col*(3.0-2.0*col),0.14); }
+ col*=1.0-uVig*smoothstep(0.38,1.05,length(g-0.5)*1.3);
+ float gn=hsh(g*uRes+fract(uTime)); col+=(gn-0.5)/255.0+(uGrade>0.5?(gn-0.5)*0.010*(1.0-luma(col)):0.0);
+ gl_FragColor=vec4(max(col,vec3(0.0)),1.0); }`;
 
 const QUALITY = [
-  {name: '低', scaleMax: 0.8, scale: 0.7, min: 0.5, shadow: false, bloom: false, fxaa: true, rays: false},
-  {name: '中', scaleMax: 1.0, scale: 1.0, min: 0.6, shadow: false, bloom: true, fxaa: true, rays: true},
-  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, bloom: true, fxaa: true, rays: true},
-  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 68, bloom: true, fxaa: true, rays: true, k4: true}
+  {name: '低', scaleMax: 0.8, scale: 0.7, min: 0.5, shadow: false, bloom: false, fxaa: true, rays: false, cell: 64, bump: 0, hdr: false, aniso: 2},
+  {name: '中', scaleMax: 1.0, scale: 1.0, min: 0.6, shadow: false, bloom: true, fxaa: true, rays: true, cell: 64, bump: 1, hdr: false, aniso: 4},
+  {name: '高', scaleMax: 1.5, scale: 1.0, min: 0.6, shadow: true, shE: 46, shRes: 2048, bloom: true, fxaa: true, rays: true, cell: 128, bump: 1, hdr: true, aniso: 8, sharp: 0.5},
+  {name: '4K 极致', scaleMax: 2.0, scale: 2.0, min: 0.7, shadow: true, shE: 64, shRes: 3072, bloom: true, fxaa: true, rays: true, tw: 3840, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.6},
+  {name: '电影 8K', scaleMax: 4.0, scale: 2.0, min: 0.7, shadow: true, shE: 72, shRes: 4096, bloom: true, fxaa: true, rays: true, tw: 7680, start: 2.0, cell: 128, bump: 1, hdr: true, aniso: 16, grade: 1, sharp: 0.7}
 ];
 
 class Renderer {
   constructor(canvas, world) {
     this.canvas = canvas; this.w = world;
-    const opt = {antialias: false, alpha: false, powerPreference: 'high-performance', preserveDrawingBuffer: false};
+    const opt = {antialias: false, alpha: false, powerPreference: 'high-performance', preserveDrawingBuffer: false, desynchronized: true};
     const gl = canvas.getContext('webgl', opt) || canvas.getContext('experimental-webgl', opt);
     if (!gl) throw new Error('WebGL not available');
     this.gl = gl;
-    this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL']); this.pSky = this.prog(VS_SKY, FS_SKY, ['aP']); this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
+    const X = n => { try { return gl.getExtension(n); } catch (e) { return null; } };
+    this.ext = {deriv: X('OES_standard_derivatives'), aniso: X('EXT_texture_filter_anisotropic') || X('WEBKIT_EXT_texture_filter_anisotropic'), hf: X('OES_texture_half_float'), hfl: X('OES_texture_half_float_linear'), cbhf: X('EXT_color_buffer_half_float')};
+    this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+    this.hq = !!this.ext.deriv; const HQD = '#extension GL_OES_standard_derivatives : enable\n#define HQ 1\n';
+    try { this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], this.hq ? HQD : ''); }
+    catch (e) { console.warn('HQ world shader rejected, using base path', e); this.hq = false; this.pWorld = this.prog(VS_WORLD, FS_WORLD, ['aPos','aUV','aL'], ''); }
+    this.pSky = this.prog(VS_SKY, FS_SKY, ['aP']); this.pEnt = this.prog(VS_ENT, FS_ENT, ['aPos','aNor']);
     this.pPost = null;
-    try { this.pPost = this.prog(VS_POST, FS_POST, ['aP']); this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
-    const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ATLAS);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    this.tex = tex;
+    try { this.pPost = this.prog(VS_POST, FS_POST, ['aP']); this.pBright = this.prog(VS_POST, FS_BRIGHT, ['aP']); this.pBlur = this.prog(VS_POST, FS_BLUR, ['aP']); this.pRays = this.prog(VS_POST, FS_RAYS, ['aP']); } catch (e) { console.warn('post chain unavailable', e); this.pPost = null; }
+    this.tex = null; this.nrm = null; this.cell = 0;
     this.skyVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
     const cv = []; for (const f of FACES) { const o = [0,1,2,0,2,3]; for (const k of o) { const c = f.c[k]; cv.push(c[0] - 0.5, c[1] - 0.5, c[2] - 0.5, f.n[0], f.n[1], f.n[2]); } }
     this.cubeVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.cubeVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cv), gl.STATIC_DRAW);
@@ -2321,32 +2450,53 @@ class Renderer {
     this.crackVB = gl.createBuffer(); this.crackN = 0; this.crackKey = '';
     this.stats = {tris: 0, chunks: 0, meshed: 0, scale: 1, w: 0, h: 0, shadow: false};
     this.fogR = [60, 120]; this.renderDist = 8;
-    this.scene = null; this.bloomA = null; this.bloomB = null; this.postOn = !!this.pPost; this.sh = null; this.shadowOn = false;
+    this.scene = null; this.bloomA = this.bloomB = this.bloomC = this.bloomD = this.rays = null; this.postOn = !!this.pPost; this.sh = null; this.shadowOn = false; this.hz = 60; this.effScale = 1;
     this.ema = 0; this.tAcc = 0; this.good = 0; this.bad = 0; this.ceilT = 0; this.ceil = 9; this.lvp = M4.id();
     this.dummy = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.dummy); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
     this.setQuality(2);
   }
-  prog(vs, fs, attrs) {
+  prog(vs, fs, attrs, defs) {
     const gl = this.gl, mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('Shader: ' + gl.getShaderInfoLog(sh)); return sh; };
-    const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs)); attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
+    const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, (defs || '') + fs)); attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('Link: ' + gl.getProgramInfoLog(p));
     p.u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); p.u[a.name] = gl.getUniformLocation(p, a.name); }
     return p;
   }
   /* ---------------- quality / resolution ---------------- */
   setQuality(q) {
-    q = Math.max(0, Math.min(3, q | 0)); if (this.q === q && this.qp) return; this.q = q; const P = this.qp = QUALITY[q];
-    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays;
-    const cw = Math.max(1, this.canvas.clientWidth), want = P.k4 ? Math.max(1, 3840 / (cw * Math.min(window.devicePixelRatio || 1, 2))) : P.scale;
-    this.scale = Math.max(this.scaleMin, Math.min(this.scaleMax, want)); this.ceil = 9; this.good = this.bad = 0;
-    this.shadowOn = !!P.shadow && this.initShadow(2048); this.shE = P.shE || 46;
+    q = Math.max(0, Math.min(QUALITY.length - 1, q | 0)); if (this.q === q && this.qp) return; this.q = q; const P = this.qp = QUALITY[q];
+    this.scaleMax = P.scaleMax; this.scaleMin = P.min; this.bloomOn = P.bloom && this.postOn; this.fxaaOn = P.fxaa; this.raysOn = P.rays; this.bump = this.hq ? P.bump : 0;
+    const cw = Math.max(1, this.canvas.clientWidth), dpr = Math.min(window.devicePixelRatio || 1, 2), want = P.tw ? Math.max(1, P.tw / (cw * dpr)) : P.scale;
+    this.scale = Math.max(this.scaleMin, Math.min(this.scaleMax, P.start ? Math.min(want, P.start) : want)); this.ceil = 9; this.good = this.bad = 0;
+    this.hdr = !!(P.hdr && this.postOn && this.hdrOK()); this.grade = P.grade || 0; this.sharp = P.sharp || 0;
+    this.initAtlas(P.cell, P.aniso);
+    this.shadowOn = !!P.shadow && this.initShadow(Math.min(P.shRes || 2048, this.maxTex)); this.shE = P.shE || 46;
     this.scene = this.scene && (this.freeScene(), null);
   }
+  hdrOK() {
+    if (this.hdrT !== undefined) return this.hdrT; const e = this.ext; let ok = false;
+    if (e.hf && e.hfl && e.cbhf) { try { const t = this.mkTarget(4, 4, false, true); ok = t.ok; this.freeTarget(t); } catch (er) { ok = false; } }
+    return this.hdrT = ok;
+  }
+  /* 16 px art -> HD atlas (gutter = 12.5 % per side so trilinear / anisotropic mips never bleed between tiles) */
+  initAtlas(cell, aniso) {
+    const gl = this.gl;
+    if (this.cell !== cell || !this.tex) {
+      if (this.tex) gl.deleteTexture(this.tex); if (this.nrm) gl.deleteTexture(this.nrm);
+      let hd; try { hd = buildHD(cell); } catch (e) { console.warn('HD atlas failed, retrying small', e); hd = buildHD(32); }
+      const mk = d => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, hd.N, hd.N, 0, gl.RGBA, gl.UNSIGNED_BYTE, d); gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
+      this.tex = mk(hd.alb); this.nrm = mk(hd.nrm); this.cell = cell; this.hdKey = ''; this.atlasInfo = hd.N + '²';
+    }
+    const ea = this.ext.aniso; if (ea) { const mx = Math.min(aniso || 1, gl.getParameter(ea.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1); for (const t of [this.tex, this.nrm]) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texParameterf(gl.TEXTURE_2D, ea.TEXTURE_MAX_ANISOTROPY_EXT, mx); } }
+  }
   initShadow(size) {
-    if (this.sh) return true;
+    if (this.sh && this.sh.size === size) return true;
     const gl = this.gl, ext = gl.getExtension('WEBGL_depth_texture'); if (!ext) return false;
+    if (this.sh) { gl.deleteFramebuffer(this.sh.fb); gl.deleteTexture(this.sh.tex); this.sh = null; }
     try {
-      this.pShadow = this.prog(VS_SHADOW, FS_SHADOW, ['aPos', 'aUV']);
+      if (!this.pShadow) this.pShadow = this.prog(VS_SHADOW, FS_SHADOW, ['aPos', 'aUV']);
       const dt = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, dt);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -2356,41 +2506,51 @@ class Renderer {
       if (!ok) { const ct = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, ct); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ct, 0); ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE; }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (!ok) return false;
-      this.sh = {fb, tex: dt, size}; return true;
+      this.sh = {fb, tex: dt, size}; this.shKey = ''; return true;
     } catch (e) { console.warn('shadow map unavailable', e); return false; }
   }
-  mkTarget(w, h, depth) {
+  mkTarget(w, h, depth, hdr) {
     const gl = this.gl, tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, hdr ? this.ext.hf.HALF_FLOAT_OES : gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    let rb = null;
-    if (depth) { rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb); }
-    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE; gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return {fb, tex, rb, w, h, ok};
+    let rb = null, ok = false;
+    if (depth) {
+      rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, rb);
+      ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      if (!ok) { gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, null); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb); }
+    }
+    ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE; gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return {fb, tex, rb, w, h, ok, hdr: !!hdr};
   }
   freeTarget(t) { if (!t) return; const gl = this.gl; gl.deleteFramebuffer(t.fb); gl.deleteTexture(t.tex); if (t.rb) gl.deleteRenderbuffer(t.rb); }
-  freeScene() { this.freeTarget(this.scene); this.freeTarget(this.bloomA); this.freeTarget(this.bloomB); this.scene = this.bloomA = this.bloomB = null; }
+  freeScene() { for (const k of ['scene', 'bloomA', 'bloomB', 'bloomC', 'bloomD', 'rays']) { this.freeTarget(this[k]); this[k] = null; } }
   resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const cw = Math.max(2, Math.floor(this.canvas.clientWidth * dpr)), ch = Math.max(2, Math.floor(this.canvas.clientHeight * dpr));
     if (this.canvas.width !== cw || this.canvas.height !== ch) { this.canvas.width = cw; this.canvas.height = ch; }
     if (!this.postOn) { this.iw = cw; this.ih = ch; return; }
-    const iw = Math.max(2, Math.floor(cw * this.scale)), ih = Math.max(2, Math.floor(ch * this.scale));
-    if (!this.scene || this.scene.w !== iw || this.scene.h !== ih) {
-      this.freeScene(); this.scene = this.mkTarget(iw, ih, true);
+    const sc = Math.min(this.scale, Math.sqrt(Math.min(36e6, this.maxTex * this.maxTex) / (cw * ch)), this.maxTex / Math.max(cw, ch));
+    const iw = Math.max(2, Math.floor(cw * sc)), ih = Math.max(2, Math.floor(ch * sc));
+    if (!this.scene || this.scene.w !== iw || this.scene.h !== ih || this.scene.hdr !== this.hdr) {
+      this.freeScene(); this.scene = this.mkTarget(iw, ih, true, this.hdr);
+      if (!this.scene.ok && this.hdr) { this.freeScene(); this.hdr = false; this.hdrT = false; this.scene = this.mkTarget(iw, ih, true, false); }
       if (!this.scene.ok) { console.warn('FBO incomplete, post chain disabled'); this.freeScene(); this.postOn = false; this.iw = cw; this.ih = ch; return; }
-      this.bloomA = this.mkTarget(Math.max(2, iw >> 2), Math.max(2, ih >> 2), false); this.bloomB = this.mkTarget(Math.max(2, iw >> 2), Math.max(2, ih >> 2), false);
+      const q = (w, h, d) => this.mkTarget(Math.max(2, w >> d), Math.max(2, h >> d), false, this.hdr);
+      this.bloomA = q(iw, ih, 2); this.bloomB = q(iw, ih, 2); this.bloomC = q(iw, ih, 4); this.bloomD = q(iw, ih, 4); this.rays = this.mkTarget(Math.max(2, iw >> 2), Math.max(2, ih >> 2), false, false);
     }
-    this.iw = iw; this.ih = ih;
+    this.iw = iw; this.ih = ih; this.effScale = iw / cw;
   }
-  /* dynamic resolution scaling: probe upwards when 60 fps are sustained, back off when frames get long */
+  /* dynamic resolution scaling: probe upwards while the display refresh rate is sustained, back off when frames get long */
   adapt(dt) {
+    this.ema = this.ema ? this.ema * 0.93 + dt * 0.07 : dt;
+    const s = this.dts || (this.dts = []); s.push(dt);
+    if (s.length > 120) { const a = s.slice().sort((x, y) => x - y), hz = 1 / a[a.length >> 1]; s.length = 0; let best = 60, bd = 1e9; for (const c of [72, 75, 90, 100, 120, 144]) { const d = Math.abs(c - hz); if (d < bd) { bd = d; best = c; } } if (bd < 5) this.hz = Math.max(this.hz, best); }
     if (!this.postOn || !this.dr) return;
-    this.ema = this.ema ? this.ema * 0.93 + dt * 0.07 : dt; this.tAcc += dt; if (this.tAcc < 0.5) return; this.tAcc = 0;
-    const ms = this.ema * 1000; this.ceilT -= 0.5;
-    if (ms > 19.5) { this.bad++; this.good = 0; } else if (ms < 17.9) { this.good++; this.bad = 0; } else { this.good = 0; this.bad = 0; }
+    this.tAcc += dt; if (this.tAcc < 0.5) return; this.tAcc = 0;
+    const tgt = 1000 / Math.min(this.hz, 90), ms = this.ema * 1000; this.ceilT -= 0.5;
+    if (ms > tgt * 1.17) { this.bad++; this.good = 0; } else if (ms < tgt * 1.04) { this.good++; this.bad = 0; } else { this.good = 0; this.bad = 0; }
     if (this.bad >= 2 && this.scale > this.scaleMin + 1e-6) { this.scale = Math.max(this.scaleMin, +(this.scale - 0.1).toFixed(2)); this.ceil = this.scale; this.ceilT = 40; this.bad = 0; this.ema = 0; }
     else if (this.good >= 6 && this.scale < this.scaleMax - 1e-6 && (this.scale < this.ceil - 1e-6 || this.ceilT <= 0)) { this.scale = Math.min(this.scaleMax, +(this.scale + 0.1).toFixed(2)); if (this.ceilT <= 0) this.ceil = 9; this.good = 0; this.ema = 0; }
   }
@@ -2557,6 +2717,7 @@ class Renderer {
   }
   shadowPass(eye, sun) {
     const gl = this.gl, sh = this.sh, E = this.shE; const lvp = this.lightMatrix(eye, sun, E);
+    const key = this.stats.meshed + "|" + sh.size + "|" + E; if (this.shKey === key && this.shL && this.shL.every((v, i) => v === lvp[i])) return lvp; this.shKey = key; this.shL = lvp;   /* v3: unchanged light view + geometry -> keep the shadow map */
     gl.bindFramebuffer(gl.FRAMEBUFFER, sh.fb); gl.viewport(0, 0, sh.size, sh.size); gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
     const p = this.pShadow; gl.useProgram(p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.uniform1i(p.u.uTex, 0); gl.uniformMatrix4fv(p.u.uLVP, false, lvp);
@@ -2570,14 +2731,14 @@ class Renderer {
     gl.disableVertexAttribArray(0); gl.disableVertexAttribArray(1); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return lvp;
   }
-  render(fr, drawEntities) {
-    const gl = this.gl, w = this.w, cam = fr.cam; this.resize(); this.adapt(fr.dt || 0.016);
+  render(fr, drawEntities, tile) {
+    const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize(); this.adapt(fr.dt || 0.016); this.lastFr = fr; this.lastDraw = drawEntities; }
     const sp = this.skyParams(fr.dayTime); this.sp = sp;
     const aspect = this.canvas.width / this.canvas.height;
     const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), spch = Math.sin(cam.pitch);
     const f = [-syaw * cp, spch, -cyaw * cp], r = [cyaw, 0, -syaw], u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
     const eye = [cam.x, cam.y, cam.z];
-    const proj = M4.persp(cam.fov, aspect, 0.06, 700), view = M4.view(eye, f, r, u), vp = M4.mul(proj, view); this.vp = vp;
+    let proj = M4.persp(cam.fov, aspect, 0.06, 700); if (tile) proj = M4.mul(tile.m, proj); const view = M4.view(eye, f, r, u), vp = M4.mul(proj, view); this.vp = vp;
     let fog = sp.hor, fogR = this.fogR, dayMul = sp.light;
     if (fr.under === 'water') { fog = [0.06 * sp.light + 0.02, 0.2 * sp.light + 0.03, 0.42 * sp.light + 0.05]; fogR = [1, 26]; }
     else if (fr.under === 'lava') { fog = [0.8, 0.28, 0.04]; fogR = [0.2, 3]; }
@@ -2609,19 +2770,21 @@ class Renderer {
     v3('uF', f); gl.uniform3f(U.uR, r[0] * t * aspect, r[1] * t * aspect, r[2] * t * aspect); gl.uniform3f(U.uU, u[0] * t, u[1] * t, u[2] * t);
     v3('uSun', sp.sun); v3('uMoon', sp.moon); v3('uZen', fr.under ? fog : sp.zen); v3('uHor', fr.under ? fog : sp.hor); v3('uCam', eye); gl.uniform2f(U.uOrg, w.ox, w.oz);
     gl.uniform1f(U.uDusk, sp.dusk); gl.uniform1f(U.uNight, sp.night); gl.uniform1f(U.uStars, Math.max(0, sp.night - 0.25) * (fr.under ? 0 : 1)); gl.uniform1f(U.uTime, fr.time);
-    gl.uniform1f(U.uCloudY, 70); gl.uniform1f(U.uCloudL, sp.cloudL); gl.uniform1f(U.uDayF, sp.dayF);
+    gl.uniform1f(U.uCloudY, 70); gl.uniform1f(U.uCloudL, sp.cloudL); gl.uniform1f(U.uDayF, sp.dayF); gl.uniform1f(U.uHDR, this.hdr ? 1 : 0);
+    { const tw = tile ? tile.win : [-1, -1, 1, 1]; gl.uniform4f(U.uWin, (tw[0] + tw[2]) / 2, (tw[1] + tw[3]) / 2, (tw[2] - tw[0]) / 2, (tw[3] - tw[1]) / 2); }
     gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disableVertexAttribArray(0);
     // world
     gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.depthFunc(gl.LEQUAL);
     p = this.pWorld; gl.useProgram(p); const W = p.u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.uniform1i(W.uTex, 0);
-    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, useSh ? this.sh.tex : this.dummy); gl.uniform1i(W.uShadow, 1); gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, useSh ? this.sh.tex : this.dummy); gl.uniform1i(W.uShadow, 1);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.nrm); gl.uniform1i(W.uNrm, 2); gl.activeTexture(gl.TEXTURE0);
     gl.uniformMatrix4fv(W.uVP, false, vp); gl.uniformMatrix4fv(W.uLVP, false, this.lvp); gl.uniform1f(W.uTime, fr.time); gl.uniform3f(W.uCam, eye[0], eye[1], eye[2]); gl.uniform2f(W.uOrg, w.ox, w.oz);
     gl.uniform1f(W.uDay, dayMul); gl.uniform3f(W.uSkyTint, sp.tint[0], sp.tint[1], sp.tint[2]); gl.uniform3f(W.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(W.uFogR, fogR[0], fogR[1]);
     gl.uniform3f(W.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(W.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(W.uSunI, sunI);
     gl.uniform3f(W.uHorC, sp.hor[0], sp.hor[1], sp.hor[2]); gl.uniform3f(W.uZenC, sp.zen[0], sp.zen[1], sp.zen[2]);
     gl.uniform1f(W.uSh, useSh ? 1 : 0); const ss = this.sh ? 1 / this.sh.size : 0; gl.uniform2f(W.uShTexel, ss, ss);
-    gl.uniform1f(W.uPass, 0); gl.uniform3f(W.uMO, 0, 0, 0);
+    gl.uniform1f(W.uPass, 0); gl.uniform3f(W.uMO, 0, 0, 0); gl.uniform1f(W.uUnder, fr.under ? 1 : 0); gl.uniform1f(W.uHDR, this.hdr ? 1 : 0); gl.uniform1f(W.uBump, this.bump ? 1 : 0);
     for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
     const bindV = vb => { gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 24, 20); };
     let tris = 0;
@@ -2661,33 +2824,76 @@ class Renderer {
     gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE);
     for (let i = 0; i < 3; i++) gl.disableVertexAttribArray(i);
     this.stats.tris = tris | 0; this.stats.chunks = vis.length; this.stats.scale = this.scale; this.stats.w = this.iw; this.stats.h = this.ih;
-    if (post) this.postPass(fr, sp, vp, eye, sunI, du);
+    if (post) this.postPass(fr, sp, vp, eye, sunI, du, tile);
   }
-  postPass(fr, sp, vp, eye, sunI, du) {
+  postPass(fr, sp, vp, eye, sunI, du, tile) {
     const gl = this.gl, sc = this.scene; gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVB); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    const bloom = this.bloomOn && !fr.under;
+    const bloom = this.bloomOn && !fr.under, rays = this.raysOn && !fr.under, hdr = this.hdr ? 1 : 0;
     gl.activeTexture(gl.TEXTURE0);
-    if (bloom) {
-      const A = this.bloomA, B = this.bloomB;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb); gl.viewport(0, 0, A.w, A.h); gl.useProgram(this.pBright); gl.bindTexture(gl.TEXTURE_2D, sc.tex); gl.uniform1i(this.pBright.u.uScene, 0); gl.uniform2f(this.pBright.u.uTexel, 1 / sc.w, 1 / sc.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.useProgram(this.pBlur); gl.uniform1i(this.pBlur.u.uScene, 0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, B.fb); gl.bindTexture(gl.TEXTURE_2D, A.tex); gl.uniform2f(this.pBlur.u.uDir, 1 / A.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb); gl.bindTexture(gl.TEXTURE_2D, B.tex); gl.uniform2f(this.pBlur.u.uDir, 0, 1 / A.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (!tile) {
+      if (bloom) {
+        const A = this.bloomA, B = this.bloomB, Cc = this.bloomC, D = this.bloomD, bl = this.pBlur;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb); gl.viewport(0, 0, A.w, A.h); gl.useProgram(this.pBright); gl.bindTexture(gl.TEXTURE_2D, sc.tex); gl.uniform1i(this.pBright.u.uScene, 0); gl.uniform2f(this.pBright.u.uTexel, 1 / sc.w, 1 / sc.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.useProgram(bl); gl.uniform1i(bl.u.uScene, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, B.fb); gl.bindTexture(gl.TEXTURE_2D, A.tex); gl.uniform2f(bl.u.uDir, 1 / A.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb); gl.bindTexture(gl.TEXTURE_2D, B.tex); gl.uniform2f(bl.u.uDir, 0, 1 / A.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, Cc.fb); gl.viewport(0, 0, Cc.w, Cc.h); gl.bindTexture(gl.TEXTURE_2D, A.tex); gl.uniform2f(bl.u.uDir, 3 / A.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, D.fb); gl.bindTexture(gl.TEXTURE_2D, Cc.tex); gl.uniform2f(bl.u.uDir, 1.4 / Cc.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, Cc.fb); gl.bindTexture(gl.TEXTURE_2D, D.tex); gl.uniform2f(bl.u.uDir, 0, 1.4 / Cc.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      let strength = 0, ux = 0.5, uy = 0.5;
+      const sx = eye[0] + sp.sun[0] * 400, sy = eye[1] + sp.sun[1] * 400, sz = eye[2] + sp.sun[2] * 400;
+      const cx = vp[0] * sx + vp[4] * sy + vp[8] * sz + vp[12], cy = vp[1] * sx + vp[5] * sy + vp[9] * sz + vp[13], cw = vp[3] * sx + vp[7] * sy + vp[11] * sz + vp[15];
+      if (cw > 0.1) { const nx = cx / cw, ny = cy / cw; ux = nx * 0.5 + 0.5; uy = ny * 0.5 + 0.5; strength = sunI * Math.max(0, Math.min(1, (1.7 - Math.max(Math.abs(nx), Math.abs(ny))) / 0.7)) * (1 - du * 0.3); }
+      if (rays) {
+        const R = this.rays, p = this.pRays; gl.bindFramebuffer(gl.FRAMEBUFFER, R.fb); gl.viewport(0, 0, R.w, R.h); gl.useProgram(p);
+        gl.bindTexture(gl.TEXTURE_2D, sc.tex); gl.uniform1i(p.u.uScene, 0); gl.uniform3f(p.u.uSun, ux, uy, fr.under ? 0 : strength); gl.uniform1f(p.u.uHDR, hdr); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
     }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    if (tile) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.outT.fb); gl.viewport(0, 0, this.outT.w, this.outT.h); }
+    else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, this.canvas.width, this.canvas.height); }
     const p = this.pPost, P = p.u; gl.useProgram(p);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sc.tex); gl.uniform1i(P.uScene, 0);
-    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloom ? this.bloomA.tex : this.dummy); gl.uniform1i(P.uBloom, 1); gl.activeTexture(gl.TEXTURE0);
-    // sun position on screen
-    const sx = eye[0] + sp.sun[0] * 400, sy = eye[1] + sp.sun[1] * 400, sz = eye[2] + sp.sun[2] * 400;
-    const cx = vp[0] * sx + vp[4] * sy + vp[8] * sz + vp[12], cy = vp[1] * sx + vp[5] * sy + vp[9] * sz + vp[13], cw = vp[3] * sx + vp[7] * sy + vp[11] * sz + vp[15];
-    let strength = 0, ux = 0.5, uy = 0.5;
-    if (cw > 0.1) { const nx = cx / cw, ny = cy / cw; ux = nx * 0.5 + 0.5; uy = ny * 0.5 + 0.5; strength = sunI * Math.max(0, Math.min(1, (1.7 - Math.max(Math.abs(nx), Math.abs(ny))) / 0.7)) * (1 - du * 0.3); }
-    gl.uniform3f(P.uSun, ux, uy, fr.under ? 0 : strength); gl.uniform2f(P.uTexel, 1 / sc.w, 1 / sc.h);
-    gl.uniform1f(P.uBloomI, bloom ? 0.55 : 0); gl.uniform1f(P.uExposure, 1.0 + 0.06 * sp.dayF); gl.uniform1f(P.uTime, fr.time); gl.uniform1f(P.uFxaa, this.fxaaOn && this.scale < 1.6 ? 1 : 0);
-    gl.uniform1f(P.uVig, 0.32); gl.uniform1f(P.uSat, 1.1); gl.uniform1f(P.uRays, this.raysOn ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloom ? this.bloomA.tex : this.dummy); gl.uniform1i(P.uBloom, 1);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, bloom ? this.bloomC.tex : this.dummy); gl.uniform1i(P.uBloom2, 2);
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, rays ? this.rays.tex : this.dummy); gl.uniform1i(P.uRaysT, 3); gl.activeTexture(gl.TEXTURE0);
+    gl.uniform2f(P.uTexel, 1 / sc.w, 1 / sc.h);
+    if (tile) { gl.uniform2f(P.uRes, tile.W, tile.H); gl.uniform4f(P.uTile, tile.ox, tile.oy, tile.sx, tile.sy); } else { gl.uniform2f(P.uRes, this.canvas.width, this.canvas.height); gl.uniform4f(P.uTile, 0, 0, 1, 1); }
+    gl.uniform1f(P.uBloomI, bloom ? 0.55 : 0); gl.uniform1f(P.uBloom2I, bloom ? (hdr ? 0.34 : 0.22) : 0);
+    gl.uniform1f(P.uExposure, 1.0 + 0.06 * sp.dayF); gl.uniform1f(P.uTime, fr.time);
+    gl.uniform1f(P.uFxaa, !tile && this.fxaaOn && this.effScale < 1.45 ? 1 : 0); gl.uniform1f(P.uSS, tile ? 1 : this.effScale);
+    gl.uniform1f(P.uVig, 0.32); gl.uniform1f(P.uSat, 1.1); gl.uniform1f(P.uRays, rays ? 1 : 0);
+    gl.uniform1f(P.uGrade, this.grade); gl.uniform1f(P.uNight, sp.night); gl.uniform1f(P.uSharp, this.sharp);
     gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disableVertexAttribArray(0);
+  }
+  /* ---------------- photo mode: tiled off-screen render (up to 16K), one global frame for bloom/rays, per-tile sub-frusta ---------------- */
+  async capture(W, T, onProg) {
+    const gl = this.gl, fr = this.lastFr, dr = this.lastDraw; if (!fr || !this.postOn || !this.scene) throw new Error('post chain required');
+    const asp = this.canvas.width / this.canvas.height; W = Math.round(W); const H = Math.round(W / asp);
+    T = Math.max(256, Math.min(T || 1536, this.maxTex, 2048));
+    const out = document.createElement('canvas'); out.width = W; out.height = H; const g = out.getContext('2d'); if (!g) throw new Error('canvas too large');
+    this.render(fr, dr);                                    // fresh global frame -> bloom / rays buffers
+    const sv = {scene: this.scene, dr: this.dr}; const ts = this.mkTarget(T, T, true, this.hdr), to = this.mkTarget(T, T, false, false);
+    if (!ts.ok || !to.ok) { this.freeTarget(ts); this.freeTarget(to); throw new Error('tile target'); }
+    this.scene = ts; this.outT = to; this.dr = false;
+    const cols = Math.ceil(W / T), rows = Math.ceil(H / T), buf = new Uint8Array(T * T * 4), img = new ImageData(T, T); let n = 0;
+    const fxaa0 = this.fxaaOn; this.fxaaOn = false;
+    try {
+      for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < cols; tx++) {
+        const px = tx * T, py = ty * T, tw = Math.min(T, W - px), th = Math.min(T, H - py);
+        const x0 = px / W * 2 - 1, x1 = (px + T) / W * 2 - 1, y1 = 1 - py / H * 2, y0 = 1 - (py + T) / H * 2;
+        const m = M4.id(); m[0] = 2 / (x1 - x0); m[5] = 2 / (y1 - y0); m[12] = -(x1 + x0) / (x1 - x0); m[13] = -(y1 + y0) / (y1 - y0);
+        const tile = {m, W, H, ox: px / W, oy: 1 - (py + T) / H, sx: T / W, sy: T / H, win: [x0, y0, x1, y1]};
+        this.render(fr, dr, tile);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, to.fb); gl.readPixels(0, 0, T, T, gl.RGBA, gl.UNSIGNED_BYTE, buf); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        for (let r = 0; r < th; r++) img.data.set(buf.subarray((T - 1 - r) * T * 4, (T - 1 - r) * T * 4 + tw * 4), r * T * 4);
+        g.putImageData(img, px, py, 0, 0, tw, th);
+        n++; if (onProg) onProg(n, cols * rows);
+        await new Promise(res => setTimeout(res, 0));
+      }
+    } finally { this.scene = sv.scene; this.dr = sv.dr; this.outT = null; this.fxaaOn = fxaa0; this.freeTarget(ts); this.freeTarget(to); }
+    return {canvas: out, w: W, h: H};
   }
   /* draw one box with the entity program. colour rgb 0..1, light rgb multiplier */
   box(model, color, light, flash, alpha) {
@@ -3085,7 +3291,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v2  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v3  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -3265,8 +3471,10 @@ const MENU = {
   settingsHTML() {
     const s = G.settings;
     return `<div class="set"><label>视距 <b id="v_rd">${s.rd}</b> 区块<input type="range" min="3" max="12" value="${s.rd}" data-k="rd"></label>
-    <label>画质 / 光影预设<select data-k="quality">${['低', '中', '高 (阴影)', '4K 极致 (超采样 + 阴影 + 泛光)'].map((n, i) => `<option value="${i}" ${s.quality === i ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label>画质 / 光影预设<select data-k="quality">${['低', '中', '高 (HDR + 软阴影)', '4K 极致 (HDR + 凹凸 + 超采样 + 调色)', '电影 8K (8K 超采样 + 4096 阴影)'].map((n, i) => `<option value="${i}" ${s.quality === i ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
     <label class="chk"><input type="checkbox" ${s.drs !== false ? 'checked' : ''} data-k="drs"> 动态分辨率 (自动保持流畅)</label>
+    <label>摄影分辨率 (F9 拍摄 · 分块渲染)<select data-k="photoRes">${[[3840, '4K'], [7680, '8K'], [11520, '12K'], [15360, '16K']].map(([v, n]) => `<option value="${v}" ${(s.photoRes || 15360) === v ? 'selected' : ''}>${n} · ${v}px</option>`).join('')}</select></label>
+    <button class="big alt" id="b_photo" type="button">📷 立即拍摄 (F9)</button>
     <label>视野 FOV <b id="v_fov">${s.fov}</b><input type="range" min="55" max="105" value="${s.fov}" data-k="fov"></label>
     <label>鼠标灵敏度 <b id="v_sens">${s.sens}</b><input type="range" min="0.3" max="2.5" step="0.1" value="${s.sens}" data-k="sens"></label>
     <label>音量 <b id="v_vol">${s.vol}</b><input type="range" min="0" max="1" step="0.05" value="${s.vol}" data-k="vol"></label>
@@ -3274,6 +3482,7 @@ const MENU = {
     <label class="chk"><input type="checkbox" ${s.peaceful ? 'checked' : ''} data-k="peaceful"> 和平模式 (无敌对生物)</label></div>`;
   },
   bindSettings(root) {
+    const pb = root.querySelector('#b_photo'); if (pb) pb.onclick = () => G.photo();
     root.querySelectorAll('[data-k]').forEach(inp => inp.oninput = () => {
       const k = inp.dataset.k, v = inp.type === 'checkbox' ? inp.checked : parseFloat(inp.value); G.settings[k] = v;
       const lab = root.querySelector('#v_' + k); if (lab) lab.textContent = v; G.applySettings(); G.saveSettings();
@@ -3283,7 +3492,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v2 · Python × C × C++ × Rust × JavaScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v3 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -3323,7 +3532,7 @@ const MK = window.__MK || null;
 const G = {
   world: null, renderer: null, player: null, inv: new Inventory(), mobs: [], drops: [], tnts: [], parts: [], cursor: null, screenOpen: false, paused: false, playing: false,
   dayTime: 1500, dayF: 1, fps: 60, keys: {}, mouseDown: [false, false, false], target: null, mine: null, noLock: false, debug: false, meta: {stages: [], pipeline: 'JS'},
-  settings: {rd: 8, fov: 75, sens: 1, vol: 0.6, keepInv: false, peaceful: false, quality: 2, drs: true}, spawnT: 0, saveT: 0, atkCd: 0, placeCd: 0, mineSnd: 0, mouseX: 0.5, mouseY: 0.5, time: 0
+  settings: {rd: 8, fov: 75, sens: 1, vol: 0.6, keepInv: false, peaceful: false, quality: 3, drs: true, photoRes: 15360}, spawnT: 0, saveT: 0, atkCd: 0, placeCd: 0, mineSnd: 0, mouseX: 0.5, mouseY: 0.5, time: 0
 };
 G.sfx = (n, v) => window.__sfx(n, v);
 G.invChanged = () => { HUD.refreshHotbar(); if (G.screenOpen) { SCR.render(); } };
@@ -3333,6 +3542,29 @@ G.applySettings = () => { const s = G.settings; AUDIO.vol = s.vol; if (G.rendere
 G.saveSettings = () => { try { localStorage.setItem('minekaggle.settings', JSON.stringify(G.settings)); } catch (e) {} };
 G.loadSettings = () => { try { const s = JSON.parse(localStorage.getItem('minekaggle.settings')); if (s) Object.assign(G.settings, s); } catch (e) {} };
 G.saveKey = () => 'minekaggle.save.' + G.meta.seed + '.inf2';
+
+/* ---------------- v3 photo mode: tiled render up to 16K ---------------- */
+G.photo = async (W) => {
+  const r = G.renderer; if (!r || G.capturing || G.loading) return;
+  if (!r.postOn) { HUD.toast('当前设备不支持后期链, 无法拍摄', 2500); return; }
+  W = W || G.settings.photoRes || 15360; G.capturing = true;
+  const asp = r.canvas.width / r.canvas.height, ram = navigator.deviceMemory || 4;
+  const plan = typeof planPhoto === 'function' ? planPhoto(W, asp, r.maxTex, ram) : {w: W, tile: 1536};
+  let res = null, w = plan.w;
+  try {
+    for (let k = 0; k < 5 && !res; k++) {
+      try {
+        const o = await r.capture(w, plan.tile, (i, n) => HUD.toast('📷 ' + w + '×' + Math.round(w / asp) + ' 渲染中 ' + i + '/' + n, 1500));
+        const type = o.w <= 7680 ? 'image/png' : 'image/jpeg', blob = await new Promise(rs => o.canvas.toBlob(rs, type, 0.95));
+        if (!blob) throw new Error('toBlob failed'); res = {blob, o, type};
+      } catch (e) { console.warn('photo attempt failed at', w, e); w = Math.round(w * 0.7); if (w < 1280) break; }
+    }
+  } finally { G.capturing = false; }
+  if (!res) { HUD.toast('拍摄失败: 浏览器画布内存不足, 请选择更低分辨率', 4000); return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(res.blob); a.download = 'minekaggle_' + res.o.w + 'x' + res.o.h + (res.type === 'image/png' ? '.png' : '.jpg');
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  HUD.toast('📷 已保存 ' + res.o.w + '×' + res.o.h + ' (' + (res.blob.size / 1048576).toFixed(1) + ' MB)', 4500);
+};
 
 /* ---------------- boot ---------------- */
 function loadStatus(t, p) { $('lt').textContent = t; if (p !== undefined) $('lbar').style.width = Math.round(p * 100) + '%'; }
@@ -3575,6 +3807,7 @@ function initInput() {
     if (c === 'Space') { const now = performance.now(); if (G.player.creative && now - (G.lastSpace || 0) < 300) { G.player.flying = !G.player.flying; G.player.vy = 0; HUD.toast(G.player.flying ? '飞行：开' : '飞行：关', 900); } G.lastSpace = now; }
     if (c === 'KeyF' && G.player.creative) { G.player.flying = !G.player.flying; }
     if (c === 'F3') { e.preventDefault(); G.debug = !G.debug; $('dbg').style.display = G.debug ? 'block' : 'none'; }
+    if (c === 'F9') { e.preventDefault(); G.photo(); }
     if (c === 'KeyM') HUD.mapMode = (HUD.mapMode + 1) % 3;
     if (c === 'KeyT' && G.player.creative) { G.dayTime = (G.dayTime + 3000) % 24000; HUD.toast('时间已快进', 800); }
     if (c === 'KeyQ') { const s = G.inv.heldStack(); if (s) { const p = G.player, d = lookDir(p); G.dropItem(p.x + d[0] * 0.6, p.eye() - 0.3, p.z + d[2] * 0.6, s.id, 1, s.d); const dr = G.drops[G.drops.length - 1]; dr.vx = d[0] * 5; dr.vz = d[2] * 5; dr.vy = 2; dr.delay = 1.2; G.inv.useSelected(1); HUD.refreshHotbar(); } }
@@ -3609,10 +3842,10 @@ function initInput() {
 let lastT = performance.now(), fpsAcc = 0, fpsN = 0;
 function loop(now) {
   requestAnimationFrame(loop);
-  let dt = Math.min(0.05, (now - lastT) / 1000); lastT = now; G.time += dt;
-  fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { G.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
+  const raw = Math.min(0.1, (now - lastT) / 1000); lastT = now; G.dtS = G.dtS ? (Math.abs(raw - G.dtS) > G.dtS * 0.5 ? raw : G.dtS + (raw - G.dtS) * 0.35) : raw; let dt = Math.min(0.05, G.dtS); G.time += dt;   /* v3: de-jittered frame time */
+  fpsAcc += raw; fpsN++; if (fpsAcc > 0.5) { G.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
   const w = G.world, p = G.player, r = G.renderer, k = G.keys;
-  if (G.loading) return;
+  if (G.loading || G.capturing) return;
   const active = G.playing && !G.paused && !p.dead;
   if (active && !G.screenOpen) {
     if (G.noLock) { const sx = 2.2 * G.settings.sens * dt, ex = G.mouseX < 0.1 ? 1 : G.mouseX > 0.9 ? -1 : 0, ey = G.mouseY < 0.08 ? 1 : G.mouseY > 0.92 ? -1 : 0; p.yaw += ex * sx; p.pitch = Math.max(-1.55, Math.min(1.55, p.pitch + ey * sx * 0.6)); }
@@ -3646,7 +3879,7 @@ function loop(now) {
     cam = {x: p.x, y: p.eye() + bobY, z: p.z, yaw: p.yaw, pitch: p.pitch, fov: G.fovCur};
   } else { const a = G.time * 0.05, c = G.spawn || [w.nx / 2, 30, w.nz / 2]; cam = {x: c[0] + Math.cos(a) * 46, y: 52, z: c[2] + Math.sin(a) * 46, yaw: -a - Math.PI / 2 + 0.0, pitch: -0.42, fov: 1.1}; cam.yaw = Math.atan2(-(c[0] - cam.x), -(c[2] - cam.z)); }
   const ref = G.playing ? p : {x: G.spawn[0], z: G.spawn[2]};
-  if (!G.loading) { if (G.playing && !p.dead) G.stream.maybeShift(p); G.stream.update(ref.x, ref.z, G.playing ? 3.2 : 8); r.processDirty(G.playing ? 4.2 : 8, ref.x, ref.z); }
+  if (!G.loading) { if (G.playing && !p.dead) G.stream.maybeShift(p); G.stream.update(ref.x, ref.z, G.playing ? 3.2 : 8); r.processDirty(G.playing ? Math.max(1.4, Math.min(7, 7 - (r.ema * 1000 - 8) * 0.55)) : 8, ref.x, ref.z); }
   const fr = {cam, dt, dayTime: G.dayTime, time: G.time, under: G.playing ? p.headIn : null, sel: null, crack: null};
   if (G.playing && G.target && !G.screenOpen && !p.dead) { const t = G.target; fr.sel = {x: t.x, y: t.y, z: t.z, h: SHAPE[t.id] === SH.SLAB ? HH[t.id] : 1}; }
   if (G.mine && G.mine.progress > 0.02) fr.crack = {x: G.mine.x, y: G.mine.y, z: G.mine.z, stage: Math.min(9, Math.floor(G.mine.progress * 10))};
@@ -3738,11 +3971,235 @@ def write(path, text):
         f.write(text)
 
 
-# ------------------------------------------------------------------------------ stage 1: C
-def stage_c(log, work, seed, n):
-    """C: terrain of an n x n chunk region around the spawn + the padded column map. Returns a dict or None."""
+# ---------------------------------------------------------------- toolchain bootstrap (v3)
+INSTALL = bool(CONFIG.get("AUTO_INSTALL", CONFIG.get("TRY_INSTALL_RUST", False)))
+EXTRA_RUSTC = ["~/.cargo/bin/rustc", "/usr/local/cargo/bin/rustc", "/opt/rust/bin/rustc"]
+C_FLAGS = [["-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC"], ["-O3", "-ffp-contract=off", "-shared", "-fPIC"], ["-O2", "-ffp-contract=off", "-shared", "-fPIC"]]
+CXX_FLAGS = [["-O3", "-march=native", "-std=c++17", "-shared", "-fPIC"], ["-O2", "-std=c++17", "-shared", "-fPIC"]]
+RUST_FLAGS = [["-C", "opt-level=3", "-C", "target-cpu=native", "-C", "codegen-units=1", "--edition", "2021"], ["-O", "--edition", "2021"]]
+
+
+def sh(cmd, timeout=300):
+    try:
+        r = subprocess.run(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, universal_newlines=True)
+        return r.returncode, r.stdout
+    except Exception as e:
+        return 127, str(e)
+
+
+def first_line(path, args=("--version",)):
+    try:
+        r = run([path] + list(args), 20)
+        return (r.stdout.strip().splitlines() or [""])[0][:48]
+    except Exception:
+        return ""
+
+
+def have_internet():
+    try:
+        import socket
+        s = socket.create_connection(("pypi.org", 443), 3)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def hw_info():
+    cpus = os.cpu_count() or 1
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except Exception:
+        pass
+    mem = 0.0
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                if ln.startswith("MemTotal"):
+                    mem = int(ln.split()[1]) / 1048576.0
+                    break
+    except Exception:
+        pass
+    return cpus, mem
+
+
+def detect_tools(work):
+    return {"cc": find_tool(["gcc", "cc", "clang"]), "cxx": find_tool(["g++", "c++", "clang++"]), "rustc": find_tool(["rustc"], EXTRA_RUSTC),
+            "node": find_tool(["node", "nodejs"]), "tsc": find_tool(["tsc"], [os.path.join(work, "node_modules", ".bin", "tsc")])}
+
+
+def install_missing(log, tools, work):
+    need = [k for k in ("cc", "cxx", "rustc", "node", "tsc") if not tools[k]]
+    if not need or not INSTALL:
+        return tools
     t0 = time.time()
-    cc = find_tool(["gcc", "cc", "clang"])
+    if not have_internet():
+        log.stage("Setup", "toolchain auto-install (%s missing)" % ",".join(need), 0, False, "no internet -> fallbacks stay active (switch Internet on in the Kaggle side panel to auto-install)")
+        return tools
+    root = getattr(os, "geteuid", lambda: 1)() == 0
+    sudo = "" if root else ("sudo -n " if shutil.which("sudo") else "")
+    if not tools["cc"] or not tools["cxx"]:
+        log.say("installing build-essential (gcc/g++) ...")
+        sh("%sapt-get update -qq && %sapt-get install -y -qq build-essential" % (sudo, sudo), 900)
+    if not tools["node"]:
+        log.say("installing nodejs ...")
+        sh("%sapt-get install -y -qq nodejs npm || conda install -y -q -c conda-forge nodejs" % sudo, 900)
+    if not tools["rustc"]:
+        log.say("installing rustc via rustup (minimal profile) ...")
+        sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal", 900)
+        os.environ["PATH"] = os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.cargo/bin")
+    tools = detect_tools(work)
+    if tools["node"] and not tools["tsc"] and shutil.which("npm"):
+        log.say("installing typescript ...")
+        sh("npm install --no-audit --no-fund --prefix '%s' typescript" % work, 400)
+        tools = detect_tools(work)
+    still = [k for k in need if not tools[k]]
+    log.stage("Setup", "toolchain auto-install", (time.time() - t0) * 1000, not still, "installed: %s" % (", ".join(k for k in need if tools[k]) or "-") + ("  | still missing: " + ",".join(still) if still else ""))
+    return tools
+
+
+def build_native(cc, flag_sets, src, lib, tail, timeout):
+    last = ""
+    for fl in flag_sets:
+        r = run([cc] + fl + ["-o", lib, src] + tail, timeout)
+        if r.returncode == 0:
+            return fl
+        last = r.stdout
+    raise RuntimeError("compile failed: " + last[-700:])
+
+
+def gen_parallel(dll, seed, cx0, cz0, n, blocks, biomes, heights, threads):
+    """ctypes releases the GIL: the n x n chunk square is cut into contiguous bands that run on separate cores"""
+    import ctypes
+    from concurrent.futures import ThreadPoolExecutor
+    bb, bi, bh = ctypes.addressof(blocks), ctypes.addressof(biomes), ctypes.addressof(heights)
+    t = max(1, min(threads, n))
+    edges = [n * k // t for k in range(t + 1)]
+
+    def job(k):
+        i0, i1 = edges[k], edges[k + 1]
+        if i1 > i0:
+            dll.gen_region(seed, cx0 + i0, cz0, i1 - i0, n, bb + i0 * n * 16384, bi + i0 * n * 256, bh + i0 * n * 256)
+    if t == 1:
+        job(0)
+    else:
+        with ThreadPoolExecutor(t) as ex:
+            list(ex.map(job, range(t)))
+    return t
+
+
+def columns_parallel(dll, seed, x0, z0, w, cols, threads):
+    import ctypes
+    from concurrent.futures import ThreadPoolExecutor
+    base = ctypes.addressof(cols)
+    t = max(1, min(threads, w))
+    edges = [w * k // t for k in range(t + 1)]
+
+    def job(k):
+        i0, i1 = edges[k], edges[k + 1]
+        if i1 > i0:
+            dll.gen_columns(seed, x0 + i0, z0, i1 - i0, w, base + i0 * w * 3)
+    if t == 1:
+        job(0)
+    else:
+        with ThreadPoolExecutor(t) as ex:
+            list(ex.map(job, range(t)))
+
+
+# ------------------------------------------------------------------------- TypeScript stage
+PHOTO_TS = r'''// photo.ts - 16K photo-mode planner (TypeScript). tsc compiles it when present, otherwise the build strips the types.
+interface PhotoPlan { w: number; h: number; tile: number; cols: number; rows: number; tiles: number; ramMB: number; }
+function planPhoto(width: number, aspect: number, maxTex: number, ramGB: number): PhotoPlan {
+  const areaLimit: number = ramGB >= 8 ? 268000000 : ramGB >= 4 ? 134000000 : 33000000;
+  let w: number = Math.max(1280, Math.round(width));
+  let h: number = Math.round(w / aspect);
+  while (w * h > areaLimit && w > 1280) { w = Math.round(w * 0.92); h = Math.round(w / aspect); }
+  const tile: number = Math.max(256, Math.min(1536, maxTex));
+  const cols: number = Math.ceil(w / tile);
+  const rows: number = Math.ceil(h / tile);
+  return { w: w, h: h, tile: tile, cols: cols, rows: rows, tiles: cols * rows, ramMB: Math.round(w * h * 4 / 1048576) };
+}
+'''
+
+
+def ts_strip(src):
+    s = re.sub(r"^interface\s+\w+\s*\{.*?\}\s*$", "", src, flags=re.S | re.M)
+    s = re.sub(r"\)\s*:\s*(number|string|boolean|PhotoPlan)\b", ")", s)
+    s = re.sub(r"(\w+)\s*:\s*(number|string|boolean)\b", r"\1", s)
+    return s
+
+
+def stage_ts(log, work, tools):
+    t0 = time.time()
+    src, dst = os.path.join(work, "photo.ts"), os.path.join(work, "photo.js")
+    write(src, PHOTO_TS)
+    js, how = None, "type-strip (tsc not found)"
+    if tools["tsc"]:
+        try:
+            r = run([tools["tsc"], "--target", "ES2019", "--outDir", work, src], 120)
+            if r.returncode == 0 and os.path.isfile(dst):
+                js, how = open(dst).read(), "tsc " + first_line(tools["tsc"])
+            else:
+                log.say("tsc reported: " + r.stdout[-300:].strip())
+        except Exception as e:
+            log.say("tsc failed: %s" % e)
+    if js is None:
+        js = ts_strip(PHOTO_TS)
+    note = "16K photo planner embedded in the game"
+    if tools["node"]:
+        try:
+            r = run([tools["node"], "-e", js + "\nconsole.log(JSON.stringify(planPhoto(15360,16/9,2048,8)))"], 30)
+            p = json.loads(r.stdout.strip().splitlines()[-1])
+            note = "16K plan: %dx%d px = %d tiles of %d px, canvas %d MB" % (p["w"], p["h"], p["tiles"], p["tile"], p["ramMB"])
+        except Exception as e:
+            note = "planner not executed by node (%s)" % e
+    log.stage("TS", "photo.ts  -> %s" % how, (time.time() - t0) * 1000, True, note)
+    return js
+
+
+BUILD_SH = """#!/usr/bin/env bash
+# rebuild every native stage by hand (same flags the notebook uses)
+set -e
+gcc -O3 -march=native -ffp-contract=off -shared -fPIC -o libterrain.so terrain.c -lm
+g++ -O3 -march=native -std=c++17 -shared -fPIC -o librelief.so relief.cpp
+rustc -C opt-level=3 -C target-cpu=native -C codegen-units=1 --edition 2021 -o decor_bin decor.rs
+tsc --target ES2019 --outDir . photo.ts
+echo built
+"""
+
+VERIFY_JS = r'''// verify.js: node runs the JavaScript twin (gen.js) and prints FNV-1a of probe chunks for the Python side to compare with C / Rust
+const G = require('./gen.js');
+const [seed, cx0, cz0, decor, probes] = process.argv.slice(2);
+const out = probes.split(',').map(s => { const [i, j] = s.split(':').map(Number); return G.fnv1a(G.genChunk(Number(seed) >>> 0, Number(cx0) + i, Number(cz0) + j, decor === '1').blocks); });
+console.log(JSON.stringify(out));
+'''
+
+
+def stage_node(log, work, tools, c, blocks, decorated, seed, n):
+    t0 = time.time()
+    if not tools["node"] or not CONFIG.get("VERIFY_JS", True):
+        log.stage("JS", "node gen.js verification  (node not found)", 0, False, "-> the browser verifies native == JS at start-up instead")
+        return
+    try:
+        m = re.search(r'<script id="mk-gen-src" type="text/plain">(.*?)</script>', GAME_TEMPLATE, re.S)
+        write(os.path.join(work, "gen.js"), m.group(1))
+        write(os.path.join(work, "verify.js"), VERIFY_JS)
+        probes = [(0, 0), (n - 1, 0), (0, n - 1), (n - 1, n - 1), (n // 2, n // 2), (n // 3, (2 * n) // 3)]
+        r = run([tools["node"], os.path.join(work, "verify.js"), str(seed), str(c["cx0"]), str(c["cz0"]), "1" if decorated else "0", ",".join("%d:%d" % p for p in probes)], 180)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        exp = [c["dll"].fnv1a(blocks[(i * n + j) * 16384:(i * n + j + 1) * 16384], 16384) for i, j in probes]
+        ok = got == exp
+        log.stage("JS", "node gen.js == %s  (%d probe chunks)" % ("C + Rust" if decorated else "C", len(probes)), (time.time() - t0) * 1000, ok,
+                  "byte-identical (FNV-1a)" if ok else "MISMATCH %s vs %s -> the browser will fall back to JS streaming" % (got, exp))
+    except Exception as e:
+        log.stage("JS", "node gen.js verification", (time.time() - t0) * 1000, False, str(e)[:160])
+
+
+# ------------------------------------------------------------------------------ stage 1: C
+def stage_c(log, work, seed, n, tools, threads):
+    """C: terrain of an n x n chunk region around the spawn + the padded column map (multi-core). Returns a dict or None."""
+    t0 = time.time()
+    cc = tools["cc"]
     if not cc:
         log.stage("C", "terrain.c  (no C compiler found)", 0, False, "-> JS twin generates every chunk in the browser")
         return None
@@ -3750,10 +4207,7 @@ def stage_c(log, work, seed, n):
         import ctypes
         src, lib = os.path.join(work, "terrain.c"), os.path.join(work, "libterrain.so")
         write(src, C_SOURCE)
-        r = run([cc, "-O2", "-ffp-contract=off", "-shared", "-fPIC", "-o", lib, src, "-lm"], 120)
-        if r.returncode != 0:
-            log.say(r.stdout[-1500:])
-            raise RuntimeError("compile failed")
+        fl = build_native(cc, C_FLAGS if CONFIG.get("NATIVE_OPT", True) else C_FLAGS[-1:], src, lib, ["-lm"], 180)
         dll = ctypes.CDLL(lib)
         dll.abi_version.restype = ctypes.c_int
         assert dll.abi_version() == 4, "ABI mismatch"
@@ -3773,23 +4227,22 @@ def stage_c(log, work, seed, n):
         biomes = (ctypes.c_uint8 * (total * 256))()
         heights = (ctypes.c_uint8 * (total * 256))()
         tg = time.time()
-        dll.gen_region(seed, cx0, cz0, n, n, ctypes.addressof(blocks), ctypes.addressof(biomes), ctypes.addressof(heights))
+        used = gen_parallel(dll, seed, cx0, cz0, n, blocks, biomes, heights, threads)
         tg = (time.time() - tg) * 1000
-        # padded column map (heights, biomes, top block) - used by Rust and by the relief renderer
         x0, z0, w = cx0 * 16 - PAD, cz0 * 16 - PAD, n * 16 + 2 * PAD
         cols = (ctypes.c_uint8 * (w * w * 3))()
         tc = time.time()
-        dll.gen_columns(seed, x0, z0, w, w, ctypes.addressof(cols))
+        columns_parallel(dll, seed, x0, z0, w, cols, threads)
         tc = (time.time() - tc) * 1000
         b, bi = bytes(blocks), bytes(biomes)
-        # sanity: bedrock floor, stone present, determinism, region layout == single-chunk call
         assert b[0] == 6, "bedrock row missing"
         assert 0 < b.count(b"\x01") < len(b), "no stone?"
         cb, cbi, ch = (ctypes.c_uint8 * 16384)(), (ctypes.c_uint8 * 256)(), (ctypes.c_uint8 * 256)()
-        k = (n // 2) * n + (n // 2)
-        dll.gen_chunk(seed, cx0 + n // 2, cz0 + n // 2, ctypes.addressof(cb), ctypes.addressof(cbi), ctypes.addressof(ch))
-        assert bytes(cb) == b[k * 16384:(k + 1) * 16384], "region layout mismatch"
-        log.stage("C", "terrain.c  %s -O2 -ffp-contract=off -> ctypes" % os.path.basename(cc), (time.time() - t0) * 1000, True,
+        for (qi, qj) in ((n // 2, n // 2), (0, n - 1), (n - 1, 0)):      # banded multi-thread output == single-chunk call
+            dll.gen_chunk(seed, cx0 + qi, cz0 + qj, ctypes.addressof(cb), ctypes.addressof(cbi), ctypes.addressof(ch))
+            k = qi * n + qj
+            assert bytes(cb) == b[k * 16384:(k + 1) * 16384], "region layout mismatch"
+        log.stage("C", "terrain.c  %s %s -> ctypes x%d threads" % (os.path.basename(cc), " ".join(fl[:2]), used), (time.time() - t0) * 1000, True,
                   "%dx%d chunks (%.1fM voxels) in %.0f ms + %.0f ms columns | spawn %s" % (n, n, len(b) / 1e6, tg, tc, spawn))
         return {"dll": dll, "blocks": b, "biomes": bi, "cols": bytes(cols), "x0": x0, "z0": z0, "w": w, "cx0": cx0, "cz0": cz0, "spawn": spawn}
     except Exception as e:
@@ -3798,16 +4251,9 @@ def stage_c(log, work, seed, n):
 
 
 # ---------------------------------------------------------------------------- stage 2: Rust
-def stage_rust(log, work, seed, n, c):
+def stage_rust(log, work, seed, n, c, tools):
     t0 = time.time()
-    rc = find_tool(["rustc"], ["~/.cargo/bin/rustc", "/usr/local/cargo/bin/rustc", "/opt/rust/bin/rustc"])
-    if not rc and CONFIG["TRY_INSTALL_RUST"]:
-        try:
-            log.say("rustc not found, trying rustup (needs internet) ...")
-            run(["bash", "-c", "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"], 400)
-            rc = find_tool(["rustc"], ["~/.cargo/bin/rustc"])
-        except Exception as e:
-            log.say("rustup failed: %s" % e)
+    rc = tools["rustc"]
     if not rc:
         log.stage("Rust", "decor.rs  (rustc not found)", 0, False, "-> the JS twin decorates the baked chunks in the browser")
         return None
@@ -3815,10 +4261,7 @@ def stage_rust(log, work, seed, n, c):
         src, exe = os.path.join(work, "decor.rs"), os.path.join(work, "decor_bin")
         write(src, RUST_SOURCE)
         tc = time.time()
-        r = run([rc, "-O", "--edition", "2021", "-o", exe, src], 300)
-        if r.returncode != 0:
-            log.say(r.stdout[-2000:])
-            raise RuntimeError("rustc failed")
+        fl = build_native(rc, RUST_FLAGS if CONFIG.get("NATIVE_OPT", True) else RUST_FLAGS[-1:], src, exe, [], 400)
         tc = (time.time() - tc) * 1000
         win, cin, wout = [os.path.join(work, x) for x in ("w_in.bin", "c_in.bin", "w_out.bin")]
         with open(win, "wb") as f:
@@ -3826,7 +4269,7 @@ def stage_rust(log, work, seed, n, c):
         with open(cin, "wb") as f:
             f.write(c["cols"])
         tr = time.time()
-        r = run([exe, str(seed), str(c["cx0"]), str(c["cz0"]), str(n), str(n), str(c["x0"]), str(c["z0"]), str(c["w"]), str(c["w"]), win, cin, wout], 180)
+        r = run([exe, str(seed), str(c["cx0"]), str(c["cz0"]), str(n), str(n), str(c["x0"]), str(c["z0"]), str(c["w"]), str(c["w"]), win, cin, wout], 240)
         if r.returncode != 0:
             log.say(r.stdout[-1000:])
             raise RuntimeError("decor exited with %d" % r.returncode)
@@ -3835,7 +4278,7 @@ def stage_rust(log, work, seed, n, c):
         with open(wout, "rb") as f:
             out = f.read()
         assert len(out) == len(c["blocks"]), "size mismatch"
-        log.stage("Rust", "decor.rs  rustc -O -> native process", (time.time() - t0) * 1000, True, "compile %.0f ms, run %.0f ms" % (tc, tr))
+        log.stage("Rust", "decor.rs  rustc %s -> native process" % " ".join(fl[:2]), (time.time() - t0) * 1000, True, "compile %.0f ms, run %.0f ms" % (tc, tr))
         return out, stats
     except Exception as e:
         log.stage("Rust", "decor.rs", (time.time() - t0) * 1000, False, "%s -> JS twin" % e)
@@ -3866,26 +4309,22 @@ def python_preview(cols_region, w):
     return png_bytes(w, w, rows)
 
 
-def stage_cpp(log, work, c, n):
+def stage_cpp(log, work, c, n, tools):
     t0 = time.time()
-    # crop the padded column map to the baked region
     w = n * 16
     region = bytearray()
     for x in range(w):
         o = ((x + PAD) * c["w"] + PAD) * 3
         region += c["cols"][o:o + w * 3]
     region = bytes(region)
-    cxx = find_tool(["g++", "c++", "clang++"])
+    cxx = tools["cxx"]
     scale = max(1, int(CONFIG["RELIEF_SCALE"]))
     if cxx:
         try:
             import ctypes
             src, lib = os.path.join(work, "relief.cpp"), os.path.join(work, "librelief.so")
             write(src, CPP_SOURCE)
-            r = run([cxx, "-O2", "-std=c++17", "-shared", "-fPIC", "-o", lib, src], 180)
-            if r.returncode != 0:
-                log.say(r.stdout[-1500:])
-                raise RuntimeError("compile failed")
+            fl = build_native(cxx, CXX_FLAGS if CONFIG.get("NATIVE_OPT", True) else CXX_FLAGS[-1:], src, lib, [], 240)
             dll = ctypes.CDLL(lib)
             dll.render_relief.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p]
             out = (ctypes.c_uint8 * (w * scale * w * scale * 3))()
@@ -3895,7 +4334,7 @@ def stage_cpp(log, work, c, n):
             rgb = bytes(out)
             W = w * scale
             png = png_bytes(W, W, (rgb[i * W * 3:(i + 1) * W * 3] for i in range(W)))
-            log.stage("C++", "relief.cpp  %s -O2 -std=c++17 -> ctypes" % os.path.basename(cxx), (time.time() - t0) * 1000, True,
+            log.stage("C++", "relief.cpp  %s %s -> ctypes" % (os.path.basename(cxx), " ".join(fl[:2])), (time.time() - t0) * 1000, True,
                       "%dx%d hill-shaded relief in %.0f ms" % (W, W, tr))
             return png, region
         except Exception as e:
@@ -3917,10 +4356,10 @@ def analyse(blocks, region_cols):
 
 
 # ----------------------------------------------------------------------------------- page
-def build_page(meta, world_b64, biomes_b64, bake, flags):
+def build_page(meta, world_b64, biomes_b64, bake, flags, photo_js=""):
     data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags}
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
-    return GAME_TEMPLATE.replace("/*__MK_DATA__*/null", payload)
+    return GAME_TEMPLATE.replace("/*__MK_DATA__*/null", payload).replace("/*__MK_PHOTO__*/", photo_js.replace("</", "<\\/"))
 
 
 def show(page, info_html, height):
@@ -3929,7 +4368,7 @@ def show(page, info_html, height):
     frame = (
         '<div style="font:13px/1.5 system-ui,sans-serif;color:#cfe;background:#10151c;border-radius:10px 10px 0 0;padding:8px 14px">%s</div>'
         '<iframe srcdoc="%s" style="width:100%%;height:%dpx;border:0;border-radius:0 0 10px 10px;background:#000;display:block" '
-        'allow="fullscreen; autoplay; pointer-lock; clipboard-write" allowfullscreen '
+        'allow="fullscreen; autoplay; pointer-lock; clipboard-write; gamepad" allowfullscreen '
         'sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-modals allow-downloads allow-popups"></iframe>'
     ) % (info_html, srcdoc, height)
     display(HTML(frame))
@@ -3939,29 +4378,37 @@ def main():
     log = Log()
     seed = int(CONFIG["SEED"]) & 0xFFFFFFFF
     n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
-    log.say("MineKaggle v2  |  Python %s  |  %s  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), seed, n, n))
+    cpus, mem = hw_info()
+    threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
+    log.say("MineKaggle v3  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     out = out_dir()
     work = os.path.join(out, "minekaggle_build")
     try:
         os.makedirs(work, exist_ok=True)
     except Exception:
         work = out
+    tools = install_missing(log, detect_tools(work), work)
+    vers = {k: (first_line(v) if v else "") for k, v in tools.items()}
+    log.stage("Setup", "toolchains", 0, True, "gcc %s | g++ %s | rustc %s | node %s | tsc %s" % tuple(("ok" if vers[k] else "-") for k in ("cc", "cxx", "rustc", "node", "tsc")))
+    photo_js = stage_ts(log, work, tools)
+    write(os.path.join(work, "build.sh"), BUILD_SH)
 
     flags = {"terrain": False, "decor": False}
     meta = {"seed": seed, "size": "%dx%d" % (n * 16, n * 16), "stages": [], "stats": {}}
     bake, world_b64, biomes_b64 = None, None, None
-    c = stage_c(log, work, seed, n)
+    c = stage_c(log, work, seed, n, tools, threads)
     if c:
         flags["terrain"] = True
         blocks = c["blocks"]
-        rr = stage_rust(log, work, seed, n, c)
+        rr = stage_rust(log, work, seed, n, c, tools)
         decor_stats = None
         if rr:
             blocks, decor_stats = rr
             flags["decor"] = True
         else:
             log.stage("Rust", "decor.rs  (JS twin decorates in the browser)", 0, False, "bake carries terrain only")
-        png, region = stage_cpp(log, work, c, n)
+        png, region = stage_cpp(log, work, c, n, tools)
+        stage_node(log, work, tools, c, blocks, flags["decor"], seed, n)
         t0 = time.time()
         st = analyse(blocks, region)
         meta["preview"] = base64.b64encode(png).decode()
@@ -3977,12 +4424,12 @@ def main():
         world_b64, biomes_b64 = base64.b64encode(zb).decode(), base64.b64encode(zi).decode()
         bake = {"cx0": c["cx0"], "cz0": c["cz0"], "n": n, "fnv": fnv}
         log.stage("Python", "zlib level 9 + base64 packing", (time.time() - t0) * 1000, True, "%.2f MB -> %.0f KB" % (len(blocks) / 1048576.0, len(zb) / 1024.0))
-    langs = ["Python"] + (["C"] if flags["terrain"] else []) + (["C++"] if flags["terrain"] else []) + (["Rust"] if flags["decor"] else []) + ["JS"]
+    langs = ["Python"] + ([("C"), ("C++")] if flags["terrain"] else []) + (["Rust"] if flags["decor"] else []) + ["JS", "TS"]
     meta["pipeline"] = " + ".join(langs) + ("" if flags["terrain"] else "  (native stages unavailable -> pure-JS twin)")
     meta["stages"] = log.stages
 
-    page = build_page(meta, world_b64, biomes_b64, bake, flags)
-    path = os.path.join(out, "minekaggle_v2.html")
+    page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
+    path = os.path.join(out, "minekaggle_v3.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
@@ -3990,8 +4437,8 @@ def main():
     except Exception as e:
         log.say("could not write html: %s" % e)
     log.say("pipeline: %s" % meta["pipeline"])
-    info = ("<b style='color:#7CFC9A'>MineKaggle v2</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; file: minekaggle_v2.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v3</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; file: minekaggle_v3.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
