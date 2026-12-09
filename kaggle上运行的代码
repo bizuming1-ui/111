@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v13  "Zenith"   -   ONE small cell: paste into Kaggle (or the browser simulator) and press Run.
+#  M I N E K A G G L E   v13.1  "Zenith"   -   ONE small cell: paste into Kaggle (or the browser simulator) and press Run.
 # -------------------------------------------------------------------------------------
 #  Deeper, not bigger.  The v11 core (file `mc`) stays BYTE-FOR-BYTE untouched: same world, saves, controls, multiplayer, recipes, shaders.
 #  Same 5-step safety chain as v12 (mirrors -> SHA-256 manifest -> cache -> exact-once patches -> verified material pack), plus what v13 adds:
 #
 #    * smoother game   zero-allocation mesher, 4-frame minimap, idle-time autosave, frame meter (F3).  Every one of them is a bit-identical twin of the
 #                      v11 code and is PROVEN (node at release time, the page itself at start-up, node again here when it exists) before it is switched on.
-#    * finds the files wherever you put them on GitHub:  <repo root>/  |  public/repo/  |  部署在github的代码/public/repo/   (the previous loader only knew the first one)
+#    * finds the files wherever you put them on GitHub:  <repo root>/  |  public/repo/  |  部署在github上的代码/public/repo/
+#                      v13.1 FIX: the previous cell looked in `部署在github的代码/...` (a missing character: the folder is `部署在github上的代码`) -> every URL was a
+#                      404 -> "OSError: cannot obtain mc".  The folder name is corrected, AND the loader now asks GitHub / jsDelivr for the real file list
+#                      when none of the known folders matches (AUTO_ROOT), so a renamed folder can never break it again.
 #    * layer ladder    v13 layer -> v12 layer -> plain v11 core.  A layer that does not validate is dropped, never forced; the game always starts.
-#    * Kaggle Input    no Internet?  Attach any dataset that contains the file `mc`  (or `mc.py`)  and it is used as the core.
+#    * Kaggle Input    no Internet?  Attach a dataset that contains the repo folder (or just the file `mc`): the core AND the v12/v13 layer files are found
+#                      anywhere under /kaggle/input (SHA-256 checked when the manifest knows the hash).
+#    * self-healing    the Aurora pack file missing in the repo?  It is re-baked on this machine by aurora.rs (needs rustc + node) and accepted ONLY when its
+#                      raw SHA-256 equals the published one; failures now print a per-host diagnosis instead of a bare OSError.
 #    * browser simulator: runs unchanged in Pyodide (sync XHR, no subprocess) - gcc / rustc / node are optional extras here, absent there.
 #
 #  Languages: Python (this loader) | JavaScript (zenith13.js in the page + node proof) | C (meshhash.c audit) | Rust (aurora.rs pack + meshhash.rs audit) | TypeScript (simulator)
@@ -24,7 +30,10 @@ CONFIG13 = {
     "LAYERS": ["v13", "v12"],     # tried in this order; [] = plain v11 core.  v13 = Zenith (smoothness) + Aurora pack, v12 = Aurora pack only
     "PACK": "aurora",             # material pack name (packs/<name>.mkp) or "" / "none" for the pure v11 look
     "CORE": "mc",                 # path of the v11 core inside the repo
-    "ROOTS": ["", "public/repo/", "部署在github的代码/public/repo/"],   # where the repo keeps `mc` and v12/ v13/ (first hit is remembered)
+    "ROOTS": ["", "public/repo/", "部署在github上的代码/public/repo/"],   # where the repo keeps `mc` and v12/ v13/ (first hit is remembered)
+    "AUTO_ROOT": True,            # none of ROOTS matches? list the repo (GitHub API / jsDelivr data API), find the folder that holds `mc`, remember it
+    "PERF": True,                 # v13 kernels (mesher / light / tick bursts).  False = exactly the v12 behaviour (the manifest's patched_base hash)
+    "REBAKE": True,               # Aurora pack file missing in the repo: re-bake it with rustc + node when both exist (accepted only on the published raw SHA-256)
     "OFFLINE": False,             # True = never touch the network, use the cache / Kaggle Input only
     "CACHE": True,
     "AUDIT_C": True,              # compile + run packcheck.c / meshhash.c (needs gcc) as independent audits
@@ -124,19 +133,136 @@ def cache_path(path, digest):
     return os.path.join(CACHE_DIR, (digest[:16] if digest else "nohash") + "_" + path.replace("/", "_"))
 
 
-def kaggle_input(path):
-    """a file with the same base name inside any attached Kaggle dataset (works with Internet OFF)"""
-    base = os.path.basename(path)
-    if path != CONFIG13["CORE"]:
-        return None
-    for top in ("/kaggle/input",):
-        if not os.path.isdir(top):
+_KI = []
+
+
+def _ki_index():
+    """every file below /kaggle/input (listed once). Attach a dataset holding the repo folder and the loader runs with Internet OFF."""
+    if not _KI:
+        idx = []
+        top = "/kaggle/input"
+        if os.path.isdir(top):
+            for dp, dn, fn in os.walk(top):
+                for f in fn:
+                    idx.append(os.path.join(dp, f))
+                if len(idx) > 60000:
+                    break
+        _KI.append(idx)
+    return _KI[0]
+
+
+def kaggle_input(path, want_sha=None):
+    """a file of an attached Kaggle dataset: <anything>/<path>  (for the core also a bare file named `mc` / `mc.py`). Prefers the copy whose SHA-256 matches."""
+    core = CONFIG13["CORE"]
+    suffix = "/" + path
+    cands = []
+    for p in _ki_index():
+        if p.endswith(suffix) or (path == core and os.path.basename(p) in (core, core + ".py")):
+            cands.append(p)
+    cands.sort(key=len)
+    for p in cands:
+        try:
+            if want_sha and sha256(open(p, "rb").read()) != want_sha:
+                continue
+        except Exception:
             continue
-        for dp, dn, fn in os.walk(top):
-            for cand in (base, base + ".py"):
-                if cand in fn:
-                    return os.path.join(dp, cand)
+        return p
     return None
+
+
+_DISCOVERED = [False]
+_FAILS = []
+
+
+def discover_root():
+    """v13.1: none of CONFIG13['ROOTS'] matched. Ask GitHub (tree API) and, if that is blocked, jsDelivr's data API for the real file list, find the folder that
+    holds `mc` next to v13/manifest.json (or v12/manifest.json), and put it first. True when a new folder was found."""
+    c = CONFIG13
+    if _DISCOVERED[0] or not c.get("AUTO_ROOT", True) or c["OFFLINE"]:
+        return False
+    _DISCOVERED[0] = True
+    repo, ref = c["REPO"], quote(c["REF"], safe="")
+    paths = None
+    for url, kind in (("https://api.github.com/repos/%s/git/trees/%s?recursive=1" % (repo, ref), "gh"),
+                      ("https://data.jsdelivr.com/v1/packages/gh/%s@%s?structure=flat" % (repo, ref), "jsd")):
+        try:
+            d = json.loads(http_get(url, c["TIMEOUT"]).decode("utf-8"))
+            if kind == "gh":
+                paths = [t["path"] for t in d.get("tree", []) if t.get("type") == "blob"]
+            else:
+                paths = [f["name"].lstrip("/") for f in d.get("files", [])]
+            if paths:
+                break
+        except Exception as e:
+            say("folder discovery via %s failed: %s" % (url.split("/")[2], str(e)[:70]))
+    if not paths:
+        return False
+    have, core, found = set(paths), c["CORE"], []
+    for p in paths:
+        if p == core or p.endswith("/" + core):
+            root = p[:len(p) - len(core)]
+            score = sum(1 for sib in ("v13/manifest.json", "v12/manifest.json") if root + sib in have)
+            found.append((-score, len(root), root))
+    if not found:
+        return False
+    found.sort()
+    root = found[0][2]
+    if root in c["ROOTS"]:
+        return False
+    c["ROOTS"].insert(0, root)
+    say("repo folder discovered: %s  (none of the configured ROOTS matched)" % (repr(root) if root else "<repo root>"))
+    return True
+
+
+def _net_get(path, want_sha, want_size, t0):
+    tried = set()
+    for u, root in mirror_urls(path):
+        host = u.split("/")[2]
+        if host in _DEAD or (host, root) in tried:
+            continue
+        try:
+            b = http_get(u, CONFIG13["TIMEOUT"])
+        except Exception as e:
+            if "404" not in str(e):      # a 404 only means "file not there"; the host itself is fine
+                _DEAD.add(host)
+                _FAILS.append((host, str(e)[:50]))
+                say("mirror %s: %s -> next" % (host, str(e)[:60]))
+            else:
+                tried.add((host, root))
+                _FAILS.append((host, "404"))
+            continue
+        if want_sha and sha256(b) != want_sha:
+            say("mirror %s served a file with a different SHA-256 for %s (stale CDN?) -> next" % (host, path))
+            _FAILS.append((host, "sha mismatch"))
+            continue
+        if want_size and len(b) != want_size:
+            continue
+        if root and _ROOT_OK[0] is None:
+            _ROOT_OK[0] = root
+            say("repo layout found: %s" % root)
+        if CONFIG13["CACHE"] and want_sha:
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                open(cache_path(path, want_sha), "wb").write(b)
+            except Exception:
+                pass
+        say("fetch  %-30s %7.0f KB  %5.0f ms  via %s%s" % (path, len(b) / 1024.0, (time.time() - t0) * 1000, host, "  sha256 ok" if want_sha else ""))
+        return b
+    return None
+
+
+def explain_failure(path):
+    """one readable paragraph instead of a bare OSError: which hosts said what, and what to do about it"""
+    seen = {}
+    for host, why in _FAILS:
+        seen[(host, why)] = seen.get((host, why), 0) + 1
+    rows = ", ".join("%s: %s%s" % (h, w, " x%d" % n if n > 1 else "") for (h, w), n in sorted(seen.items())) or "no request was made (OFFLINE?)"
+    net_dead = any(w != "404" and w != "sha mismatch" for (h, w) in seen)
+    hint = ("The Internet looks OFF for this notebook: switch it on (Notebook options / right panel -> Internet) or attach a dataset that contains the repo folder "
+            "(or just the file `mc`) and run again - it is found under /kaggle/input.") if net_dead else (
+            "GitHub / jsDelivr answered, but `%s` is not in any known folder of %s@%s: check CONFIG13['REPO'], ['REF'] and ['ROOTS'] "
+            "(is the file pushed? is the branch right?)." % (path, CONFIG13["REPO"], CONFIG13["REF"]))
+    return "cannot obtain %s | tried: %s | %s" % (path, rows, hint)
 
 
 def fetch(path, want_sha=None, want_size=None, required=True):
@@ -150,37 +276,14 @@ def fetch(path, want_sha=None, want_size=None, required=True):
                 say("cache  %-30s %7.0f KB  sha256 ok" % (path, len(b) / 1024.0))
                 return b
     if not CONFIG13["OFFLINE"]:
-        tried = set()
-        for u, root in mirror_urls(path):
-            host = u.split("/")[2]
-            if host in _DEAD or (host, root) in tried:
-                continue
-            try:
-                b = http_get(u, CONFIG13["TIMEOUT"])
-            except Exception as e:
-                if "404" not in str(e):      # a 404 only means "file not there"; the host itself is fine
-                    _DEAD.add(host)
-                    say("mirror %s: %s -> next" % (host, str(e)[:60]))
-                else:
-                    tried.add((host, root))
-                continue
-            if want_sha and sha256(b) != want_sha:
-                say("mirror %s served a file with a different SHA-256 for %s (stale CDN?) -> next" % (host, path))
-                continue
-            if want_size and len(b) != want_size:
-                continue
-            if root and _ROOT_OK[0] is None:
-                _ROOT_OK[0] = root
-                say("repo layout found: %s" % root)
-            if CONFIG13["CACHE"] and want_sha:
-                try:
-                    os.makedirs(CACHE_DIR, exist_ok=True)
-                    open(cache_path(path, want_sha), "wb").write(b)
-                except Exception:
-                    pass
-            say("fetch  %-30s %7.0f KB  %5.0f ms  via %s%s" % (path, len(b) / 1024.0, (time.time() - t0) * 1000, host, "  sha256 ok" if want_sha else ""))
-            return b
-    ki = kaggle_input(path)
+        for attempt in (0, 1):
+            b = _net_get(path, want_sha, want_size, t0)
+            if b is not None:
+                return b
+            if attempt == 0 and discover_root():
+                continue                 # a folder we did not know was found -> one more round
+            break
+    ki = kaggle_input(path, want_sha)
     if ki:
         b = open(ki, "rb").read()
         say("input  %-30s %7.0f KB  from %s" % (path, len(b) / 1024.0, ki))
@@ -195,15 +298,18 @@ def fetch(path, want_sha=None, want_size=None, required=True):
     except Exception:
         pass
     if required:
-        raise IOError("cannot obtain %s (no mirror reachable, nothing cached, no Kaggle Input)" % path)
+        raise IOError(explain_failure(path))
     return None
 
 
 # ---------------------------------------------------------------------------------- patch engine
-def apply_patches(src, spec, files):
-    """exact-once anchors. returns (patched_source, applied_ids, skipped_ids)"""
+def apply_patches(src, spec, files, groups=None):
+    """exact-once anchors. groups=None -> every patch; else only patches whose 'group' is in groups (ungrouped = 'base').
+    returns (patched_source, applied_ids, skipped_ids)"""
     applied, skipped = [], []
     for p in spec.get("patches", []):
+        if groups is not None and p.get("group", "base") not in groups:
+            continue
         text = p.get("text", "")
         if p.get("file"):
             text = p.get("prefix", "") + files[p["file"]].decode("utf-8") + p.get("suffix", "")
@@ -293,6 +399,40 @@ def audit_c(raw, files):
         return None
 
 
+def bake_pack(core_src, manifest, pm):
+    """v13.1: the pack file is missing in the repo -> bake it here with aurora.rs (Rust) + extract_art.js (node). Returns zlib bytes, or None.
+    The caller accepts it only when the raw SHA-256 equals the published one, so a bad toolchain can never inject a wrong pack."""
+    rc = shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc")
+    if EMSCRIPTEN or not (rc and os.path.isfile(rc) and shutil.which("node")):
+        return None
+    try:
+        files = {}
+        for k in ("v12/native/aurora.rs", "v12/tools/extract_art.js"):
+            m = manifest["files"][k]
+            files[k] = fetch(k, m["sha256"], m.get("size"), required=False)
+            if not files[k]:
+                return None
+        d = os.path.join(CACHE_DIR, "bake")
+        os.makedirs(d, exist_ok=True)
+        for k, fn in (("v12/native/aurora.rs", "aurora.rs"), ("v12/tools/extract_art.js", "extract_art.js")):
+            open(os.path.join(d, fn), "wb").write(files[k])
+        open(os.path.join(d, "mc"), "w", encoding="utf-8").write(core_src)
+        if sh_run([shutil.which("node"), "extract_art.js", "mc", "art16.bin"], 300, d).returncode != 0:
+            return None
+        if sh_run([rc, "-O", "--edition", "2021", "aurora.rs", "-o", "aurora"], 300, d).returncode != 0:
+            return None
+        sh_run(["./aurora", "art16.bin", "out.raw"], 300, d)
+        raw = open(os.path.join(d, "out.raw"), "rb").read()
+        if sha256(raw) != pm.get("raw_sha256"):
+            say("Rust   local bake differs from the published pack -> not used")
+            return None
+        say("Rust   aurora.rs baked the missing pack here: raw SHA-256 == the published one")
+        return zlib.compress(raw, 9)
+    except Exception as e:
+        say("Rust bake skipped: %s" % e)
+        return None
+
+
 def regen_rust(core_src, files, want_sha):
     rc = shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc")
     node = shutil.which("node")
@@ -349,14 +489,15 @@ def build_layer(layer, core, core_src, core_known):
         m = manifest["files"][k]
         files[k] = fetch(k, m["sha256"], m.get("size"))
     spec = load_json(files[layer + "/patches.json"])
-    cand, applied, skipped = apply_patches(core_src, spec, files)
+    perf = bool(c.get("PERF", True)) or layer != "v13"
+    cand, applied, skipped = apply_patches(core_src, spec, files, None if perf else {"base"})
     for s in skipped:
         say("patch skipped: " + s)
     good = True
     if core_known:
-        exp = (manifest.get("patched") or {}).get("sha256")
+        exp = (manifest.get("patched" if perf else "patched_base") or {}).get("sha256")
         good = (sha256(cand.encode("utf-8")) == exp) if exp else True
-        say("%s patched core SHA-256 %s the one validated by the author (%d patches)" % (layer, "==" if good else "!=", len(applied)))
+        say("%s patched core SHA-256 %s the one validated by the author (%d patches%s)" % (layer, "==" if good else "!=", len(applied), "" if perf else ", PERF off"))
     else:
         say("core differs from the validated one (you edited it?) -> safety checks instead of the author's hash")
         try:
@@ -368,7 +509,7 @@ def build_layer(layer, core, core_src, core_known):
             good = js_syntax_ok(cand) is not False
         if good and skipped:
             good = False   # a partially patched foreign core is not worth the risk
-    if good and applied and layer == "v13":
+    if good and applied and layer == "v13" and perf:
         if node_proof(cand, files) is False:
             good = False
             say("node proof FAILED")
@@ -382,8 +523,10 @@ def build_layer(layer, core, core_src, core_known):
         say("pack '%s' not listed in %s manifest -> v9 materials stay" % (name, layer))
     if pm:
         zbytes = fetch(pm["path"], pm["sha256"], pm.get("size"), required=False)
+        if not zbytes and c.get("REBAKE", True):
+            zbytes = bake_pack(core_src, manifest, pm)
         if not zbytes:
-            say("pack %s not reachable -> v9 materials stay (everything else is unaffected)" % name)
+            say("pack %s not reachable (is %s pushed to GitHub?) -> v9 materials stay (everything else is unaffected)" % (name, pm["path"]))
         else:
             try:
                 raw = zlib.decompress(zbytes)
@@ -411,14 +554,14 @@ def build_layer(layer, core, core_src, core_known):
                         pack_dict = None
             else:
                 say("pack content invalid -> v9 materials stay")
-    return cand, pack_dict, "v11 core + %d %s patches" % (len(applied), layer)
+    return cand, pack_dict, "v11 core + %d %s patches%s" % (len(applied), layer, " (perf kernels armed)" if (perf and layer == "v13") else "")
 
 
 def run_v13():
     global CACHE_DIR
     c = CONFIG13
     CACHE_DIR = os.path.join(work_dir(), ".mk13_cache")
-    say("MineKaggle v13 Zenith loader | Python %s | %s | repo %s@%s | %s" % (sys.version.split()[0], "browser simulator (Pyodide)" if EMSCRIPTEN else sys.platform, c["REPO"], c["REF"], "OFFLINE (cache only)" if c["OFFLINE"] else "streaming from GitHub"))
+    say("MineKaggle v13.1 Zenith loader | Python %s | %s | repo %s@%s | %s" % (sys.version.split()[0], "browser simulator (Pyodide)" if EMSCRIPTEN else sys.platform, c["REPO"], c["REF"], "OFFLINE (cache only)" if c["OFFLINE"] else "streaming from GitHub"))
     # ---- core: verified when some layer manifest knows its hash, otherwise taken as is
     known_sha, known_size = None, None
     for layer in c["LAYERS"]:
