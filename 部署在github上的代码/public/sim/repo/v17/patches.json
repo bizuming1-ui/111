@@ -1,0 +1,36 @@
+{
+ "schema": 1,
+ "about": "v17 'Lumen' patches, applied on top of the v16-patched core. One extra GLSL block in the post shader (compiled only for the V17 variant, validated by glslangValidator at build time and by the driver at run time) + a small page module (F8 A/B). World generation, saves, recipes, multiplayer, gameplay and every other shader stay as in v11..v16. Exact-once anchors: missing / ambiguous = skipped, never forced.",
+ "patches": [
+  {
+   "id": "v17-js-module",
+   "find": "/* ---- 06_entities.js ---- */",
+   "mode": "before",
+   "lang": "js",
+   "file": "v17/js/mk17.js",
+   "suffix": "\n"
+  },
+  {
+   "id": "v17-js-post",
+   "find": "const p = r.prog(VS_POST, FS_POST, ['aP'], V6D + '#define V10 1\\n'); r.v10p = true; return p;",
+   "mode": "replace",
+   "text": "{ const p17 = (typeof MK17 !== 'undefined') ? MK17.post(r, V6D) : null; if (p17) { r.v10p = true; return p17; } } const p = r.prog(VS_POST, FS_POST, ['aP'], V6D + '#define V10 1\\n'); r.v10p = true; return p;",
+   "lang": "js"
+  },
+  {
+   "id": "v17-glsl-post",
+   "find": " col=(col-0.5)*1.05+0.5;\n",
+   "mode": "after",
+   "lang": "glsl",
+   "file": "v17/glsl/lumen17_post.glsl"
+  },
+  {
+   "id": "v17-py-banner",
+   "find": "<b style='color:#7CFC9A'>MineKaggle v16 Vanguard</b> <span style='opacity:.7'>(v15 Meridian + hold-Q drop, 7.5-block magnet pickup, drop merging, HD quality headroom)</span>",
+   "mode": "replace",
+   "text": "<b style='color:#7CFC9A'>MineKaggle v17 Lumen</b> <span style='opacity:.7'>(v16 Vanguard + Lumen grade: local contrast, vibrance, filmic shoulder on every preset; F8 = A/B)</span>",
+   "lang": "python",
+   "optional": true
+  }
+ ]
+}
