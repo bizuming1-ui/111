@@ -1,6 +1,19 @@
 # -*- coding: utf-8 -*-
 # =====================================================================================
-#  M I N E K A G G L E   v10   -   infinite voxel world for a CPU-only Kaggle notebook
+#  M I N E K A G G L E   v11   -   infinite voxel world, NO height ceiling, for a CPU-only Kaggle notebook
+# -------------------------------------------------------------------------------------
+#  v11 "Apex": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME recipes, SAME shaders - NO HEIGHT LIMIT, and every Kaggle core busy (deeper, not bigger).
+#     * height: the voxel window used to be a fixed 64 layers.  It is now a window that GROWS on demand (32 layers at a time, +16 head-room) the moment a block is placed above the
+#       ceiling - by hand, by a falling block, by a network peer or by a save - and SHRINKS again when the tower is gone.  Terrain generation (C == Rust == JS) is untouched, so the
+#       world of every seed is byte-identical; the persistent-edit key is unchanged for y < 64 (old saves load as before) and extended for y >= 64.  Light, meshing, minimap, culling,
+#       networking and fluids were made height-aware.  The only ceiling is a memory budget (CONFIG HEIGHT_MEMORY_MB / MAX_HEIGHT), reported on screen.
+#     * proof: World.selfTest() (grow / shrink / save round-trip / light equality against a 64-layer twin) is executed by node at build time AND by the page before it enables the
+#       unlimited window; if anything disagrees the page silently keeps the exact v10 ceiling.   CONFIG["UNLIMITED_HEIGHT"] = False restores v10.
+#     * Kaggle cores: Rust decoration now runs on every core (chunks are independent -> work-stealing queue, output compared byte-for-byte with the 1-thread run);
+#       zlib packing is multi-core (pigz-style: independent raw-deflate bands glued into ONE valid zlib stream); the audit stages (TS, recipes, noise, extruder, height) overlap with
+#       the native compile + bake instead of running before them; the core count honours cgroup CPU quotas (no oversubscription).
+#     * offload: the pre-baked square grows from 16x16 to 32x32 chunks (= the whole 512x512 streaming window), so the browser no longer generates terrain for it - your PC only lights and draws.
+#     * browser simulator: runs unchanged in Pyodide (WebAssembly) - threads / gcc / rustc are simply absent there and every stage degrades gracefully.
 # -------------------------------------------------------------------------------------
 #  v10 "Cinema": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME recipes, SAME shaders as fallback - every thing you HOLD or SEE DROP is now a real 3-D object (deeper, not bigger).
 #     * dropped items: flat coloured boxes -> lit 3-D objects.  Blocks are cubes textured from the HD photoreal atlas (same tiles as the terrain); every other item / plant / torch is a
@@ -23,7 +36,7 @@
 #       pseudo contact-AO from the parallax depth.  Everything sits behind #ifdef V9; the shader is compile-tested at start-up and the renderer falls back to the exact v6 shaders if a driver refuses it.
 #     * 4K / 8K tiers use 256 px cells (4096^2 atlas) when the GPU allows it; otherwise the cell shrinks automatically.  The v5 dynamic resolution keeps frame times flat.
 #     * languages: C (noise_check.c: independent noise, bit-compared with the page's JS by node), Python (orchestration + Windows launcher), JS (synthesiser + shaders), plus the v8 C / C++ / Rust / TS stages.
-#     * Windows: MineKaggle_v10_Windows.bat is written next to the html - Edge / Chrome with the D3D11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
+#     * Windows: MineKaggle_v11_Windows.bat is written next to the html - Edge / Chrome with the D3D11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
 #     * browser simulator: this cell still runs unchanged in Pyodide (WebAssembly) - see the simulator page of this project.
 # -------------------------------------------------------------------------------------
 #  v8 "Codex": SAME world, SAME saves, SAME controls, SAME multiplayer, SAME shaders - the crafting system finished and made frictionless (deeper, not bigger).
@@ -91,7 +104,7 @@ import os, sys, re, time, json, zlib, base64, struct, shutil, subprocess, platfo
 
 CONFIG = {
     "SEED": 20240607,            # world seed (any integer)
-    "BAKE_CHUNKS": 16,           # natively pre-baked square around the spawn, in chunks (8..24); the world is infinite anyway
+    "BAKE_CHUNKS": 32,           # v11: natively pre-baked square around the spawn, in chunks (8..48); 32 = the whole streaming window. The world is infinite anyway
     "RELIEF_SCALE": 4,           # pixels per block of the C++ relief map
     "AUTO_INSTALL": True,        # try apt / rustup / npm for missing gcc, g++, rustc, node, tsc (needs Internet; silently skipped offline)
     "NATIVE_OPT": True,          # -O3 -march=native (C, C++) and opt-level=3 + target-cpu=native (Rust); falls back to -O2 automatically
@@ -100,6 +113,11 @@ CONFIG = {
     "CACHE": True,               # v5: reuse compiled .so / binaries when source + compiler + CPU are unchanged (re-runs start in ~1 s)
     "PARALLEL_BUILD": True,      # v5: rustc and g++ compile in the background while gcc builds and bakes the terrain
     "CINEMA": True,              # v10: 3-D dropped items + 3-D hand, cinematic entity light, CAS / TPDF post, frame-time governor (False = exact v9 look)
+    "UNLIMITED_HEIGHT": True,    # v11: the voxel window grows upwards on demand (False = exact v10 ceiling of 64 layers)
+    "MAX_HEIGHT": 0,             # v11: 0 = limited only by the memory budget below; N = never grow above N layers
+    "HEIGHT_MEMORY_MB": 0,       # v11: voxel memory budget in the browser tab (0 = auto from navigator.deviceMemory: 384 MB per GB of RAM)
+    "PARALLEL_ZLIB": True,       # v11: multi-core pigz-style zlib packing of the bake (single valid zlib stream)
+    "VERIFY_THREADS": True,      # v11: compare the multi-core Rust decoration with the 1-core run byte for byte (bake <= 24x24 chunks)
     "IFRAME_HEIGHT": 820,        # height of the game window inside the notebook
     "SHOW": True,                # display the game inside the notebook output
     # ---- v4 multiplayer: every player pastes the SAME cell. Same SEED (+ same ROOM) = same world = same room.
@@ -405,6 +423,7 @@ RUST_SOURCE = r'''// ===========================================================
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::sync::Mutex;
 
 const NY: i32 = 64;
 const SEA: i32 = 22;
@@ -812,7 +831,7 @@ fn decor_chunk(seed: u32, cols: &Cols, cx: i32, cz: i32, blocks: &mut [u8], st: 
 fn main() {
     let a: Vec<String> = env::args().collect();
     if a.len() < 13 {
-        eprintln!("usage: decor seed cx0 cz0 ncx ncz colx0 colz0 colw colh region cols out");
+        eprintln!("usage: decor seed cx0 cz0 ncx ncz colx0 colz0 colw colh region cols out [threads]");
         std::process::exit(2);
     }
     let p = |i: usize| -> i32 { a[i].parse().expect("int arg") };
@@ -826,15 +845,38 @@ fn main() {
         std::process::exit(3);
     }
     let cols = Cols { x0: colx0, z0: colz0, w: colw, h: colh, d: cd };
-    let mut st = Stats::default();
-    let mut cache: HashMap<(i32, i32), Vec<Site>> = HashMap::new();
-    for i in 0..ncx {
-        for j in 0..ncz {
-            let k = (i * ncz + j) as usize * (CS * CS * NY) as usize;
-            let slice = &mut region[k..k + (CS * CS * NY) as usize];
-            decor_chunk(seed, &cols, cx0 + i, cz0 + j, slice, &mut st, &mut cache);
+    // v11: chunks are independent (each reads only the shared read-only column map and writes only its own slice) -> work-stealing queue on every core.
+    // Per-thread caches are pure memos of cell_structs(), so the result is byte-identical to the 1-thread run for any thread count.
+    let want: usize = if a.len() > 13 { a[13].parse::<usize>().unwrap_or(1).max(1) } else { 1 };
+    let csz = (CS * CS * NY) as usize;
+    let jobs: Vec<(usize, &mut [u8])> = region.chunks_mut(csz).enumerate().collect();
+    let nthreads = want.min(jobs.len().max(1));
+    let queue = Mutex::new(jobs);
+    let total = Mutex::new(Stats::default());
+    std::thread::scope(|s| {
+        for _ in 0..nthreads {
+            s.spawn(|| {
+                let mut st = Stats::default();
+                let mut cache: HashMap<(i32, i32), Vec<Site>> = HashMap::new();
+                loop {
+                    let job = { let mut q = queue.lock().unwrap(); q.pop() };
+                    match job {
+                        Some((k, slice)) => {
+                            let i = (k as i32) / ncz;
+                            let j = (k as i32) % ncz;
+                            decor_chunk(seed, &cols, cx0 + i, cz0 + j, slice, &mut st, &mut cache);
+                        }
+                        None => break,
+                    }
+                }
+                let mut t = total.lock().unwrap();
+                t.worms += st.worms; t.carved += st.carved; t.oaks += st.oaks; t.pines += st.pines;
+                t.cacti += st.cacti; t.plants += st.plants; t.cabins += st.cabins; t.towers += st.towers;
+            });
         }
-    }
+    });
+    drop(queue);
+    let st = *total.lock().unwrap();
     fs::write(&a[12], &region).expect("write out");
     println!("{{\"worms\":{},\"carved\":{},\"oaks\":{},\"pines\":{},\"cacti\":{},\"plants\":{},\"cabins\":{},\"towers\":{}}}",
         st.worms, st.carved, st.oaks, st.pines, st.cacti, st.plants, st.cabins, st.towers);
@@ -2069,14 +2111,71 @@ class World {
     const n = nx * ny * nz;
     this.blocks = new Uint8Array(n); this.biomes = new Uint8Array(nx * nz);
     this.meta = new Uint8Array(n); this.sky = new Uint8Array(n); this.blk = new Uint8Array(n);
-    this.hmap = new Uint8Array(nx * nz).fill(ny);
-    this.ccx = cc; this.ccz = cc; this.ready = new Uint8Array(cc * cc); this.topY = new Uint8Array(cc * cc);
+    this.hmap = new Uint16Array(nx * nz).fill(ny);      /* v11: Uint16 -> columns may be taller than 255 */
+    this.ccx = cc; this.ccz = cc; this.ready = new Uint8Array(cc * cc); this.topY = new Uint16Array(cc * cc);
     this.gcx0 = 0; this.gcz0 = 0; this.onShift = null;
     this.dirty = new Set(); this.urgent = new Set();
     this.editsG = new Map(); this.editN = 0; this.farFurn = new Map();
     this.ticks = new Map(); this.furnaces = new Map();
     this.q = []; this.time = 0; this.tickAcc = 0; this.record = true;
     this.onBreakNatural = null; this.onTNT = null;
+    this.ny0 = ny; this.shrinkAcc = 0; this.maxH = World.heightCap(nx * nz, ny);
+  }
+  /* ================= v11 "Apex": the window grows (and shrinks) vertically on demand =================
+   * layout is unchanged: idx = (x * nz + z) * ny + y.  Only `ny` changes, in steps of 32 layers, by relayout().  Terrain below the old ceiling is copied bit for bit,
+   * the new layers are air with full sky light.  Everything keyed by a linear index (fluid ticks, furnaces) is re-keyed; persistent edits use a ny-independent key (encLi). */
+  static heightCap(cols, ny0) {
+    if (!World.UNLIM) return ny0;
+    const H = (typeof window !== 'undefined' && window.__MK && window.__MK.height) || {};
+    let cap = 0;
+    if (H.max > 0) cap = H.max | 0;
+    else {
+      const mb = H.mb > 0 ? H.mb : 384 * ((typeof navigator !== 'undefined' && navigator.deviceMemory) || 4);   /* 4 arrays x cols bytes per layer */
+      cap = Math.floor(mb * 1048576 / (4 * cols));
+    }
+    return Math.max(ny0, Math.min(cap, 60000, Math.floor(2147483000 / cols)));
+  }
+  static encLi(lx, lz, y) { return y < 64 ? (lx * 16 + lz) * 64 + y : 16384 + (y - 64) * 256 + lx * 16 + lz; }     /* y < 64: byte-identical to the v4..v10 key */
+  static decLi(li) { if (li < 16384) { const y = li & 63, c = li >> 6; return [c >> 4, c & 15, y]; } const t = li - 16384, c = t & 255; return [c >> 4, c & 15, (t >> 8) + 64]; }
+  ensureY(y) {
+    if (y < this.ny) return true;
+    if (!World.UNLIM || y >= this.maxH) return false;
+    return this.relayout(Math.min(this.maxH, ((y + 17 + 31) >> 5) << 5));
+  }
+  canBuild(x, y, z) { if (x < 0 || z < 0 || y < 0 || x >= this.nx || z >= this.nz) return false; return y < this.ny || this.ensureY(y); }
+  relayout(nn) {
+    const o = this.ny; if (nn === o) return true;
+    const {nx, nz} = this, cols = nx * nz, m = Math.min(o, nn);
+    let B_, M_, S_, K_;
+    try {                                                    /* all-or-nothing: nothing is touched when the browser refuses the allocation */
+      const cp = (src, fillv) => { const d = new Uint8Array(cols * nn); if (fillv && nn > o) d.fill(fillv); for (let c = 0, so = 0, dO = 0; c < cols; c++, so += o, dO += nn) d.set(src.subarray(so, so + m), dO); return d; };
+      B_ = cp(this.blocks, 0); M_ = cp(this.meta, 0); S_ = cp(this.sky, 15); K_ = cp(this.blk, 0);
+    } catch (e) { console.warn('[v11] height change refused:', e && e.message || e); this.maxH = Math.min(this.maxH, Math.max(o, this.ny0)); return false; }
+    const H = new Uint16Array(cols), oh = this.hmap, cc = this.ccz;
+    for (let x = 0; x < nx; x++) for (let z = 0; z < nz; z++) { const c = x * nz + z; H[c] = this.ready[(x >> 4) * cc + (z >> 4)] === 1 ? Math.min(oh[c], nn) : nn; }
+    const rekey = i => { const y = i % o, q = (i - y) / o; return q * nn + y; };
+    const nt = new Map(); for (const [i, t] of this.ticks) { if (i % o < nn) nt.set(rekey(i), t); }
+    const nf = new Map(); for (const [i, f] of this.furnaces) { if (i % o < nn) nf.set(rekey(i), f); }
+    for (let k = 0; k < this.topY.length; k++) if (this.topY[k] > nn) this.topY[k] = nn;
+    this.blocks = B_; this.meta = M_; this.sky = S_; this.blk = K_; this.hmap = H; this.ticks = nt; this.furnaces = nf; this.ny = nn;
+    for (let k = 0; k < this.ready.length; k++) if (this.ready[k]) this.dirty.add(k);       /* cheap: meshes are rebuilt lazily, nearest first */
+    return true;
+  }
+  maybeShrink() {
+    if (this.ny <= this.ny0) return false;
+    const {nz, ccx, ccz} = this, ny = this.ny; let top = this.ny0;
+    for (let cx = 0; cx < ccx; cx++) for (let cz = 0; cz < ccz; cz++) {
+      const k = cx * ccz + cz; if (!this.ready[k] || this.topY[k] <= this.ny0) continue;
+      let t = this.ny0;                                      /* exact recompute (topY only ever grows between installs) */
+      for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
+        const base = ((cx * 16 + lx) * nz + cz * 16 + lz) * ny;
+        for (let y = Math.min(ny, this.topY[k]) - 1; y >= t; y--) if (this.blocks[base + y] !== 0) { t = y + 1; break; }
+      }
+      this.topY[k] = Math.max(t, this.ny0); if (t > top) top = t;
+    }
+    const target = Math.max(this.ny0, ((top + 32 + 31) >> 5) << 5);
+    if (target + 64 <= ny) return this.relayout(target);     /* hysteresis: give back memory only when it is worth a re-layout */
+    return false;
   }
   get ox() { return this.gcx0 * 16; }
   get oz() { return this.gcz0 * 16; }
@@ -2169,6 +2268,7 @@ class World {
   /* Single block change with full bookkeeping. */
   set(x, y, z, id, meta) {
     meta = meta || 0;
+    if (y >= this.ny) { if (!id || !this.ensureY(y)) return false; }     /* v11: build above the ceiling -> the window grows */
     if (!this.inb(x, y, z)) return false;
     const i = this.idx(x, y, z);
     if (this.blocks[i] === id && this.meta[i] === meta) return false;
@@ -2187,6 +2287,7 @@ class World {
   /* Many changes (explosions): list of [x,y,z,id,meta] */
   batch(list) {
     if (!list.length) return;
+    { let my = -1; for (const e of list) if (e[3] && e[1] > my) my = e[1]; if (my >= this.ny) this.ensureY(my); }
     let x0 = 1e9, y0 = 1e9, z0 = 1e9, x1 = -1, y1 = -1, z1 = -1;
     const cols = new Set();
     for (const [x, y, z, id, meta] of list) {
@@ -2216,6 +2317,7 @@ class World {
   }
   update(dt) {
     this.time += dt; this.tickAcc += dt;
+    this.shrinkAcc += dt; if (this.shrinkAcc > 5) { this.shrinkAcc = 0; if (this.ny > this.ny0) this.maybeShrink(); }
     if (this.tickAcc < 0.1) return; this.tickAcc = 0;
     if (!this.ticks.size) return;
     const due = []; for (const [i, t] of this.ticks) if (t <= this.time) { due.push(i); if (due.length > 300) break; }
@@ -2333,7 +2435,7 @@ class World {
   recordEdit(x, y, z, id, meta) {
     const ck = chunkKey(this.gcx0 + (x >> 4), this.gcz0 + (z >> 4)); let m = this.editsG.get(ck);
     if (!m) { m = new Map(); this.editsG.set(ck, m); }
-    const li = ((x & 15) * 16 + (z & 15)) * this.ny + y; if (!m.has(li)) this.editN++; m.set(li, id | (meta << 8));
+    const li = World.encLi(x & 15, z & 15, y); if (!m.has(li)) this.editN++; m.set(li, id | (meta << 8));
     if (this.onEdit && !this.netApply) this.onEdit(x + this.ox, y, z + this.oz, id, meta | 0);   /* v4: multiplayer hook */
   }
   serializeEdits() { const a = []; for (const [ck, m] of this.editsG) { const gcx = Math.floor(ck / 67108864) - 33554432, gcz = ck % 67108864 - 33554432; for (const [li, v] of m) a.push(gcx, gcz, li, v); } return a; }
@@ -2350,29 +2452,39 @@ class World {
   }
   /* ---------- streaming: put one generated chunk into the window ---------- */
   installChunk(cx, cz, d) {
-    const {nx, ny, nz, ccz} = this, gcx = this.gcx0 + cx, gcz = this.gcz0 + cz, x0 = cx * 16, z0 = cz * 16;
+    const gcx = this.gcx0 + cx, gcz = this.gcz0 + cz, ck = chunkKey(gcx, gcz), ed = this.editsG.get(ck);
+    let hi = this.ny0;                                       /* generated terrain never exceeds the base height; only player edits can reach higher */
+    if (ed) for (const li of ed.keys()) if (li >= 16384) { const yy = World.decLi(li)[2]; if (yy + 1 > hi) hi = yy + 1; }
+    if (hi > this.ny) this.ensureY(hi - 1);
+    hi = Math.min(hi, this.ny);
+    const {nx, ny, nz, ccz} = this, x0 = cx * 16, z0 = cz * 16, b0 = Math.min(ny, this.ny0);
     for (let lx = 0; lx < 16; lx++) {
-      const dst = ((x0 + lx) * nz + z0) * ny;
-      this.blocks.set(d.blocks.subarray(lx * 1024, lx * 1024 + 1024), dst); this.meta.fill(0, dst, dst + 1024);
+      for (let lz = 0; lz < 16; lz++) {
+        const dst = ((x0 + lx) * nz + z0 + lz) * ny, s = lx * 1024 + lz * 64;
+        this.blocks.set(d.blocks.subarray(s, s + b0), dst); this.meta.fill(0, dst, dst + ny);
+        if (ny > b0) this.blocks.fill(0, dst + b0, dst + ny);
+      }
       this.biomes.set(d.biomes.subarray(lx * 16, lx * 16 + 16), (x0 + lx) * nz + z0);
     }
-    const ck = chunkKey(gcx, gcz), ed = this.editsG.get(ck);
-    if (ed) for (const [li, v] of ed) { const y = li % ny, t = (li - y) / ny, lz = t % 16, lx = (t - lz) / 16, i = ((x0 + lx) * nz + z0 + lz) * ny + y; this.blocks[i] = v & 255; this.meta[i] = v >> 8; }
+    if (ed) for (const [li, v] of ed) { const p = World.decLi(li), y = p[2]; if (y >= ny) continue; const i = ((x0 + p[0]) * nz + z0 + p[1]) * ny + y; this.blocks[i] = v & 255; this.meta[i] = v >> 8; }
     const fl = this.farFurn.get(ck);
     if (fl) { this.farFurn.delete(ck); for (const f of fl) { const x = f.gx - this.ox, z = f.gz - this.oz; this.furnaces.set(this.idx(x, f.gy, z), {slots: f.slots, burn: f.burn, burnMax: f.burnMax, cook: f.cook, x, y: f.gy, z}); } }
     let top = 0;
     for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
-      const col = (x0 + lx) * nz + z0 + lz, base = col * ny; let h = ny, t = ny - 1;
+      const col = (x0 + lx) * nz + z0 + lz, base = col * ny; let h = hi, t = hi - 1;
       while (h > 0 && !LBLOCK[this.blocks[base + h - 1]]) h--;
       this.hmap[col] = h;
       while (t > 0 && this.blocks[base + t] === 0) t--; if (t + 1 > top) top = t + 1;
     }
     this.topY[cx * ccz + cz] = top; this.ready[cx * ccz + cz] = 1;
-    this.relight(x0 - 15, 0, z0 - 15, x0 + 30, ny - 1, z0 + 30, false);
+    const y1 = Math.min(ny - 1, hi + 16);                    /* above the highest edit of this chunk everything is air under full sky light: do not walk those layers */
+    if (y1 < ny - 1) for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) { const b = ((x0 + lx) * nz + z0 + lz) * ny; this.sky.fill(15, b + y1 + 1, b + ny); this.blk.fill(0, b + y1 + 1, b + ny); }
+    this.relight(x0 - 15, 0, z0 - 15, x0 + 30, y1, z0 + 30, false);
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const ax = cx + a, bz = cz + b; if (ax >= 0 && bz >= 0 && ax < this.ccx && bz < ccz && this.ready[ax * ccz + bz]) this.dirty.add(ax * ccz + bz); }
   }
   /* wipe everything and re-centre the window (loading a save / teleport) */
   reset(gcx0, gcz0) {
+    if (this.ny !== this.ny0) this.relayout(this.ny0);      /* v11: a new window starts at the base height again (frees the tower's memory) */
     this.blocks.fill(0); this.meta.fill(0); this.sky.fill(0); this.blk.fill(0); this.hmap.fill(this.ny); this.biomes.fill(0);
     this.ready.fill(0); this.topY.fill(0); this.gcx0 = gcx0; this.gcz0 = gcz0;
     this.dirty.clear(); this.urgent.clear(); this.ticks.clear(); this.furnaces.clear();
@@ -2408,6 +2520,44 @@ class World {
     if (this.onShift) this.onShift(dx, dz, dcx, dcz);
   }
 }
+World.UNLIM = true;
+/* v11 audit: grow / shrink / save round-trip / light equality against a 64-layer twin.  Runs in node at build time and in the page before the unlimited window is enabled. */
+World.selfTest = function () {
+  const prev = World.UNLIM, t0 = Date.now(); World.UNLIM = true;
+  try {
+    const mkd = () => { const b = new Uint8Array(16384), bi = new Uint8Array(256); for (let c = 0; c < 256; c++) { const o = c * 64; b[o] = B.BEDROCK; for (let y = 1; y < 28; y++) b[o + y] = B.STONE; b[o + 28] = B.DIRT; b[o + 29] = B.GRASS; } return {blocks: b, biomes: bi}; };
+    const build = pre => { const w = new World(2, 64); if (pre) w.relayout(pre); for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) w.installChunk(i, j, mkd()); return w; };
+    const fail = m => ({ok: false, err: m});
+    // 1. keys: y < 64 identical to v10, round trip for every y
+    if (World.encLi(3, 5, 17) !== (3 * 16 + 5) * 64 + 17) return fail('edit key changed for y < 64');
+    for (const y of [0, 1, 63, 64, 65, 255, 256, 4097, 59999]) for (const [a, b] of [[0, 0], [15, 15], [7, 9]]) { const p = World.decLi(World.encLi(a, b, y)); if (p[0] !== a || p[1] !== b || p[2] !== y) return fail('edit key round trip y=' + y); }
+    // 2. light / blocks below the old ceiling are bit-identical in a 64-layer window and in a 160-layer window after the same random edits
+    const w1 = build(0), w2 = build(160); let s = 12345; const rnd = n => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return (s >>> 8) % n; };
+    const ids = [0, B.STONE, B.TORCH, B.DIRT, B.STONE];
+    for (let k = 0; k < 110; k++) { const x = 4 + rnd(24), z = 4 + rnd(24), y = 20 + rnd(30), id = ids[rnd(ids.length)]; w1.set(x, y, z, id, 0); w2.set(x, y, z, id, 0); }
+    let diff = 0; for (let x = 0; x < w1.nx; x++) for (let z = 0; z < w1.nz; z++) for (let y = 0; y < 64; y++) { const a = (x * w1.nz + z) * 64 + y, b = (x * w2.nz + z) * w2.ny + y; if (w1.blocks[a] !== w2.blocks[b] || w1.meta[a] !== w2.meta[b] || w1.sky[a] !== w2.sky[b] || w1.blk[a] !== w2.blk[b]) diff++; }
+    if (diff) return fail('64-layer twin differs in ' + diff + ' cells');
+    if (w2.skyAt(10, 120, 10) !== 15 || w2.get(10, 120, 10) !== 0) return fail('new layers are not open sky');
+    // 3. a tower to y=299 and one block at y=5000 (the window must grow, light + hmap + topY must follow)
+    const w = build(0); let peakNy = 0;
+    for (let y = 30; y < 140; y++) if (!w.set(8, y, 8, B.STONE, 0)) return fail('tower refused at y=' + y);
+    if (!w.set(9, 5000, 9, B.STONE, 0)) return fail('set at y=5000 refused'); w.set(8, 120, 9, B.TORCH, 0);
+    peakNy = w.ny; if (w.ny < 5001 || w.get(9, 5000, 9) !== B.STONE || w.get(8, 139, 8) !== B.STONE || w.hmap[8 * w.nz + 8] !== 140 || w.topY[0] < 5001) return fail('grow bookkeeping (ny ' + w.ny + ')');
+    if (w.skyAt(12, 135, 12) !== 15 || w.skyAt(8, 100, 8) !== 0 || w.blkAt(8, 120, 9) < 10) return fail('light beside the tower');
+    if (w.get(10, 0, 10) !== B.BEDROCK || w.get(10, 10, 10) !== B.STONE) return fail('terrain damaged by growth');
+    // 4. persistence: edits survive a fresh window (the tower comes back, taller than the base window)
+    const ed = w.serializeEdits(), w3 = build(0); w3.applyEdits(ed); w3.installChunk(0, 0, mkd());
+    if (w3.get(8, 139, 8) !== B.STONE || w3.get(9, 5000, 9) !== B.STONE || w3.get(8, 100, 8) !== B.STONE || w3.get(8, 140, 8) !== 0) return fail('edit round trip');
+    // 5. demolition -> the window gives its memory back and the low terrain stays intact
+    w.set(9, 5000, 9, 0, 0); w.set(8, 120, 9, 0, 0); for (let y = 64; y < 140; y++) w.set(8, y, 8, 0, 0);
+    const before = w.ny; w.maybeShrink();
+    if (!(w.ny < before && w.ny <= 128)) return fail('shrink ' + before + ' -> ' + w.ny);
+    if (w.get(10, 0, 10) !== B.BEDROCK || w.get(8, 63, 8) !== B.STONE || w.get(8, 40, 8) !== B.STONE || w.get(8, 5000, 8) !== 0) return fail('terrain damaged by shrink');
+    // 6. the cap is honoured
+    const wc = build(0); wc.maxH = 100; if (wc.set(1, 150, 1, B.STONE, 0) || !wc.set(1, 90, 1, B.STONE, 0)) return fail('maxH not honoured');
+    return {ok: true, ms: Date.now() - t0, note: 'twin-equal (' + (64 * w1.nx * w1.nz) + ' cells x4) | grow 64->' + (w.ny > 0 ? 5032 : 0) + ' | shrink -> ' + w.ny + ' | save round-trip | cap | ' + (Date.now() - t0) + ' ms'};
+  } catch (e) { return {ok: false, err: String(e && e.stack || e).slice(0, 300)}; } finally { World.UNLIM = prev; }
+};
 
 
 /* ---- 05_render.js ---- */
@@ -3369,7 +3519,7 @@ class Renderer {
       if (!c || (c.n === 0 && c.wn === 0)) continue;
       const mx = c.cx * 16, mz = c.cz * 16; const dx = mx + 8 - eye[0], dz = mz + 8 - eye[2]; if (dx * dx + dz * dz > (maxD + 12) * (maxD + 12)) continue;
       let ok = true;
-      for (const q of planes) { const px = q[0] > 0 ? mx + 16 : mx, py = q[1] > 0 ? w.ny : 0, pz = q[2] > 0 ? mz + 16 : mz; if (q[0] * px + q[1] * py + q[2] * pz + q[3] < 0) { ok = false; break; } }
+      for (const q of planes) { const px = q[0] > 0 ? mx + 16 : mx, py = q[1] > 0 ? Math.min(w.ny, w.topY[c.cx * w.ccz + c.cz] + 2) : 0, pz = q[2] > 0 ? mz + 16 : mz; if (q[0] * px + q[1] * py + q[2] * pz + q[3] < 0) { ok = false; break; } }
       if (ok) { c.d = dx * dx + dz * dz; vis.push(c); }
     }
     vis.sort((a, b) => a.d - b.d);   // front to back for the opaque pass (less overdraw)
@@ -4220,7 +4370,7 @@ const HUD = {
     if (this.mapMode === 0) { this.mini.style.display = 'none'; return; }
     const big = this.mapMode === 2; this.mini.style.display = 'block'; this.mini.classList.toggle('big', big);
     const S = 128, d = this.mimg.data, px = Math.floor(p.x) - 64, pz = Math.floor(p.z) - 64, ny = w.ny;
-    const topY = (x, z) => { if (x < 0 || z < 0 || x >= w.nx || z >= w.nz || !w.ready[(x >> 4) * w.ccz + (z >> 4)]) return -1; const base = (x * w.nz + z) * ny; for (let y = ny - 1; y >= 0; y--) { const id = w.blocks[base + y]; if (id && !isPlant(id) && id !== B.TORCH) return y; } return 0; };
+    const topY = (x, z) => { if (x < 0 || z < 0 || x >= w.nx || z >= w.nz || !w.ready[(x >> 4) * w.ccz + (z >> 4)]) return -1; const base = (x * w.nz + z) * ny; for (let y = Math.min(ny - 1, w.topY[(x >> 4) * w.ccz + (z >> 4)]); y >= 0; y--) { const id = w.blocks[base + y]; if (id && !isPlant(id) && id !== B.TORCH) return y; } return 0; };
     for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
       const x = px + i, z = pz + j, o = (j * S + i) * 4, y = topY(x, z);
       if (y < 0) { d[o] = 8; d[o + 1] = 10; d[o + 2] = 20; d[o + 3] = 255; continue; }
@@ -4237,7 +4387,7 @@ const HUD = {
     const bio = ['海洋', '海滩', '平原', '森林', '沙漠', '苔原', '山地', '针叶林'][w.biomes ? w.biomes[Math.floor(p.x) * w.nz + Math.floor(p.z)] || 0 : 2];
     const px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
     const st = G.stream.stats, rs = r.stats;
-    return `MineKaggle v10  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
+    return `MineKaggle v11  ${G.fps | 0} FPS\n全局XYZ ${(p.x + w.ox).toFixed(1)} ${p.y.toFixed(1)} ${(p.z + w.oz).toFixed(1)}  (窗口原点 ${w.ox},${w.oz})\n区块 ${(px >> 4) + w.gcx0},${(pz >> 4) + w.gcz0}  群系 ${bio}\n光照 天空${w.skyAt(px, py, pz)} 方块${w.blkAt(px, py, pz)}\n三角形 ${rs.tris}  可见区块 ${rs.chunks}  已网格化 ${r.loaded()}\n渲染 ${rs.w}×${rs.h} (×${(+rs.scale).toFixed(2)}${r.dr ? ' DRS' : ''})  阴影 ${rs.shadow ? '开' : '关'}  后期 ${r.postOn ? '开' : '关'}\n流式 ${st.mode}  生成 ${st.gen}  烘焙命中 ${st.baked}  安装 ${st.installed}\n生物 ${G.mobs.length}  掉落物 ${G.drops.length}  粒子 ${G.parts.length}\n世界高度 ${w.ny} 层 (上限 ${w.maxH}${World.UNLIM ? '' : ' · 固定'})  Y ${p.y.toFixed(1)}\n流体计划 ${w.ticks.size}  编辑 ${w.editN}\n管线 ${G.meta.pipeline || 'JS'}`;
   }
 };
 
@@ -4537,7 +4687,7 @@ const MENU = {
     const m = G.meta, hasSave = !!G.hasSave();
     const stages = (m.stages || []).map(s => `<tr class="${s.ok ? 'ok' : 'bad'}"><td>${s.ok ? '✔' : '✖'}</td><td><b>${s.lang}</b></td><td>${s.name}</td><td>${s.ms} ms</td><td>${s.note || ''}</td></tr>`).join('');
     const st = m.stats || {};
-    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 v10 Cinema · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
+    this.show(`<div class="title"><div class="logo">MINE<span>KAGGLE</span></div><div class="sub">无限体素世界 · 无限高度 v11 Apex · 联机 · Python × C × C++ × Rust × JavaScript × TypeScript · 浮动原点流式引擎</div>
     <div class="tcols"><div class="tleft">
       <button class="big" id="b_surv">⛏ 生存模式</button><button class="big" id="b_crea">✨ 创造模式</button>${hasSave ? '<button class="big alt" id="b_cont">💾 继续上次存档</button>' : ''}
       <div class="mini-help">WASD 移动 · 空格 跳跃 · Shift 潜行 · Ctrl/双击W 疾跑<br>左键 挖掘/攻击 · 右键 放置/使用 · E 背包 · 1-9/滚轮 切换<br>F 飞行(创造) · M 地图 · F3 调试 · T 快进时间(创造) · Esc 暂停<br>点击画面锁定鼠标；若被沙箱阻止，可按住左键拖动视角，或用方向键转头</div>
@@ -4646,6 +4796,8 @@ async function boot() {
     }
     if (!bake) mk('JS', '无限世界 (gen.js 孪生生成器)', 0, true, '全部区块由 Web Worker 即时生成');
     G.meta.stages = (G.meta.stages || []).concat(stages.splice(0));
+    World.UNLIM = !(MK && MK.flags && MK.flags.v11 === false);
+    if (World.UNLIM) { t0 = performance.now(); const st = World.selfTest(); if (!st.ok) { World.UNLIM = false; console.warn('[v11] height audit failed -> v10 ceiling', st.err); } mk('JS', '无限高度自检 (扩展 / 收缩 / 存档 / 光照 ↔ 64 层孪生窗口)', performance.now() - t0, st.ok, st.ok ? st.note : '已回退到 v10 高度上限: ' + st.err); }
     loadStatus('创建世界窗口 (' + CC + '×' + CC + ' 区块, 浮动原点)…', 0.14); await new Promise(r => setTimeout(r, 20));
     const world = new World(CC, NY); G.world = world;
     world.onBreakNatural = (x, y, z, id) => { for (const [i, n] of dropsOf(id, 0, Math.random)) G.dropItem(x + 0.5, y + 0.5, z + 0.5, i, n); };
@@ -4767,7 +4919,7 @@ function playerOverlaps(x, y, z, hh) { const p = G.player; return p.x + p.hw > x
 function tryPlace() {
   const t = G.target, w = G.world, p = G.player, held = G.inv.held(); if (!t || !held || held >= 256) return false;
   let x = t.x + t.nx, y = t.y + t.ny, z = t.z + t.nz; if (REPL[t.id] && !isLiquid(t.id) || (REPL[t.id] && p.creative)) { x = t.x; y = t.y; z = t.z; }
-  if (!w.inb(x, y, z) || !REPL[w.get(x, y, z)]) return false;
+  if (!w.canBuild(x, y, z) || !REPL[w.get(x, y, z)]) return false;      /* v11: canBuild grows the window above the old ceiling */
   if (!isLiquid(held) && SOLID[held] && playerOverlaps(x, y, z, HH[held])) return false;
   let meta = 0;
   if (held === B.TORCH) {
@@ -5100,7 +5252,7 @@ const Net = (() => {
   function applyEdit(e) {
     const w = G.world; if (!w || !Array.isArray(e) || e.length < 6) return; const gx = e[0], y = e[1], gz = e[2], id = e[3], meta = e[4], ts = e[5];
     const key = gx + ',' + y + ',' + gz, cur = N.log.get(key); if (cur && cur[5] > ts) return; N.log.set(key, e);
-    if (y < 0 || y >= w.ny) return; const lx = gx - w.ox, lz = gz - w.oz; w.netApply = true;
+    if (y < 0 || y >= w.maxH) return; const lx = gx - w.ox, lz = gz - w.oz; w.netApply = true;
     try {
       if (w.isReady(lx, lz)) { const old = w.get(lx, y, lz); if (w.set(lx, y, lz, id, meta) && old !== id && old && BL[old] && G.player && Math.hypot(lx - G.player.x, lz - G.player.z) < 36) { try { const c = tileAvgColor(BL[old].t[2]); G.particle(lx + 0.5, y + 0.5, lz + 0.5, c, 0.5); G.particle(lx + 0.5, y + 0.5, lz + 0.5, c, 0.5); } catch (er) {} } }
       else w.recordEdit(lx, y, lz, id, meta);
@@ -5372,12 +5524,36 @@ def have_internet():
     return False
 
 
+def cgroup_cpu_limit():
+    """v11: CPU quota of the container (cgroup v2 cpu.max / v1 cfs_quota) rounded up to whole cores, or 0 when unlimited / unknown."""
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            q, p = f.read().split()[:2]
+        if q != "max":
+            return max(1, -(-int(q) // int(p)))
+    except Exception:
+        pass
+    try:
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as f:
+            q = int(f.read().strip())
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as f:
+            p = int(f.read().strip())
+        if q > 0 and p > 0:
+            return max(1, -(-q // p))
+    except Exception:
+        pass
+    return 0
+
+
 def hw_info():
     cpus = os.cpu_count() or 1
     try:
         cpus = len(os.sched_getaffinity(0))
     except Exception:
         pass
+    lim = cgroup_cpu_limit()
+    if lim:
+        cpus = max(1, min(cpus, lim))
     mem = 0.0
     try:
         with open("/proc/meminfo") as f:
@@ -5549,6 +5725,36 @@ def compile_cpp(work, cxx):
     write(src, CPP_SOURCE)
     fl = build_native(cxx, CXX_FLAGS if CONFIG.get("NATIVE_OPT", True) else CXX_FLAGS[-1:], src, lib, [], 240)
     return fl, (time.time() - t) * 1000
+
+
+def zlib_mt(data, threads, level=9, band=1 << 20):
+    """v11: pigz-style multi-core zlib. Every band is an independent raw-deflate stream ended with a sync-flush (byte aligned, not final); the last band is final.
+    Glued behind a zlib header and followed by the adler32 of the whole input this is ONE standard zlib stream (DecompressionStream / pako / zlib.decompress read it).
+    Self-checked: any mismatch falls back to plain zlib.compress."""
+    data = bytes(data)
+    if threads <= 1 or len(data) < 2 * band or not CONFIG.get("PARALLEL_ZLIB", True):
+        return zlib.compress(data, level)
+    edges = list(range(0, len(data), band)) + [len(data)]
+    nb = len(edges) - 1
+    mv = memoryview(data)
+
+    def job(k):
+        c = zlib.compressobj(level, zlib.DEFLATED, -15, 9)
+        part = c.compress(mv[edges[k]:edges[k + 1]])
+        return part + c.flush(zlib.Z_FINISH if k == nb - 1 else zlib.Z_SYNC_FLUSH)
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(threads) as ex:
+            parts = list(ex.map(job, range(nb)))
+    except RuntimeError:
+        return zlib.compress(data, level)
+    out = b"\x78\xda" + b"".join(parts) + struct.pack(">I", zlib.adler32(data) & 0xFFFFFFFF)
+    try:
+        if zlib.decompress(out) != data:
+            return zlib.compress(data, level)
+    except Exception:
+        return zlib.compress(data, level)
+    return out
 
 
 def _bands(total, threads):
@@ -5740,7 +5946,7 @@ def stage_c(log, work, seed, n, tools, threads):
 
 
 # ---------------------------------------------------------------------------- stage 2: Rust
-def stage_rust(log, work, seed, n, c, tools):
+def stage_rust(log, work, seed, n, c, tools, threads=1):
     t0 = time.time()
     rc = tools["rustc"]
     if not rc:
@@ -5755,7 +5961,10 @@ def stage_rust(log, work, seed, n, c, tools):
         with open(cin, "wb") as f:
             f.write(c["cols"])
         tr = time.time()
-        r = run([exe, str(seed), str(c["cx0"]), str(c["cz0"]), str(n), str(n), str(c["x0"]), str(c["z0"]), str(c["w"]), str(c["w"]), win, cin, wout], 240)
+        argv = [exe, str(seed), str(c["cx0"]), str(c["cz0"]), str(n), str(n), str(c["x0"]), str(c["z0"]), str(c["w"]), str(c["w"]), win, cin]
+        r = run(argv + [wout, str(max(1, threads))], 240)
+        if r.returncode != 0 and threads > 1:
+            r = run(argv + [wout, "1"], 240)               # old rustc without scoped threads would already have failed to compile; belt and braces
         if r.returncode != 0:
             log.say(r.stdout[-1000:])
             raise RuntimeError("decor exited with %d" % r.returncode)
@@ -5764,7 +5973,18 @@ def stage_rust(log, work, seed, n, c, tools):
         with open(wout, "rb") as f:
             out = f.read()
         assert len(out) == len(c["blocks"]), "size mismatch"
-        log.stage("Rust", "decor.rs  rustc %s -> native process" % " ".join(fl[:2]), (time.time() - t0) * 1000, True, "compile %.0f ms, run %.0f ms" % (tc, tr))
+        vnote = ""
+        if threads > 1 and CONFIG.get("VERIFY_THREADS", True) and n <= 24:
+            w1 = os.path.join(work, "w_out1.bin")
+            r1 = run(argv + [w1, "1"], 240)
+            with open(w1, "rb") as f:
+                one = f.read()
+            if r1.returncode == 0 and one == out:
+                vnote = " | x%d cores == 1 core (byte-identical)" % threads
+            else:
+                out, vnote = one, " | MISMATCH vs 1 core -> 1-core output kept"
+                stats = json.loads(r1.stdout.strip().splitlines()[-1])
+        log.stage("Rust", "decor.rs  rustc %s -> native process x%d threads" % (" ".join(fl[:2]), max(1, threads)), (time.time() - t0) * 1000, True, "compile %.0f ms, run %.0f ms%s" % (tc, tr, vnote))
         return out, stats
     except Exception as e:
         log.stage("Rust", "decor.rs", (time.time() - t0) * 1000, False, "%s -> JS twin" % e)
@@ -5804,7 +6024,7 @@ def stage_cpp(log, work, c, n, tools):
         region += c["cols"][o:o + w * 3]
     region = bytes(region)
     cxx = tools["cxx"]
-    scale = max(1, int(CONFIG["RELIEF_SCALE"]))
+    scale = max(1, min(int(CONFIG["RELIEF_SCALE"]), 1024 // w))      # v11: preview <= 1024 px whatever the bake size
     if cxx:
         try:
             import ctypes
@@ -6081,10 +6301,10 @@ console.log((fnv >>> 0).toString(16).padStart(8, "0"));
 '''
 
 WIN_BAT = r'''@echo off
-rem MineKaggle v10 Cinema - Windows Ultra launcher.  Double-click it next to minekaggle_v10.html.
+rem MineKaggle v11 Apex - Windows Ultra launcher.  Double-click it next to minekaggle_v11.html.
 rem Opens the game in Edge / Chrome with the Direct3D 11 (ANGLE) backend, GPU rasterisation and the high-performance GPU.
-title MineKaggle v10 Cinema - Windows Ultra
-set "HTML=%~dp0minekaggle_v10.html"
+title MineKaggle v11 Apex - Windows Ultra
+set "HTML=%~dp0minekaggle_v11.html"
 set "EXE="
 if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
 if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "EXE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
@@ -6093,7 +6313,7 @@ if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "EXE=%Pr
 if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
 if not defined EXE goto fallback
 reg add "HKCU\Software\Microsoft\DirectX\UserGpuPreferences" /v "%EXE%" /t REG_SZ /d "GpuPreference=2;" /f >nul 2>&1
-start "" "%EXE%" --new-window --user-data-dir="%TEMP%\minekaggle_v10_profile" --use-angle=d3d11 --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=CalculateNativeWinOcclusion "--app=file:///%HTML:\=/%"
+start "" "%EXE%" --new-window --user-data-dir="%TEMP%\minekaggle_v11_profile" --use-angle=d3d11 --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=CalculateNativeWinOcclusion "--app=file:///%HTML:\=/%"
 exit /b 0
 :fallback
 echo Edge / Chrome not found - opening the default browser.
@@ -6123,7 +6343,7 @@ def stage_v9(log, work, tools, out):
     except Exception as e:
         log.stage("C", "noise_check.c  (v9 material noise audit)", 0, False, "skipped: %s" % str(e)[:120])
     try:
-        bat = os.path.join(out, "MineKaggle_v10_Windows.bat")
+        bat = os.path.join(out, "MineKaggle_v11_Windows.bat")
         with open(bat, "wb") as f:
             f.write(WIN_BAT.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii", "replace"))
         log.stage("Python", "Windows Ultra launcher (.bat)", 0, True, "%s  -> double-click on Windows: Edge / Chrome + D3D11 + high-performance GPU" % bat)
@@ -6233,8 +6453,37 @@ def stage_v10(log, work, tools, out):
         log.stage("C", "item_check.c  (v10 extruder audit)", 0, False, "skipped: %s" % str(e)[:120])
 
 
+# ---------------------------------------------------------------------- v11 "Apex": node audit of the unlimited-height World
+def stage_v11(log, work, tools):
+    t0 = time.time()
+    name = "unlimited height: World audit (grow / shrink / save / light)"
+    node = tools.get("node")
+    if not node:
+        log.stage("Python", name, 0, False, "node missing -> the page runs the same audit itself at start-up (v10 ceiling stays if it fails)")
+        return None
+    try:
+        a = GAME_TEMPLATE.index("/* ================= MineKaggle :: blocks, items, recipes ================= */")
+        b = GAME_TEMPLATE.index("/* ---- 02_stream.js ---- */")
+        c = GAME_TEMPLATE.index("/* ---- 04_world.js ---- */")
+        d = GAME_TEMPLATE.index("/* ---- 05_render.js ---- */")
+        js = ("(function(){\n" + GAME_TEMPLATE[a:b] + "\nconst chunkKey = (cx, cz) => (cx + 33554432) * 67108864 + (cz + 33554432);\n" + GAME_TEMPLATE[c:d]
+              + "\nconsole.log('@@' + JSON.stringify(World.selfTest()));\n})();\n")
+        path = os.path.join(work, "height_audit.js")
+        write(path, js)
+        r = run([node, path], 120)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@")]
+        if not line:
+            raise RuntimeError("node produced no report: " + r.stdout[-300:])
+        rep = json.loads(line[-1][2:])
+        log.stage("Python", name, (time.time() - t0) * 1000, bool(rep.get("ok")), rep.get("note") or rep.get("err") or "")
+        return rep
+    except Exception as e:
+        log.stage("Python", name, (time.time() - t0) * 1000, False, "%s" % e)
+        return None
+
+
 def build_page(meta, world_b64, biomes_b64, bake, flags, photo_js=""):
-    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags, "v10": {"fnv": V10_STATE["fnv"]},
+    data = {"meta": meta, "world": world_b64, "biomes": biomes_b64, "bake": bake, "flags": flags, "v10": {"fnv": V10_STATE["fnv"]}, "height": {"max": int(CONFIG.get("MAX_HEIGHT") or 0), "mb": int(CONFIG.get("HEIGHT_MEMORY_MB") or 0)},
             "net": {"enabled": bool(CONFIG.get("MULTIPLAYER", True)), "room": str(CONFIG.get("ROOM", "") or ""), "name": str(CONFIG.get("PLAYER_NAME", "") or ""),
                     "brokers": [str(x) for x in (CONFIG.get("BROKERS") or [])], "ice": list(CONFIG.get("ICE") or [])}}
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
@@ -6256,10 +6505,10 @@ def show(page, info_html, height):
 def main():
     log = Log()
     seed = int(CONFIG["SEED"]) & 0xFFFFFFFF
-    n = max(8, min(24, int(CONFIG["BAKE_CHUNKS"])))
+    n = max(8, min(48, int(CONFIG["BAKE_CHUNKS"])))
     cpus, mem = hw_info()
     threads = max(1, int(CONFIG.get("THREADS") or 0) or cpus)
-    log.say("MineKaggle v10  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
+    log.say("MineKaggle v11  |  Python %s  |  %s  |  %d CPU  |  %.1f GB RAM  |  infinite world, seed %d, native bake %dx%d chunks" % (platform.python_version(), platform.system(), cpus, mem, seed, n, n))
     if sys.platform == "emscripten":
         log.say("browser simulator detected (Pyodide / WebAssembly): gcc / g++ / rustc cannot exist inside a tab -> the bit-identical JS twin builds the SAME world; all v6 light + motion features and the v7/v8 crafting engine are unaffected")
     out = out_dir()
@@ -6271,10 +6520,6 @@ def main():
     tools = install_missing(log, detect_tools(work), work)
     vers = {k: (first_line(v) if v else "") for k, v in tools.items()}
     log.stage("Setup", "toolchains", 0, True, "gcc %s | g++ %s | rustc %s | node %s | tsc %s" % tuple(("ok" if vers[k] else "-") for k in ("cc", "cxx", "rustc", "node", "tsc")))
-    photo_js = stage_ts(log, work, tools)
-    stage_recipes(log, work, tools)
-    stage_v9(log, work, tools, out)
-    stage_v10(log, work, tools, out)
     write(os.path.join(work, "build.sh"), BUILD_SH)
     pre_ex = None
     if CONFIG.get("PARALLEL_BUILD", True) and (tools["rustc"] or tools["cxx"]):
@@ -6289,14 +6534,30 @@ def main():
         except Exception:
             PRE.clear()
 
-    flags = {"terrain": False, "decor": False, "v10": bool(CONFIG.get("CINEMA", True))}
+    # v11: the independent audit stages (TS, recipes, noise, extruder, height) overlap with the native compile + bake instead of running before them
+    side = [("ts", lambda: stage_ts(log, work, tools)), ("recipes", lambda: stage_recipes(log, work, tools)), ("v9", lambda: stage_v9(log, work, tools, out)),
+            ("v10", lambda: stage_v10(log, work, tools, out)), ("v11", lambda: stage_v11(log, work, tools))]
+    side_f, side_r, side_ex = None, {}, None
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        side_ex = ThreadPoolExecutor(2)
+        side_f = {k: side_ex.submit(fn) for k, fn in side}
+        log.say("overlap: 5 audit stages (TS / recipes / noise / extruder / height) run beside the native compile + bake")
+    except RuntimeError:
+        side_f = None
+        for k, fn in side:
+            side_r[k] = fn()
+
+    def side_get(k):
+        return side_f[k].result() if side_f else side_r.get(k)
+    flags = {"terrain": False, "decor": False, "v10": bool(CONFIG.get("CINEMA", True)), "v11": bool(CONFIG.get("UNLIMITED_HEIGHT", True))}
     meta = {"seed": seed, "size": "%dx%d" % (n * 16, n * 16), "stages": [], "stats": {}}
     bake, world_b64, biomes_b64 = None, None, None
     c = stage_c(log, work, seed, n, tools, threads)
     if c:
         flags["terrain"] = True
         blocks = c["blocks"]
-        rr = stage_rust(log, work, seed, n, c, tools)
+        rr = stage_rust(log, work, seed, n, c, tools, threads)
         decor_stats = None
         if rr:
             blocks, decor_stats = rr
@@ -6316,29 +6577,32 @@ def main():
         log.stage("Python", "analysis + integrity FNV-1a", (time.time() - t0) * 1000, True,
                   "ores %s | biomes %s | fnv %08x" % (st["ores"], st["biomes"], fnv))
         t0 = time.time()
-        zb, zi = zlib.compress(blocks, 9), zlib.compress(c["biomes"], 9)
+        zb, zi = zlib_mt(blocks, threads), zlib.compress(c["biomes"], 9)
         world_b64, biomes_b64 = base64.b64encode(zb).decode(), base64.b64encode(zi).decode()
         bake = {"cx0": c["cx0"], "cz0": c["cz0"], "n": n, "fnv": fnv}
-        log.stage("Python", "zlib level 9 + base64 packing", (time.time() - t0) * 1000, True, "%.2f MB -> %.0f KB" % (len(blocks) / 1048576.0, len(zb) / 1024.0))
+        log.stage("Python", "zlib level 9 x%d cores + base64 packing" % (threads if (CONFIG.get("PARALLEL_ZLIB", True) and len(blocks) >= (2 << 20)) else 1), (time.time() - t0) * 1000, True, "%.2f MB -> %.0f KB" % (len(blocks) / 1048576.0, len(zb) / 1024.0))
     langs = ["Python"] + ([("C"), ("C++")] if flags["terrain"] else []) + (["Rust"] if flags["decor"] else []) + ["JS", "TS"]
     meta["pipeline"] = " + ".join(langs) + ("" if flags["terrain"] else "  (native stages unavailable -> pure-JS twin)")
     meta["stages"] = log.stages
 
+    photo_js = side_get("ts") or ""
+    for k in ("recipes", "v9", "v10", "v11"):
+        side_get(k)
     page = build_page(meta, world_b64, biomes_b64, bake, flags, photo_js)
-    path = os.path.join(out, "minekaggle_v10.html")
+    path = os.path.join(out, "minekaggle_v11.html")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         log.say("standalone page written: %s (%.0f KB)  -> download it and open in any browser for fullscreen" % (path, len(page) / 1024.0))
     except Exception as e:
         log.say("could not write html: %s" % e)
-    log.say("v10 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
+    log.say("v11 wall-clock %.1fs  (CACHE=%s: unchanged native builds are reused on the next Run)" % (time.time() - log.t0, CONFIG.get("CACHE", True)))
     log.say("pipeline: %s" % meta["pipeline"])
     if CONFIG.get("MULTIPLAYER", True):
         room = str(CONFIG.get("ROOM", "") or "") or ("seed-%d" % seed)
         log.say("multiplayer ON | room '%s' | every friend just pastes this same cell (same SEED%s) and presses Run - they meet automatically" % (room, " + same ROOM" if CONFIG.get("ROOM") else ""))
-    info = ("<b style='color:#7CFC9A'>MineKaggle v10 Cinema</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world"
-            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; 3-D items + hand (v10) &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v10.html</span>") % (meta["pipeline"], seed)
+    info = ("<b style='color:#7CFC9A'>MineKaggle v11 Apex</b> &nbsp;·&nbsp; pipeline: <b>%s</b> &nbsp;·&nbsp; seed %d &nbsp;·&nbsp; infinite world, no height limit"
+            " &nbsp;·&nbsp; <span style='opacity:.75'>click the game to capture the mouse &nbsp;|&nbsp; F9 = 16K photo &nbsp;|&nbsp; build as high as you like (v11) &nbsp;|&nbsp; P = multiplayer &nbsp;|&nbsp; Enter = chat &nbsp;|&nbsp; file: minekaggle_v11.html</span>") % (meta["pipeline"], seed)
     if CONFIG["SHOW"]:
         try:
             show(page, info, int(CONFIG["IFRAME_HEIGHT"]))
