@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "about": "v13 patches for the untouched v11 core 'mc': the 7 v12 patches + the group 'perf' (3 more). Every patch is an exact-once anchor: a missing / ambiguous anchor is skipped, never forced.",
+  "patches": [
+    {
+      "id": "py-config",
+      "lang": "python",
+      "find": "GAME_PATH = main()",
+      "mode": "before",
+      "text": "CONFIG.update(globals().get(\"V12_CONFIG\") or {})\n"
+    },
+    {
+      "id": "py-pack-payload",
+      "lang": "python",
+      "find": "\"flags\": flags, \"v10\": {\"fnv\": V10_STATE[\"fnv\"]},",
+      "mode": "after",
+      "text": " \"v12\": globals().get(\"V12_PACK\"),"
+    },
+    {
+      "id": "py-banner",
+      "lang": "python",
+      "find": "<b style='color:#7CFC9A'>MineKaggle v11 Apex</b>",
+      "mode": "replace",
+      "text": "<b style='color:#7CFC9A'>MineKaggle v13 Zenith</b> <span style='opacity:.7'>(v11 core + Aurora pack + proven zero-alloc mesher / light / fluid-burst kernels)</span>"
+    },
+    {
+      "id": "js-pack-module",
+      "lang": "js",
+      "find": "/* ---- 05_render.js ---- */\n'use strict';",
+      "mode": "after",
+      "file": "v12/js/pack12.js",
+      "prefix": "\n"
+    },
+    {
+      "id": "js-boot-pack",
+      "lang": "js",
+      "find": "loadStatus('创建 WebGL 渲染器…', 0.18);",
+      "mode": "before",
+      "text": "try { const t12 = performance.now(); loadStatus('载入 GitHub 材质包…', 0.17); const ok12 = await MK12.ready(); G.meta.stages.push({lang: 'JS', name: 'v12 GitHub 材质包 (Aurora: Rust 烘焙, SHA-256 + FNV-1a 校验)', ms: Math.round(performance.now() - t12), ok: ok12, note: MK12.info.note}); } catch (e12) { console.warn('[v12] pack loader', e12); }\n    "
+    },
+    {
+      "id": "js-atlas-hook",
+      "lang": "js",
+      "find": "let hd; try { hd = buildHD9(cell); } catch (e9)",
+      "mode": "replace",
+      "text": "let hd; try { hd = buildHD9(cell); try { hd = MK12.apply(hd, cell) || hd; } catch (e12) { console.warn('[v12] pack skipped -> v9 atlas', e12); } } catch (e9)"
+    },
+    {
+      "id": "js-skip-v9",
+      "lang": "js",
+      "find": "const name = TILE_NAMES[ti], cfg = name && M9[name]; if (!cfg) continue;",
+      "mode": "replace",
+      "text": "const name = TILE_NAMES[ti], cfg = name && M9[name]; if (!cfg || MK12.has(ti)) continue;"
+    },
+    {
+      "id": "perf-module",
+      "group": "perf",
+      "lang": "js",
+      "find": "/* ---- 06_entities.js ---- */",
+      "mode": "before",
+      "file": "v13/js/perf13.js",
+      "suffix": "\n"
+    },
+    {
+      "id": "perf-boot",
+      "group": "perf",
+      "lang": "js",
+      "find": "loadStatus('创建 WebGL 渲染器…', 0.18);",
+      "mode": "before",
+      "text": "try { const t13 = performance.now(); loadStatus('v13: 校验并启用零分配网格器 / 光照 / 流体合并…', 0.175); const i13 = (typeof MK13 !== 'undefined') ? MK13.ready((cx, cz) => MKGEN.genChunk(seed, cx, cz, true)) : {mesh: false, light: false, note: 'module missing'}; G.meta.stages.push({lang: 'JS', name: 'v13 Zenith 内核 (网格器 / 光照 / 流体合并, 旧新逐字节比对通过才启用)', ms: Math.round(performance.now() - t13), ok: !!(i13.mesh || i13.light), note: i13.note}); } catch (e13) { console.warn('[v13] kernels skipped -> v11 paths', e13); }\n    "
+    }
+  ]
+}
