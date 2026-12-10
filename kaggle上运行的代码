@@ -1,4 +1,4 @@
-# MineKaggle v34 "Ascent" - complete cell (v33 + step-up / step-down / stair shading layer). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
+# MineKaggle v35 "Atelier" - complete cell (v34 + Blender / Cycles as the referee of the world's light + the world itself modelled and path-traced in Blender). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
 #  M I N E K A G G L E  v30 "Confluence" (Iteration 3.3.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
@@ -12536,6 +12536,1547 @@ def run_v18():
 say("v34 preflight: v33 retained; Ascent = step-up / step-down for the player body (slabs, stairs, carpets walkable without jumping; full blocks still walls) + riser contact shading armed; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v35 "Atelier" (Iteration 3.7.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v34 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, Cinema look, AA, Aqua water, stairs, step assist).
+#  v35 answers one question - "is the LIGHT of this world right, and who says so?" - with a path tracer.  Blender really runs on Kaggle (isolated: its own directory, its own process, the notebook's
+#  NumPy is never touched), MODELS three scenes out of real geometry and path-traces them with Cycles; the game's two hand-tuned light constants are then replaced by what was measured:
+#    1 sky + ground  : a modelled ground plane under Blender's physical atmosphere, seen by a 360 degree camera at 9 sun elevations (sun disc off = sky only, on = sun-lit ground bounce).
+#                      NumPy self-calibrates the panorama (which half is ground, where the sun is), projects it on 9 spherical harmonics and convolves with the cosine lobe = IRRADIANCE by direction.
+#                      Game: the flat ambient term (the same on every face) becomes an ambient cube - blue sky light from above, warm bounce from below, a brighter sky on the sun side at dusk.
+#                      Exposure-neutral by construction: per channel the cube is normalised so that the face-weighted mean ambient is exactly the v34 one.  Night = exactly v34.
+#    2 voxel corners : 32 neighbourhoods of real cubes (the 7 canonical corner cases + 25 random ones), white sky, light that bounces 6 times, looked at from straight above.
+#                      The game's vertex-AO law (bilinear over the face) is FITTED to the path-traced picture by least squares (LAPACK) on half of the tiles and must beat the old table
+#                      AOV = [0.42, 0.62, 0.82, 1] on the other half (hold-out), otherwise the old table stays.
+#    3 the world     : the baked voxels of THIS seed around the spawn become a Blender mesh (exposed faces only, vertex colours, water material), metered like a camera and path-traced:
+#                      world35.png + world35.blend are written next to the page and shown under the game - the reference picture of your world, and a file you can open in Blender.
+#  Proof   : Cycles is the referee, not the author.  An independent NumPy twin (single-scattering Rayleigh + Mie atmosphere; Monte-Carlo ray / box occlusion with multi-bounce closure) must agree with the
+#            Blender tables; a table baked by Blender 5.0.1 is embedded (SHA-256) and a live bake must agree with it; Python == C == JavaScript on the ambient cube of 6 probe suns; glslangValidator
+#            compiles the patched world shader (GLSL ES 1.00); node runs the page module; the page re-derives everything before it enables the layer.  Polars prints the comparison table.
+#  Safety  : pure insertion patch (no existing shader line is edited, later layers find their anchors unchanged); uniform switch (Alt+L = live A/B); no Blender / no internet / browser tab ->
+#            the embedded Blender bake is used, the game is identical.  Any doubt anywhere -> the verified v34 game runs unchanged.
+#  Switch  : CONFIG35["ENABLED"] = False -> exactly v34.   ["BLENDER"] = False: never start Blender (embedded bake).   ["AMBIENT"] = 0..1 strength of the ambient cube (0 = off).   ["AO"] = False: old AO table.
+#            ["STILL"] = False: no world picture.   ["STILL_SIZE"] / ["STILL_SAMPLES"] / ["REGION"] tune it.   ["BLENDER_PATH"] = "/path/to/blender".   env MK35_CONFIG='{"STILL":false}' does the same.
+#            In the game: window.MK35.report / MK35.now (the cube of this moment) / MK35.data.
+# ======================================================================================================================
+import threading as _threading35
+CONFIG35 = json.loads(r'''{"ENABLED":true,"BLENDER":true,"BLENDER_PATH":"","INSTALL":true,"GPU":true,"AMBIENT":0.6,"BOUNCE":0.35,"CHROMA":0.6,"AO":true,"STILL":true,"STILL_SIZE":[960,540],"STILL_SAMPLES":64,"REGION":44,"SKY_SAMPLES":48,"AO_SAMPLES":96,"GROUND":[0.22,0.23,0.17],"ALBEDO":0.4,"BUDGET_S":480,"VERIFY":true,"NATIVE":true,"POLARS":true}''')
+try:
+    CONFIG35.update(json.loads(os.environ.get("MK35_CONFIG") or "{}"))
+except Exception as _e35:
+    print("MK35_CONFIG ignored (%s)" % _e35)
+
+_EL35 = [-6, 0, 4, 10, 20, 35, 55, 75, 90]                      # sun elevations of the sky bake (degrees); the game's sun peaks at 74.4
+_W35 = [0.11, 0.11, 0.50, 0.06, 0.11, 0.11]                     # how much of a typical picture each face direction fills (+x -x +y -y +z -z): the exposure-neutral weights
+_AX35 = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+_NB35 = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+_AOV_OLD35 = [0.42, 0.62, 0.82, 1.0]
+_FSH_DEFAULT35 = [0.8, 0.8, 1.0, 0.5, 0.64, 0.64]
+# corner statistics of the real world (seed 20240607, 477 639 exposed top faces): [8-neighbour mask, share of all faces].  Flat ground first, then the 31 most frequent corner shapes (88 percent of all non-flat faces).
+_PRIOR35 = json.loads('[[0,0.35288],[7,0.04339],[224,0.04238],[41,0.04078],[148,0.04075],[4,0.02534],[32,0.02482],[128,0.02369],[1,0.02311],[23,0.01949],[232,0.01923],[150,0.01907],[105,0.01859],[240,0.01825],[43,0.01822],[212,0.01793],[15,0.0179],[22,0.01695],[104,0.01598],[11,0.01484],[208,0.0148],[6,0.01064],[96,0.01044],[20,0.01031],[40,0.01012],[192,0.00992],[3,0.00972],[144,0.0097],[9,0.00944],[233,0.00445],[151,0.0043],[244,0.00419]]')
+_AL35 = [math.pi] + [2.0 * math.pi / 3.0] * 3 + [math.pi / 4.0] * 5
+_PALETTE35 = {"1": [0.42, 0.42, 0.42], "2": [[0.20, 0.42, 0.10], [0.36, 0.25, 0.15], [0.36, 0.25, 0.15]], "3": [0.36, 0.25, 0.15], "4": [0.36, 0.36, 0.36], "5": [0.60, 0.45, 0.25], "6": [0.12, 0.12, 0.12],
+              "7": [0.05, 0.2, 0.4], "8": [0.05, 0.2, 0.4], "9": [0.76, 0.69, 0.46], "10": [0.45, 0.43, 0.42], "11": [0.30, 0.21, 0.12], "12": [0.10, 0.30, 0.06], "13": [0.30, 0.30, 0.30], "14": [0.50, 0.42, 0.36],
+              "15": [0.60, 0.55, 0.30], "16": [0.40, 0.60, 0.62], "17": [0.90, 0.92, 0.95], "18": [0.60, 0.76, 0.93], "19": [0.16, 0.40, 0.12], "20": [0.75, 0.85, 0.88], "21": [0.55, 0.27, 0.20], "26": [0.07, 0.05, 0.10],
+              "33": [0.74, 0.66, 0.45], "34": [0.33, 0.40, 0.30], "35": [0.90, 0.75, 0.20], "36": [0.80, 0.80, 0.80], "37": [0.40, 0.85, 0.85], "38": [0.07, 0.22, 0.09]}
+
+
+def patterns35(n=32):
+    """Occupancy masks of the 8 upper neighbours of a floor block (bit b = _NB35[b]) and their weights: the shapes the world really contains, by frequency."""
+    return [int(p) for p, _w in _PRIOR35[:n]], [float(w) for _p, w in _PRIOR35[:n]]
+
+
+def _sh9_35(x, y, z):
+    return [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3.0 * z * z - 1.0), 1.092548 * x * z, 0.546274 * (x * x - y * y)]
+
+
+def _sh_project35(np, L):
+    """L [H, W, 3]: radiance on a latitude / longitude grid (row 0 = straight down, column 0 = towards the sun).  Returns the 9 x 3 irradiance coefficients (cosine lobe applied)."""
+    H, W = L.shape[:2]
+    lat = ((np.arange(H) + 0.5) / H - 0.5) * math.pi
+    lon = np.arange(W) * (2.0 * math.pi / W)
+    cl = np.cos(lat)[:, None]
+    x, y, z = cl * np.cos(lon)[None, :], np.sin(lat)[:, None] + 0.0 * lon[None, :], cl * np.sin(lon)[None, :]
+    dw = cl * (math.pi / H) * (2.0 * math.pi / W) + 0.0 * lon[None, :]
+    basis = _sh9_35(x, y, z)
+    out = []
+    for i in range(9):
+        b = (basis[i] if i else 0.282095 + 0.0 * x) * dw
+        c = (L * b[:, :, None]).sum(axis=(0, 1)) * _AL35[i]
+        out.append([0.0, 0.0, 0.0] if i in (2, 5, 7) else [float(v) for v in c])      # the sky is mirror-symmetric about the sun's vertical plane: the terms odd in z vanish
+    return out
+
+
+def sky_sh35(np, off, on, els, albedo):
+    """Blender panoramas [n, H, W, 3] (sun disc off / on) -> (sh0: sky + sky-lit ground, sh1: the sun-lit share of the ground, sun irradiance [n][3], info).  The panorama is self-calibrated: nothing depends on Blender's axis conventions."""
+    off, on = np.asarray(off, np.float64), np.asarray(on, np.float64)
+    n, H, W = off.shape[:3]
+    lw = np.array([0.2126, 0.7152, 0.0722])
+    ih = int(np.argmax(els))
+    rel = np.abs(on[ih] @ lw - off[ih] @ lw) / (off[ih] @ lw + 1e-6)
+    lo, hi = float(np.median(rel[:H // 2])), float(np.median(rel[H // 2:]))
+    if max(lo, hi) < 0.05 or min(lo, hi) > 0.02:
+        raise ValueError("panorama orientation unexpected (ground / sky halves: %.3f / %.3f)" % (lo, hi))
+    if hi > lo:                                                  # the half that changes when the sun is switched on is the ground; put it in rows 0 .. H/2-1
+        off, on = off[:, ::-1], on[:, ::-1]
+    ia = int(np.argmin([abs(e - 20.0) for e in els]))
+    row = min(H - 1, H // 2 + int(els[ia] / 180.0 * H))
+    col = int(np.argmax(off[ia, row] @ lw))                      # circumsolar maximum of the sky = the sun's azimuth
+    off, on = np.roll(off, -col, axis=2), np.roll(on, -col, axis=2)
+    mir = (-np.arange(W)) % W
+    off, on = 0.5 * (off + off[:, :, mir]), 0.5 * (on + on[:, :, mir])
+    sh, sh1, sun = [], [], []
+    for i in range(n):
+        g_on = np.median(on[i, :H // 2 - 1].reshape(-1, 3), axis=0)
+        g_off = np.median(off[i, :H // 2 - 1].reshape(-1, 3), axis=0)
+        L = off[i].copy()
+        L[:H // 2] = g_off[None, None, :]
+        sh.append(_sh_project35(np, L))
+        L = np.zeros_like(L)
+        L[:H // 2] = np.maximum(g_on - g_off, 0.0)[None, None, :]
+        sh1.append(_sh_project35(np, L))
+        se = math.sin(math.radians(els[i]))
+        sun.append([float(max(0.0, v)) for v in (math.pi * (g_on - g_off) / (np.asarray(albedo) * se))] if els[i] >= 3 else [0.0, 0.0, 0.0])
+    return sh, sh1, sun, {"sun_column": col, "flipped": bool(hi > lo), "ground_rel": round(max(lo, hi), 3), "sky_rel": round(min(lo, hi), 5)}
+
+
+def sky_twin35(np, els, albedo, W=48, H=24):
+    """Independent atmosphere: single-scattering Rayleigh + Mie (Nishita 1993), numerically integrated.  Same output as sky_sh35."""
+    Re, Ra, HR, HM, g = 6360e3, 6420e3, 7994.0, 1200.0, 0.76
+    bR, bM, NS, NL = np.array([5.8e-6, 13.5e-6, 33.1e-6]), 21e-6, 16, 8
+    Hs = H // 2
+    lat = (np.arange(Hs) + 0.5) / Hs * (math.pi / 2.0)
+    lon = np.arange(W) * (2.0 * math.pi / W)
+    d = np.stack([np.cos(lat)[:, None] * np.cos(lon)[None], np.sin(lat)[:, None] + 0 * lon[None], np.cos(lat)[:, None] * np.sin(lon)[None]], axis=-1)       # [Hs, W, 3]
+    o = np.array([0.0, Re + 2.0, 0.0])
+    b = d @ o
+    tmax = -b + np.sqrt(b * b - (o @ o - Ra * Ra))
+    ti = (np.arange(NS) + 0.5) / NS
+    seg = tmax[..., None] / NS                                    # [Hs, W, 1]
+    pos = o + d[:, :, None, :] * (tmax[..., None] * ti)[..., None]          # [Hs, W, NS, 3]
+    h = np.linalg.norm(pos, axis=-1) - Re
+    dR, dM = np.exp(-h / HR) * seg, np.exp(-h / HM) * seg
+    oR, oM = np.cumsum(dR, axis=-1) - 0.5 * dR, np.cumsum(dM, axis=-1) - 0.5 * dM
+    sh, sh1, sun = [], [], []
+    for el in els:
+        e = math.radians(el)
+        s = np.array([math.cos(e), math.sin(e), 0.0])
+        ps = pos @ s
+        tl = -ps + np.sqrt(np.maximum(ps * ps - ((pos * pos).sum(-1) - Ra * Ra), 0.0))
+        lp = pos[..., None, :] + s * (tl[..., None] * ((np.arange(NL) + 0.5) / NL))[..., None]            # [Hs, W, NS, NL, 3]
+        lh = np.linalg.norm(lp, axis=-1) - Re
+        lit = (lh.min(axis=-1) > 0.0)
+        lseg = tl[..., None] / NL
+        lR, lM = (np.exp(-np.maximum(lh, 0.0) / HR) * lseg).sum(-1), (np.exp(-np.maximum(lh, 0.0) / HM) * lseg).sum(-1)
+        tau = bR * (oR + lR)[..., None] + 1.1 * bM * (oM + lM)[..., None]
+        T = np.exp(-tau) * lit[..., None]
+        sR, sM = (T * dR[..., None]).sum(axis=2), (T * dM[..., None]).sum(axis=2)                          # [Hs, W, 3]
+        mu = d @ s
+        pR = 3.0 / (16.0 * math.pi) * (1.0 + mu * mu)
+        pM = 3.0 / (8.0 * math.pi) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * (1.0 + g * g - 2.0 * g * mu) ** 1.5)
+        sky = 20.0 * (sR * bR * pR[..., None] + sM * bM * pM[..., None])
+        if el > 0:                                               # the sun seen from the ground: transmittance along the sun ray
+            t0 = -(o @ s) + math.sqrt((o @ s) ** 2 - (o @ o - Ra * Ra))
+            q = o + s[None] * (t0 * ((np.arange(64) + 0.5) / 64))[:, None]
+            qh = np.linalg.norm(q, axis=-1) - Re
+            es = 20.0 * np.exp(-(bR * (np.exp(-qh / HR).sum() * t0 / 64) + 1.1 * bM * (np.exp(-qh / HM).sum() * t0 / 64)))
+        else:
+            es = np.zeros(3)
+        dw = np.cos(lat)[:, None] * (math.pi / 2.0 / Hs) * (2.0 * math.pi / W)
+        e_down = (sky * (np.sin(lat)[:, None] * dw)[..., None]).sum(axis=(0, 1))
+        L = np.zeros((2 * Hs, W, 3))
+        L[:Hs] = (np.asarray(albedo) * e_down / math.pi)[None, None]
+        L[Hs:] = sky
+        sh.append(_sh_project35(np, L))
+        L = np.zeros((2 * Hs, W, 3))
+        L[:Hs] = (np.asarray(albedo) * es * max(0.0, math.sin(e)) / math.pi)[None, None]
+        sh1.append(_sh_project35(np, L))
+        sun.append([float(v) for v in es])
+    return sh, sh1, sun
+
+
+def sh_mix35(sh0, sh1, bounce, nd=6):
+    """One table for the game: sky + sky-lit ground + bounce x (sun-lit ground).  bounce = the share of the nearby ground the sun reaches."""
+    return [[[round(sh0[i][k][c] + bounce * sh1[i][k][c], nd) for c in range(3)] for k in range(9)] for i in range(len(sh0))]
+
+
+def _interp35(tab, els, el):
+    n = len(els)
+    if el <= els[0]:
+        return tab[0]
+    if el >= els[n - 1]:
+        return tab[n - 1]
+    i = 0
+    while i < n - 2 and el > els[i + 1]:
+        i += 1
+    t = (el - els[i]) / float(els[i + 1] - els[i])
+    return [[tab[i][k][c] + (tab[i + 1][k][c] - tab[i][k][c]) * t for c in range(3)] for k in range(9)]
+
+
+def cube_raw35(sh, sun):
+    """Irradiance (RGB) on the six axis-aligned faces for a sun direction given in game axes (y up).  sh is stored in the sun's frame: x towards the sun, y up."""
+    hh = math.hypot(sun[0], sun[2])
+    hx, hz = (sun[0] / hh, sun[2] / hh) if hh > 1e-6 else (1.0, 0.0)
+    out = []
+    for dx, dy, dz in _AX35:
+        Y = _sh9_35(dx * hx + dz * hz, dy, -dx * hz + dz * hx)
+        out.append([sum(sh[i][c] * Y[i] for i in range(9)) for c in range(3)])
+    return out
+
+
+def cube35(tab, els, sun, fsh, w, s, chroma=1.0):
+    """The ambient cube the shader receives.  Per face: (E / face shade)^s, its colour pulled towards grey by `chroma`; per channel scaled so that the face-weighted mean ambient
+    is exactly the old one (exposure-neutral, white-balanced on the mean); faded out at night (sun below -8 degrees: exactly 1); clamped."""
+    el = math.degrees(math.asin(max(-1.0, min(1.0, sun[1]))))
+    E = cube_raw35(_interp35(tab, els, el), sun)
+    t = max(0.0, min(1.0, (sun[1] + 0.14) / 0.16))
+    k = t * t * (3.0 - 2.0 * t)
+    den = sum(w[d] * fsh[d] for d in range(6))
+    v = [[math.pow(max(E[d][c], 1e-6) / fsh[d], s) for c in range(3)] for d in range(6)]
+    for d in range(6):
+        y = 0.2126 * v[d][0] + 0.7152 * v[d][1] + 0.0722 * v[d][2]
+        v[d] = [y * math.pow(v[d][c] / y, chroma) for c in range(3)]
+    out = [[1.0, 1.0, 1.0] for _ in range(6)]
+    for c in range(3):
+        z = den / sum(w[d] * fsh[d] * v[d][c] for d in range(6))
+        for d in range(6):
+            out[d][c] = max(0.4, min(1.8, 1.0 + (v[d][c] * z - 1.0) * k))
+    return out
+
+
+def _sun35(day_time):
+    a = day_time / 24000.0 * math.pi * 2.0
+    v = [math.cos(a), math.sin(a), 0.28]
+    n = math.sqrt(sum(x * x for x in v))
+    return [x / n for x in v]
+
+
+_PROBES35 = [1000, 3000, 6000, 9500, 11600, 12700]              # day times of the probe suns (6000 = noon, 11600 = last light, 12700 = night: the cube must be exactly 1)
+
+
+# ---------------------------------------------------------------------------------- voxel corners: the game's vertex-AO law fitted to a path-traced picture
+def _ao_levels35(p):
+    occ = dict((nb, bool(p >> b & 1)) for b, nb in enumerate(_NB35))
+    lv = {}
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            o1, o2, oc = occ[(sx, 0)], occ[(0, sz)], occ[(sx, sz)]
+            lv[(sx, sz)] = 0 if (o1 and o2) else 3 - (int(o1) + int(o2) + int(oc))        # the mesher's rule, verbatim
+    return lv
+
+
+def ao_design35(np, pats, px):
+    u = (np.arange(px) + 0.5) / px
+    U, V = np.meshgrid(u, u, indexing="xy")
+    A = np.zeros((len(pats), px, px, 4))
+    for t, p in enumerate(pats):
+        for (sx, sz), lv in _ao_levels35(p).items():
+            A[t, :, :, lv] += (U if sx > 0 else 1.0 - U) * (V if sz > 0 else 1.0 - V)
+    return A
+
+
+def ao_fit35(np, truth, pats, wts):
+    """truth [T, px, px]: path-traced brightness of the centre face relative to an open face.  Weighted least squares (weight = share of the shape in the real world) on the
+    even-ranked shapes, scored on the odd-ranked ones (hold-out).  LAPACK through NumPy."""
+    A = ao_design35(np, pats, truth.shape[1])
+    wt = np.asarray(wts, np.float64)
+    tr, va = np.arange(0, len(pats), 2), np.arange(1, len(pats), 2)
+    sw = np.sqrt(np.repeat(wt[tr], truth.shape[1] * truth.shape[2]))
+    X, y = A[tr][..., :3].reshape(-1, 3), (truth[tr] - A[tr][..., 3]).reshape(-1)
+    a, _res, rank, _sv = np.linalg.lstsq(X * sw[:, None], y * sw, rcond=None)
+    new = [float(min(1.0, max(0.05, v))) for v in a] + [1.0]
+
+    def rm(aov, idx):
+        e2 = ((A[idx] @ np.asarray(aov) - truth[idx]) ** 2).mean(axis=(1, 2))
+        return float(np.sqrt((e2 * wt[idx]).sum() / wt[idx].sum()))
+    return {"aov": [round(v, 4) for v in new], "rank": int(rank), "rmse_old": rm(_AOV_OLD35, va), "rmse_new": rm(new, va), "rmse_old_train": rm(_AOV_OLD35, tr), "rmse_new_train": rm(new, tr),
+            "n_train": int(len(tr)), "n_val": int(len(va)), "cover": float(wt.sum())}
+
+
+def ao_tiles35(np, img, pats, pitch, cols, px):
+    """Cut the centre faces out of Blender's top view (row 0 = bottom) and normalise by the open tile (pattern 0)."""
+    tiles = []
+    for i in range(len(pats)):
+        cx, cy = (i % cols) * pitch + pitch // 2, (i // cols) * pitch + pitch // 2
+        tiles.append(img[cy * px:(cy + 1) * px, cx * px:(cx + 1) * px])
+    tiles = np.asarray(tiles, np.float64)
+    ref = float(tiles[pats.index(0)].mean())
+    return tiles / ref, ref
+
+
+def ao_twin35(np, pats, px, albedo, rays=256):
+    """Independent occlusion: cosine-weighted rays against the neighbour cubes (slab test, vectorised), then the multi-bounce closure AO / (1 - albedo (1 - AO))."""
+    rs = np.random.RandomState(35)
+    m = int(round(math.sqrt(rays)))
+    u1, u2 = (np.arange(m)[:, None] + rs.rand(m, m)) / m, (np.arange(m)[None, :] + rs.rand(m, m)) / m
+    r, ph = np.sqrt(u1).reshape(-1), (2.0 * math.pi * u2).reshape(-1)
+    dx, dz, dy = r * np.cos(ph), r * np.sin(ph), np.sqrt(np.maximum(1e-9, 1.0 - r * r))
+    u = (np.arange(px) + 0.5) / px
+    PX, PZ = np.meshgrid(u, u, indexing="xy")
+    ox, oz = PX.reshape(-1, 1), PZ.reshape(-1, 1)
+    out = []
+    for p in pats:
+        hit = np.zeros((px * px, len(dx)), bool)
+        for b, (bx, bz) in enumerate(_NB35):
+            if not (p >> b & 1):
+                continue
+            with np.errstate(divide="ignore", invalid="ignore"):
+                tx0, tx1 = (bx - ox) / dx[None], (bx + 1.0 - ox) / dx[None]
+                tz0, tz1 = (bz - oz) / dz[None], (bz + 1.0 - oz) / dz[None]
+            lo = np.maximum(np.maximum(np.minimum(tx0, tx1), np.minimum(tz0, tz1)), 0.0)
+            hi_ = np.minimum(np.minimum(np.maximum(tx0, tx1), np.maximum(tz0, tz1)), 1.0 / dy[None])
+            hit |= lo <= hi_
+        ao = 1.0 - hit.mean(axis=1)
+        out.append((ao / (1.0 - albedo * (1.0 - ao))).reshape(px, px))
+    return np.asarray(out)
+
+
+# ---------------------------------------------------------------------------------- the script that runs inside Blender (models + path-traces; no analysis)
+_BL35 = r'''# MineKaggle v35 "Atelier" - this file runs INSIDE Blender (bpy module or `blender -b -P`).  It only models and path-traces; every number is analysed by the cell (NumPy).
+import bpy, sys, os, json, math, time
+import numpy as np
+
+ARGV = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
+JOB = json.load(open(ARGV[0]))
+WORK = JOB["work"]
+T0 = time.time()
+REP = {"blender": bpy.app.version_string, "jobs": {}, "device": "CPU", "notes": []}
+
+
+def note(s):
+    REP["notes"].append("%.1fs %s" % (time.time() - T0, s))
+
+
+def fresh(samples, w, h):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc = bpy.context.scene
+    sc.render.engine = "CYCLES"
+    cy = sc.cycles
+    cy.samples = int(samples)
+    for k, v in (("use_denoising", False), ("use_adaptive_sampling", False), ("max_bounces", 6), ("diffuse_bounces", 6), ("sample_clamp_indirect", 0.0), ("sample_clamp_direct", 0.0),
+                 ("pixel_filter_type", "BOX"), ("caustics_reflective", False), ("caustics_refractive", False), ("seed", 35)):
+        try:
+            setattr(cy, k, v)
+        except Exception:
+            pass
+    cy.device = "CPU"
+    if JOB.get("gpu", True):
+        try:
+            prefs = bpy.context.preferences.addons["cycles"].preferences
+            for kind in ("OPTIX", "CUDA"):
+                try:
+                    prefs.compute_device_type = kind
+                    try:
+                        prefs.refresh_devices()
+                    except Exception:
+                        prefs.get_devices()
+                    gp = [d for d in prefs.devices if d.type == kind]
+                    if gp:
+                        for d in prefs.devices:
+                            d.use = d.type == kind
+                        cy.device = "GPU"
+                        REP["device"] = "GPU %s x%d (%s)" % (kind, len(gp), gp[0].name)
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    th = int(JOB.get("threads") or 0)
+    if th > 0:
+        sc.render.threads_mode = "FIXED"
+        sc.render.threads = th
+    sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = int(w), int(h), 100
+    sc.render.use_persistent_data = False
+    return sc
+
+
+def diffuse(name, rgb):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    d = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    d.inputs["Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+    d.inputs["Roughness"].default_value = 0.0
+    nt.links.new(d.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def world_nodes(sc):
+    w = bpy.data.worlds.new("mk35")
+    sc.world = w
+    w.use_nodes = True
+    nt = w.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    nt.links.new(bg.outputs[0], out.inputs["Surface"])
+    return nt, bg
+
+
+def sky_node(nt, bg, elevation, disc, prefer):
+    sky = nt.nodes.new("ShaderNodeTexSky")
+    kind = None
+    for k in list(prefer) + ["MULTIPLE_SCATTERING", "NISHITA", "SINGLE_SCATTERING", "HOSEK_WILKIE", "PREETHAM"]:
+        try:
+            sky.sky_type = k
+            kind = k
+            break
+        except Exception:
+            continue
+    if kind in ("HOSEK_WILKIE", "PREETHAM"):
+        sky.sun_direction = (math.cos(elevation), 0.0, math.sin(elevation))
+    else:
+        sky.sun_elevation = float(elevation)
+        sky.sun_rotation = 0.0
+        sky.sun_disc = bool(disc)
+    nt.links.new(sky.outputs[0], bg.inputs["Color"])
+    bg.inputs["Strength"].default_value = 1.0
+    return sky, kind
+
+
+def box_mesh(name, boxes):
+    """One mesh made of axis-aligned boxes [(x0, y0, z0, x1, y1, z1), ...] (real geometry: 8 vertices, 6 quads each)."""
+    b = np.asarray(boxes, np.float64).reshape(-1, 6)
+    n = len(b)
+    cs = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], np.float64)
+    co = b[:, None, 0:3] + cs[None] * (b[:, None, 3:6] - b[:, None, 0:3])
+    quads = np.array([[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7]], np.int64)
+    idx = (quads[None] + (np.arange(n) * 8)[:, None, None]).reshape(-1)
+    return raw_mesh(name, co.reshape(-1, 3), idx)
+
+
+def raw_mesh(name, co, quad_idx):
+    me = bpy.data.meshes.new(name)
+    nv, nf = len(co), len(quad_idx) // 4
+    me.vertices.add(nv)
+    me.vertices.foreach_set("co", np.asarray(co, np.float32).reshape(-1))
+    me.loops.add(nf * 4)
+    me.loops.foreach_set("vertex_index", np.asarray(quad_idx, np.int32))
+    me.polygons.add(nf)
+    me.polygons.foreach_set("loop_start", np.arange(0, nf * 4, 4, dtype=np.int32))
+    try:
+        me.polygons.foreach_set("loop_total", np.full(nf, 4, np.int32))
+    except Exception:
+        pass
+    try:
+        me.polygons.foreach_set("use_smooth", np.zeros(nf, bool))     # Blender >= 4.1 shades API meshes smooth by default: averaged corner normals tilt the shading normal of a cube
+    except Exception:
+        pass
+    me.update(calc_edges=True)
+    me.validate()
+    try:
+        me.shade_flat()
+    except Exception:
+        pass
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def camera(sc, kind):
+    cam = bpy.data.cameras.new("cam")
+    cam.type = kind
+    ob = bpy.data.objects.new("cam", cam)
+    sc.collection.objects.link(ob)
+    sc.camera = ob
+    return ob, cam
+
+
+def render_exr(sc, name):
+    path = os.path.join(WORK, name + ".exr")
+    im = sc.render.image_settings
+    im.file_format = "OPEN_EXR"
+    im.color_depth = "32"
+    im.color_mode = "RGB"
+    sc.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+    img = bpy.data.images.load(path)
+    w, h = img.size[0], img.size[1]
+    a = np.empty(w * h * 4, np.float32)
+    img.pixels.foreach_get(a)
+    bpy.data.images.remove(img)
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+    return a.reshape(h, w, 4)[:, :, :3].copy()          # row 0 = bottom of the picture, scene-linear floats
+
+
+# ------------------------------------------------------------------ job 1: the sky.  A modelled ground under a physical atmosphere, seen by a 360 degree camera.
+def job_sky(j):
+    W, H = int(j["w"]), int(j["h"])
+    off, on, kinds = [], [], []
+    for el in j["elevations"]:
+        for disc in (False, True):
+            sc = fresh(j["samples"], W, H)
+            nt, bg = world_nodes(sc)
+            _sky, kind = sky_node(nt, bg, math.radians(el), disc, j.get("prefer") or [])
+            g = box_mesh("ground", [(-3000.0, -3000.0, -1.0, 3000.0, 3000.0, 0.0)])
+            g.data.materials.append(diffuse("ground", j["albedo"]))
+            ob, cam = camera(sc, "PANO")
+            try:
+                cam.panorama_type = "EQUIRECTANGULAR"
+            except Exception:
+                cam.cycles.panorama_type = "EQUIRECTANGULAR"
+            ob.location = (0.0, 0.0, 1.7)
+            ob.rotation_euler = (math.pi / 2, 0.0, -math.pi / 2)        # looks along +X, +Z up: the horizon is the middle row
+            (on if disc else off).append(render_exr(sc, "sky"))
+            kinds.append(kind)
+    np.save(os.path.join(WORK, "sky_off.npy"), np.asarray(off, np.float32))
+    np.save(os.path.join(WORK, "sky_on.npy"), np.asarray(on, np.float32))
+    REP["jobs"]["sky"] = {"ok": True, "model": kinds[0], "n": len(off), "s": round(time.time() - T0, 2)}
+
+
+# ------------------------------------------------------------------ job 2: voxel corners.  Real cubes, a white sky, light that bounces; looked at from straight above.
+def job_ao(j):
+    t = time.time()
+    pats, pitch, cols, px = j["patterns"], int(j["pitch"]), int(j["cols"]), int(j["px"])
+    rows = (len(pats) + cols - 1) // cols
+    Wb, Db = cols * pitch, rows * pitch
+    sc = fresh(j["samples"], Wb * px, Db * px)
+    nt, bg = world_nodes(sc)
+    bg.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    bg.inputs["Strength"].default_value = 1.0
+    boxes = [(-8.0, -8.0, -1.0, Wb + 8.0, Db + 8.0, 0.0)]
+    nb = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+    for i, p in enumerate(pats):
+        cx, cy = (i % cols) * pitch + pitch // 2, (i // cols) * pitch + pitch // 2
+        for b, (dx, dy) in enumerate(nb):
+            if p >> b & 1:
+                boxes.append((cx + dx, cy + dy, 0.0, cx + dx + 1.0, cy + dy + 1.0, 1.0))
+    ob = box_mesh("voxels", boxes)
+    ob.data.materials.append(diffuse("chalk", [j["albedo"]] * 3))
+    co, cam = camera(sc, "ORTHO")
+    cam.ortho_scale = float(max(Wb, Db))
+    cam.clip_start, cam.clip_end = 0.1, 100.0
+    co.location = (Wb / 2.0, Db / 2.0, 20.0)
+    img = render_exr(sc, "ao")
+    np.save(os.path.join(WORK, "ao.npy"), img.mean(axis=2).astype(np.float32))
+    REP["jobs"]["ao"] = {"ok": True, "tiles": len(pats), "boxes": len(boxes), "size": [Wb * px, Db * px], "s": round(time.time() - t, 2)}
+
+
+# ------------------------------------------------------------------ job 3: the world itself.  The baked voxels of THIS seed become a Blender mesh and are path-traced.
+def job_still(j):
+    t = time.time()
+    vox = np.load(os.path.join(WORK, "world.npy"))                 # [x, z, y] uint8 block ids of the real game world
+    pal = {int(k): v for k, v in j["palette"].items()}
+    X, Z, Y = vox.shape
+    solid = np.zeros(256, bool)
+    for k in pal:
+        solid[k] = True
+    water = np.zeros(256, bool)
+    for k in j["water"]:
+        water[k] = True
+    opaque = solid & ~water
+    S, Wt = opaque[vox], water[vox]
+    top = np.where((S | Wt).any(axis=2), Y - 1 - np.argmax((S | Wt)[:, :, ::-1], axis=2), 0)
+    keep = np.arange(Y)[None, None, :] >= (top[:, :, None] - int(j.get("depth", 10)))
+    dirs = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)]      # game axes: x, y (up), z   | array axes: [x, z, y]
+    corner = {(1, 0, 0): [(1, 0, 0), (1, 0, 1), (1, 1, 1), (1, 1, 0)], (-1, 0, 0): [(0, 0, 1), (0, 0, 0), (0, 1, 0), (0, 1, 1)],
+              (0, 0, 1): [(1, 0, 1), (0, 0, 1), (0, 1, 1), (1, 1, 1)], (0, 0, -1): [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+              (0, 1, 0): [(0, 1, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)], (0, -1, 0): [(0, 0, 1), (1, 0, 1), (1, 0, 0), (0, 0, 0)]}
+    lut = np.zeros((256, 3, 3), np.float32)                         # id -> (top, side, bottom) colour
+    for k, v in pal.items():
+        lut[k] = np.asarray(v if isinstance(v[0], list) else [v, v, v], np.float32)
+    cos, cols, kinds = [], [], []
+    for d in dirs:
+        dx, dy, dz = d
+        nbS = np.zeros_like(S)
+        nbW = np.zeros_like(Wt)
+        src = [slice(None)] * 3
+        dst = [slice(None)] * 3
+        for ax, s in ((0, dx), (1, dz), (2, dy)):
+            if s == 1:
+                src[ax], dst[ax] = slice(1, None), slice(0, -1)
+            elif s == -1:
+                src[ax], dst[ax] = slice(0, -1), slice(1, None)
+        nbS[tuple(dst)] = S[tuple(src)]
+        nbW[tuple(dst)] = Wt[tuple(src)]
+        for mask, isw in ((S & ~nbS & keep, 0), (Wt & ~nbS & ~nbW & (dy == 1), 1)):       # the region border is drawn as a cut wall: a diorama of the world
+            xs, zs, ys = np.nonzero(mask)
+            if not len(xs):
+                continue
+            base = np.stack([xs, ys, zs], axis=1).astype(np.float32)
+            quad = np.stack([base + np.asarray(c, np.float32) for c in corner[d]], axis=1)       # game coordinates
+            if isw:
+                quad[:, :, 1] -= 0.12
+            ids = vox[xs, zs, ys]
+            c = lut[ids, 0 if dy == 1 else (2 if dy == -1 else 1)]
+            hsh = ((xs * 73856093) ^ (ys * 19349663) ^ (zs * 83492791)) & 255
+            c = c * (0.90 + 0.20 * (hsh[:, None] / 255.0))
+            cos.append(quad.reshape(-1, 3))
+            cols.append(np.repeat(c, 4, axis=0))
+            kinds.append(np.full(len(xs), 1 if isw else 0, np.int32))
+    co = np.concatenate(cos)
+    col = np.concatenate(cols)
+    kind = np.concatenate(kinds)
+    bl = np.stack([co[:, 0], -co[:, 2], co[:, 1]], axis=1)             # game (x, y, z) -> Blender (x, -z, y): Z is up
+    sc = fresh(j["samples"], j["w"], j["h"])
+    ob = raw_mesh("world", bl, np.arange(len(bl), dtype=np.int32))
+    me = ob.data
+    rgba = np.concatenate([col, np.ones((len(col), 1), np.float32)], axis=1)
+    try:
+        ca = me.color_attributes.new(name="Col", type="FLOAT_COLOR", domain="CORNER")
+        ca.data.foreach_set("color", rgba.reshape(-1))
+    except Exception:
+        ca = me.vertex_colors.new(name="Col")
+        ca.data.foreach_set("color", rgba.reshape(-1))
+    land = bpy.data.materials.new("land")
+    land.use_nodes = True
+    nt = land.node_tree
+    bsdf = [n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"][0]
+    at = nt.nodes.new("ShaderNodeAttribute")
+    at.attribute_name = "Col"
+    nt.links.new(at.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.85
+    sea = bpy.data.materials.new("water")
+    sea.use_nodes = True
+    wb = [n for n in sea.node_tree.nodes if n.type == "BSDF_PRINCIPLED"][0]
+    wb.inputs["Base Color"].default_value = (0.05, 0.22, 0.38, 1.0)
+    wb.inputs["Roughness"].default_value = 0.06
+    for nm in ("Metallic",):
+        wb.inputs[nm].default_value = 0.35
+    me.materials.append(land)
+    me.materials.append(sea)
+    me.polygons.foreach_set("material_index", kind)
+    me.update()
+    wnt, bg = world_nodes(sc)
+    sky, kind_sky = sky_node(wnt, bg, math.radians(j.get("sun_el", 34.0)), True, j.get("prefer") or [])
+    try:
+        sky.sun_rotation = math.radians(j.get("sun_az", 215.0))
+    except Exception:
+        pass
+    bg.inputs["Strength"].default_value = 1.0
+    cx, cz = X / 2.0, Z / 2.0
+    gy = float(np.median(top[X // 4:3 * X // 4, Z // 4:3 * Z // 4]))
+    R = max(X, Z) * 0.5
+    from mathutils import Vector
+    co_, cam = camera(sc, "PERSP")
+    cam.lens = 28.0
+    cam.clip_end = 2000.0
+    eye = Vector((cx - R * 0.95, -(cz + R * 0.95), gy + R * 0.62))
+    aim = Vector((cx + R * 0.10, -(cz - R * 0.10), gy + 1.0))
+    co_.location = eye
+    co_.rotation_euler = (aim - eye).to_track_quat("-Z", "Y").to_euler()
+    cy = sc.cycles
+    try:
+        cy.use_denoising = True
+        cy.denoiser = "OPENIMAGEDENOISE"
+    except Exception:
+        try:
+            cy.use_denoising = False
+        except Exception:
+            pass
+    try:
+        cy.pixel_filter_type = "BLACKMAN_HARRIS"
+        cy.sample_clamp_indirect = 8.0
+    except Exception:
+        pass
+    # meter like a camera: a fast reading of the scene sets the exposure so that the log-average luminance of the picture is mid grey (independent of sky model / Blender version)
+    try:
+        sc.render.resolution_percentage = 25
+        cy.samples = 8
+        cy.use_denoising = False
+        meter = render_exr(sc, "meter") @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+        gm = float(np.exp(np.mean(np.log(meter + 1e-4))))
+        bg.inputs["Strength"].default_value = float(min(50.0, max(1e-4, bg.inputs["Strength"].default_value * float(j.get("key", 0.20)) / max(gm, 1e-6))))
+        note("metered log-average luminance %.4f -> sky strength %.4f" % (gm, bg.inputs["Strength"].default_value))
+    except Exception as e:
+        note("metering skipped: %s" % str(e)[:80])
+    sc.render.resolution_percentage = 100
+    cy.samples = int(j["samples"])
+    try:
+        cy.use_denoising = True
+        cy.denoiser = "OPENIMAGEDENOISE"
+    except Exception:
+        pass
+    for look in ("AgX - Medium High Contrast", "Medium High Contrast"):
+        try:
+            sc.view_settings.look = look
+            break
+        except Exception:
+            continue
+    im = sc.render.image_settings
+    im.file_format = "PNG"
+    im.color_mode = "RGB"
+    im.color_depth = "8"
+    sc.render.filepath = os.path.join(WORK, "world35.png")
+    bpy.ops.render.render(write_still=True)
+    blend = ""
+    if j.get("blend", True):
+        try:
+            blend = os.path.join(WORK, "world35.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=blend, compress=True, check_existing=False)
+        except Exception as e:
+            blend = ""
+            note("blend not saved: %s" % str(e)[:80])
+    REP["jobs"]["still"] = {"ok": True, "faces": int(len(bl) // 4), "verts": int(len(bl)), "size": [j["w"], j["h"]], "samples": j["samples"], "sky": kind_sky, "blend": blend,
+                            "view": sc.view_settings.view_transform, "s": round(time.time() - t, 2)}
+
+
+for name, fn in (("sky", job_sky), ("ao", job_ao), ("still", job_still)):
+    if JOB.get(name):
+        try:
+            fn(JOB[name])
+        except Exception as e:
+            import traceback
+            REP["jobs"][name] = {"ok": False, "error": (str(e) + " | " + traceback.format_exc()[-400:])}
+        json.dump(REP, open(ARGV[1], "w"))
+REP["total_s"] = round(time.time() - T0, 2)
+json.dump(REP, open(ARGV[1], "w"))
+'''
+
+# ---------------------------------------------------------------------------------- embedded bake: the tables measured by Blender 5.0.1 / Cycles with exactly this script (used when Blender cannot run: no internet, browser tab)
+REF35 = json.loads(r'''{"blender":"5.0.1","model":"MULTIPLE_SCATTERING","device":"CPU","el":[-6,0,4,10,20,35,55,75,90],"sh0":[[[0.02972,0.09804,0.344276],[0.004652,0.023101,0.108554],[0.0,0.0,0.0],[0.013599,0.01076,0.014305],[0.001291,0.00141,0.00268],[0.0,0.0,0.0],[9.7e-05,0.004551,0.014003],[0.0,0.0,0.0],[0.006664,0.011777,0.027519]],[[4.617396,3.827884,4.514851],[0.992471,1.024334,1.621139],[0.0,0.0,0.0],[1.136715,0.498603,0.252189],[0.099828,0.060914,0.054903],[0.0,0.0,0.0],[-0.083342,0.011626,0.037768],[0.0,0.0,0.0],[0.858004,0.449572,0.27713]],[[13.45967,14.187303,15.07724],[2.44816,3.279764,5.047974],[0.0,0.0,0.0],[5.141106,2.93286,0.991297],[0.482409,0.316839,0.165411],[0.0,0.0,0.0],[-0.729418,-0.306025,0.008111],[0.0,0.0,0.0],[3.197344,2.373034,1.341131]],[[20.003245,25.912457,32.637356],[3.746663,5.84007,10.202941],[0.0,0.0,0.0],[7.584578,6.019673,3.668032],[0.918352,0.827059,0.647173],[0.0,0.0,0.0],[-1.010571,-0.611307,-0.151582],[0.0,0.0,0.0],[4.643128,4.533701,3.661734]],[[22.881466,33.456498,47.076197],[4.884401,8.036828,14.794965],[0.0,0.0,0.0],[6.745873,6.561718,5.774525],[1.287377,1.393901,1.448266],[0.0,0.0,0.0],[-0.550556,-0.296797,-0.051771],[0.0,0.0,0.0],[4.428899,5.101587,5.131688]],[[24.14444,37.759884,56.358754],[5.867108,9.861205,18.520499],[0.0,0.0,0.0],[4.662849,5.325877,5.985491],[1.411441,1.711198,2.095275],[0.0,0.0,0.0],[0.152914,0.389062,0.481667],[0.0,0.0,0.0],[3.434591,4.393734,4.920775]],[[25.338023,40.923065,62.911988],[6.699668,11.401299,21.680565],[0.0,0.0,0.0],[2.814154,3.647812,4.768382],[1.141552,1.484263,1.989897],[0.0,0.0,0.0],[0.700452,1.014917,1.105318],[0.0,0.0,0.0],[2.479116,3.354871,3.831611]],[[26.053415,42.556041,66.162472],[7.167617,12.262506,23.443012],[0.0,0.0,0.0],[1.21693,1.677096,2.331364],[0.551946,0.739946,1.02884],[0.0,0.0,0.0],[0.973995,1.353368,1.475058],[0.0,0.0,0.0],[1.923463,2.650442,2.934593]],[[26.241521,42.938565,66.889526],[7.302963,12.490615,23.881408],[0.0,0.0,0.0],[-0.00288,-0.001465,-0.000444],[-0.000205,-0.000235,-0.000276],[0.0,0.0,0.0],[1.027705,1.422988,1.553703],[0.0,0.0,0.0],[1.780792,2.464271,2.689731]]],"sh1":[[[4e-06,2e-06,3.7e-05],[-2e-06,-1e-06,-2.2e-05],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[-0.0,-0.0,-0.0]],[[0.003116,0.000473,0.0],[-0.001801,-0.000274,0.0],[0.0,0.0,0.0],[-0.0,-0.0,0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.0,-0.0,0.0],[0.0,0.0,0.0],[-1e-06,-0.0,0.0]],[[1.66725,0.795843,0.094892],[-0.963749,-0.460034,-0.054852],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.000188,-9e-05,-1.1e-05],[0.0,0.0,0.0],[-0.000325,-0.000155,-1.8e-05]],[[7.332209,5.120676,1.698764],[-4.238359,-2.95999,-0.981965],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.000825,-0.000576,-0.000191],[0.0,0.0,0.0],[-0.001429,-0.000998,-0.000331]],[[18.354863,14.946168,7.011234],[-10.609968,-8.639583,-4.05282],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.002065,-0.001682,-0.000789],[0.0,0.0,0.0],[-0.003577,-0.002913,-0.001366]],[[34.219993,29.766724,16.154285],[-19.780754,-17.206557,-9.337931],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.00385,-0.003349,-0.001818],[0.0,0.0,0.0],[-0.006669,-0.005801,-0.003148]],[[51.232192,45.901189,26.595026],[-29.6146,-26.533031,-15.373167],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.005765,-0.005165,-0.002992],[0.0,0.0,0.0],[-0.009985,-0.008946,-0.005183]],[[61.466927,55.630862,32.968587],[-35.530754,-32.157236,-19.057383],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.006916,-0.00626,-0.00371],[0.0,0.0,0.0],[-0.011979,-0.010842,-0.006425]],[[63.971656,58.023706,34.546656],[-36.978605,-33.540412,-19.969581],[0.0,0.0,0.0],[-0.0,-0.0,-0.0],[0.0,0.0,0.0],[0.0,0.0,0.0],[-0.007198,-0.006529,-0.003887],[0.0,0.0,0.0],[-0.012467,-0.011308,-0.006733]]],"sun":[[0.0,0.0,0.0],[0.0,0.0,0.0],[61.2694,27.9747,4.5128],[108.2411,72.3069,32.4537],[137.5711,107.1521,68.0055],[152.9383,127.2513,93.4325],[160.3268,137.3985,107.7054],[163.1268,141.2194,113.2291],[163.9892,142.2748,114.606]],"fit":{"aov":[0.3496,0.6095,0.7121,1.0],"rank":3,"rmse_old":0.056021,"rmse_new":0.03705,"rmse_old_train":0.037503,"rmse_new_train":0.024712,"n_train":16,"n_val":16,"cover":0.92162},"open":0.39904,"ground":[0.22,0.23,0.17],"albedo":0.4,"samples":[48,96]}''')
+REF35_SHA = "86fda62baaa972a575464fe0099bb51c7b04066bdb1cdfedd2048e2889bb4d69"
+_ST35 = {"thread": None}
+
+
+def ref35():
+    try:
+        if hashlib.sha256(json.dumps(REF35, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest() != REF35_SHA:
+            raise IOError("SHA-256 mismatch")
+        return REF35
+    except Exception as e:
+        say("v35 embedded Blender bake damaged (%s) - was the cell copied completely?" % str(e)[:80])
+        return None
+
+
+# ---------------------------------------------------------------------------------- Blender on Kaggle: found, or installed in isolation, always a separate process
+_LIBS35 = ["libgl1", "libglvnd0", "libglx0", "libice6", "libsm6", "libxfixes3", "libxi6", "libxrender1", "libxkbcommon0", "libxxf86vm1", "libx11-6", "libxext6", "libxcb1", "libxau6", "libxdmcp6", "libbsd0", "libmd0"]
+
+
+def _work35():
+    if _ST35.get("work"):
+        return _ST35["work"]
+    for d in ("/kaggle/working", os.getcwd(), _tf32.gettempdir()):
+        try:
+            p = os.path.join(d, ".mk35")
+            os.makedirs(p, exist_ok=True)
+            open(os.path.join(p, ".w"), "w").write("1")
+            _ST35["work"] = p
+            return p
+        except Exception:
+            continue
+    return None
+
+
+def _env35(site=None):
+    env = dict(os.environ)
+    root = os.path.join(_work35(), "root")
+    libs = [os.path.join(root, s) for s in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib") if os.path.isdir(os.path.join(root, s))]
+    if libs:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(libs + [env.get("LD_LIBRARY_PATH", "")]).strip(os.pathsep)
+    if site:
+        env["PYTHONPATH"] = os.pathsep.join([site, env.get("PYTHONPATH", "")]).strip(os.pathsep)
+    return env
+
+
+def _libs35():
+    """The X11 / GL client libraries Blender links against (it never opens a window).  root: apt-get.  No root: the distribution's .deb files are unpacked into .mk35/root."""
+    import shutil, lzma, urllib.request
+    root = os.path.join(_work35(), "root")
+    try:
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("apt-get"):
+            r = _sp32.run(["apt-get", "install", "-y", "-qq", "--no-install-recommends"] + _LIBS35, stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=300,
+                          env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+            if r.returncode == 0:
+                return "apt-get install (root)"
+    except Exception:
+        pass
+    try:
+        osr = dict(l.split("=", 1) for l in open("/etc/os-release").read().splitlines() if "=" in l)
+        ident, code = osr.get("ID", "").strip('"'), osr.get("VERSION_CODENAME", "").strip('"')
+        base = "http://deb.debian.org/debian" if ident == "debian" else "http://archive.ubuntu.com/ubuntu"
+        idx = lzma.decompress(urllib.request.urlopen("%s/dists/%s/main/binary-amd64/Packages.xz" % (base, code), timeout=120).read()).decode("utf-8", "replace")
+        os.makedirs(root, exist_ok=True)
+        got = 0
+        for p in _LIBS35:
+            m = re.search(r"^Package: %s\n(?:.*\n)*?Filename: (\S+)" % re.escape(p), idx, re.M)
+            if not m:
+                continue
+            deb = os.path.join(root, p + ".deb")
+            open(deb, "wb").write(urllib.request.urlopen(base + "/" + m.group(1), timeout=120).read())
+            _sp32.run(["dpkg", "-x", deb, root], check=True, timeout=120)
+            os.remove(deb)
+            got += 1
+        return ("%d packages unpacked into .mk35/root (no root needed)" % got) if got else None
+    except Exception:
+        return None
+
+
+def _try35(la):
+    """Start Blender once without a scene.  Returns its version or raises with the reason; missing system libraries are installed once and the start is repeated."""
+    code = "import bpy,sys;sys.stdout.write('MK35OK '+bpy.app.version_string+chr(10))"
+    cmd = [la["exe"], "-c", code] if la["kind"] == "module" else [la["exe"], "-b", "--factory-startup", "--python-expr", code]
+    for attempt in (0, 1):
+        r = _sp32.run(cmd, stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=240, env=_env35(la.get("site")))
+        m = re.search(r"MK35OK (\S+)", r.stdout or "")
+        if m:
+            la["version"] = m.group(1)
+            return m.group(1)
+        if attempt == 0 and re.search(r"\.so[\w.]*: cannot open shared object|error while loading shared libraries", r.stdout or ""):
+            how = _libs35()
+            say("v35 Blender needs X11 / GL client libraries (it never opens a window): %s" % (how or "could not be installed"))
+            if how:
+                continue
+        raise RuntimeError((r.stdout or "").strip()[-220:] or "no output")
+
+
+def _tarball35(work):
+    import shutil, urllib.request
+    last, ua = "no mirror answered", {"User-Agent": "Mozilla/5.0 (MineKaggle v35)"}
+    for series in ("4.5", "4.2"):
+        for base in ("https://download.blender.org/release/Blender%s/", "https://mirrors.ocf.berkeley.edu/blender/release/Blender%s/", "https://mirror.clarkson.edu/blender/release/Blender%s/"):
+            url = base % series
+            try:
+                page = urllib.request.urlopen(urllib.request.Request(url, headers=ua), timeout=40).read().decode("utf-8", "replace")
+                vers = sorted(set(re.findall(r"blender-(%s\.\d+)-linux-x64\.tar\.xz" % re.escape(series), page)), key=lambda v: int(v.split(".")[-1]))
+                if not vers:
+                    continue
+                name = "blender-%s-linux-x64" % vers[-1]
+                say("v35 Blender: downloading the official build %s (its own Python: independent of the notebook; ~350 MB, once per session) ..." % name)
+                tar = os.path.join(work, name + ".tar.xz")
+                with urllib.request.urlopen(urllib.request.Request(url + name + ".tar.xz", headers=ua), timeout=120) as r, open(tar, "wb") as f:
+                    shutil.copyfileobj(r, f, 1 << 20)
+                _sp32.run(["tar", "-xJf", tar, "-C", work], check=True, timeout=1200)
+                os.remove(tar)
+                exe = os.path.join(work, name, "blender")
+                if os.path.isfile(exe):
+                    return {"kind": "binary", "exe": exe, "label": "official Blender %s in .mk35" % vers[-1]}
+            except Exception as e:
+                last = str(e)[:140]
+    raise RuntimeError("Blender download failed (%s)" % last)
+
+
+def _acquire35():
+    """A working Blender: configured path > remembered > PATH > bpy of this Python > private bpy wheel (pip --target: the notebook's packages are never touched) > official tarball."""
+    import shutil
+    work, last = _work35(), "not found"
+    cache, site = os.path.join(work, "launcher.json"), os.path.join(work, "site")
+    cands = []
+    p = str(CONFIG35.get("BLENDER_PATH") or os.environ.get("MK35_BLENDER") or "")
+    if p:
+        cands.append({"kind": "binary", "exe": p, "label": "configured Blender"})
+    try:
+        cands.append(json.load(open(cache)))
+    except Exception:
+        pass
+    if shutil.which("blender"):
+        cands.append({"kind": "binary", "exe": shutil.which("blender"), "label": "Blender on PATH"})
+    if str(CONFIG35.get("ROUTE") or "") != "tarball":
+        cands.append({"kind": "module", "exe": sys.executable, "label": "bpy module of this Python"})
+        if os.path.isdir(os.path.join(site, "bpy")):
+            cands.append({"kind": "module", "exe": sys.executable, "site": site, "label": "private bpy wheel in .mk35/site"})
+    for exe in sorted(_glob32.glob(os.path.join(work, "blender-*", "blender")), reverse=True):
+        cands.append({"kind": "binary", "exe": exe, "label": "official Blender in .mk35"})
+    for c in cands:
+        try:
+            if c["kind"] == "binary" and not os.path.isfile(c["exe"]):
+                continue
+            _try35(c)
+            json.dump(c, open(cache, "w"))
+            return c
+        except Exception as e:
+            last = str(e)[-160:]
+    if not CONFIG35.get("INSTALL", True):
+        raise RuntimeError("Blender not found (%s) and CONFIG35['INSTALL'] is False" % last)
+    if str(CONFIG35.get("ROUTE") or "") != "tarball":
+        try:
+            say("v35 Blender: installing the bpy wheel into .mk35/site (isolated with pip --target: the notebook's NumPy is not touched; ~350 MB, once per session) ...")
+            base = [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "--no-warn-script-location", "--target", site, "bpy"]
+            r = _sp32.run(base, stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=1200)
+            if r.returncode != 0 and "externally-managed" in (r.stdout or ""):
+                r = _sp32.run(base[:4] + ["--break-system-packages"] + base[4:], stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=1200)
+            if r.returncode == 0:
+                c = {"kind": "module", "exe": sys.executable, "site": site, "label": "private bpy wheel in .mk35/site"}
+                _try35(c)
+                json.dump(c, open(cache, "w"))
+                return c
+            last = (r.stdout or "").strip()[-160:]
+            say("v35 Blender: no bpy wheel for Python %s (%s) -> official build" % (sys.version.split()[0], last.splitlines()[-1][:90] if last else "?"))
+        except Exception as e:
+            last = str(e)[-160:]
+    c = _tarball35(work)
+    _try35(c)
+    json.dump(c, open(cache, "w"))
+    return c
+
+
+def _blender_run35(la, job, tag, timeout):
+    work = job["work"]
+    script = os.path.join(work, "atelier35_blender.py")
+    open(script, "w", encoding="utf-8").write(_BL35)
+    jp, op = os.path.join(work, tag + "_job.json"), os.path.join(work, tag + "_out.json")
+    json.dump(job, open(jp, "w"))
+    if os.path.isfile(op):
+        os.remove(op)
+    cmd = [la["exe"], script, jp, op] if la["kind"] == "module" else [la["exe"], "-b", "--factory-startup", "-noaudio", "--python", script, "--", jp, op]
+    r = _sp32.run(cmd, stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=timeout, env=_env35(la.get("site")), cwd=work)
+    if not os.path.isfile(op):
+        raise RuntimeError("Blender wrote no report: " + (r.stdout or "").strip()[-300:])
+    return json.load(open(op))
+
+
+def _job35():
+    pats, _w = patterns35(32)
+    return {"threads": 0, "gpu": bool(CONFIG35.get("GPU", True)),
+            "sky": {"w": 64, "h": 32, "samples": int(CONFIG35["SKY_SAMPLES"]), "elevations": _EL35, "albedo": [float(v) for v in CONFIG35["GROUND"]]},
+            "ao": {"patterns": pats, "pitch": 7, "cols": 8, "px": 16, "samples": int(CONFIG35["AO_SAMPLES"]), "albedo": float(CONFIG35["ALBEDO"])}}
+
+
+def _bake_bg35():
+    """Background thread (only processes and files, no NumPy / Numba): find Blender, run the sky + corner bake, or reuse the bake of an earlier Run."""
+    st = _ST35
+    try:
+        work = _work35()
+        if not work:
+            raise RuntimeError("no writable directory")
+        job = _job35()
+        key = hashlib.sha256((json.dumps(job, sort_keys=True) + _BL35).encode("utf-8")).hexdigest()[:16]
+        bdir = os.path.join(work, "bake_" + key)
+        os.makedirs(bdir, exist_ok=True)
+        if all(os.path.isfile(os.path.join(bdir, f)) for f in ("report.json", "sky_off.npy", "sky_on.npy", "ao.npy")):
+            st["bake"] = {"dir": bdir, "rep": json.load(open(os.path.join(bdir, "report.json"))), "cached": True}
+            return
+        la = _acquire35()
+        st["launcher"] = la
+        job["work"] = bdir
+        t = time.time()
+        rep = _blender_run35(la, job, "bake", 1200)
+        bad = [k for k in ("sky", "ao") if not (rep.get("jobs", {}).get(k) or {}).get("ok")]
+        if bad:
+            raise RuntimeError("Blender job '%s' failed: %s" % (bad[0], str((rep.get("jobs", {}).get(bad[0]) or {}).get("error"))[:200]))
+        rep["launcher"], rep["wall_s"] = la.get("label"), round(time.time() - t, 1)
+        json.dump(rep, open(os.path.join(bdir, "report.json"), "w"))
+        st["bake"] = {"dir": bdir, "rep": rep, "cached": False}
+    except Exception as e:
+        st["error"] = str(e)[:300]
+
+
+def _start35():
+    if EMSCRIPTEN or not CONFIG35.get("ENABLED", True) or not CONFIG35.get("BLENDER", True) or _ST35.get("thread"):
+        return
+    try:
+        th = _threading35.Thread(target=_bake_bg35, name="mk35-blender")
+        th.daemon = True
+        th.start()
+        _ST35["thread"] = th
+    except Exception as e:
+        _ST35["error"] = str(e)[:200]
+
+
+def _ratios35(tab_mix):
+    """Per elevation >= 0: irradiance of (sun side, far side, lateral side, underside) relative to the top face - the shape of the ambient light."""
+    lum = lambda v: 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+    out = []
+    for i, el in enumerate(_EL35):
+        if el < 0:
+            continue
+        e = math.radians(el)
+        E = cube_raw35(tab_mix[i], [math.cos(e), math.sin(e), 0.0])
+        up = max(lum(E[2]), 1e-9)
+        out.append([el, lum(E[0]) / up, lum(E[1]) / up, lum(E[4]) / up, lum(E[3]) / up, E[2][2] / max(E[2][0], 1e-9)])
+    return out
+
+
+def _aov_ok35(a):
+    return len(a) == 4 and 0.15 <= a[0] <= a[1] <= a[2] <= 1.0 and abs(a[3] - 1.0) < 1e-9
+
+
+def tables35():
+    """(table for the page, info).  Trust: live Blender bake (if it passes calibration and the twin) > embedded Blender bake > nothing (layer off)."""
+    if "tab" in _ST35:
+        return _ST35["tab"]
+    t_all = time.time()
+    ref, live, notes, np = ref35(), None, [], None
+    try:
+        import numpy as np
+    except Exception:
+        notes.append("NumPy missing: no twin")
+    th = _ST35.get("thread")
+    if th is not None:
+        t0, budget, told = time.time(), float(CONFIG35.get("BUDGET_S", 480)), False
+        while th.is_alive() and time.time() - t0 < budget:
+            th.join(2.0)
+            if th.is_alive() and not told and time.time() - t0 > 8:
+                told = True
+                say("v35 waiting for Blender (the first Run of a session installs it; at most %d s, then the embedded Blender bake is used) ..." % budget)
+        if th.is_alive():
+            notes.append("Blender still busy after %d s (its bake is reused by the next Run)" % budget)
+        elif _ST35.get("error"):
+            notes.append("Blender did not run: " + _ST35["error"])
+    bake = _ST35.get("bake")
+    pats, wts = patterns35(32)
+    bounce, alb = float(CONFIG35.get("BOUNCE", 0.35)), float(CONFIG35["ALBEDO"])
+    if bake and np is not None:
+        try:
+            d, rep = bake["dir"], bake["rep"]
+            sh0, sh1, sun, cal = sky_sh35(np, np.load(os.path.join(d, "sky_off.npy")), np.load(os.path.join(d, "sky_on.npy")), _EL35, CONFIG35["GROUND"])
+            truth, open_ = ao_tiles35(np, np.load(os.path.join(d, "ao.npy")), pats, 7, 8, 16)
+            if abs(open_ / alb - 1.0) > 0.03:
+                raise ValueError("calibration: an open face reads %.4f but its albedo is %.2f" % (open_, alb))
+            fit = ao_fit35(np, truth, pats, wts)
+            live = {"blender": rep.get("blender"), "model": rep["jobs"]["sky"].get("model"), "device": rep.get("device"), "el": _EL35, "sh0": sh_mix35(sh0, sh1, 0.0), "sh1": sh_mix35(sh1, sh1, 0.0),
+                    "sun": [[round(v, 4) for v in s] for s in sun], "fit": fit, "open": round(open_, 5), "ground": [float(v) for v in CONFIG35["GROUND"]], "albedo": alb, "truth": truth}
+            la = rep.get("launcher") or "Blender"
+            say("v35 Blender %s (%s) | Cycles %s | modelled ground + physical sky (%s) x %d sun elevations x (disc off, on): %.1fs | %d voxel-corner tiles, %d cubes: %.1fs%s" % (
+                rep.get("blender"), la, rep.get("device"), live["model"], len(_EL35), rep["jobs"]["sky"].get("s", 0), len(pats), rep["jobs"]["ao"].get("boxes", 0), rep["jobs"]["ao"].get("s", 0),
+                " | reused from the previous Run" if bake.get("cached") else ""))
+            say("v35 sky     panorama self-calibrated: the ground half changes x%.2f when the sun is switched on, the sky half x%.5f; sun at column %d%s | open face reads %.4f for albedo %.2f (unit check)" % (
+                cal["ground_rel"], cal["sky_rel"], cal["sun_column"], " (flipped)" if cal["flipped"] else "", open_, alb))
+        except Exception as e:
+            notes.append("live bake rejected (%s)" % str(e)[:160])
+            live = None
+    src = live or ref
+    if not src:
+        _ST35["tab"] = (None, {"notes": notes + ["no table"]})
+        return _ST35["tab"]
+    mix = sh_mix35(src["sh0"], src["sh1"], bounce)
+    fit = src["fit"]
+    twin = {}
+    if np is not None:
+        try:
+            t0 = time.time()
+            a0, a1, _s = sky_twin35(np, _EL35, CONFIG35["GROUND"])
+            rb, rt = _ratios35(mix), _ratios35(sh_mix35(a0, a1, bounce))
+            xa, xb = np.array([r[1:5] for r in rb]).reshape(-1), np.array([r[1:5] for r in rt]).reshape(-1)
+            twin["sky_r"], twin["sky_d"] = float(np.corrcoef(xa, xb)[0, 1]), float(np.mean(np.abs(xa - xb)))
+            px = 8 if EMSCRIPTEN else 16
+            tw = ao_twin35(np, pats, px, alb, 64 if EMSCRIPTEN else 256)
+            f2 = ao_fit35(np, tw, pats, wts)
+            twin["aov"], twin["aov_d"] = f2["aov"], max(abs(f2["aov"][i] - fit["aov"][i]) for i in range(3))
+            if live is not None and px == 16:
+                twin["field"] = float(np.sqrt(np.mean((tw - live["truth"]) ** 2)))
+            twin["s"] = time.time() - t0
+            tbl = ""
+            if CONFIG35.get("POLARS", True) and not EMSCRIPTEN:
+                try:
+                    import polars as pl
+                    df = pl.DataFrame({"el": [r[0] for r in rb], "blender_sun_side": [r[1] for r in rb], "twin_sun_side": [r[1] for r in rt], "blender_under": [r[4] for r in rb], "twin_under": [r[4] for r in rt]})
+                    q = df.select([(pl.col("blender_sun_side") - pl.col("twin_sun_side")).abs().max().alias("a"), (pl.col("blender_under") - pl.col("twin_under")).abs().max().alias("b")]).row(0)
+                    tbl = " | Polars: worst sun-side gap %.2f, worst underside gap %.2f over %d elevations" % (q[0], q[1], df.height)
+                except Exception:
+                    pass
+            say("v35 twin    NumPy single-scattering atmosphere vs Blender: shape of the ambient light r = %.3f (mean gap %.2f of the top-face irradiance)%s | NumPy ray / box occlusion fits AOV %s (max gap %.3f%s) | %.1fs" % (
+                twin["sky_r"], twin["sky_d"], tbl, f2["aov"][:3], twin["aov_d"], (", picture RMSE %.3f" % twin["field"]) if "field" in twin else "", twin["s"]))
+            if live is not None and (twin["sky_r"] < 0.8 or twin["aov_d"] > 0.12):
+                notes.append("the twin contradicts the live bake (r %.2f, AOV gap %.2f) -> embedded bake" % (twin["sky_r"], twin["aov_d"]))
+                live, src = None, ref
+                if not src:
+                    _ST35["tab"] = (None, {"notes": notes})
+                    return _ST35["tab"]
+                mix, fit = sh_mix35(src["sh0"], src["sh1"], bounce), src["fit"]
+        except Exception as e:
+            notes.append("twin skipped (%s)" % str(e)[:120])
+    if live is not None and ref is not None:
+        try:
+            fs, gap = _FSH_DEFAULT35, 0.0
+            rm = sh_mix35(ref["sh0"], ref["sh1"], bounce)
+            for dt in _PROBES35:
+                ca, cb = cube35(mix, _EL35, _sun35(dt), fs, _W35, 1.0, 1.0), cube35(rm, _EL35, _sun35(dt), fs, _W35, 1.0, 1.0)
+                gap = max(gap, max(abs(ca[d][c] - cb[d][c]) for d in range(6) for c in range(3)))
+            say("v35 regress live bake vs the embedded Blender %s bake: largest ambient-cube gap %.4f over %d probe suns, AOV %s vs %s%s" % (
+                ref.get("blender"), gap, len(_PROBES35), fit["aov"][:3], ref["fit"]["aov"][:3], "" if gap < 0.15 else "  (different sky model / ground: expected)"))
+        except Exception:
+            pass
+    label = ("live Blender %s bake" % live["blender"]) if live else ("embedded Blender %s bake" % src.get("blender"))
+    sky_model = src.get("model")
+    if live is not None and ref is not None and live.get("model") != ref.get("model") and [round(float(v), 4) for v in CONFIG35["GROUND"]] == [round(float(v), 4) for v in ref.get("ground", [])]:
+        mix, sky_model = sh_mix35(ref["sh0"], ref["sh1"], bounce), ref.get("model")       # one reference sky everywhere: the game must not look different because a machine has an older Blender
+        label = "live Blender %s corners + embedded Blender %s sky" % (live["blender"], ref.get("blender"))
+        notes.append("this Blender's sky model (%s) is not the embedded bake's (%s, Blender %s): the sky table comes from the embedded bake so the game looks the same on every machine; the corner table is the live one" % (
+            live.get("model"), ref.get("model"), ref.get("blender")))
+    better = fit["rmse_new"] < fit["rmse_old"] and _aov_ok35(fit["aov"])
+    aov = fit["aov"] if (better and CONFIG35.get("AO", True)) else list(_AOV_OLD35)
+    say("v35 corners %d shapes = %.0f%% of the world's exposed faces | least squares (LAPACK) on %d, hold-out on %d: RMSE %.4f -> %.4f (%+.0f%%) | AOV %s -> %s %s" % (
+        len(pats), 100.0 * fit.get("cover", 0), fit["n_train"], fit["n_val"], fit["rmse_old"], fit["rmse_new"], 100.0 * (fit["rmse_new"] / max(fit["rmse_old"], 1e-9) - 1.0), _AOV_OLD35[:3], fit["aov"][:3],
+        "adopted" if aov != _AOV_OLD35 else ("kept old (CONFIG35['AO'] = False)" if better else "REJECTED (no hold-out gain): old table stays")))
+    tab = {"el": list(_EL35), "sh": mix, "aov": aov, "src": label, "blender": src.get("blender"), "model": sky_model}
+    for n_ in notes:
+        say("v35 note    " + n_)
+    _ST35["tab"] = (tab, {"notes": notes, "live": live is not None, "twin": twin, "fit": fit, "seconds": time.time() - t_all})
+    return _ST35["tab"]
+
+
+# ---------------------------------------------------------------------------------- the page module (JavaScript) and the shader lines (GLSL ES 1.00)
+ATELIER35_JS = r'''/* ---- 19_atelier35.js : MineKaggle v35 "Atelier" - ambient light by direction and voxel-corner occlusion, both measured on a Blender / Cycles path tracer ---- */
+const MK35 = (() => {
+  const D = /*__MK35_DATA__*/null;
+  const MK = {on: false, ambient: false, ao: false, report: {ok: false, why: 'not started'}, stats: {frames: 0, updates: 0}, data: D, now: null, sun: null, aov0: null};
+  try { (typeof window !== 'undefined' ? window : globalThis).MK35 = MK; } catch (e) { /* no global object */ }
+  if (!D) { MK.report.why = 'no table'; return MK; }
+  const AX = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  let FSH = null;
+  try { FSH = AX.map(a => FACES.find(F => F.n[0] === a[0] && F.n[1] === a[1] && F.n[2] === a[2]).sh); } catch (e) { FSH = null; }
+  const sh9 = (x, y, z) => [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3 * z * z - 1), 1.092548 * x * z, 0.546274 * (x * x - y * y)];
+  const row = (el) => {                                                      /* the 9 x 3 irradiance coefficients at a sun elevation (degrees): linear between the baked elevations */
+    const E = D.el, n = E.length;
+    if (el <= E[0]) return D.sh[0];
+    if (el >= E[n - 1]) return D.sh[n - 1];
+    let i = 0; while (i < n - 2 && el > E[i + 1]) i++;
+    const t = (el - E[i]) / (E[i + 1] - E[i]), a = D.sh[i], b = D.sh[i + 1], o = [];
+    for (let k = 0; k < 9; k++) o.push([a[k][0] + (b[k][0] - a[k][0]) * t, a[k][1] + (b[k][1] - a[k][1]) * t, a[k][2] + (b[k][2] - a[k][2]) * t]);
+    return o;
+  };
+  const raw = (sh, sun) => {                                                  /* irradiance on the six faces; the table lives in the sun's frame (x towards the sun, y up) */
+    const hh = Math.hypot(sun[0], sun[2]), hx = hh > 1e-6 ? sun[0] / hh : 1, hz = hh > 1e-6 ? sun[2] / hh : 0, out = [];
+    for (const a of AX) {
+      const Y = sh9(a[0] * hx + a[2] * hz, a[1], -a[0] * hz + a[2] * hx), e = [0, 0, 0];
+      for (let c = 0; c < 3; c++) { let s = 0; for (let i = 0; i < 9; i++) s += sh[i][c] * Y[i]; e[c] = s; }
+      out.push(e);
+    }
+    return out;
+  };
+  MK.cube = (sun, fsh, s, chroma) => {                                        /* the same law as cube35() in the cell: exposure-neutral per channel, 1 at night */
+    const f = fsh || FSH, w = D.w, S = (s === undefined) ? D.s : s, CH = (chroma === undefined) ? D.chroma : chroma;
+    const el = Math.asin(Math.max(-1, Math.min(1, sun[1]))) * 180 / Math.PI, E = raw(row(el), sun);
+    const t = Math.max(0, Math.min(1, (sun[1] + 0.14) / 0.16)), k = t * t * (3 - 2 * t);
+    let den = 0; for (let d = 0; d < 6; d++) den += w[d] * f[d];
+    const v = [];
+    for (let d = 0; d < 6; d++) {
+      const q = [0, 1, 2].map(c => Math.pow(Math.max(E[d][c], 1e-6) / f[d], S));
+      const y = 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2];
+      v.push(q.map(x => y * Math.pow(x / y, CH)));
+    }
+    const out = AX.map(() => [1, 1, 1]);
+    for (let c = 0; c < 3; c++) {
+      let z = 0; for (let d = 0; d < 6; d++) z += w[d] * f[d] * v[d][c];
+      z = den / z;
+      for (let d = 0; d < 6; d++) out[d][c] = Math.max(0.4, Math.min(1.8, 1 + (v[d][c] * z - 1) * k));
+    }
+    return out;
+  };
+  const audit = () => {                                                       /* nothing is enabled before the page has re-derived the numbers itself */
+    const R = MK.report, fin = (x) => typeof x === 'number' && isFinite(x);
+    if (!Array.isArray(D.el) || !Array.isArray(D.sh) || D.el.length !== D.sh.length || D.el.length < 2) return 'table shape';
+    for (let i = 0; i < D.sh.length; i++) {
+      if (i && !(D.el[i] > D.el[i - 1])) return 'elevations not ascending';
+      if (!Array.isArray(D.sh[i]) || D.sh[i].length !== 9) return 'table shape';
+      for (const k of D.sh[i]) if (!Array.isArray(k) || k.length !== 3 || !k.every(fin)) return 'table not finite';
+    }
+    if (!FSH || FSH.length !== 6 || !FSH.every(fin)) return 'face shade table not found';
+    for (let d = 0; d < 6; d++) if (Math.abs(FSH[d] - D.fsh[d]) > 1e-9) return 'face shade table differs from the one Python read';
+    let worst = 0;
+    for (const p of D.probe) { const c = MK.cube(p.sun, D.fsh); for (let d = 0; d < 6; d++) for (let k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(c[d][k] - p.cube[d][k])); }
+    R.probeGap = worst;
+    if (!(worst < 1e-6)) return 'Python and JavaScript disagree on the ambient cube (' + worst + ')';
+    let neutral = 0, den = 0, tested = 0; for (let d = 0; d < 6; d++) den += D.w[d] * FSH[d];
+    for (const p of D.probe) {                                                /* exposure-neutral by construction: wherever the clamp is idle the face-weighted mean ambient is the old one */
+      const c = MK.cube(p.sun, D.fsh); let clamped = false;
+      for (const f of c) for (const x of f) if (x <= 0.4 + 1e-9 || x >= 1.8 - 1e-9) clamped = true;
+      if (clamped) continue; tested++;
+      for (let k = 0; k < 3; k++) { let m = 0; for (let d = 0; d < 6; d++) m += D.w[d] * FSH[d] * c[d][k]; neutral = Math.max(neutral, Math.abs(m / den - 1)); }
+    }
+    R.neutral = neutral; R.neutralProbes = tested;
+    if (!(neutral < 1e-6)) return 'ambient cube is not exposure-neutral (' + neutral + ')';
+    for (const f of MK.cube([0.9, -0.3, 0.3], D.fsh)) for (const x of f) if (Math.abs(x - 1) > 1e-12) return 'the night must be exactly v34';
+    const a = D.aov;
+    if (!Array.isArray(a) || a.length !== 4 || !a.every(fin) || !(a[0] >= 0.15 && a[0] <= a[1] && a[1] <= a[2] && a[2] <= 1 && a[3] === 1)) return 'AO table not monotone';
+    return '';
+  };
+  let why = '';
+  try { why = audit(); } catch (e) { why = 'audit crashed: ' + (e && e.message || e); }
+  MK.export = () => ({report: MK.report, probes: (D.probe || []).map(p => { try { return MK.cube(p.sun, D.fsh); } catch (e) { return null; } }), aov: (typeof AOV !== 'undefined') ? Array.from(AOV) : null, aov0: MK.aov0, fsh: FSH, ambient: MK.ambient, on: MK.on, ao: MK.ao});
+  if (why) { MK.report.ok = false; MK.report.why = why; try { console.warn('[MK35] layer off (' + why + ') -> exact v34 light'); } catch (e) { /* no console */ } return MK; }
+  MK.on = true; MK.report.ok = true; MK.report.why = ''; MK.report.src = D.src;
+  /* 1 voxel corners: the path-traced table replaces the hand-tuned constants (same array object: every mesher reads it; nothing has been meshed yet) */
+  try { if (D.aoOn && typeof AOV !== 'undefined' && Array.isArray(AOV) && AOV.length === 4) { MK.aov0 = AOV.slice(); for (let i = 0; i < 4; i++) AOV[i] = D.aov[i]; MK.ao = true; } } catch (e) { MK.ao = false; }
+  MK.report.ao = MK.ao;
+  /* 2 ambient cube: uploaded right after the v18 uniforms of the world program */
+  let pref = '1'; try { pref = localStorage.getItem('mk35_ambient') || '1'; } catch (e) { /* storage blocked */ }
+  MK.ambient = D.s > 0 && pref !== '0';
+  const LOC = new WeakMap(), flat = new Float32Array(18); let lastKey = '';
+  const upload = (gl, U) => {
+    let L = LOC.get(U);
+    if (!L) {
+      const p = gl.getParameter(gl.CURRENT_PROGRAM);
+      L = {c: p ? gl.getUniformLocation(p, 'uC35') : null, l: p ? gl.getUniformLocation(p, 'uL35') : null}; LOC.set(U, L);
+      MK.report.programs = (MK.report.programs | 0) + 1; if (L.c && L.l) MK.report.shader = true; else if (MK.report.shader === undefined) MK.report.shader = false;
+    }
+    if (!L.c || !L.l) return;
+    const s = MK.sun;
+    if (!MK.on || !MK.ambient || !s) { gl.uniform1f(L.l, 0); return; }
+    const t = Math.max(0, Math.min(1, (s[1] + 0.14) / 0.16)), k = t * t * (3 - 2 * t);
+    if (k <= 0) { gl.uniform1f(L.l, 0); MK.now = null; return; }
+    const key = Math.round(s[0] * 4000) + ',' + Math.round(s[1] * 4000) + ',' + Math.round(s[2] * 4000);
+    if (key !== lastKey) { lastKey = key; const c = MK.cube(s); for (let d = 0; d < 6; d++) for (let j = 0; j < 3; j++) flat[d * 3 + j] = c[d][j]; MK.now = c; MK.stats.updates++; }
+    gl.uniform3fv(L.c, flat); gl.uniform1f(L.l, k); MK.stats.frames++;
+  };
+  try {
+    if (typeof MK18 !== 'undefined' && MK18 && typeof MK18.uni === 'function') {
+      const prev = MK18.uni;
+      MK18.uni = function (gl, U, fr) { const r = prev.apply(this, arguments); try { upload(gl, U); } catch (e) { MK.on = false; MK.report.ok = false; MK.report.why = 'uniform upload: ' + (e && e.message || e); } return r; };
+      MK.report.hook = MK18.uni !== prev;
+    } else { MK.report.hook = false; }
+  } catch (e) { MK.report.hook = false; }
+  try {
+    if (typeof Renderer === 'function' && typeof Renderer.prototype.skyParams === 'function') {
+      const prevSky = Renderer.prototype.skyParams;
+      Renderer.prototype.skyParams = function (t) { const sp = prevSky.call(this, t); try { MK.sun = sp && sp.sun; } catch (e) { /* keep the last sun */ } return sp; };
+      MK.report.sun = true;
+    } else { MK.report.sun = false; }
+  } catch (e) { MK.report.sun = false; }
+  if (!MK.report.hook || !MK.report.sun) MK.report.note = 'uniform hook or sky hook absent: the ambient cube stays idle (exact v34 ambient)';
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2600); } catch (e) { /* HUD not ready */ } };
+  try {
+    if (typeof addEventListener === 'function') addEventListener('keydown', (e) => {
+      if (e.code !== 'KeyL' || !e.altKey || e.ctrlKey || e.metaKey) return;
+      e.preventDefault(); MK.ambient = !MK.ambient; lastKey = '';
+      try { localStorage.setItem('mk35_ambient', MK.ambient ? '1' : '0'); } catch (x) { /* storage blocked */ }
+      toast(MK.ambient ? 'v35 Atelier ON: ambient light by direction (Blender / Cycles table: sky above, bounce below)' : 'v35 Atelier OFF: flat ambient (v34)');
+    });
+  } catch (e) { /* no window */ }
+  return MK;
+})();
+'''
+
+_GLSL35_UNI = ("#ifdef V14\n"
+               "uniform vec3 uC35[6]; uniform float uL35;   /* v35 Atelier: ambient cube = irradiance of sky + ground by direction (Blender / Cycles table); uL35 = day fade (0 = exactly v34) */\n"
+               "#endif\n")
+_GLSL35_BODY = ("#ifdef V14\n"
+                " if(uL35>0.001&&uPass<0.5){ vec3 q35=N*N; vec3 a35=q35.x*(N.x>0.0?uC35[0]:uC35[1])+q35.y*(N.y>0.0?uC35[2]:uC35[3])+q35.z*(N.z>0.0?uC35[4]:uC35[5]);\n"
+                "   vec3 s35=uSkyTint*sk*0.80; float g35=smoothstep(-0.02,0.06,dot(s35+sun*0.62-vec3(1.18,0.9,0.62)*bl,vec3(0.3333)));\n"
+                "   lc+=s35*(a35-1.0)*g35;   /* the sky term of lc, re-weighted by direction (only where the sky, not a torch, lights the face) */\n"
+                "   vec3 h35=mix(uHorC, uZenC, clamp(0.5+0.5*N.y, 0.0, 1.0)); h35/=max(dot(h35, vec3(0.299,0.587,0.114)), 0.05);\n"
+                "   lc/=mix(vec3(1.0), mix(vec3(1.0), clamp(h35, vec3(0.7), vec3(1.5)), 0.30*clamp(sk*2.2, 0.0, 1.0)*(1.0-0.7*clamp(ndl, 0.0, 1.0))), uL35); }   /* the v14 hemisphere tint below is superseded by the measured cube */\n"
+                "#endif\n")
+_FS_HEAD35 = "const FS_WORLD = `#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
+_LC_ANCHOR35 = "\n lc*=mix(0.84,1.04,rel);"
+
+
+def _faces35(text):
+    m = re.search(r"const FACES = \[(.*?)\n\];", text, re.S)
+    out = {}
+    if m:
+        for n_, sh in re.findall(r"\{n:\s*\[\s*(-?\d\s*,\s*-?\d\s*,\s*-?\d)\s*\][^}]*?sh:\s*([0-9.]+)\s*\}", m.group(1)):
+            out[tuple(int(v) for v in n_.split(","))] = float(sh)
+    return [out[a] for a in _AX35] if len(out) == 6 and all(a in out for a in _AX35) else None
+
+
+def transform35(original, cfg, tab):
+    """(patched page source, info).  Pure text -> text, insertion only: no existing line is edited, so every later layer still finds its anchors exactly once."""
+    cand = original
+    if "uC35" in cand or "MK35" in cand:
+        raise ValueError("page already carries a v35 module")
+    fsh = _faces35(cand)
+    if not fsh:
+        raise ValueError("face shade table (const FACES) not found or changed")
+    for name, txt in (("FS_WORLD head", _FS_HEAD35), ("light anchor", _LC_ANCHOR35), ("boot()", "\nboot();\n")):
+        if cand.count(txt) != 1:
+            raise ValueError("anchor '%s' found x%d, wanted 1 (core changed) - refusing partial patch" % (name, cand.count(txt)))
+    for need in ("function boot(", "class Renderer", "skyParams(dayTime)"):
+        if cand.count(need) != 1:
+            raise ValueError("page core layout unexpected: %r found x%d, wanted 1" % (need, cand.count(need)))
+    ao_anchor = cand.count("const AOV = [0.42, 0.62, 0.82, 1.0];") == 1
+    s, chroma = max(0.0, min(1.0, float(cfg.get("AMBIENT", 0.6)))), max(0.0, min(1.0, float(cfg.get("CHROMA", 0.6))))
+    probes = []
+    for dt in _PROBES35:
+        sun = [round(v, 9) for v in _sun35(dt)]
+        probes.append({"t": dt, "sun": sun, "cube": cube35(tab["sh"], tab["el"], sun, fsh, _W35, s, chroma)})
+    data = {"el": tab["el"], "sh": tab["sh"], "w": _W35, "s": s, "chroma": chroma, "fsh": fsh, "aov": tab["aov"], "aoOn": bool(ao_anchor and tab["aov"] != _AOV_OLD35), "probe": probes, "src": tab["src"]}
+    js = ATELIER35_JS.replace("/*__MK35_DATA__*/null", json.dumps(data, separators=(",", ":")))
+    if "'''" in js or '"""' in js or "</script" in js.lower():
+        raise ValueError("module text unsafe for embedding")
+    cand = cand.replace(_FS_HEAD35, _FS_HEAD35 + _GLSL35_UNI, 1)
+    cand = cand.replace(_LC_ANCHOR35, "\n" + _GLSL35_BODY + _LC_ANCHOR35[1:], 1)
+    cand = cand.replace("\nboot();\n", "\n" + js + "\nboot();\n", 1)
+    return cand, {"fsh": fsh, "probes": probes, "data": data, "ao_anchor": ao_anchor, "s": s, "chroma": chroma}
+
+
+def _glsl35(tool, text, defs):
+    """glslangValidator on FS_WORLD of a page text (GLSL ES 1.00).  (ok | None, message)."""
+    import tempfile
+    m = re.search(r"const FS_WORLD = `(.*?)`;", text, re.S)
+    if not m or "${" in m.group(1):
+        return None, "FS_WORLD not a plain string"
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "w.frag")
+        open(p, "w", encoding="utf-8").write("#version 100\n#extension GL_OES_standard_derivatives : enable\n" + defs + m.group(1))
+        r = _sp32.run([tool, "-S", "frag", p], stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=90)
+        return r.returncode == 0, r.stdout.strip()[-400:]
+
+
+_DEFS35 = (("v9", "#define HQ 1\n#define V9 1\n#define V6 1\n"), ("v14", "#define HQ 1\n#define V9 1\n#define V6 1\n#define V14 1\n"))
+
+
+def _glsl35_prove(ns17, before, after):
+    if EMSCRIPTEN:
+        return None
+    try:
+        tool = ns17["glslang"]()
+        if not tool:
+            return None
+        res = {}
+        for vname, defs in _DEFS35:
+            b, _mb = _glsl35(tool, before, defs)
+            a, ma = _glsl35(tool, after, defs)
+            if b is True and a is False:
+                raise ValueError("glslangValidator rejects the v35 shader lines (%s): %s" % (vname, ma))
+            res[vname] = a
+        return all(v is True for v in res.values())
+    except ValueError:
+        raise
+    except Exception as e:
+        say("v35 GLSL proof skipped (%s)" % str(e)[:100])
+        return None
+
+
+_CACHE35 = {}
+_PREV_PATCH_FOR_35 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_35(ns17, src)
+    if not CONFIG35.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE35:
+        return _CACHE35[key]
+    out = original
+    try:
+        _ST35["ns17"] = ns17
+        tab, info = tables35()
+        if not tab:
+            raise ValueError("no light table: %s" % "; ".join(info.get("notes") or ["?"]))
+        cand, tinfo = transform35(original, CONFIG35, tab)
+        builtins.compile(cand, "mc-v35", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        glsl = _glsl35_prove(ns17, original, cand)
+        noon = tinfo["probes"][2]["cube"]
+        say("v35 Atelier layer: %s | ambient cube at noon: top %s, sun-side wall %s, underside %s (x the old flat ambient; strength %.2f, sun-lit ground share %.2f, chroma %.2f) | corner table %s | insertion-only patch: 3 anchors, 0 lines edited | page JS syntax %s | GLSL ES 1.00 proof %s | Alt+L = A/B" % (
+            tab["src"], [round(v, 2) for v in noon[2]], [round(v, 2) for v in noon[0]], [round(v, 2) for v in noon[3]], tinfo["s"], float(CONFIG35.get("BOUNCE", 0.35)), tinfo["chroma"],
+            tab["aov"][:3] if tinfo["data"]["aoOn"] else "unchanged", "OK" if syntax else "not checked", "OK" if glsl else ("not available here" if glsl is None else "FAILED")))
+        _ST35["applied"] = {"probes": tinfo["probes"], "data": tinfo["data"], "tab": tab}
+        out = cand
+    except Exception as exc:
+        say("v35 layer not applied (%s) -> the verified v34 game runs unchanged" % str(exc)[:240])
+    _CACHE35[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- proof after the run: the FINAL page (every later layer applied) - glslang, node, C; then the world picture
+_C35 = r'''
+#include <stdio.h>
+#include <math.h>
+static void sh9(double x, double y, double z, double *Y) { Y[0] = 0.282095; Y[1] = 0.488603 * y; Y[2] = 0.488603 * z; Y[3] = 0.488603 * x; Y[4] = 1.092548 * x * y; Y[5] = 1.092548 * y * z;
+  Y[6] = 0.315392 * (3.0 * z * z - 1.0); Y[7] = 1.092548 * x * z; Y[8] = 0.546274 * (x * x - y * y); }
+int main(void) {
+  static double el[64], sh[64][9][3]; double w[6], f[6], s, ch; int n, np, i, k, c, d, p;
+  static const double AX[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+  if (scanf("%d %d %lf %lf", &n, &np, &s, &ch) != 4 || n < 2 || n > 64) return 1;
+  for (i = 0; i < n; i++) if (scanf("%lf", &el[i]) != 1) return 1;
+  for (i = 0; i < n; i++) for (k = 0; k < 9; k++) for (c = 0; c < 3; c++) if (scanf("%lf", &sh[i][k][c]) != 1) return 1;
+  for (d = 0; d < 6; d++) if (scanf("%lf", &w[d]) != 1) return 1;
+  for (d = 0; d < 6; d++) if (scanf("%lf", &f[d]) != 1) return 1;
+  for (p = 0; p < np; p++) {
+    double sun[3], r[9][3], E[6][3], v[6][3], Y[9], e, t, kf, hh, hx, hz, den = 0.0;
+    if (scanf("%lf %lf %lf", &sun[0], &sun[1], &sun[2]) != 3) return 1;
+    e = asin(fmax(-1.0, fmin(1.0, sun[1]))) * 180.0 / 3.14159265358979323846;
+    if (e <= el[0]) i = -1; else if (e >= el[n - 1]) i = -2; else { i = 0; while (i < n - 2 && e > el[i + 1]) i++; }
+    for (k = 0; k < 9; k++) for (c = 0; c < 3; c++) {
+      if (i == -1) r[k][c] = sh[0][k][c]; else if (i == -2) r[k][c] = sh[n - 1][k][c];
+      else { double tt = (e - el[i]) / (el[i + 1] - el[i]); r[k][c] = sh[i][k][c] + (sh[i + 1][k][c] - sh[i][k][c]) * tt; } }
+    hh = hypot(sun[0], sun[2]); hx = hh > 1e-6 ? sun[0] / hh : 1.0; hz = hh > 1e-6 ? sun[2] / hh : 0.0;
+    for (d = 0; d < 6; d++) { sh9(AX[d][0] * hx + AX[d][2] * hz, AX[d][1], -AX[d][0] * hz + AX[d][2] * hx, Y);
+      for (c = 0; c < 3; c++) { E[d][c] = 0.0; for (k = 0; k < 9; k++) E[d][c] += r[k][c] * Y[k]; } }
+    t = fmax(0.0, fmin(1.0, (sun[1] + 0.14) / 0.16)); kf = t * t * (3.0 - 2.0 * t);
+    for (d = 0; d < 6; d++) { double y; den += w[d] * f[d]; for (c = 0; c < 3; c++) v[d][c] = pow(fmax(E[d][c], 1e-6) / f[d], s);
+      y = 0.2126 * v[d][0] + 0.7152 * v[d][1] + 0.0722 * v[d][2]; for (c = 0; c < 3; c++) v[d][c] = y * pow(v[d][c] / y, ch); }
+    for (c = 0; c < 3; c++) { double z = 0.0; for (d = 0; d < 6; d++) z += w[d] * f[d] * v[d][c]; z = den / z;
+      for (d = 0; d < 6; d++) E[d][c] = fmax(0.4, fmin(1.8, 1.0 + (v[d][c] * z - 1.0) * kf)); }
+    for (d = 0; d < 6; d++) printf("%.12f %.12f %.12f\n", E[d][0], E[d][1], E[d][2]);
+  }
+  return 0;
+}
+'''
+
+
+def _c_twin35(work, data):
+    import shutil
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        return None
+    src, exe = os.path.join(work, "cube35.c"), os.path.join(work, "cube35")
+    open(src, "w").write(_C35)
+    r = _sp32.run([cc, "-O2", "-o", exe, src, "-lm"], stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("gcc: " + r.stdout[-200:])
+    nums = [len(data["el"]), len(data["probe"]), repr(data["s"]), repr(data["chroma"])] + [repr(float(e)) for e in data["el"]]
+    nums += [repr(float(v)) for row in data["sh"] for k in row for v in k] + [repr(v) for v in data["w"]] + [repr(v) for v in data["fsh"]]
+    nums += [repr(v) for p in data["probe"] for v in p["sun"]]
+    r = _sp32.run([exe], input=" ".join(str(x) for x in nums) + "\n", stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=60)
+    vals = [float(x) for x in r.stdout.split()]
+    want = [v for p in data["probe"] for f in p["cube"] for v in f]
+    if len(vals) != len(want):
+        raise RuntimeError("C twin printed %d numbers, wanted %d" % (len(vals), len(want)))
+    return max(abs(a - b) for a, b in zip(vals, want))
+
+
+def _still35(path, html):
+    """The world itself: the baked voxels around the spawn -> Blender mesh -> Cycles.  world35.png + world35.blend next to the page, picture shown under the game."""
+    if not CONFIG35.get("STILL", True) or not CONFIG35.get("BLENDER", True):
+        return None
+    th = _ST35.get("thread")
+    if th is not None and th.is_alive():
+        say("v35 world   picture skipped: Blender is still being installed in the background - press Run again, the picture takes seconds once Blender is there")
+        return None
+    if not _ST35.get("bake") and _ST35.get("error"):
+        say("v35 world   picture skipped: Blender did not run (%s).  Kaggle: switch Internet ON in the notebook settings (once), or set CONFIG35['BLENDER_PATH']" % _ST35["error"][:140])
+        return None
+    import numpy as np, shutil
+    la = _ST35.get("launcher") or _acquire35()
+    m, bm = re.search(r'"world":"([A-Za-z0-9+/=]+)"', html), re.search(r'"bake":(\{[^{}]*\})', html)
+    if not m or not bm:
+        say("v35 world   picture skipped: the page carries no baked terrain (pure-JS world)")
+        return None
+    bk = json.loads(bm.group(1))
+    n = int(bk["n"])
+    a = np.frombuffer(zlib.decompress(base64.b64decode(m.group(1))), np.uint8)
+    if a.size != n * n * 16384:
+        raise ValueError("baked world has an unexpected size")
+    a = a.reshape(n, n, 16, 16, 64).transpose(0, 2, 1, 3, 4).reshape(n * 16, n * 16, 64)       # [x, z, y]
+    sp = re.search(r'"spawn":\[(-?\d+),(-?\d+)', html)
+    sx, sz = (int(sp.group(1)), int(sp.group(2))) if sp else (0, 0)
+    R = max(16, min(96, int(CONFIG35.get("REGION", 44))))
+    ix, iz = min(max(sx - int(bk["cx0"]) * 16, R), n * 16 - R), min(max(sz - int(bk["cz0"]) * 16, R), n * 16 - R)
+    work = os.path.join(_work35(), "still")
+    os.makedirs(work, exist_ok=True)
+    np.save(os.path.join(work, "world.npy"), np.ascontiguousarray(a[ix - R:ix + R, iz - R:iz + R]))
+    size = list(CONFIG35.get("STILL_SIZE") or [960, 540])
+    job = {"work": work, "threads": 0, "gpu": bool(CONFIG35.get("GPU", True)),
+           "still": {"w": int(size[0]), "h": int(size[1]), "samples": int(CONFIG35.get("STILL_SAMPLES", 64)), "water": [7, 8], "palette": _PALETTE35, "blend": True}}
+    t = time.time()
+    rep = _blender_run35(la, job, "still", 1800)
+    js = (rep.get("jobs") or {}).get("still") or {}
+    if not js.get("ok"):
+        raise RuntimeError(str(js.get("error"))[:240])
+    outdir = os.path.dirname(path) if path else os.getcwd()
+    png = os.path.join(outdir, "world35.png")
+    shutil.copyfile(os.path.join(work, "world35.png"), png)
+    blend = ""
+    if js.get("blend") and os.path.isfile(js["blend"]):
+        blend = os.path.join(outdir, "world35.blend")
+        shutil.copyfile(js["blend"], blend)
+    say("v35 world   %d x %d x 64 voxels around the spawn -> Blender mesh of %d faces (exposed faces only, vertex colours, water material) | metered like a camera, Cycles %s, %d samples, %s sky, %s view | %s (%.0f KB)%s | %.1fs" % (
+        2 * R, 2 * R, js.get("faces", 0), rep.get("device"), js.get("samples", 0), js.get("sky"), js.get("view"), png, os.path.getsize(png) / 1024.0,
+        (" + %s (%.1f MB, open it in Blender)" % (blend, os.path.getsize(blend) / 1048576.0)) if blend else "", time.time() - t))
+    try:
+        from IPython.display import display, HTML
+        b64 = base64.b64encode(open(png, "rb").read()).decode("ascii")
+        display(HTML('<div style="font:13px/1.5 system-ui,sans-serif;color:#cfe;background:#10151c;border-radius:10px;padding:10px 14px;margin-top:8px"><b>MineKaggle v35 Atelier</b> &middot; this world (seed terrain around the spawn), '
+                     'modelled in Blender %s and path-traced by Cycles: %d faces, %d samples, %s. Files next to the page: world35.png, world35.blend'
+                     '<img alt="Blender render of the world" src="data:image/png;base64,%s" style="width:100%%;max-width:%dpx;border-radius:8px;margin-top:8px;display:block"></div>' % (
+                         rep.get("blender"), js.get("faces", 0), js.get("samples", 0), rep.get("device"), b64, int(size[0]))))
+    except Exception:
+        pass
+    return png
+
+
+def verify35(ns=None):
+    if not CONFIG35.get("ENABLED", True):
+        return None
+    if EMSCRIPTEN:
+        say("v35 proof: the page re-derives the ambient cube of 6 probe suns (Python == JavaScript), checks exposure neutrality, the night and the corner table before it enables the layer (window.MK35.report). "
+            "Blender, glslang, node and the C twin run on Kaggle, not in a tab: this game is lit by the embedded Blender bake")
+        return None
+    path, html, out = None, "", {"problems": [], "engines": ["Python"]}
+    try:
+        path = _pages33()
+        html = open(path, encoding="utf-8").read() if path else ""
+    except Exception:
+        pass
+    ap = _ST35.get("applied")
+    if ap and CONFIG35.get("VERIFY", True):
+        t0 = time.time()
+        try:
+            import shutil
+            problems, engines = out["problems"], out["engines"]
+            body = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "function buildAtlas()" in s]
+            if not body or "MK35" not in body[0]:
+                raise RuntimeError("the written page does not contain the v35 module")
+            body = body[0]
+            glsl = "not available"
+            try:
+                tool = _ST35["ns17"]["glslang"]()
+                if tool:
+                    ok, msg = _glsl35(tool, body, _DEFS35[1][1])
+                    if ok is False:                                # who is to blame?  the same shader without the v35 lines
+                        ok0, _m0 = _glsl35(tool, body.replace(_GLSL35_UNI, "", 1).replace(_GLSL35_BODY, "", 1), _DEFS35[1][1])
+                        if ok0:
+                            problems.append("FINAL world shader rejected because of the v35 lines (the page falls back to its v13 program by itself): %s" % msg[-160:])
+                        glsl = "final shader does not compile (not caused by v35)" if not ok0 else "REJECTED"
+                    elif ok:
+                        glsl = "final world shader (every layer applied, V14 variant) compiles as GLSL ES 1.00"
+                        engines.append("glslang")
+            except Exception as e:
+                glsl = "skipped (%s)" % str(e)[:60]
+            node, line = shutil.which("node"), "node missing"
+            if node:
+                work = _tf32.mkdtemp(prefix="mk35_")
+                cut = body.rindex("\nboot();")
+                open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut] + "\nconsole.log('@@MK35' + JSON.stringify(MK35.export()));\n")
+                open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(STUB32_JS)
+                r = _sp32.run([node, os.path.join(work, "run.js"), os.path.join(work, "page.js")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=180)
+                got = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK35")]
+                if not got:
+                    raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+                data = json.loads(got[-1][6:])
+                rep = data["report"]
+                if not rep.get("ok"):
+                    problems.append("the page switched the layer off: %s" % rep.get("why"))
+                want = [v for p in ap["probes"] for f in p["cube"] for v in f]
+                have = [v for p in (data.get("probes") or []) for f in (p or []) for v in f]
+                gap = max(abs(a - b) for a, b in zip(want, have)) if len(want) == len(have) and want else 9.0
+                if gap > 1e-6:
+                    problems.append("ambient cube: page != Python (%.2e)" % gap)
+                if ap["data"]["aoOn"] and [round(v, 6) for v in (data.get("aov") or [])] != [round(v, 6) for v in ap["tab"]["aov"]]:
+                    problems.append("corner table in the page %s != %s" % (data.get("aov"), ap["tab"]["aov"]))
+                if not rep.get("hook") or not rep.get("sun"):
+                    problems.append("uniform / sky hook missing in the page (ambient cube idle)")
+                engines.append("JavaScript (node)")
+                line = "page == Python on %d probe suns x 6 faces x RGB (max gap %.1e), exposure-neutral to %.1e on %d day probes, night exactly 1, hooks %s, corner table in the mesher %s (was %s)" % (
+                    len(ap["probes"]), gap, rep.get("neutral", -1), rep.get("neutralProbes", 0), "ok" if rep.get("hook") and rep.get("sun") else "MISSING", data.get("aov"), data.get("aov0"))
+                if CONFIG35.get("NATIVE", True):
+                    try:
+                        cg = _c_twin35(work, ap["data"])
+                        if cg is not None:
+                            engines.append("C")
+                            if cg > 1e-9:
+                                problems.append("ambient cube: C != Python (%.2e)" % cg)
+                            line += " | C twin max gap %.1e" % cg
+                    except Exception as e:
+                        line += " | C twin skipped (%s)" % str(e)[:60]
+            say("v35 proof: %s | %s | engines: %s%s | %.1fs" % (line, glsl, ", ".join(engines), (" | PROBLEMS: " + "; ".join(problems)) if problems else "", time.time() - t0))
+        except Exception as e:
+            say("v35 proof skipped (%s)" % str(e)[:200])
+    try:
+        out["still"] = _still35(path, html)
+    except Exception as e:
+        say("v35 world   picture skipped (%s)" % str(e)[:200])
+    return out
+
+
+_RUN_V18_FOR_35 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_35()
+    verify35(ns)
+    return ns
+
+
+_start35()
+say("v35 preflight: v34 retained; Atelier = Blender / Cycles as the referee of the world's light (ambient cube from a path-traced sky + ground, corner occlusion fitted to path-traced cubes, the world itself modelled and rendered) armed; "
+    "Blender %s; insertion-only patch, page audit, full rollback; world / saves / recipes untouched" % ("runs in the browser tab's place as an embedded bake" if EMSCRIPTEN else ("starts in the background now" if _ST35.get("thread") else "is switched off (embedded bake)")))
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -12551,3 +14092,4 @@ NS31 = NS21  # v31 Aqua namespace alias (same run: the layer wraps patch_core18)
 NS32 = NS21  # v32 Distinct namespace alias
 NS33 = NS21  # v33 Verdant namespace alias (same run: the layer wraps patch_core18)
 NS34 = NS21  # v34 Ascent namespace alias (same run: the layer wraps patch_core18)
+NS35 = NS21  # v35 Atelier namespace alias (same run: the layer wraps patch_core18)
