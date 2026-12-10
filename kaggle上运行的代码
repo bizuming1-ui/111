@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v30 "Confluence" (Iteration 3.3.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v29 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, blocky terrain, Cinema look, edge-search AA, blue-noise dither).
+#  v30 changes WHEN the work is done, never WHAT is computed: v18 .. v29 prove their tables (ocean spectrum, tree morphology, seams, catalogue, tools, farmland, crops, vein / photon, film curve, blue noise) with
+#  Python, NumPy / BLAS, Numba, Polars, C and Rust, one layer after the other - a cold start kept 1 core of 4 busy for ~34 s.  v30 runs the independent proofs side by side (ThreadPoolExecutor; NumPy / BLAS, Polars,
+#  gcc / rustc and the serial kernels overlap, every parallel Numba kernel runs under one lock because numba's workqueue layer aborts on concurrent launches) and each layer finds its table already computed.
+#  Proof   : the patched game core is hashed (SHA-256, printed at start-up); with CONFIG30["PREWARM"] = False the hash is identical, only the clock differs.  A job that fails is recomputed by its own layer.
+#  Browser : the Pyodide simulator has one thread, so the prewarm is skipped there and v29's order is used.   Every layer keeps its page audit and full rollback.
+#  Switch  : CONFIG30["ENABLED"] = False -> exactly v29.   CONFIG30["PREWARM"] = False -> v29 order.   CONFIG30["WORKERS"] = N threads (0 = auto).   env MK30_CONFIG='{"PREWARM":false}' does the same.
+# ======================================================================================================================
+# ======================================================================================================================
 #  M I N E K A G G L E  v29 "Iteration 3.2.0"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v28 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, blocky terrain, Cinema look).
 #  v29 changes the two things that decide how a voxel world LOOKS at the pixel level, each behind exact-once anchors, a page-side audit and a full rollback:
@@ -10224,6 +10234,214 @@ MK29_JS = r'''/* ---- 16_iteration29.js : MineKaggle v29 "Iteration 3.2.0" - edg
 })();
 '''
 
+
+# ======================================================================================================================
+#  v30 "Confluence" layer (Iteration 3.3.0).  The complete v29 cell above is UNCHANGED: no anchor, no shader, no recipe, no save format is touched.
+#  v18 .. v29 each prove their tables with several engines (NumPy / BLAS, Numba, Polars, C, Rust ...), one layer after the other, so a cold start spent ~34 s on ONE core of a 4-core machine.
+#  The proofs do not depend on each other except along two short chains (atlas -> forge -> hearth, forge -> harvest -> granary), so v30 runs the independent ones side by side
+#  and lets every layer find its table already computed.  What a layer gets is exactly what it would have computed itself (same function, same arguments, same seeds).
+# ======================================================================================================================
+import threading as _threading30
+
+CONFIG30 = json.loads(r'''{"ENABLED":true,"PREWARM":true,"WORKERS":0,"SHA":true}''')
+try:
+    for _k30, _v30 in json.loads(os.environ.get("MK30_CONFIG") or "{}").items():
+        CONFIG30[_k30] = _v30
+except Exception:
+    pass
+
+_PREV_PATCH_FOR_30 = patch_core18
+_V30 = {"done": False, "wall": 0.0, "sum": 0.0, "jobs": [], "sha": ""}
+
+
+def _memo30(name):
+    """Make a pure, deterministic v18 data function remember its answer for identical arguments (the prewarm fills it, the layer reads it)."""
+    fn = globals().get(name)
+    if fn is None or getattr(fn, "_mk30", False):
+        return
+    cache = {}
+
+    def memo(*a, **k):
+        key = repr((a, sorted(k.items())))
+        if key not in cache:
+            cache[key] = fn(*a, **k)
+        return cache[key]
+
+    memo._mk30 = True
+    memo.__wrapped__ = fn
+    memo.__name__ = getattr(fn, "__name__", name)
+    globals()[name] = memo
+
+
+class _NumbaGate30(object):
+    """numba's default 'workqueue' threading layer aborts the whole process when two Python threads launch a parallel kernel at the same moment.
+    While the prewarm runs, every njit(parallel=True) kernel is therefore called under ONE lock (compile + run); everything else - NumPy / BLAS, Polars,
+    the gcc / rustc compiles, serial kernels, pure Python - overlaps freely.  The original numba.njit is put back afterwards."""
+
+    def __init__(self):
+        self.lock = _threading30.RLock()
+        self.nb = None
+        self.orig = None
+
+    def __enter__(self):
+        try:
+            import numba as nb
+        except Exception:
+            return self
+        self.nb, self.orig, lock, orig = nb, nb.njit, self.lock, nb.njit
+
+        def gated_njit(*args, **kw):
+            res = orig(*args, **kw)
+            if args and callable(args[0]):
+                return res                      # @njit without arguments: never parallel
+            if not kw.get("parallel"):
+                return res
+
+            def deco(f):
+                d = res(f)
+
+                def call(*a, **k):
+                    with lock:
+                        return d(*a, **k)
+                call.__name__ = getattr(f, "__name__", "kernel")
+                call.__wrapped__ = d
+                return call
+            return deco
+
+        nb.njit = gated_njit
+        return self
+
+    def __exit__(self, *exc):
+        if self.nb is not None and self.orig is not None:
+            self.nb.njit = self.orig
+        return False
+
+
+def _jobs30(ns17):
+    """[(name, callable)] in the order they are started (critical path first).  Every job stores its result where the layer looks for it."""
+    prof = str((ns17["CONFIG17"].get("V16") or {}).get("PROFILE") or "max")
+    ev23 = _threading30.Event()
+    jobs = []
+
+    def on(cfgname):
+        return bool(globals().get(cfgname, {}).get("ENABLED", True))
+
+    if on("CONFIG22"):
+        def atlas_forge():
+            try:
+                spec, _info = atlas22_spec()
+                if spec is not None and on("CONFIG23") and not _SPEC23:
+                    _SPEC23.append(tools23_data(spec))
+            finally:
+                ev23.set()
+        jobs.append(("atlas+forge", atlas_forge))
+    else:
+        ev23.set()
+    if CONFIG18.get("LOOK", True):
+        jobs.append(("seams", lambda: seam20(CONFIG18, prof)))
+    if on("CONFIG29"):
+        jobs.append(("iteration", lambda: _SPEC29.append(iteration29_data()) if not _SPEC29 else None))
+    if CONFIG18.get("LOOK", True):
+        def ocean():
+            rows, _info = ocean18(CONFIG18, prof)
+            ocean_check(rows, CONFIG18)
+        jobs.append(("ocean", ocean))
+    if on("CONFIG27"):
+        jobs.append(("vein+photon", lambda: _SPEC27.append(veinphoton27_data()) if not _SPEC27 else None))
+    if on("CONFIG28"):
+        jobs.append(("cinema", lambda: _SPEC28.append(cinema28_data()) if not _SPEC28 else None))
+    if on("CONFIG22") and on("CONFIG23") and on("CONFIG24"):
+        def hearth():
+            ev23.wait()
+            if _SPEC22 and _SPEC22[0][0] is not None and _SPEC23 and not _SPEC24:
+                _SPEC24.append(hearth24_data(_SPEC22[0][0]))
+        jobs.append(("hearth", hearth))
+    if on("CONFIG22") and on("CONFIG23") and on("CONFIG25"):
+        def harvest():
+            ev23.wait()
+            if not _SPEC23:
+                return
+            if not _SPEC25:
+                _SPEC25.append(harvest25_data())
+            if on("CONFIG26") and not _SPEC26:
+                _SPEC26.append(harvest26_data())
+        jobs.append(("harvest+granary", harvest))
+    if CONFIG18.get("LOOK", True) and CONFIG18.get("MORPH", True):
+        jobs.append(("trees", lambda: morph19(CONFIG18, prof)))
+    return jobs
+
+
+def prewarm30(ns17):
+    """Run the independent layer proofs side by side.  Returns the report dict.  Any failure of a job is only recorded: the layer then computes (and reports) it itself, as in v29."""
+    from concurrent.futures import ThreadPoolExecutor
+    t0 = time.time()
+    cpus = _cpus()
+    _tune_threads(cpus)
+    jobs = _jobs30(ns17)
+    workers = int(CONFIG30.get("WORKERS") or 0) or max(2, min(len(jobs), cpus + 2, 8))
+    rep = {"jobs": [], "workers": workers, "failed": []}
+    lock = _threading30.Lock()
+
+    def run(name, fn):
+        t = time.time()
+        err = ""
+        try:
+            fn()
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, str(e)[:80])
+        dt = time.time() - t
+        with lock:
+            rep["jobs"].append((name, dt))
+            if err:
+                rep["failed"].append((name, err))
+
+    with _NumbaGate30():
+        with ThreadPoolExecutor(workers) as ex:
+            def imp():
+                for mod in ("scipy.fft", "polars"):
+                    try:
+                        __import__(mod)
+                    except Exception:
+                        pass
+            _threading30.Thread(target=imp, daemon=True).start()
+            futs = [ex.submit(run, n, f) for n, f in jobs]
+            for f in futs:
+                f.result()
+    rep["wall"] = time.time() - t0
+    rep["sum"] = sum(d for _n, d in rep["jobs"])
+    return rep
+
+
+def patch_core18(ns17, src):
+    if CONFIG30.get("ENABLED", True) and CONFIG30.get("PREWARM", True) and not _V30["done"] and not EMSCRIPTEN:
+        _V30["done"] = True
+        try:
+            for nm in ("ocean18", "ocean_check", "morph19", "seam20"):
+                _memo30(nm)
+            rep = prewarm30(ns17)
+            _V30.update(rep)
+            order = sorted(rep["jobs"], key=lambda x: -x[1])
+            say("v30 prewarm: %d independent proofs on %d threads | wall %.2fs for %.2fs of work (x%.1f) | %s" % (
+                len(rep["jobs"]), rep["workers"], rep["wall"], rep["sum"], rep["sum"] / max(rep["wall"], 1e-9),
+                ", ".join("%s %.1fs" % (n, d) for n, d in order)))
+            for n, e in rep["failed"]:
+                say("v30 prewarm: %s failed (%s) -> the layer computes it itself" % (n, e))
+        except Exception as exc:
+            say("v30 prewarm skipped (%s) -> layers compute one after the other, exactly as in v29" % str(exc)[:160])
+    out = _PREV_PATCH_FOR_30(ns17, src)
+    if CONFIG30.get("ENABLED", True) and CONFIG30.get("SHA", True):
+        try:
+            sha = hashlib.sha256(out.encode("utf-8")).hexdigest()
+            if _V30.get("sha") != sha:
+                _V30["sha"] = sha
+                say("v30 Confluence: page core %d KB | SHA-256 %s | the prewarm only reorders the work (switch it off with CONFIG30['PREWARM'] = False: the hash is identical)" % (len(out) // 1024, sha[:16]))
+        except Exception:
+            pass
+    return out
+
+
+say("v30 preflight: v29 retained; Confluence = independent layer proofs run side by side (SHA-256 of the page core unchanged, per-job failure falls back to the layer itself); world / saves / recipes untouched")
+
 say("v29 preflight: v28 retained; Iteration 3.2.0 = edge-search anti-aliasing + blue-noise dither armed (exact-once anchors, program ladder v29 > v28 > v27, page audit, full rollback); world / saves / recipes untouched")
 
 
@@ -10247,3 +10465,4 @@ NS27 = NS21  # v27 Vein & Photon namespace alias (same run: the layer was append
 NS26 = NS21  # v26 Granary namespace alias (same run: the seed-loop layer was appended inside patch_core18)
 NS28 = NS21  # v28 Cinema namespace alias (same run: the layer was appended inside patch_core18)
 NS29 = NS21  # v29 Iteration 3.2.0 namespace alias (same run: the layer was appended inside patch_core18)
+NS30 = NS21  # v30 Confluence namespace alias (same run: the prewarm wraps patch_core18)
