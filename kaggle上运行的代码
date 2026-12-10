@@ -1,3 +1,4 @@
+# MineKaggle v33 "Verdant" - complete cell (v32 + stairs / growth layer). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
 #  M I N E K A G G L E  v30 "Confluence" (Iteration 3.3.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
@@ -11378,6 +11379,680 @@ def run_v18():
 
 say("v32 preflight: v31 retained; Distinct = look audit of every placeable block (CIE Lab, twins < dE %s) + repair (own sprites, tones, marks) armed; exact-once anchors, page re-audit, full rollback; world / saves / recipes untouched" % CONFIG32.get("TH"))
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v33 "Verdant" (Iteration 3.5.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v32 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, vein mining, Cinema look, AA, Aqua water, Distinct look audit).
+#  v33 fixes two things that v32 could not see, each behind exact-once anchors, a page-side self test and a full rollback:
+#    1 stairs are REAL     : every "...楼梯" item used to carry  place = <slab of its family>  (v22 catalogue), so a stair was placed as the very same block as the slab - the v32 look audit only
+#                            compared pictures of registered blocks and never asked "what does this item PUT DOWN?".  v33 registers a genuine stair block per family (13 families, own ids, own drop = the stair item,
+#                            facing in the meta byte: saved + synced), with its own shape (lower slab + upper step), collision box, exact aiming, placement rule (high step away from the player) and mesh.
+#                            The moss-stone stairs, which had no placement at all, now place too.  MK33.audit() proves: no two items put down the same block, no two blocks share (shape, height, light, six tiles).
+#    2 plants grow alone   : a carrot / potato on dry farmland used to be left out of the v24 "is there a crop on top?" test, so the farmland dried back to dirt under it and the plant popped off - water was REQUIRED.
+#                            Fixed (all v25 crops count).  The growth law itself is re-based: a crop with NO water and NO fertiliser always grows (CONFIG33["GROW_BASE_S"] seconds per age for a lone crop on dry soil),
+#                            hydrated soil / wet neighbours multiply the speed by the vanilla soil ratio (up to x4.3), and bone meal adds a timed x2 (CONFIG33["FERT_S"] s) on top of its instant +2..5 ages.
+#                            One growth roll per second instead of vanilla's 3 / 4096 per tick; light >= 9, row penalty, loot, F6 speed: unchanged.
+#  Proof   : stair / audit / growth numbers are re-derived by Python + NumPy (BLAS), Numba, Polars, a C twin (gcc) and the real page JS (node) and must agree; browser tab: the page self test decides.
+#  Switch  : CONFIG33["ENABLED"] = False -> exactly v32.   ["STAIRS"] / ["GROWTH"] switch the parts;  ["GROW_BASE_S"], ["FERT_X"], ["FERT_S"] tune the growth.   env MK33_CONFIG='{"GROW_BASE_S":60}' does the same.
+# ======================================================================================================================
+CONFIG33 = json.loads(r'''{"ENABLED":true,"STAIRS":true,"GROWTH":true,"GROW_BASE_S":90,"FERT_X":2.0,"FERT_S":180,"VERIFY":true,"NATIVE":true,"NUMBA":true,"POLARS":true,"ALIAS":[[7,8],[224,225]]}''')
+try:
+    CONFIG33.update(json.loads(os.environ.get("MK33_CONFIG") or "{}"))
+except Exception as _e33:
+    print("[v33] MK33_CONFIG ignored: %s" % _e33)
+
+VERDANT33_JS = r'''/* ---- 17_verdant33.js : MineKaggle v33 "Verdant" - REAL stairs, a proof that no two placeable things are the same, crops that grow on their own ----
+   1. stairs  : every "...楼梯" item used to place the SLAB of its family (item.place = slab) -> stairs and slabs came out as the same block.
+                v33 registers one genuine stair block per family (own block id, own drop = the stair item, orientation in the block's meta byte so it is saved and synced):
+                  - shape    : lower half slab (the core mesher) + an upper half-step added by the mesh hook (same atlas tiles, pinned, lit from the cell)
+                  - collision: the engine's slab box + the upper step box   (World.collideAxis wrapper)
+                  - aiming   : exact ray / box test, so the empty corner of a stair cannot be targeted (World.raycast wrapper); the selection box is a full cell
+                  - placing  : the high step lies away from the player; refused when the player stands inside the stair
+                  - the creative palette lists the stair ITEM (sprite), the raw stair block is hidden
+   2. audit   : MK33.audit() compares every block by (shape, height, opacity, light, six tiles) and every item by the block it places.  Twins and shared placements are reported;
+                the Python layer re-derives the same table (NumPy / C / Numba) and requires the same answer.
+   3. growth  : lives in the v25 crop module (patched by exact-once anchors, see the Python layer); this file only exports the model for the proof and unit tests.
+   Everything is armed behind a page-side self test (placement, orientation, collision, ray) and rolled back completely on any doubt: the v32 game then runs unchanged.            */
+(function () {
+  'use strict';
+  const W = (typeof window !== 'undefined') ? window : globalThis;
+  const MK = W.MK33 = {on: false, err: 0, pend: -1, hidden: {}, stairs: [], report: {ok: false, why: '', stairs: 0}};
+  const REP = MK.report;
+  const CFG = /*__MK33_DATA__*/null;
+  const STAIR = new Uint8Array(256);
+  MK.isStair = id => id > 0 && id < 256 && STAIR[id] === 1;
+  MK.mask = STAIR;
+  if (!CFG) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollback = why => {
+    for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e) { /* keep rolling back */ } }
+    STAIR.fill(0); MK.on = false; MK.hidden = {}; MK.stairs = []; REP.ok = false; REP.why = String(why);
+    if (typeof console !== 'undefined') console.warn('[v33 Verdant] stairs off: ' + why);
+  };
+
+  /* ---------------------------------------------------------------- geometry of one stair: lower slab (engine) + upper half step, meta & 3 = side of the high step (+x -x +z -z) */
+  const UPPER = [[0.5, 0.5, 0, 1, 1, 1], [0, 0.5, 0, 0.5, 1, 1], [0, 0.5, 0.5, 1, 1, 1], [0, 0.5, 0, 1, 1, 0.5]];
+  const LOWER = [0, 0, 0, 1, 0.5, 1];
+  const boxesOf = m => [LOWER, UPPER[m & 3]];
+  MK.boxesOf = boxesOf;
+  MK.facingFor = (px, pz, x, z) => { const dx = (x + 0.5) - px, dz = (z + 0.5) - pz; return Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 0 : 1) : (dz > 0 ? 2 : 3); };
+  const overlapsBox = (e, x, y, z, b) => e.x + e.hw > x + b[0] && e.x - e.hw < x + b[3] && e.y + e.h > y + b[1] && e.y < y + b[4] && e.z + e.hw > z + b[2] && e.z - e.hw < z + b[5];
+  MK.overlaps = (e, x, y, z, m) => { const bs = boxesOf(m); return overlapsBox(e, x, y, z, bs[0]) || overlapsBox(e, x, y, z, bs[1]); };
+
+  /* ray (origin relative to the cell) against one box: {t, n} or null; a ray that starts inside the box does not hit it */
+  const rayBox = (ox, oy, oz, dx, dy, dz, b) => {
+    let t0 = -Infinity, t1 = Infinity, nx = 0, ny = 0, nz = 0;
+    const o = [ox, oy, oz], d = [dx, dy, dz];
+    for (let a = 0; a < 3; a++) {
+      const lo = b[a], hi = b[a + 3];
+      if (Math.abs(d[a]) < 1e-12) { if (o[a] < lo || o[a] > hi) return null; continue; }
+      let ta = (lo - o[a]) / d[a], tb = (hi - o[a]) / d[a], sg = -1;
+      if (ta > tb) { const q = ta; ta = tb; tb = q; sg = 1; }
+      if (ta > t0) { t0 = ta; nx = a === 0 ? sg : 0; ny = a === 1 ? sg : 0; nz = a === 2 ? sg : 0; }
+      if (tb < t1) t1 = tb;
+      if (t0 > t1) return null;
+    }
+    if (t0 < 0 || !isFinite(t0)) return null;
+    return {t: t0, n: [nx, ny, nz]};
+  };
+  MK.rayBox = rayBox;
+
+  try {
+    if (!CFG.stairs || !CFG.stairs.length) throw new Error('no stair families');
+    const M22 = W.MK22;
+    if (!M22 || !M22.on || !M22.placeMap) throw new Error('v22 catalogue is off');
+    const sym = s => {
+      if (typeof s === 'number') return s;
+      if (s.startsWith('B.')) { const v = B[s.slice(2)]; if (typeof v !== 'number' || !BL[v]) throw new Error('unknown ' + s); return v; }
+      throw new Error('bad symbol ' + s);
+    };
+    const free = []; for (let i = 255; i >= 1; i--) if (!BL[i]) free.push(i);
+    if (free.length < CFG.stairs.length) throw new Error('block ids exhausted: ' + free.length + ' free for ' + CFG.stairs.length + ' stair families');
+
+    /* ------------------------------------------------------------ 1. register the stair blocks */
+    for (const s of CFG.stairs) {
+      const slabId = s.slab === null || s.slab === undefined ? 0 : sym(s.slab), baseId = sym(s.base);
+      const src = slabId ? BL[slabId] : BL[baseId];
+      if (!src) throw new Error('no source block for ' + s.name);
+      if (slabId && src.sh !== SH.SLAB) throw new Error('slab of ' + s.name + ' is not a slab');
+      if (slabId && M22.placeMap[s.item] !== slabId) throw new Error('place map of ' + s.name + ' is not its slab');
+      if (!ITEMS[s.item]) throw new Error('item missing ' + s.item);
+      const id = free.shift(), tiles = src.t.slice();
+      const o = Object.assign({}, src, {id, name: s.name, t: tiles, sh: SH.SLAB, hh: 0.5, op: false, so: true, dr: s.item});
+      def(id, s.name, o);
+      OPAQUE[id] = 0; SOLID[id] = 1; EMIT[id] = BL[id].em | 0; SHAPE[id] = SH.SLAB; TCUBE[id] = 0; HH[id] = 0.5; TARGET[id] = 1; LBLOCK[id] = 0;
+      STAIR[id] = 1; MK.hidden[id] = 1;
+      const prevPlace = M22.placeMap[s.item];
+      M22.placeMap[s.item] = id;
+      MK.stairs.push({id, item: s.item, name: s.name, slab: slabId, base: baseId, tiles});
+      undo.push(() => { BL[id] = null; OPAQUE[id] = SOLID[id] = LBLOCK[id] = EMIT[id] = SHAPE[id] = TCUBE[id] = TARGET[id] = 0; HH[id] = 1; if (prevPlace === undefined) delete M22.placeMap[s.item]; else M22.placeMap[s.item] = prevPlace; });
+    }
+    REP.stairs = MK.stairs.length;
+
+    /* ------------------------------------------------------------ 2. placing: facing in meta */
+    const set0 = World.prototype.set;
+    World.prototype.set = function (x, y, z, id, meta) {
+      if (MK.pend >= 0 && STAIR[id]) { meta = MK.pend; MK.pend = -1; }
+      return set0.call(this, x, y, z, id, meta);
+    };
+    undo.push(() => { World.prototype.set = set0; });
+    const tp0 = tryPlace;
+    tryPlace = function () {
+      let pend = -1;
+      try {
+        const held0 = G.inv.held(), t = G.target, p = G.player;
+        const sid = held0 >= 256 ? M22.placeMap[held0] : held0;
+        if (MK.on && t && p && sid && STAIR[sid]) {
+          let x = t.x + t.nx, y = t.y + t.ny, z = t.z + t.nz;
+          if (REPL[t.id] && !isLiquid(t.id) || (REPL[t.id] && p.creative)) { x = t.x; y = t.y; z = t.z; }
+          const m = MK.facingFor(p.x, p.z, x, z);
+          if (MK.overlaps(p, x, y, z, m)) return false;               /* never build a stair around the player */
+          pend = m;
+        }
+      } catch (e) { MK.err++; pend = -1; }
+      MK.pend = pend;
+      try { return tp0(); } finally { MK.pend = -1; }
+    };
+    undo.push(() => { tryPlace = tp0; });
+
+    /* ------------------------------------------------------------ 3. collision: the engine handled the lower half (slab box), the upper step is added here */
+    const ca0 = World.prototype.collideAxis;
+    World.prototype.collideAxis = function (e, axis, d) {
+      let hit = ca0.call(this, e, axis, d);
+      if (d === 0 || !MK.on) return hit;
+      const eps = 0.0005, x0 = Math.floor(e.x - e.hw), x1 = Math.floor(e.x + e.hw - 1e-6), y0 = Math.floor(e.y), y1 = Math.floor(e.y + e.h - 1e-6), z0 = Math.floor(e.z - e.hw), z1 = Math.floor(e.z + e.hw - 1e-6);
+      for (let bx = x0; bx <= x1; bx++) for (let by = y0; by <= y1; by++) for (let bz = z0; bz <= z1; bz++) {
+        const id = this.get(bx, by, bz); if (!STAIR[id]) continue;
+        const b = UPPER[this.getMeta(bx, by, bz) & 3];
+        const X0 = bx + b[0], X1 = bx + b[3], Y0 = by + b[1], Y1 = by + b[4], Z0 = bz + b[2], Z1 = bz + b[5];
+        if (e.x + e.hw <= X0 + 1e-6 || e.x - e.hw >= X1 - 1e-6 || e.z + e.hw <= Z0 + 1e-6 || e.z - e.hw >= Z1 - 1e-6 || e.y >= Y1 - 1e-6 || e.y + e.h <= Y0 + 1e-6) continue;
+        if (axis === 'x') { e.x = d > 0 ? X0 - e.hw - eps : X1 + e.hw + eps; hit = true; }
+        else if (axis === 'z') { e.z = d > 0 ? Z0 - e.hw - eps : Z1 + e.hw + eps; hit = true; }
+        else { if (d > 0) e.y = Y0 - e.h - eps; else { e.y = Y1 + eps; e.onGround = true; } hit = true; }
+      }
+      return hit;
+    };
+    undo.push(() => { World.prototype.collideAxis = ca0; });
+
+    /* ------------------------------------------------------------ 4. aiming: exact box test for stair cells, the ray carries on behind a miss */
+    const rc0 = World.prototype.raycast;
+    World.prototype.raycast = function (ox, oy, oz, dx, dy, dz, maxd) {
+      if (!MK.on) return rc0.call(this, ox, oy, oz, dx, dy, dz, maxd);
+      let cx = ox, cy = oy, cz = oz, left = maxd, off = 0;
+      for (let it = 0; it < 16; it++) {
+        const r = rc0.call(this, cx, cy, cz, dx, dy, dz, left);
+        if (!r) return null;
+        if (!STAIR[r.id]) { r.t += off; return r; }
+        const bs = boxesOf(this.getMeta(r.x, r.y, r.z)); let best = null;
+        for (const b of bs) { const h = rayBox(cx - r.x, cy - r.y, cz - r.z, dx, dy, dz, b); if (h && (!best || h.t < best.t)) best = h; }
+        if (best && best.t <= left + 1e-9) return {x: r.x, y: r.y, z: r.z, id: r.id, nx: best.n[0], ny: best.n[1], nz: best.n[2], t: best.t + off};
+        let tex = Infinity;                                           /* leave this cell and look again */
+        if (dx > 0) tex = Math.min(tex, (r.x + 1 - cx) / dx); else if (dx < 0) tex = Math.min(tex, (r.x - cx) / dx);
+        if (dy > 0) tex = Math.min(tex, (r.y + 1 - cy) / dy); else if (dy < 0) tex = Math.min(tex, (r.y - cy) / dy);
+        if (dz > 0) tex = Math.min(tex, (r.z + 1 - cz) / dz); else if (dz < 0) tex = Math.min(tex, (r.z - cz) / dz);
+        if (!isFinite(tex)) return null;
+        tex = Math.max(tex, 0) + 1e-4; cx += dx * tex; cy += dy * tex; cz += dz * tex; off += tex; left -= tex;
+        if (left <= 0) return null;
+      }
+      return null;
+    };
+    undo.push(() => { World.prototype.raycast = rc0; });
+
+    /* ------------------------------------------------------------ 5. mesh: the upper step (called from the renderer hook after the v20 pass) */
+    let vb = new Float32Array(6 * 256), vu = new Uint32Array(vb.buffer), vn = 0;
+    const vtx = (x, y, z, u, v, p) => {
+      if ((vn + 1) * 6 > vb.length) { const nf = new Float32Array(vb.length * 2); nf.set(vb); vb = nf; vu = new Uint32Array(vb.buffer); }
+      const o = vn * 6; vb[o] = x; vb[o + 1] = y; vb[o + 2] = z; vb[o + 3] = u; vb[o + 4] = v; vu[o + 5] = p; vn++;
+    };
+    const FACE_ORDER = [[2, 0, 1, 4, 5], [2, 1, 0, 4, 5], [2, 4, 5, 0, 1], [2, 5, 4, 0, 1]];   /* per facing: top, outer, inner, side, side */
+    MK.mesh = function (r, cx, cz, m) {
+      if (!MK.on || !m || !m.o) return m;
+      try {
+        const w = r.w, nx = w.nx, ny = w.ny, nz = w.nz, blocks = w.blocks, meta = w.meta, sky = w.sky, blk = w.blk;
+        const x0 = cx * 16, z0 = cz * 16, ytop = Math.min(ny, w.topY[cx * w.ccz + cz] + 1);
+        const at = (x, y, z) => (y < 0 || y >= ny || x < 0 || z < 0 || x >= nx || z >= nz) ? 0 : blocks[(x * nz + z) * ny + y];
+        const lt = (arr, x, y, z) => (y >= ny) ? (arr === sky ? 15 : 0) : (y < 0 || x < 0 || z < 0 || x >= nx || z >= nz) ? (arr === sky && y >= 0 ? 15 : 0) : arr[(x * nz + z) * ny + y];
+        vn = 0;
+        for (let x = x0; x < x0 + 16; x++) for (let z = z0; z < z0 + 16; z++) {
+          const base = (x * nz + z) * ny;
+          for (let y = 0; y < ytop; y++) {
+            const id = blocks[base + y]; if (!STAIR[id]) continue;
+            const d = meta[base + y] & 3, bx = UPPER[d], tiles = BL[id].t, order = FACE_ORDER[d];
+            for (let q = 0; q < 5; q++) {
+              const f = order[q], F = FACES[f], n = F.n;
+              const outer = q <= 1 || q >= 3;                              /* faces on the cell border (top, outer, sides) are lit by the neighbour and culled by opaque ones */
+              if (outer && OPAQUE[at(x + n[0], y + n[1], z + n[2])]) continue;
+              const ex = outer ? x + n[0] : x, ey = outer ? y + n[1] : y, ez = outer ? z + n[2] : z;
+              const s = lt(sky, ex, ey, ez), bl = lt(blk, ex, ey, ez);
+              const P = (pack(s / 15 * 255, bl / 15 * 255, F.sh * 255 * 0.94, f << 4) | 0x10000) >>> 0;
+              const pts = [], us = [], vs = [];
+              for (let k = 0; k < 4; k++) {
+                const c = F.c[k], lx = c[0] ? bx[3] : bx[0], ly = c[1] ? bx[4] : bx[1], lz = c[2] ? bx[5] : bx[2];
+                let u, v;
+                if (f === 0) { u = 1 - lz; v = 1 - ly; } else if (f === 1) { u = lz; v = 1 - ly; } else if (f === 2) { u = lx; v = lz; }
+                else if (f === 4) { u = lx; v = 1 - ly; } else { u = 1 - lx; v = 1 - ly; }
+                pts.push([x + lx - x0, y + ly, z + lz - z0]); us.push(tileUV(tiles[f], u)); vs.push(tileV(tiles[f], v));
+              }
+              for (const k of [0, 1, 2, 0, 2, 3]) vtx(pts[k][0], pts[k][1], pts[k][2], us[k], vs[k], P);
+            }
+          }
+        }
+        if (!vn) return m;
+        const on = m.on, o = m.o, out = new Float32Array(on * 6 + vn * 6);
+        out.set(o.subarray(0, on * 6), 0); out.set(vb.subarray(0, vn * 6), on * 6);
+        return {o: out, on: on + vn, wt: m.wt, wn: m.wn};
+      } catch (e) { MK.err++; if (MK.err < 4 && typeof console !== 'undefined') console.warn('[v33] stair mesh skipped for a chunk', e); return m; }
+    };
+
+    /* ------------------------------------------------------------ 6. audit: is every placeable thing different from every other one? */
+    const alias = new Set((CFG.alias || []).map(p => p.slice().sort((a, b) => a - b).join(',')));
+    MK.audit = function () {
+      const rows = [], groups = new Map();
+      for (let i = 1; i < 256; i++) {
+        const b = BL[i]; if (!b) continue;
+        const sig = [STAIR[i] ? 'stair' : SHAPE[i], HH[i], b.op ? 1 : 0, b.tc ? 1 : 0, b.em | 0, (b.t || []).join(',')].join('|');
+        rows.push({id: i, name: b.name, sig, stair: STAIR[i] === 1, sh: SHAPE[i], hh: HH[i], op: b.op ? 1 : 0, tc: b.tc ? 1 : 0, em: b.em | 0, faces: (b.t || []).slice()});
+        if (!groups.has(sig)) groups.set(sig, []); groups.get(sig).push(i);
+      }
+      const twins = [];
+      for (const g of groups.values()) for (let a = 0; a < g.length; a++) for (let c = a + 1; c < g.length; c++) if (!alias.has(g[a] + ',' + g[c])) twins.push([g[a], g[c]]);
+      const byTarget = new Map();                                      /* two different items that put down the same block are the same thing once placed */
+      for (const k in M22.placeMap) { const t = M22.placeMap[k]; if (!byTarget.has(t)) byTarget.set(t, []); byTarget.get(t).push(+k); }
+      const shared = []; for (const [t, a] of byTarget) if (a.length > 1) shared.push([t, a]);
+      let stairSlab = 0;                                               /* stairs whose picture equals a slab: the SHAPE is what separates them */
+      for (const s of MK.stairs) for (const r of rows) if (!r.stair && r.sh === SH.SLAB && r.hh === 0.5 && r.faces.join(',') === BL[s.id].t.join(',')) stairSlab++;
+      return {blocks: rows.length, twins, shared, stairSlab, rows};
+    };
+
+    /* ------------------------------------------------------------ 7. self test (placement, facing, collision, ray) on a tiny private world */
+    MK.on = true;
+    const selfTest = () => {
+      const CC = 2, w = new World(CC, 64); w.record = false;
+      for (let i = 0; i < CC; i++) for (let j = 0; j < CC; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; } w.installChunk(i, j, {blocks: bl, biomes: bi}); }
+      const sid = MK.stairs[0].id;
+      for (let d = 0; d < 4; d++) w.set(5 + d * 2, 10, 5, sid, d);
+      for (let d = 0; d < 4; d++) { if (w.get(5 + d * 2, 10, 5) !== sid || w.getMeta(5 + d * 2, 10, 5) !== d) throw new Error('meta round trip ' + d); }
+      /* stair 0 (meta 0): lower half y 10..10.5 everywhere, high step x in [5.5, 6], y 10.5..11 */
+      const walk = {x: 5.2, y: 10.5, z: 5.5, hw: 0.3, h: 1.8, onGround: false};      /* standing on the low tread, walking into the riser */
+      if (!w.collideAxis(walk, 'x', 0.3) || !(walk.x < 5.21)) throw new Error('the upper step does not stop a walker ' + walk.x);
+      const top = {x: 5.75, y: 11.0, z: 5.5, hw: 0.3, h: 1.8, onGround: false};      /* standing on the high step: free to move on along z */
+      if (w.collideAxis(top, 'z', 0.2)) throw new Error('the top of the step blocks a walker');
+      const ef = {x: 5.75, y: 11.6, z: 5.5, hw: 0.3, h: 1.8, onGround: false};
+      if (!w.collideAxis(ef, 'y', -0.7) || Math.abs(ef.y - 11.0) > 0.01 || !ef.onGround) throw new Error('landing on the high step failed ' + ef.y);
+      /* ray from above: over the low half it hits the slab top (y = 10.5), over the high half the step top (y = 11) */
+      const rLow = w.raycast(5.25, 13, 5.5, 0, -1, 0, 8), rHigh = w.raycast(5.75, 13, 5.5, 0, -1, 0, 8);
+      if (!rLow || !rHigh || Math.abs(rLow.t - 2.5) > 1e-3 || Math.abs(rHigh.t - 2.0) > 1e-3 || rLow.ny !== 1 || rHigh.ny !== 1) throw new Error('ray test ' + JSON.stringify([rLow, rHigh]));
+      const rSide = w.raycast(4.0, 10.8, 5.5, 1, 0, 0, 6);                            /* only the high step is at 10.8: hit at x = 5.5 from the -x side */
+      if (!rSide || Math.abs(rSide.t - 1.5) > 1e-3 || rSide.nx !== -1) throw new Error('side ray ' + JSON.stringify(rSide));
+      const rMiss = w.raycast(4.0, 10.8, 5.5, 1, 0, 0, 1.2);                          /* too short to reach it */
+      if (rMiss) throw new Error('ray reached too far');
+      return true;
+    };
+    selfTest();
+    REP.selfTest = true;
+
+    /* ------------------------------------------------------------ 8. the v32 picture audit knows nothing about shapes: keep the stair blocks out of its export (a stair is not a "twin" of its slab) */
+    if (W.MK32 && typeof W.MK32.export === 'function') {
+      const ex0 = W.MK32.export;
+      W.MK32.export = function () { const d = ex0.apply(this, arguments); if (d && Array.isArray(d.blocks)) d.blocks = d.blocks.filter(b => !STAIR[b.id]); return d; };
+      undo.push(() => { W.MK32.export = ex0; });
+    }
+
+    /* ------------------------------------------------------------ 9. armed */
+    REP.ok = true;
+    const ar = MK.audit(); REP.audit = {blocks: ar.blocks, twins: ar.twins.length, shared: ar.shared.length, stairSlab: ar.stairSlab};
+    console.info('[v33 Verdant] ' + MK.stairs.length + ' genuine stair blocks (ids ' + MK.stairs.map(s => s.id).join(',') + ') | audit: ' + ar.blocks + ' blocks, ' + ar.twins.length + ' look-alike pairs, ' + ar.shared.length + ' shared placements, ' + ar.stairSlab + ' stair/slab pairs that only the SHAPE separates');
+  } catch (e) { rollback(e && e.message || e); }
+
+  /* ---------------------------------------------------------------- export for the Python proof (node) */
+  MK.export = function () {
+    const out = {report: REP, stairs: MK.stairs.map(s => ({id: s.id, item: s.item, name: s.name, slab: s.slab, base: s.base, tiles: s.tiles})), growth: null, audit: null};
+    try { if (MK.audit) { const a = MK.audit(); out.audit = {blocks: a.blocks, twins: a.twins, shared: a.shared, stairSlab: a.stairSlab, rows: a.rows.map(r => ({id: r.id, sig: r.sig}))}; } } catch (e) { out.auditError = String(e); }
+    try { const g = W.__MK33G; if (g) out.growth = g.table(); } catch (e) { out.growthError = String(e); }
+    return out;
+  };
+})();
+'''
+
+# the growth law, pure JS; inserted into the v25 crop closure (where `W` exists) in place of `const RATE = ...`
+GROWTH33_JS = r'''/* v33 Verdant growth law: 1 roll per second per crop; p = min(1, vanilla_speed_relative_to_a_dry_lone_crop * bone_meal / BASE_S) */
+    const MK33G = (function () {
+      const BASE = @BASE@, FX = @FX@, FT = @FT@, D0 = 13, F = new Map();
+      const rel = g => D0 / g.d;
+      const fx = (k, now) => ((F.get(k) || 0) > now) ? FX : 1;
+      const p = (g, k, now) => Math.min(1, rel(g) * fx(k, now) / BASE);
+      const fert = (k, now) => { F.set(k, now + FT); if (F.size > 512) for (const [kk, v] of F) if (v < now) F.delete(kk); };
+      const label = (g, k, now) => '（每龄约 ' + Math.round(BASE / (rel(g) * fx(k, now))) + ' 秒 · 生长速度 ×' + rel(g).toFixed(1) + (g.c ? ' · 湿润耕地' : g.nw ? ' · 邻近有水' : ' · 无水也能生长') + (g.r ? ' · 密植减半' : '') + (fx(k, now) > 1 ? ' · 骨粉催熟 ×' + FX : '') + '）';
+      const table = () => {
+        const out = [];
+        for (let c = 0; c < 2; c++) for (let nw = 0; nw <= 8; nw++) for (let nd = 0; nd <= 8 - nw; nd++) for (let r = 0; r < 2; r++) {
+          const f4 = 4 + 4 * (c ? 3 : 1) + 3 * nw + nd, d = Math.floor((100 * (1 + r)) / f4) + 1;
+          for (let fe = 0; fe < 2; fe++) out.push([f4, r, d, fe, Math.min(1, D0 / d * (fe ? FX : 1) / BASE)]);
+        }
+        return out;
+      };
+      const api = {rate: 1, base: BASE, fx: FX, ft: FT, p, fert, label, table, rel};
+      W.__MK33G = api; return api;
+    })();
+    const RATE = MK33G.rate;                                    /* one growth roll per second per crop at x1 */'''
+
+_GROW_ANCHORS33 = [
+    ("v33-iscrop", "const isCrop = id => id >= WHEAT[0] && id <= WHEAT[3];",
+     "const isCrop = id => (id >= WHEAT[0] && id <= WHEAT[3]) || !!(W.MK25 && W.MK25.api && W.MK25.api.CROP_OF && W.MK25.api.CROP_OF[id]);   /* v33: carrots and potatoes protect their farmland too */"),
+    ("v33-rate", "const RATE = 20 * 3 / 4096;", "@GROWTH@"),
+    ("v33-roll", "if (rnd() * g.d < 1) setAge(x, y, z, e.crop, age + 1);", "if (rnd() < MK33G.p(g, key(x, y, z), clock)) setAge(x, y, z, e.crop, age + 1);"),
+    ("v33-bone", "take(K.bone_meal, 1); puff(t.x, t.y, t.z, [0.3, 0.9, 0.3], 10);", "MK33G.fert(key(t.x, t.y, t.z), clock); take(K.bone_meal, 1); puff(t.x, t.y, t.z, [0.3, 0.9, 0.3], 10);"),
+    ("v33-eta", "const secs = (7 - age) * g.d / (RATE * cfg.speed);", "const secs = (7 - age) / (MK33G.p(g, key(t.x, t.y, t.z), clock) * RATE * cfg.speed);"),
+    ("v33-label", "'耕地 · 每次随机刻 1/' + g.d + (g.r ? '（密植减半）' : '')", "'耕地' + MK33G.label(g, key(t.x, t.y, t.z), clock)"),
+]
+_STAIR_ANCHORS33 = [
+    ("v33-mesh", "m = (typeof MK18 !== 'undefined') ? MK18.mesh(this, cx, cz, this.meshChunk(cx, cz)) : this.meshChunk(cx, cz);",
+     "m = ((q) => (typeof MK33 !== 'undefined' && MK33.mesh) ? MK33.mesh(this, cx, cz, q) : q)((typeof MK18 !== 'undefined') ? MK18.mesh(this, cx, cz, this.meshChunk(cx, cz)) : this.meshChunk(cx, cz));"),
+    ("v33-palette", "ITEMS[i] === undefined) ids.push(i);", "ITEMS[i] === undefined && !(typeof MK33 !== 'undefined' && MK33.hidden[i])) ids.push(i);"),
+    ("v33-select", "h: SHAPE[t.id] === SH.SLAB ? HH[t.id] : 1}", "h: (SHAPE[t.id] === SH.SLAB && !(typeof MK33 !== 'undefined' && MK33.isStair(t.id))) ? HH[t.id] : 1}"),
+]
+
+
+def growth_rows33(base, fx):
+    """The growth table (c, nw, nd, r, fertilised) -> (f4, r, d, fe, p), pure Python reference."""
+    rows = []
+    for c in (0, 1):
+        for nw in range(9):
+            for nd in range(9 - nw):
+                for r in (0, 1):
+                    f4 = 4 + 4 * (3 if c else 1) + 3 * nw + nd
+                    d = (100 * (1 + r)) // f4 + 1
+                    for fe in (0, 1):
+                        rows.append((f4, r, d, fe, min(1.0, 13.0 / d * (fx if fe else 1.0) / base)))
+    return rows
+
+
+def stairs33():
+    """The stair families of the v22 catalogue: [{item, name, slab, base}] (slab = 'B.X' | block id | None, base = the full block the recipe is made of)."""
+    spec, _rcat, _cat = build_catalogue22()
+    bid = {b["key"]: b["id"] for b in spec["blocks"]}
+    iid = {i["key"]: i["id"] for i in spec["items"]}
+    out = []
+    for it in spec["items"]:
+        if not it["key"].endswith("_stairs"):
+            continue
+        slab = it.get("place")
+        slab = (bid.get(slab, slab) if slab else None)
+        base = None
+        for r in spec["recipes"]:
+            if r[0] == "S" and r[3] == it["key"]:
+                base = [v for v in r[2].values()][0]
+        if base is None:
+            continue
+        base = bid.get(base, base)
+        out.append({"item": it["id"], "name": it["name"], "slab": slab, "base": base})
+    return out
+
+
+def transform33(original, cfg):
+    """(patched page source, info).  Pure text -> text; raises ValueError when the page layout is not the expected one."""
+    cand, info = original, {"stairs": 0, "growth": False}
+    stairs = stairs33() if cfg.get("STAIRS", True) else []
+    if stairs and any(cand.count(a) != 1 for _n, a, _b in _STAIR_ANCHORS33):
+        bad = [n for n, a, _b in _STAIR_ANCHORS33 if cand.count(a) != 1]
+        say("v33 stairs not armed: anchors %s not found exactly once (the page core changed)" % bad)
+        stairs = []
+    if cfg.get("GROWTH", True):
+        if any(cand.count(a) != 1 for _n, a, _b in _GROW_ANCHORS33):
+            say("v33 growth not armed: anchors %s not found exactly once" % [n for n, a, _b in _GROW_ANCHORS33 if cand.count(a) != 1])
+        else:
+            gj = GROWTH33_JS.replace("@BASE@", repr(float(cfg["GROW_BASE_S"]))).replace("@FX@", repr(float(cfg["FERT_X"]))).replace("@FT@", repr(float(cfg["FERT_S"])))
+            for _n, a, b in _GROW_ANCHORS33:
+                cand = cand.replace(a, gj if b == "@GROWTH@" else b, 1)
+            info["growth"] = True
+    if stairs:
+        for _n, a, b in _STAIR_ANCHORS33:
+            cand = cand.replace(a, b, 1)
+    data = {"stairs": stairs, "alias": cfg.get("ALIAS", [])}
+    js = VERDANT33_JS.replace("/*__MK33_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+    if "'''" in js or '"""' in js or "</script" in js.lower():
+        raise ValueError("module text unsafe for embedding")
+    anchor = "\nboot();\n"
+    if cand.count(anchor) != 1:
+        raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+    cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+    info["stairs"] = len(stairs)
+    return cand, info
+
+
+_CACHE33 = {}
+_PREV_PATCH_FOR_33 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_33(ns17, src)
+    if not CONFIG33.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE33:
+        return _CACHE33[key]
+    out = original
+    try:
+        cand, info = transform33(original, CONFIG33)
+        builtins.compile(cand, "mc-v33", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v33 Verdant layer: %d genuine stair families armed | crop growth re-based (%s: base %.0f s per age on dry soil, water up to x4.3, bone meal x%.1f for %.0f s) | page JS syntax %s | the page self-tests stairs at start-up and rolls back on any doubt" % (
+            info["stairs"], "on" if info["growth"] else "OFF", CONFIG33["GROW_BASE_S"], CONFIG33["FERT_X"], CONFIG33["FERT_S"], "OK" if syntax else "not checked"))
+        out = cand
+    except Exception as exc:
+        say("v33 layer not applied (%s) -> the verified v32 game runs unchanged" % str(exc)[:240])
+    _CACHE33[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- independent proof: node runs the finished page, Python / NumPy / Numba / Polars / C re-derive the tables
+_C33 = r'''
+#include <stdio.h>
+int main(int argc, char **argv) {   /* growth table twin: argv = base fertiliser-factor */
+    double base = 0, fx = 0; if (argc < 3 || sscanf(argv[1], "%lf", &base) != 1 || sscanf(argv[2], "%lf", &fx) != 1) return 2;
+    for (int c = 0; c < 2; c++) for (int nw = 0; nw <= 8; nw++) for (int nd = 0; nd <= 8 - nw; nd++) for (int r = 0; r < 2; r++) {
+        int f4 = 4 + 4 * (c ? 3 : 1) + 3 * nw + nd, d = (100 * (1 + r)) / f4 + 1;
+        for (int fe = 0; fe < 2; fe++) { double p = 13.0 / d * (fe ? fx : 1.0) / base; if (p > 1.0) p = 1.0; printf("%.17g\n", p); }
+    }
+    return 0;
+}
+'''
+
+_DRIVER33 = r'''
+;(function () {   /* headless unit tests of the finished page: mesh of one stair per facing */
+  const CC = 2, w = new World(CC, 64); w.record = false;
+  for (let i = 0; i < CC; i++) for (let j = 0; j < CC; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; } w.installChunk(i, j, {blocks: bl, biomes: bi}); }
+  const res = {mesh: []};
+  if (MK33.on) {
+    const id = MK33.stairs[0].id;
+    for (let d = 0; d < 4; d++) {
+      w.set(2 + d * 3, 10, 2, id, d);
+      const m = MK33.mesh({w}, 0, 0, {o: new Float32Array(0), on: 0, wt: null, wn: 0});
+      let n = m.on, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+      for (let i = 0; i < m.on; i++) for (let a = 0; a < 3; a++) { const v = m.o[i * 6 + a]; if (v < mn[a]) mn[a] = v; if (v > mx[a]) mx[a] = v; }
+      res.mesh.push({d, n, mn, mx, uv: [Math.min.apply(null, Array.from({length: m.on}, (_, i) => m.o[i * 6 + 3])), Math.max.apply(null, Array.from({length: m.on}, (_, i) => m.o[i * 6 + 3]))]});
+      w.set(2 + d * 3, 10, 2, 0, 0);
+    }
+  }
+  try {   /* placement through the real tryPlace chain (v22 place map, v24 wrapper, v33 wrapper): item -> stair block, facing, refusal inside the player, slabs unchanged */
+    if (MK33.on) {
+      const keep = {sfx: G.sfx, swing: HUD.swing, rh: HUD.refreshHotbar, toast: HUD.toast};
+      G.sfx = function () {}; HUD.swing = function () {}; HUD.refreshHotbar = function () {}; HUD.toast = function () {};
+      G.world = w; G.player = {x: 4.5, y: 10, z: 8.5, hw: 0.3, h: 1.8, creative: true, sneak: false, vx: 0, vy: 0, vz: 0};
+      const put = (item) => { G.inv = {held: () => item, useSelected() {}, heldStack: () => ({id: item, n: 1})}; G.target = {x: 8, y: 9, z: 8, id: B.STONE, nx: 0, ny: 1, nz: 0, t: 2}; w.set(8, 10, 8, 0, 0); return tryPlace(); };
+      let ok = 0; const bad = [];
+      for (const s of MK33.stairs) { const r = put(s.item); if (r === true && w.get(8, 10, 8) === s.id && w.getMeta(8, 10, 8) === 0 && s.id !== s.slab) ok++; else bad.push(s.name); }
+      G.player.x = 12.5; put(MK33.stairs[0].item); const fe = w.getMeta(8, 10, 8);
+      G.player.x = 8.5; G.player.z = 4.5; put(MK33.stairs[0].item); const fn = w.getMeta(8, 10, 8);
+      G.player.x = 8.5; G.player.z = 8.5; const inside = put(MK33.stairs[0].item) === false && w.get(8, 10, 8) === 0;
+      G.player.x = 4.5; put(B.SLAB_STONE); const slab = w.get(8, 10, 8) === B.SLAB_STONE;
+      res.place = {ok, n: MK33.stairs.length, bad, facingEast: fe, facingNorth: fn, inside, slab};
+      G.sfx = keep.sfx; HUD.swing = keep.swing; HUD.refreshHotbar = keep.rh; HUD.toast = keep.toast;
+    }
+  } catch (e) { res.placeError = String(e && e.message || e); }
+  console.log('@@MK33T' + JSON.stringify(res));
+})();
+'''
+
+_NODE33 = {}
+
+
+def _pages33():
+    best = None
+    for d in ("/kaggle/working", os.getcwd(), "/tmp"):
+        for nm in ("minekaggle_v15.html", "minekaggle_v11.html"):
+            p = os.path.join(d, nm)
+            try:
+                if os.path.isfile(p) and (best is None or os.path.getmtime(p) > os.path.getmtime(best)):
+                    best = p
+            except Exception:
+                pass
+    return best
+
+
+def verify33(ns=None):
+    if not CONFIG33.get("ENABLED", True) or not CONFIG33.get("VERIFY", True):
+        return None
+    if EMSCRIPTEN:
+        say("v33 proof: the page self-tests the stairs (placement, facing, collision, aiming) and the growth law at start-up; the NumPy / C / Numba / Polars twins need node and run on Kaggle, not in a tab")
+        return None
+    t0 = time.time()
+    try:
+        import shutil
+        node, path = shutil.which("node"), _pages33()
+        if not node or not path:
+            say("v33 proof skipped (%s)" % ("no node" if not node else "page file not found"))
+            return None
+        html = open(path, encoding="utf-8").read()
+        body = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "function buildAtlas()" in s]
+        if not body or "MK33" not in body[0]:
+            say("v33 proof skipped (the page does not contain the v33 module)")
+            return None
+        body = body[0]
+        cut = body.rindex("\nboot();")
+        work = _tf32.mkdtemp(prefix="mk33_")
+        open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut] + "\nconsole.log('@@MK33' + JSON.stringify(MK33.export()));\n" + _DRIVER33)
+        open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(STUB32_JS)
+        r = _sp32.run([node, os.path.join(work, "run.js"), os.path.join(work, "page.js")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=120)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK33") and not ln.startswith("@@MK33T")]
+        tl = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK33T")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        data = json.loads(line[-1][6:])
+        rep = data["report"]
+        problems = []
+        engines = ["Python"]
+        # ---- stairs
+        stairs = data.get("stairs") or []
+        if CONFIG33.get("STAIRS", True):
+            if not rep.get("ok"):
+                problems.append("stairs are OFF in the page: %s" % rep.get("why"))
+            want = len(stairs33())
+            if len(stairs) != want:
+                problems.append("stair families %d != catalogue %d" % (len(stairs), want))
+        aud = data.get("audit") or {}
+        sigs = [x["sig"] for x in aud.get("rows", [])]
+        ids = [x["id"] for x in aud.get("rows", [])]
+        alias = set(tuple(sorted(p)) for p in CONFIG33.get("ALIAS", []))
+        groups = {}
+        for i, s in zip(ids, sigs):
+            groups.setdefault(s, []).append(i)
+        twins = sorted((a, b) for g in groups.values() for k, a in enumerate(g) for b in g[k + 1:] if tuple(sorted((a, b))) not in alias)
+        js_twins = sorted(tuple(t) for t in aud.get("twins", []))
+        if twins != js_twins:
+            problems.append("twin pairs: Python %d != page %d" % (len(twins), len(js_twins)))
+        try:
+            import numpy as np
+            engines.append("NumPy")
+            hs = np.array([int(hashlib.sha256(s.encode()).hexdigest()[:15], 16) for s in sigs], dtype=np.int64)
+            _u, cnt = np.unique(hs, return_counts=True)
+            dup_np = int((cnt * (cnt - 1) // 2).sum())
+            dup_all = sum(len(g) * (len(g) - 1) // 2 for g in groups.values())
+            if dup_np != dup_all:
+                problems.append("NumPy duplicate-pair count %d != %d" % (dup_np, dup_all))
+            if CONFIG33.get("POLARS", True):
+                try:
+                    import polars as pl
+                    g = pl.DataFrame({"sig": sigs, "id": ids}).group_by("sig").agg(pl.col("id").count().alias("n")).filter(pl.col("n") > 1)
+                    dup_pl = sum(n * (n - 1) // 2 for n in g["n"].to_list())
+                    engines.append("Polars")
+                    if dup_pl != dup_all:
+                        problems.append("Polars duplicate-pair count %d != %d" % (dup_pl, dup_all))
+                except Exception:
+                    pass
+        except Exception:
+            np = None
+        shared = aud.get("shared", [])
+        for twin in twins[:10]:
+            say("v33 look-alike (shape + height + light + six tiles identical): %d ~ %d" % twin)
+        # ---- mesh unit test
+        placeline = "n/a"
+        if tl and stairs:
+            res = json.loads(tl[-1][7:])
+            for m in res["mesh"]:
+                d = m["d"]
+                bx = [(0.5, 1, 0, 1), (0, 0.5, 0, 1), (0, 1, 0.5, 1), (0, 1, 0, 0.5)][d]
+                ox, oz = 2 + d * 3, 2
+                ok = m["n"] == 30 and abs(m["mn"][1] - 10.5) < 1e-6 and abs(m["mx"][1] - 11.0) < 1e-6 and abs(m["mn"][0] - (ox + bx[0])) < 1e-6 and abs(m["mx"][0] - (ox + bx[1])) < 1e-6 \
+                    and abs(m["mn"][2] - (oz + bx[2])) < 1e-6 and abs(m["mx"][2] - (oz + bx[3])) < 1e-6 and 0 <= m["uv"][0] and m["uv"][1] <= 1
+                if not ok:
+                    problems.append("stair mesh facing %d wrong: %s" % (d, json.dumps(m)))
+            pl_ = res.get("place")
+            if pl_ is not None:
+                placeline = "%d/%d families OK (facing, refusal, slab unchanged)" % (pl_["ok"], pl_["n"])
+            if pl_ is not None and not (pl_["ok"] == pl_["n"] and pl_["facingEast"] == 1 and pl_["facingNorth"] == 2 and pl_["inside"] and pl_["slab"]):
+                problems.append("stair placement test failed: %s" % json.dumps(pl_))
+            elif pl_ is None:
+                say("v33 placement test skipped (%s)" % res.get("placeError", "no result"))
+        elif stairs:
+            problems.append("no mesh unit test result")
+        # ---- growth
+        grow = data.get("growth")
+        gline = "growth off"
+        if CONFIG33.get("GROWTH", True):
+            if not grow:
+                problems.append("growth law missing in the page")
+            else:
+                base, fx = float(CONFIG33["GROW_BASE_S"]), float(CONFIG33["FERT_X"])
+                ref = growth_rows33(base, fx)
+                if len(ref) != len(grow) or any(a[0] != b[0] or a[1] != b[1] or a[2] != b[2] or a[3] != b[3] or abs(a[4] - b[4]) > 1e-12 for a, b in zip(ref, grow)):
+                    problems.append("growth table: page != Python")
+                pr = [x[4] for x in ref]
+                results = {}
+                if np is not None:
+                    f4 = np.array([x[0] for x in ref], dtype=np.float64); r_ = np.array([x[1] for x in ref]); fe = np.array([x[3] for x in ref])
+                    d_ = np.floor(100.0 * (1 + r_) / f4) + 1.0
+                    pn = np.minimum(1.0, 13.0 / d_ * np.where(fe == 1, fx, 1.0) / base)
+                    results["NumPy"] = float(np.abs(pn - np.array(pr)).max())
+                cc = shutil.which("gcc") or shutil.which("cc")
+                if cc and CONFIG33.get("NATIVE", True):
+                    try:
+                        open(os.path.join(work, "g.c"), "w").write(_C33)
+                        if _sp32.run([cc, "-O2", "-o", os.path.join(work, "g"), os.path.join(work, "g.c")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, timeout=60).returncode == 0:
+                            o = _sp32.run([os.path.join(work, "g"), repr(base), repr(fx)], stdout=_sp32.PIPE, universal_newlines=True, timeout=30).stdout.split()
+                            results["C"] = max(abs(float(a) - b) for a, b in zip(o, pr)) if len(o) == len(pr) else 1.0
+                    except Exception:
+                        pass
+                if np is not None and CONFIG33.get("NUMBA", True):
+                    try:
+                        import numba
+
+                        @numba.njit(cache=False)
+                        def _g33(b, f):
+                            out = np.zeros(1000)
+                            n = 0
+                            for c in range(2):
+                                for nw in range(9):
+                                    for nd in range(9 - nw):
+                                        for r in range(2):
+                                            f4 = 4 + 4 * (3 if c else 1) + 3 * nw + nd
+                                            d = (100 * (1 + r)) // f4 + 1
+                                            for e in range(2):
+                                                p = 13.0 / d * (f if e else 1.0) / b
+                                                out[n] = 1.0 if p > 1.0 else p
+                                                n += 1
+                            return out[:n]
+                        results["Numba"] = float(np.abs(_g33(base, fx) - np.array(pr)).max())
+                    except Exception:
+                        pass
+                bad = [k for k, v in results.items() if not v < 1e-12]
+                engines += [k for k in results if k not in bad and k not in engines] + (["JS"])
+                for k in bad:
+                    problems.append("growth twin %s disagrees (%.2e)" % (k, results[k]))
+                dry = [x for x in ref if x[0] == 8 and x[1] == 0 and x[3] == 0][0][4]
+                wet = [x for x in ref if x[0] == 40 and x[1] == 0 and x[3] == 0][0][4]
+                fert = [x for x in ref if x[0] == 8 and x[1] == 0 and x[3] == 1][0][4]
+                mono = True                                      # more soil points never slow a crop down (per row-penalty / fertiliser class)
+                for fe_ in (0, 1):
+                    for r2_ in (0, 1):
+                        seq = sorted({(x[0], x[4]) for x in ref if x[3] == fe_ and x[1] == r2_})
+                        mono = mono and all(seq[i][1] <= seq[i + 1][1] + 1e-15 for i in range(len(seq) - 1))
+                if not (dry > 0 and wet > dry and fert > dry and mono):
+                    problems.append("growth ordering violated: dry %.4f wet %.4f fertilised %.4f monotone %s" % (dry, wet, fert, mono))
+                gline = "growth: dry lone crop %.0f s/age (ripe in %.1f min), hydrated field %.0f s/age (%.1f min, x%.1f), fertilised dry %.0f s/age | twins agree: %s" % (
+                    1 / dry, 7 / dry / 60, 1 / wet, 7 / wet / 60, wet / dry, 1 / fert, ", ".join("%s %.0e" % (k, v) for k, v in results.items()))
+        say("v33 proof: %d genuine stairs (ids %s) | %d blocks audited, %d look-alike pairs, %d items sharing a placement | mesh test 4 facings x 30 vertices, placement through tryPlace %s | %s | engines: %s%s | %.1fs" % (
+            len(stairs), ",".join(str(s["id"]) for s in stairs[:3]) + ("..." if len(stairs) > 3 else ""), aud.get("blocks", 0), len(twins), len(shared), placeline, gline, ", ".join(engines),
+            ("" if not problems else " | PROBLEMS: " + "; ".join(problems)), time.time() - t0))
+        return {"problems": problems, "twins": len(twins), "shared": len(shared)}
+    except Exception as e:
+        import traceback as _tb33; _tb33.print_exc()
+        say("v33 proof skipped (%s)" % str(e)[:200])
+        return None
+
+
+_RUN_V18_FOR_33 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_33()
+    verify33(ns)
+    return ns
+
+
+say("v33 preflight: v32 retained; Verdant = real stair blocks (shape / collision / aiming / facing / placement) + no-two-alike audit of every placement + crops that grow without water or fertiliser (water and bone meal speed them up) armed; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -11390,3 +12065,5 @@ NS28 = NS21  # v28 Cinema namespace alias (same run: the layer was appended insi
 NS29 = NS21  # v29 Iteration 3.2.0 namespace alias (same run: the layer was appended inside patch_core18)
 NS30 = NS21  # v30 Confluence namespace alias (same run: the prewarm wraps patch_core18)
 NS31 = NS21  # v31 Aqua namespace alias (same run: the layer wraps patch_core18)
+NS32 = NS21  # v32 Distinct namespace alias
+NS33 = NS21  # v33 Verdant namespace alias (same run: the layer wraps patch_core18)
