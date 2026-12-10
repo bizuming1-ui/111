@@ -1,5 +1,20 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v29 "Iteration 3.2.0"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v28 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, blocky terrain, Cinema look).
+#  v29 changes the two things that decide how a voxel world LOOKS at the pixel level, each behind exact-once anchors, a page-side audit and a full rollback:
+#    1 edge-search anti-aliasing : the v11 FXAA only smooths a four-tap pattern, so the long axis-aligned staircases of cubes (the dominant artefact of a voxel picture) survive.
+#                                  v29 runs the FXAA 3.11 edge search on perceptual luma: find the edge direction, walk to both ends (8 steps BALANCED / 12 steps CINEMA, step sizes 1.5-2-4-8),
+#                                  shift the sample by the sub-pixel position of the pixel along the edge, plus a sub-pixel pass for isolated lines.  Flat areas are untouched (adaptive threshold).
+#    2 blue-noise dither         : the output dither (triangular PDF, +-1 LSB) used a sin-hash: white noise, visible as grain in the sky and in dark gradients.  v29 replaces ONLY its spectrum:
+#                                  a 64 x 64 void-and-cluster tile (energy in integer arithmetic) shifted every frame by the R2 sequence.  Same amplitude, same mean -> exposure-neutral by construction.
+#  Proof   : the noise tile is built by Python + NumPy (slice-add), Numba, C, Rust (same integer kernel, same LCG, first-index ties -> same FNV-1a), summarised by Polars, its spectrum is measured with
+#            NumPy FFT (low-frequency power vs random), and the PAGE re-derives it in JavaScript before it enables anything (agree cell by cell).  The shader is compiled as a variant; a driver that refuses it
+#            falls back to v28, then v27.
+#  Switch  : CONFIG29["ENABLED"] = False -> exactly v28.   CONFIG29["EDGE_AA"] / ["BLUE"] switch the parts;  ["AA_STEPS"], ["AA_REL"], ["AA_ABS"], ["AA_SUB"], ["NOISE_N"], ["NOISE_SIGMA"] tune them.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v28 "Cinema"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v27 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, shaders).
 #  v28 changes two things, each behind exact-once anchors, a page-side audit and a full rollback:
@@ -9514,6 +9529,704 @@ MK28_JS = r'''/* ---- 15_cinema28.js : MineKaggle v28 "Cinema" - blocks stay blo
 })();
 '''
 
+# ======================================================================================================================
+#  v29 "Iteration 3.2.0" layer.  The complete v28 cell above is UNCHANGED.  Same structure as v22 .. v28: patch_core18 is wrapped, exact-once anchors, page audit, full rollback.
+# ======================================================================================================================
+CONFIG29 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true,"EDGE_AA":true,"BLUE":true,"NOISE_N":64,"NOISE_SIGMA":1.5,"AA_STEPS":[0,8,12],"AA_REL":0.10,"AA_ABS":0.025,"AA_SUB":0.75,"BLUE_MAX_LOW":0.40}''')
+
+_SPEC29 = []
+_ITER29_CACHE = {}
+_PREV_PATCH_FOR_29 = patch_core18
+
+# ---- the noise model: BLUE NOISE by void-and-cluster, in INTEGER arithmetic so that every language must produce the same bytes ----
+#   kernel   : K(d2) = round(2^20 * exp(-d2 / (2 sigma^2)))   on the torus, d2 = dx^2 + dy^2 (the table is made ONCE by Python and handed to every engine)
+#   energy   : E[p] = sum over the ones q of K(p - q)         (int64, exact)
+#   phase 0  : seeded LCG pattern with N/10 ones, swap the tightest cluster into the largest void until they coincide (cap 4 N)
+#   phase 1  : remove the tightest cluster, rank = remaining count          phase 2 : insert the largest void, rank = 10 % .. 100 %
+#   ties     : the FIRST index wins, everywhere
+_BN29_SEED = 0x2545F491
+
+
+def _prof29(n, sigma):
+    h = n // 2
+    return [int(math.floor(math.exp(-d2 / (2.0 * sigma * sigma)) * 1048576.0 + 0.5)) for d2 in range(2 * h * h + 1)]
+
+
+def _kern29(n, prof):
+    out = []
+    for y in range(n):
+        dy = min(y, n - y)
+        for x in range(n):
+            dx = min(x, n - x)
+            out.append(prof[dx * dx + dy * dy])
+    return out
+
+
+def _init29(n, m):
+    s, ones, c, N = _BN29_SEED, [0] * (n * n), 0, n * n
+    while c < m:
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        i = (s >> 8) % N
+        if not ones[i]:
+            ones[i] = 1
+            c += 1
+    return ones
+
+
+def _fnv29(rank):
+    h = 2166136261
+    for r in rank:
+        h = ((h ^ (r & 255)) * 16777619) & 0xFFFFFFFF
+        h = ((h ^ (r >> 8)) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _chk29(rank):
+    return sum(r * (i + 1) for i, r in enumerate(rank)) & 0xFFFFFFFF
+
+
+def _vc29_py(n, K):
+    N = n * n
+    m = N // 10
+    ones = _init29(n, m)
+    E = [0] * N
+
+    def add(p, s):
+        py, px = divmod(p, n)
+        for y in range(n):
+            ky = ((y - py) % n) * n
+            b = y * n
+            for x in range(n):
+                E[b + x] += s * K[ky + (x - px) % n]
+
+    def tight():
+        b, bi = -1, -1
+        for i in range(N):
+            if ones[i] and E[i] > b:
+                b, bi = E[i], i
+        return bi
+
+    def void():
+        b, bi = 0, -1
+        for i in range(N):
+            if not ones[i] and (bi < 0 or E[i] < b):
+                b, bi = E[i], i
+        return bi
+
+    for p in range(N):
+        if ones[p]:
+            add(p, 1)
+    for _ in range(4 * N):
+        t = tight()
+        ones[t] = 0
+        add(t, -1)
+        v = void()
+        if v == t:
+            ones[t] = 1
+            add(t, 1)
+            break
+        ones[v] = 1
+        add(v, 1)
+    base, baseE, rank, cnt = ones[:], E[:], [0] * N, m
+    while cnt > 0:
+        t = tight()
+        cnt -= 1
+        rank[t] = cnt
+        ones[t] = 0
+        add(t, -1)
+    ones[:] = base
+    E[:] = baseE
+    cnt = m
+    while cnt < N:
+        v = void()
+        rank[v] = cnt
+        cnt += 1
+        ones[v] = 1
+        add(v, 1)
+    return rank
+
+
+def _vc29_np(np, n, K):
+    """Same algorithm, but every energy update is ONE slice-add of the doubled kernel tile (no Python inner loops)."""
+    N = n * n
+    m = N // 10
+    T2 = np.tile(np.array(K, dtype=np.int64).reshape(n, n), (2, 2))
+    ones = np.array(_init29(n, m), dtype=bool)
+    E = np.zeros((n, n), dtype=np.int64)
+    Ef = E.reshape(-1)
+    BIG = np.int64(1) << np.int64(62)
+
+    def add(p, s):
+        py, px = divmod(p, n)
+        np.add(E, T2[n - py:2 * n - py, n - px:2 * n - px] * s, out=E)
+
+    def tight():
+        return int(np.where(ones, Ef, -1).argmax())
+
+    def void():
+        return int(np.where(ones, BIG, Ef).argmin())
+
+    for p in np.nonzero(ones)[0]:
+        add(int(p), 1)
+    for _ in range(4 * N):
+        t = tight()
+        ones[t] = False
+        add(t, -1)
+        v = void()
+        if v == t:
+            ones[t] = True
+            add(t, 1)
+            break
+        ones[v] = True
+        add(v, 1)
+    base, baseE, rank, cnt = ones.copy(), E.copy(), [0] * N, m
+    while cnt > 0:
+        t = tight()
+        cnt -= 1
+        rank[t] = cnt
+        ones[t] = False
+        add(t, -1)
+    ones[:] = base
+    E[:] = baseE
+    cnt = m
+    while cnt < N:
+        v = void()
+        rank[v] = cnt
+        cnt += 1
+        ones[v] = True
+        add(v, 1)
+    return rank
+
+
+def _vc29_numba(np, n, K):
+    from numba import njit
+
+    @njit(cache=False)
+    def add(E, Kk, n, p, s):
+        py = p // n
+        px = p % n
+        for y in range(n):
+            ky = ((y - py + n) % n) * n
+            for x in range(n):
+                E[y * n + x] += s * Kk[ky + (x - px + n) % n]
+
+    @njit(cache=False)
+    def tight(E, ones, N):
+        b = -1
+        bi = -1
+        for i in range(N):
+            if ones[i] != 0 and E[i] > b:
+                b = E[i]
+                bi = i
+        return bi
+
+    @njit(cache=False)
+    def void(E, ones, N):
+        b = 0
+        bi = -1
+        for i in range(N):
+            if ones[i] == 0 and (bi < 0 or E[i] < b):
+                b = E[i]
+                bi = i
+        return bi
+
+    @njit(cache=False)
+    def run(n, Kk, ones0, m):
+        N = n * n
+        ones = ones0.copy()
+        E = np.zeros(N, np.int64)
+        for p in range(N):
+            if ones[p] != 0:
+                add(E, Kk, n, p, 1)
+        for _ in range(4 * N):
+            t = tight(E, ones, N)
+            ones[t] = 0
+            add(E, Kk, n, t, -1)
+            v = void(E, ones, N)
+            if v == t:
+                ones[t] = 1
+                add(E, Kk, n, t, 1)
+                break
+            ones[v] = 1
+            add(E, Kk, n, v, 1)
+        base = ones.copy()
+        baseE = E.copy()
+        rank = np.zeros(N, np.int64)
+        cnt = m
+        while cnt > 0:
+            t = tight(E, ones, N)
+            cnt -= 1
+            rank[t] = cnt
+            ones[t] = 0
+            add(E, Kk, n, t, -1)
+        ones[:] = base
+        E[:] = baseE
+        cnt = m
+        while cnt < N:
+            v = void(E, ones, N)
+            rank[v] = cnt
+            cnt += 1
+            ones[v] = 1
+            add(E, Kk, n, v, 1)
+        return rank
+
+    return [int(v) for v in run(n, np.array(K, dtype=np.int64), np.array(_init29(n, n * n // 10), dtype=np.int64), n * n // 10)]
+
+
+NOISE29_C = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+static int n, N;
+static long long *K, *E;
+static unsigned char *ones;
+static void add(int p, int s) {
+  int py = p / n, px = p % n;
+  for (int y = 0; y < n; y++) { int ky = ((y - py + n) % n) * n; for (int x = 0; x < n; x++) E[y * n + x] += (long long)s * K[ky + (x - px + n) % n]; }
+}
+static int tight(void) { long long b = -1; int bi = -1; for (int i = 0; i < N; i++) if (ones[i] && E[i] > b) { b = E[i]; bi = i; } return bi; }
+static int voidp(void) { long long b = 0; int bi = -1; for (int i = 0; i < N; i++) if (!ones[i] && (bi < 0 || E[i] < b)) { b = E[i]; bi = i; } return bi; }
+int main(void) {
+  if (scanf("%d", &n) != 1) return 2;
+  N = n * n;
+  K = (long long *)malloc(sizeof(long long) * N); E = (long long *)calloc(N, sizeof(long long)); ones = (unsigned char *)calloc(N, 1);
+  for (int i = 0; i < N; i++) if (scanf("%lld", &K[i]) != 1) return 3;
+  int m = N / 10, c = 0; uint32_t s = 0x2545F491u;
+  while (c < m) { s = s * 1664525u + 1013904223u; int i = (int)((s >> 8) % (uint32_t)N); if (!ones[i]) { ones[i] = 1; c++; } }
+  for (int p = 0; p < N; p++) if (ones[p]) add(p, 1);
+  for (int it = 0; it < 4 * N; it++) {
+    int t = tight(); ones[t] = 0; add(t, -1); int v = voidp();
+    if (v == t) { ones[t] = 1; add(t, 1); break; }
+    ones[v] = 1; add(v, 1);
+  }
+  unsigned char *base = (unsigned char *)malloc(N); long long *baseE = (long long *)malloc(sizeof(long long) * N); int *rank = (int *)calloc(N, sizeof(int));
+  for (int i = 0; i < N; i++) { base[i] = ones[i]; baseE[i] = E[i]; }
+  int cnt = m;
+  while (cnt > 0) { int t = tight(); cnt--; rank[t] = cnt; ones[t] = 0; add(t, -1); }
+  for (int i = 0; i < N; i++) { ones[i] = base[i]; E[i] = baseE[i]; }
+  cnt = m;
+  while (cnt < N) { int v = voidp(); rank[v] = cnt; cnt++; ones[v] = 1; add(v, 1); }
+  uint32_t h = 2166136261u, chk = 0;
+  for (int i = 0; i < N; i++) { h ^= (uint32_t)(rank[i] & 255); h *= 16777619u; h ^= (uint32_t)(rank[i] >> 8); h *= 16777619u; chk += (uint32_t)rank[i] * (uint32_t)(i + 1); }
+  printf("%u %u\n", h, chk);
+  return 0;
+}
+'''
+
+NOISE29_RS = r'''
+use std::io::Read;
+fn add(e: &mut Vec<i64>, k: &Vec<i64>, n: usize, p: usize, s: i64) {
+    let py = p / n; let px = p % n;
+    for y in 0..n { let ky = ((y + n - py) % n) * n; for x in 0..n { e[y * n + x] += s * k[ky + (x + n - px) % n]; } }
+}
+fn tight(e: &Vec<i64>, ones: &Vec<u8>) -> usize {
+    let mut b: i64 = -1; let mut bi: usize = 0;
+    for i in 0..e.len() { if ones[i] != 0 && e[i] > b { b = e[i]; bi = i; } }
+    bi
+}
+fn voidp(e: &Vec<i64>, ones: &Vec<u8>) -> usize {
+    let mut b: i64 = 0; let mut bi: i64 = -1;
+    for i in 0..e.len() { if ones[i] == 0 && (bi < 0 || e[i] < b) { b = e[i]; bi = i as i64; } }
+    bi as usize
+}
+fn main() {
+    let mut inp = String::new();
+    std::io::stdin().read_to_string(&mut inp).unwrap();
+    let mut it = inp.split_whitespace().map(|x| x.parse::<i64>().unwrap());
+    let n = it.next().unwrap() as usize; let nn = n * n;
+    let k: Vec<i64> = it.take(nn).collect();
+    let mut e = vec![0i64; nn]; let mut ones = vec![0u8; nn];
+    let m = nn / 10; let mut c = 0usize; let mut s: u32 = 0x2545F491;
+    while c < m { s = s.wrapping_mul(1664525).wrapping_add(1013904223); let i = ((s >> 8) as usize) % nn; if ones[i] == 0 { ones[i] = 1; c += 1; } }
+    for p in 0..nn { if ones[p] != 0 { add(&mut e, &k, n, p, 1); } }
+    for _ in 0..(4 * nn) {
+        let t = tight(&e, &ones); ones[t] = 0; add(&mut e, &k, n, t, -1); let v = voidp(&e, &ones);
+        if v == t { ones[t] = 1; add(&mut e, &k, n, t, 1); break; }
+        ones[v] = 1; add(&mut e, &k, n, v, 1);
+    }
+    let base = ones.clone(); let base_e = e.clone(); let mut rank = vec![0u32; nn];
+    let mut cnt = m;
+    while cnt > 0 { let t = tight(&e, &ones); cnt -= 1; rank[t] = cnt as u32; ones[t] = 0; add(&mut e, &k, n, t, -1); }
+    ones = base; e = base_e; cnt = m;
+    while cnt < nn { let v = voidp(&e, &ones); rank[v] = cnt as u32; cnt += 1; ones[v] = 1; add(&mut e, &k, n, v, 1); }
+    let mut h: u32 = 2166136261; let mut chk: u32 = 0;
+    for i in 0..nn { h ^= rank[i] & 255; h = h.wrapping_mul(16777619); h ^= rank[i] >> 8; h = h.wrapping_mul(16777619); chk = chk.wrapping_add(rank[i].wrapping_mul((i + 1) as u32)); }
+    println!("{} {}", h, chk);
+}
+'''
+
+
+def _native29(n, K, ref_h, ref_c):
+    import tempfile, shutil, subprocess
+    lines, names = [], []
+    work = os.path.join(tempfile.gettempdir(), "mk29_audit")
+    try:
+        os.makedirs(work, exist_ok=True)
+    except Exception:
+        return lines, names
+    stdin = "%d\n%s\n" % (n, " ".join(str(v) for v in K))
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "noise29.c", NOISE29_C, lambda c, s, e: [c, "-O2", "-o", e, s]),
+        ("Rust", ("rustc",), "noise29.rs", NOISE29_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(text)
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, (r.stderr or r.stdout or "").strip()[:80]))
+                continue
+            o = subprocess.run([exe], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, universal_newlines=True)
+            got = [int(v) for v in o.stdout.split()]
+            if got == [ref_h, ref_c]:
+                lines.append("%s: agrees (FNV %08x, %d cells, checksum %d)" % (lang, ref_h, n * n, ref_c))
+                names.append(lang)
+            else:
+                lines.append("%s: DISAGREES (%s vs %s)" % (lang, got, [ref_h, ref_c]))
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:50]))
+    return lines, names
+
+
+def _lowfreq29(np, n, rank):
+    """Power in the lowest spatial frequencies of the 50 % threshold pattern, relative to white noise (1.0).  Blue noise is far below 1."""
+    N = n * n
+    b = (np.array(rank).reshape(n, n) < N // 2).astype(np.float64)
+    F = np.fft.fft2(b - b.mean())
+    P = (F.real ** 2 + F.imag ** 2)
+    fy = np.fft.fftfreq(n) * n
+    r = np.sqrt(fy[:, None] ** 2 + fy[None, :] ** 2)
+    low = (r > 0.5) & (r <= n / 8.0)
+    return float(P[low].mean() / (N * 0.25))
+
+
+def iteration29_data():
+    t0 = time.time()
+    c = CONFIG29
+    n = int(c.get("NOISE_N", 64))
+    sigma = float(c.get("NOISE_SIGMA", 1.5))
+    if n < 8 or n > 128 or (n & (n - 1)):
+        raise ValueError("NOISE_N must be a power of two in 8..128")
+    info = {"engines": ["Python"], "native": [], "polars": "", "seconds": 0.0, "low": None, "white": None, "blue_ok": True}
+    np = None
+    try:
+        import numpy as np
+    except ImportError:
+        pass
+    if np is None and n > 32:
+        n = 32
+        info["native"].append("NumPy missing: pure-Python build at 32 x 32")
+    prof = _prof29(n, sigma)
+    K = _kern29(n, prof)
+    if np is not None:
+        # the algorithm itself: pure Python == NumPy slice-add version on a small torus (cheap, catches any drift of either implementation)
+        n0 = 16
+        K0 = _kern29(n0, _prof29(n0, sigma))
+        if _vc29_py(n0, K0) != _vc29_np(np, n0, K0):
+            raise AssertionError("void-and-cluster: Python and NumPy disagree (16 x 16)")
+        rank = _vc29_np(np, n, K)
+        info["engines"].append("NumPy")
+    else:
+        rank = _vc29_py(n, K)
+    N = n * n
+    if sorted(rank) != list(range(N)):
+        raise AssertionError("noise ranks are not a permutation")
+    h, chk = _fnv29(rank), _chk29(rank)
+    if np is not None and CONFIG29.get("NUMBA", True) and not EMSCRIPTEN:
+        try:
+            if _vc29_numba(np, n, K) != rank:
+                raise AssertionError("Numba disagrees")
+            info["engines"].append("Numba")
+        except ImportError:
+            pass
+        except AssertionError:
+            raise
+        except Exception as e:
+            info["native"].append("Numba: skipped (%s)" % str(e)[:50])
+    if CONFIG29.get("NATIVE", True) and not EMSCRIPTEN:
+        lines, names = _native29(n, K, h, chk)
+        info["native"] += lines
+        for ln in lines:
+            if "DISAGREES" in ln:
+                raise AssertionError("native twin: " + ln)
+        info["engines"] += names
+    if np is not None:
+        info["low"] = _lowfreq29(np, n, rank)
+        rng = np.random.RandomState(29)
+        info["white"] = _lowfreq29(np, n, [int(v) for v in rng.permutation(N)])
+        info["blue_ok"] = info["low"] <= float(c.get("BLUE_MAX_LOW", 0.40)) and info["low"] < 0.5 * info["white"]
+    if CONFIG29.get("POLARS", True):
+        try:
+            import polars as pl
+            df = pl.DataFrame({"r": rank, "q": [(i // n) // (n // 2) * 2 + (i % n) // (n // 2) for i in range(N)]})
+            g = df.group_by("q").agg(pl.col("r").mean().alias("m"))
+            spread = float(g["m"].max() - g["m"].min())
+            uniq = int(df.select(pl.col("r").n_unique())[0, 0])
+            info["polars"] = "%d distinct ranks, mean rank per quadrant within %.1f of %.1f (a clustered pattern would drift)" % (uniq, spread, (N - 1) / 2.0)
+            info["engines"].append("Polars")
+        except Exception:
+            pass
+    raw = b"".join((r & 0xFFFF).to_bytes(2, "little") for r in rank)
+    info["seconds"] = time.time() - t0
+    aa = [int(v) for v in c.get("AA_STEPS", [0, 8, 12])]
+    data = {
+        "ver": "3.2.0", "n": n, "sigma": sigma, "prof": prof, "rank": base64.b64encode(raw).decode(), "fnv": h, "chk": chk,
+        "aa": {"steps": aa, "rel": float(c.get("AA_REL", 0.10)), "abs": float(c.get("AA_ABS", 0.025)), "sub": float(c.get("AA_SUB", 0.75))},
+        "cfg": {"audit": bool(c.get("AUDIT", True)), "edge": bool(c.get("EDGE_AA", True)), "blue": bool(c.get("BLUE", True)) and bool(info["blue_ok"])},
+    }
+    return data, info
+
+
+# ---- the Iteration look: helper functions + three one-line edits of the existing post shader, switched on by #define V29 / F29 / B29 (no define => byte-identical behaviour) ----
+ITER29_GLSL = r'''#ifdef F29
+float lq29(vec3 c){ return sqrt(clamp(dot(clamp(c,0.0,1.0),vec3(0.299,0.587,0.114)),0.0,1.0)); }
+vec3 fxaa29(vec2 uv, vec3 rgbM){
+  /* v29: FXAA 3.11 style EDGE SEARCH on perceptual luma - walks along the edge to both ends and shifts the sample by the sub-pixel position of the pixel on the edge.
+     The v11 four-tap filter only smooths the tap pattern; it cannot fix the long, axis-aligned staircases of a voxel world.  */
+  vec2 tx=uTexel;
+  float lM=lq29(rgbM);
+  float lN=lq29(texture2D(uScene,uv+vec2(0.0,-tx.y)).rgb);
+  float lS=lq29(texture2D(uScene,uv+vec2(0.0, tx.y)).rgb);
+  float lW=lq29(texture2D(uScene,uv+vec2(-tx.x,0.0)).rgb);
+  float lE=lq29(texture2D(uScene,uv+vec2( tx.x,0.0)).rgb);
+  float lMax=max(lM,max(max(lN,lS),max(lW,lE))); float lMin=min(lM,min(min(lN,lS),min(lW,lE)));
+  float rng=lMax-lMin;
+  if(rng<max(F29_ABS,lMax*F29_REL)) return rgbM;
+  float lNW=lq29(texture2D(uScene,uv+vec2(-tx.x,-tx.y)).rgb);
+  float lNE=lq29(texture2D(uScene,uv+vec2( tx.x,-tx.y)).rgb);
+  float lSW=lq29(texture2D(uScene,uv+vec2(-tx.x, tx.y)).rgb);
+  float lSE=lq29(texture2D(uScene,uv+vec2( tx.x, tx.y)).rgb);
+  float lNS=lN+lS, lWE=lW+lE;
+  float edgeH=abs(-2.0*lW+(lNW+lSW))+abs(-2.0*lM+lNS)*2.0+abs(-2.0*lE+(lNE+lSE));
+  float edgeV=abs(-2.0*lN+(lNW+lNE))+abs(-2.0*lM+lWE)*2.0+abs(-2.0*lS+(lSW+lSE));
+  bool horz=edgeH>=edgeV;
+  float l1=horz?lN:lW; float l2=horz?lS:lE;
+  float g1=abs(l1-lM), g2=abs(l2-lM);
+  bool is1=g1>=g2;
+  float grad=0.25*max(g1,g2);
+  float stepL=horz?tx.y:tx.x;
+  float lAvg=0.5*((is1?l1:l2)+lM);
+  if(is1) stepL=-stepL;
+  vec2 posB=uv; if(horz) posB.y+=stepL*0.5; else posB.x+=stepL*0.5;
+  vec2 off=horz?vec2(tx.x,0.0):vec2(0.0,tx.y);
+  vec2 p1=posB-off, p2=posB+off;
+  float e1=lq29(texture2D(uScene,p1).rgb)-lAvg, e2=lq29(texture2D(uScene,p2).rgb)-lAvg;
+  bool d1=abs(e1)>=grad, d2=abs(e2)>=grad;
+  for(int i=0;i<F29_STEPS;i++){
+    if(d1&&d2) break;
+    float sm=(i<1)?1.5:((i<7)?2.0:((i<9)?4.0:8.0));
+    if(!d1){ p1-=off*sm; e1=lq29(texture2D(uScene,p1).rgb)-lAvg; d1=abs(e1)>=grad; }
+    if(!d2){ p2+=off*sm; e2=lq29(texture2D(uScene,p2).rgb)-lAvg; d2=abs(e2)>=grad; }
+  }
+  float dst1=horz?(uv.x-p1.x):(uv.y-p1.y);
+  float dst2=horz?(p2.x-uv.x):(p2.y-uv.y);
+  bool dir1=dst1<dst2;
+  float dstN=min(dst1,dst2);
+  float spanInv=1.0/max(dst1+dst2,1e-6);
+  bool mLT=(lM-lAvg)<0.0;
+  bool good=dir1?((e1<0.0)!=mLT):((e2<0.0)!=mLT);
+  float pixOff=good?(0.5-dstN*spanInv):0.0;
+  float lAvg3=(1.0/12.0)*(2.0*(lNS+lWE)+(lNW+lSW)+(lNE+lSE));
+  float subA=clamp(abs(lAvg3-lM)/rng,0.0,1.0);
+  float subB=(-2.0*subA+3.0)*subA*subA;
+  float subpix=subB*subB*F29_SUB;
+  float offs=max(pixOff,subpix);
+  vec2 uv2=uv; if(horz) uv2.y+=offs*stepL; else uv2.x+=offs*stepL;
+  return texture2D(uScene,uv2).rgb;
+}
+#endif
+#ifdef B29
+uniform sampler2D uBN29;
+vec4 bn29(vec2 px){
+  /* v29: a void-and-cluster blue-noise tile (computed by Python, proven by 6 engines); the tile is shifted every frame by the R2 low-discrepancy sequence */
+  vec2 sh=floor(fract(vec2(0.7548776662,0.5698402910)*floor(uTime*60.0))*B29_N);
+  return texture2D(uBN29,(floor(px)+sh+0.5)*(1.0/B29_N));
+}
+#endif
+'''
+
+_MAIN29 = "void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;"
+
+_V29_ANCHORS = [
+    # --- the shader: helper functions, the edge-search AA call, blue-noise dither (the triangular-PDF dither keeps its amplitude, only its spectrum changes) ---
+    (_MAIN29, ITER29_GLSL + _MAIN29, "shader"),
+    ("if(uFxaa>0.5) col=fxaa(uv,col);",
+     "if(uFxaa>0.5) col=\n#ifdef F29\n fxaa29(uv,col);\n#else\n fxaa(uv,col);\n#endif\n", "shader"),
+    ("float gn=hsh(g*uRes+fract(uTime));",
+     "\n#ifdef B29\n vec4 bt29=bn29(g*uRes); float gn=(bt29.r*255.0+0.5)/256.0;\n#else\n float gn=hsh(g*uRes+fract(uTime));\n#endif\n", "shader"),
+    ("float gn2=hsh(g*uRes*1.37+fract(uTime*1.7)+7.1);",
+     "\n#ifdef B29\n float gn2=(bt29.g*255.0+0.5)/256.0;\n#else\n float gn2=hsh(g*uRes*1.37+fract(uTime*1.7)+7.1);\n#endif\n", "shader"),
+    # --- the program ladder: v29 variant first, then the v28 variant, then v27 ---
+    ("try { pr28 = r.prog(POST_VS, POST_FS, ['aP'], d + x28); }",
+     "try { const x29 = (window.MK29 && window.MK29.defs) ? window.MK29.defs(tr.look) : '';\n"
+     "            if (x29) { try { pr28 = r.prog(POST_VS, POST_FS, ['aP'], d + x28 + x29); } catch (e29) { console.warn('[v29] iteration post rejected -> v28 post', e29); } }\n"
+     "            if (!pr28) pr28 = r.prog(POST_VS, POST_FS, ['aP'], d + x28); }", "ladder"),
+    # --- the blue-noise tile is bound next to the other post samplers (unit 7: the world pass uses 0-4) ---
+    ("gl.uniform1i(P.uRaysT, 3); gl.activeTexture(gl.TEXTURE0);",
+     "gl.uniform1i(P.uRaysT, 3); gl.activeTexture(gl.TEXTURE0);\n"
+     "    if (P.uBN29 && window.MK29 && window.MK29.bind) window.MK29.bind(gl, P.uBN29, 7);", "ladder"),
+]
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_29(ns17, src)
+    if not CONFIG29.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _ITER29_CACHE:
+        return _ITER29_CACHE[key]
+    out = original
+    try:
+        if "W.MK28 = {on: false" not in original:
+            raise ValueError("v28 Cinema layer is not in the page (nothing to build on)")
+        if not _SPEC29:
+            _SPEC29.append(iteration29_data())
+        data, info = _SPEC29[0]
+        say("iteration  blue noise %dx%d void-and-cluster | integer kernel sigma %.2f | FNV-1a %08x | engines: %s | low-frequency power %s of white noise | %.2fs" % (
+            data["n"], data["n"], data["sigma"], data["fnv"], ", ".join(info["engines"]),
+            ("%.3f (random %.3f)" % (info["low"], info["white"])) if info["low"] is not None else "n/a", info["seconds"]))
+        for line in info.get("native", []):
+            say("iteration  native twin  " + line)
+        if info.get("polars"):
+            say("iteration  polars  " + info["polars"])
+        if not data["cfg"]["blue"] and CONFIG29.get("BLUE", True):
+            say("iteration  blue noise NOT used (the spectrum check failed): the v28 dither stays")
+        cand = original
+        applied = 0
+        for a, b, grp in _V29_ANCHORS:
+            if cand.count(a) != 1:
+                raise ValueError("v28 anchor found x%d, wanted 1 (core changed) - refusing partial patch: %s" % (cand.count(a), a[:48]))
+            cand = cand.replace(a, b, 1)
+            applied += 1
+        js = MK29_JS.replace("/*__MK29_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v29", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v29 Iteration 3.2.0 layer: %d exact-once anchors | edge-search FXAA (%s steps in BALANCED / CINEMA) %s | blue-noise dither %s | program ladder v29 > v28 > v27 | page audit decides at start-up, rollback on any doubt" % (
+            applied, " / ".join(str(v) for v in data["aa"]["steps"][1:]), "ON" if data["cfg"]["edge"] else "off", "ON" if data["cfg"]["blue"] else "off"))
+        out = cand
+    except Exception as exc:
+        say("v29 layer not applied (%s) -> the verified v28 game runs unchanged" % str(exc)[:240])
+    _ITER29_CACHE[key] = out
+    return out
+
+
+MK29_JS = r'''/* ---- 16_iteration29.js : MineKaggle v29 "Iteration 3.2.0" - edge-search anti-aliasing and blue-noise dither for the Cinema ladder ----
+   Additive and transactional like v22 .. v28.  The shader / program edits are exact-once Python anchors; this module only
+     * re-derives the blue-noise tile in JavaScript (same integer kernel, same LCG, same tie rule) and compares it with the table Python / NumPy / Numba / C / Rust agreed on,
+     * hands the post-shader defines to the program ladder (window.MK29.defs(look)),
+     * uploads the tile as a texture on first use (window.MK29.bind).
+   Any failure => defs() returns '' and the v28 picture is used unchanged.                                                                                  */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK29 = {on: false, ver: '3.2.0', api: {}};
+  const REP = MK.report = {ok: false, why: '', noise: null};
+  const DATA = /*__MK29_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const n = DATA.n, N = n * n;
+
+  /* ---------------- the table the other engines agreed on */
+  const ranks = new Uint16Array(N);
+  try {
+    const s = atob(DATA.rank); if (s.length !== 2 * N) throw new Error('noise table has the wrong size');
+    for (let i = 0; i < N; i++) ranks[i] = s.charCodeAt(2 * i) | (s.charCodeAt(2 * i + 1) << 8);
+  } catch (e) { REP.why = String(e && e.message || e); console.warn('[v29] ' + REP.why); return; }
+  const fnv = r => { let h = 2166136261; for (let i = 0; i < r.length; i++) { h = Math.imul((h ^ (r[i] & 255)) >>> 0, 16777619) >>> 0; h = Math.imul((h ^ (r[i] >> 8)) >>> 0, 16777619) >>> 0; } return h >>> 0; };
+
+  /* ---------------- void-and-cluster, the JavaScript twin (Float64 holds the int64 energies exactly: max 4096 * 2^20 < 2^53) */
+  const vc = () => {
+    const K = new Float64Array(N), m = Math.floor(N / 10), E = new Float64Array(N), ones = new Uint8Array(N), rank = new Uint16Array(N);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const dy = Math.min(y, n - y), dx = Math.min(x, n - x); K[y * n + x] = DATA.prof[dx * dx + dy * dy]; }
+    let s = 0x2545F491 >>> 0, c = 0;
+    while (c < m) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; const i = (s >>> 8) % N; if (!ones[i]) { ones[i] = 1; c++; } }
+    const add = (p, sg) => { const py = (p / n) | 0, px = p % n; for (let y = 0; y < n; y++) { const ky = ((y - py + n) % n) * n, b = y * n; for (let x = 0; x < n; x++) E[b + x] += sg * K[ky + ((x - px + n) % n)]; } };
+    const tight = () => { let b = -1, bi = -1; for (let i = 0; i < N; i++) if (ones[i] && E[i] > b) { b = E[i]; bi = i; } return bi; };
+    const hole = () => { let b = 0, bi = -1; for (let i = 0; i < N; i++) if (!ones[i] && (bi < 0 || E[i] < b)) { b = E[i]; bi = i; } return bi; };
+    for (let p = 0; p < N; p++) if (ones[p]) add(p, 1);
+    for (let it = 0; it < 4 * N; it++) {
+      const t = tight(); ones[t] = 0; add(t, -1); const v = hole();
+      if (v === t) { ones[t] = 1; add(t, 1); break; }
+      ones[v] = 1; add(v, 1);
+    }
+    const base = ones.slice(), baseE = E.slice(); let cnt = m;
+    while (cnt > 0) { const t = tight(); cnt--; rank[t] = cnt; ones[t] = 0; add(t, -1); }
+    ones.set(base); E.set(baseE); cnt = m;
+    while (cnt < N) { const v = hole(); rank[v] = cnt; cnt++; ones[v] = 1; add(v, 1); }
+    return rank;
+  };
+  const audit = () => {
+    const t0 = performance.now();
+    if (fnv(ranks) !== DATA.fnv) throw new Error('noise table checksum differs from Python');
+    const seen = new Uint8Array(N); for (let i = 0; i < N; i++) { if (ranks[i] >= N || seen[ranks[i]]) throw new Error('noise ranks are not a permutation'); seen[ranks[i]] = 1; }
+    const r = vc(); for (let i = 0; i < N; i++) if (r[i] !== ranks[i]) throw new Error('JavaScript void-and-cluster differs from Python at cell ' + i);
+    return {n: n, fnv: DATA.fnv.toString(16), ms: Math.round(performance.now() - t0)};
+  };
+
+  /* ---------------- the defines the program ladder appends to its post program */
+  const f6 = v => (+v).toFixed(6);
+  MK.defs = look => {
+    if (!MK.on || look < 1) return '';
+    let s = '', st = DATA.aa.steps[look >= 2 ? 2 : 1] | 0;
+    if (DATA.cfg.edge && st > 0) s += '#define F29 1\n#define F29_STEPS ' + st + '\n#define F29_REL ' + f6(DATA.aa.rel) + '\n#define F29_ABS ' + f6(DATA.aa.abs) + '\n#define F29_SUB ' + f6(DATA.aa.sub) + '\n';
+    if (DATA.cfg.blue) s += '#define B29 1\n#define B29_N ' + f6(n) + '\n';
+    return s ? '#define V29 1\n' + s : '';
+  };
+
+  /* ---------------- the tile as a texture: R = rank / 16, G / B = the same pattern shifted by (17, 31) / (43, 7) so one fetch gives three independent-looking values */
+  const texs = new WeakMap();
+  MK.bind = (gl, loc, unit) => {
+    try {
+      let t = texs.get(gl);
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      if (!t) {
+        const px = new Uint8Array(N * 4);
+        for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+          const o = (y * n + x) * 4, q = (dy, dx) => ranks[((y + dy) % n) * n + ((x + dx) % n)] * 256 / N | 0;
+          px[o] = q(0, 0); px[o + 1] = q(31, 17); px[o + 2] = q(7, 43); px[o + 3] = 255;
+        }
+        t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+        const al = gl.getParameter(gl.UNPACK_ALIGNMENT); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, al);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+        texs.set(gl, t);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(loc, unit);
+    } catch (e) { if (!REP.bindErr) { REP.bindErr = String(e && e.message || e); console.warn('[v29] noise tile upload failed', e); } }
+    gl.activeTexture(gl.TEXTURE0);
+  };
+
+  try {
+    REP.noise = DATA.cfg.audit ? audit() : {skipped: true};
+    MK.on = true;
+    REP.ok = true;
+    REP.features = {edgeAA: DATA.cfg.edge, blueNoise: DATA.cfg.blue, steps: DATA.aa.steps};
+    console.info('[v29] Iteration 3.2.0 ready', REP);
+  } catch (e) { MK.on = false; REP.ok = false; REP.why = String(e && e.message || e); console.warn('[v29] rolled back: ' + REP.why); }
+})();
+'''
+
+say("v29 preflight: v28 retained; Iteration 3.2.0 = edge-search anti-aliasing + blue-noise dither armed (exact-once anchors, program ladder v29 > v28 > v27, page audit, full rollback); world / saves / recipes untouched")
+
+
 say("v28 preflight: v27 retained; blocky-terrain + Cinema print-look layer armed (exact-once anchors, safe shader fallback, page audit, full rollback); world / saves / recipes untouched")
 
 
@@ -9533,3 +10246,4 @@ NS25 = NS21  # v25 Harvest namespace alias (same run: the crop layer was appende
 NS27 = NS21  # v27 Vein & Photon namespace alias (same run: the layer was appended inside patch_core18)
 NS26 = NS21  # v26 Granary namespace alias (same run: the seed-loop layer was appended inside patch_core18)
 NS28 = NS21  # v28 Cinema namespace alias (same run: the layer was appended inside patch_core18)
+NS29 = NS21  # v29 Iteration 3.2.0 namespace alias (same run: the layer was appended inside patch_core18)
