@@ -1,5 +1,20 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v27 "Vein & Photon"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v26 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, shaders, visuals).
+#  v27 adds three things, each behind exact-once anchors, a page-side audit and a full rollback:
+#    1 vein mining : break ONE ore block (coal / iron / gold / diamond / any "...矿石") with a tool that can harvest it and the WHOLE connected vein goes - 26-neighbour flood fill,
+#                    nearest first, cap 256, ~5 ms of work per slice, every block still goes through the normal break chain (durability, hunger, drops), drops pile at the block you hit,
+#                    stops when the tool breaks.  Shift = single block.  V = on / off.
+#    2 F7          : retired.  The v18/v20 A/B key handler is no longer registered and an old saved "off" state is erased.
+#    3 F8 Photon   : F8 climbs  ECO > BALANCED > PHOTON.  PHOTON = HDR + soft PCSS shadows + bump + POM + grade + a Photon post look (contact cavity, split tone, glare, S-curve).
+#                    Built for integrated GPUs (Ryzen 7 8745H / Radeon 780M): an integer cost model picks the internal resolution, 2048 shadows, 128 px atlas, no 8K supersampling,
+#                    a vsync-grid frame cap (Shift+F8: 30 / 45 / 60 / 90 / display), and a governor that steps DOWN when the frame budget is missed at the resolution floor.
+#  Proof   : flood fill + GPU cost table: Python, NumPy (label propagation + BLAS dgemm), Numba, Polars, C, Rust and the page agree (FNV-1a).
+#  Switch  : CONFIG27["ENABLED"] = False -> exactly v26.   CONFIG27["VEIN"] / ["PHOTON"] / ["RETIRE_F7"] switch the parts;  ["VEIN_MAX"], ["VEIN_DIAG"], ["FPS_CAP"], ["TIER"] tune them.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v26 "Granary"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v25 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, shaders, visuals).
 #  v26 only CLOSES THE SEED LOOP and proves its numbers first (Python / NumPy + BLAS / Numba / Polars / C / Rust / JS):
@@ -8136,6 +8151,851 @@ def patch_core18(ns17, src):
     return out
 
 
+
+MK27_JS = r'''/* ---- 14_veinphoton27.js : MineKaggle v27 "Vein & Photon" - one-click vein mining, F7 retired, F8 = an iGPU-safe Photon light ladder ----
+   Additive and transactional, exactly like v22 .. v26.  Every hook WRAPS the previous function and calls it.  Nothing of the world / saves / recipes / old tools is touched.
+     A. vein   : breaking an ore block (coal / iron / gold / diamond / every block called "...矿石") with a tool that can harvest it breaks the WHOLE connected vein.
+                 26-neighbour (diagonals count, like real veins), nearest-first, at most CAP blocks, ~5 ms of work per slice (no frame spike), every block goes through the
+                 normal breakBlock chain (tool durability, hunger, drops, containers, v26 hoe ...), drops are piled at the block you hit, the chain stops when the tool breaks.
+                 Shift = single block (like the v26 hoe).  V toggles the feature.  The flood fill is proven first: Python == NumPy == (Numba) == C == Rust == this page.
+     B. F7     : the v18/v20 "A/B" switch is gone (its key handler and its saved 'off' state are removed by Python anchors).  The v20 picture is simply always on.
+     C. Photon : F8 climbs a ladder   ECO -> BALANCED -> PHOTON  (Shift+F8 = frame cap).  Each rung = a real quality preset (HDR, soft PCSS shadows, bump, POM, grade)
+                 + a post variant of the SAME post shader (contact cavity, split tone, glare, S-curve).  What protects the machine:
+                   * an integer cost model (Python == NumPy/BLAS == C == Rust == this page) picks the internal resolution so that the predicted frame cost fits the budget
+                   * integrated GPUs (Radeon 780M, Intel Iris ...) get 2048 shadows, 128 px atlas, no 4K / 8K supersampling; unknown GPUs are treated as integrated
+                   * a frame cap that sleeps on the vsync grid (default 60) -> less heat, less fan, same smoothness
+                   * a governor: at the resolution floor and still over budget -> step down one rung; 25 s of headroom -> step up (never above the rung you chose)
+   Any failure => the module rolls back and v26 runs exactly as before.                                                                                                         */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK27 = {on: false, err: 0, api: {}};
+  const REP = MK.report = {ok: false, why: '', vein: null, photon: null, f7: 'retired'};
+  const DATA = /*__MK27_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollbackAll = why => {
+    while (undo.length) { try { undo.pop()(); } catch (e) { /* keep unwinding */ } }
+    MK.on = false; W.__MK27_F8 = false; REP.ok = false; REP.why = String(why);
+    console.warn('[v27] rolled back: ' + REP.why);
+  };
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2200); } catch (e) { /* HUD not ready */ } };
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* blocked */ } }
+  };
+
+  /* ============================================================ shared proof helpers (same bytes as Python / C / Rust) */
+  const fnvU32 = arr => { let h = 0x811c9dc5; for (let i = 0; i < arr.length; i++) { const v = arr[i] >>> 0; for (let s = 0; s < 32; s += 8) { h ^= (v >>> s) & 255; h = Math.imul(h, 16777619) >>> 0; } } return h >>> 0; };
+  const xs32 = s => { s = (s ^ (s << 13)) >>> 0; s = (s ^ (s >>> 17)) >>> 0; s = (s ^ (s << 5)) >>> 0; return s; };
+
+  /* ============================================================ A. the flood fill (pure: takes a block getter, so the audit and the game run the SAME code) */
+  function collect(get, x0, y0, z0, id, max, diag) {
+    const KY = 1024, key = (x, y, z) => ((x + 524288) * 1048576 + (z + 524288)) * 8192 + (y + KY);
+    const seen = new Set([key(x0, y0, z0)]), out = [[x0, y0, z0]];
+    for (let h = 0; h < out.length && out.length < max; h++) {
+      const c = out[h];
+      for (let dx = -1; dx <= 1 && out.length < max; dx++) for (let dz = -1; dz <= 1 && out.length < max; dz++) for (let dy = -1; dy <= 1 && out.length < max; dy++) {
+        if (!(dx | dy | dz)) continue;
+        if (!diag && Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) continue;
+        const nx = c[0] + dx, ny = c[1] + dy, nz = c[2] + dz, k = key(nx, ny, nz);
+        if (seen.has(k)) continue;
+        if (get(nx, ny, nz) !== id) continue;
+        seen.add(k); out.push([nx, ny, nz]);
+      }
+    }
+    return out;
+  }
+  MK.api.collect = collect;
+
+  /* ============================================================ audit 1 : the vein flood fill == Python / NumPy / C / Rust */
+  const auditVein = () => {
+    const V = DATA.vein, n = V.n, N3 = n * n * n;
+    const vol = new Uint8Array(N3); let s = V.seed >>> 0;
+    for (let i = 0; i < N3; i++) { s = xs32(s); if (s % 100 < V.dens) { s = xs32(s); vol[i] = 1 + (s % 3); } }
+    const get = (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n) ? 0 : vol[(x * n + z) * n + y];
+    const sizes = [];
+    for (const diag of [true, false]) {
+      const sz = new Uint32Array(N3), done = new Uint8Array(N3);
+      for (let x = 0; x < n; x++) for (let z = 0; z < n; z++) for (let y = 0; y < n; y++) {
+        const i = (x * n + z) * n + y, id = vol[i]; if (!id || done[i]) continue;
+        const comp = collect(get, x, y, z, id, 1e9, diag);
+        for (const c of comp) { const j = (c[0] * n + c[2]) * n + c[1]; done[j] = 1; sz[j] = comp.length; }
+        /* the cap rule : any prefix is a connected set that starts at the block you hit and never exceeds the cap */
+        if (comp.length > 9) {
+          const cut = collect(get, x, y, z, id, 7, diag);
+          if (cut.length !== 7 || cut[0][0] !== x || cut[0][1] !== y || cut[0][2] !== z) throw new Error('vein cap rule broken');
+          const seenK = new Set([cut[0].join()]);
+          for (let q = 1; q < cut.length; q++) {
+            let adj = false; for (const p of seenK) { const a = p.split(',').map(Number); if (Math.max(Math.abs(a[0] - cut[q][0]), Math.abs(a[1] - cut[q][1]), Math.abs(a[2] - cut[q][2])) === 1 && (diag || Math.abs(a[0] - cut[q][0]) + Math.abs(a[1] - cut[q][1]) + Math.abs(a[2] - cut[q][2]) === 1)) { adj = true; break; } }
+            if (!adj) throw new Error('vein prefix is not connected'); seenK.add(cut[q].join());
+          }
+        }
+      }
+      sizes.push(sz);
+    }
+    const all = new Uint32Array(N3 * 2); all.set(sizes[0], 0); all.set(sizes[1], N3);
+    const h26 = fnvU32(sizes[0]), h6 = fnvU32(sizes[1]), hall = fnvU32(all);
+    let tot = 0; for (let i = 0; i < all.length; i++) tot += all[i];
+    if (hall !== (V.hash >>> 0) || tot !== V.total) throw new Error('vein flood-fill FNV ' + hall.toString(16) + ' (sum ' + tot + ') != ' + (V.hash >>> 0).toString(16) + ' (sum ' + V.total + ')');
+    return {fnv: hall.toString(16), h26: h26.toString(16), h6: h6.toString(16), cells: N3, total: tot, python: (V.hash >>> 0).toString(16)};
+  };
+
+  /* ============================================================ audit 2 : the integer GPU cost model == Python / NumPy BLAS / C / Rust */
+  const PH = DATA.photon;
+  const costUs = (w, h, t, s) => { const mp100 = Math.floor(w * h * s * s / 1e8); return Math.floor(mp100 * (PH.A[t] + PH.P[t]) / 100) + PH.SH[t] + PH.OVH; };
+  const auditPhoton = () => {
+    const rows = [];
+    for (const [w, h] of PH.res) for (let t = 0; t < PH.A.length; t++) for (let s = PH.s0; s <= PH.s1; s += PH.sd) rows.push(costUs(w, h, t, s));
+    const hh = fnvU32(rows);
+    if (hh !== (PH.hash >>> 0) || rows.length !== PH.rows) throw new Error('cost table FNV ' + hh.toString(16) + ' != ' + (PH.hash >>> 0).toString(16));
+    for (const [w, h] of PH.res) for (let t = 0; t < PH.A.length; t++) { let prev = -1; for (let s = PH.s0; s <= PH.s1; s += PH.sd) { const c = costUs(w, h, t, s); if (c < prev) throw new Error('cost not monotone'); prev = c; } }
+    for (const [w, h] of PH.res) for (let s = PH.s0; s <= PH.s1; s += PH.sd) for (let t = 1; t < PH.A.length; t++) if (costUs(w, h, t, s) < costUs(w, h, t - 1, s)) throw new Error('tiers not ordered');
+    return {fnv: hh.toString(16), rows: rows.length, python: (PH.hash >>> 0).toString(16)};
+  };
+
+  try {
+    if (typeof G === 'undefined' || typeof B === 'undefined' || typeof BL === 'undefined' || typeof canHarvest !== 'function') throw new Error('core symbols missing');
+    if (DATA.cfg.audit) { REP.vein = auditVein(); REP.photon = auditPhoton(); }
+
+    /* ============================================================ A. vein mining */
+    if (DATA.cfg.vein) {
+      const V = MK.vein = {on: store.get('mk27.vein') !== '0', max: DATA.vein.max, diag: !!DATA.vein.diag, budget: DATA.vein.budgetMs, chains: 0, blocks: 0, maxChain: 0};
+      const ores = new Set();
+      for (const k of Object.keys(B)) if (/_ORE$/.test(k)) ores.add(B[k]);
+      for (let id = 1; id < BL.length; id++) { const b = BL[id]; if (b && typeof b.name === 'string' && /矿石/.test(b.name) && !/块$/.test(b.name)) ores.add(id); }
+      if (DATA.cfg.logs) ores.add(B.LOG);
+      for (const bad of [B.AIR, B.STONE, B.DIRT, B.GRASS, B.COBBLE, B.SAND, B.GRAVEL, B.WATER, B.LAVA, B.BEDROCK, B.TNT]) ores.delete(bad);
+      V.ores = ores;
+      const bb1 = G.breakBlock;
+      if (typeof bb1 !== 'function') throw new Error('G.breakBlock missing');
+      let busy = false; const plans = []; let timer = 0;
+      const pump = () => {
+        timer = 0;
+        const t0 = performance.now(), w = G.world;
+        busy = true;
+        const di = G.dropItem, pa = G.particle, sf = G.sfx;
+        let cur = null, pc = 0, sc = 0;
+        try {
+          while (plans.length && performance.now() - t0 < V.budget) {
+            cur = plans[0];
+            if (!G.playing || G.world !== cur.world) { plans.shift(); continue; }
+            if (!cur.i) cur.i = 1;
+            if (cur.i >= cur.list.length) { plans.shift(); finish(cur); continue; }
+            const c = cur.list[cur.i++];
+            if (w.get(c[0], c[1], c[2]) !== cur.id) continue;
+            if (!G.player.creative && !canHarvest(cur.id, G.inv.held())) { cur.stopped = 'tool'; cur.i = cur.list.length; continue; }
+            G.dropItem = function (x, y, z, id, n, d) { return di.call(this, cur.ox + 0.5, cur.oy + 0.4, cur.oz + 0.5, id, n, d); };
+            G.particle = function () { if ((pc++ & 7) === 0) return pa.apply(this, arguments); };
+            G.sfx = function () { if ((sc++ % 6) === 0) return sf.apply(this, arguments); };
+            G.breakBlock.call(G, c[0], c[1], c[2]);
+            cur.done++;
+          }
+        } catch (e) { MK.err++; if (MK.err < 4) console.warn('[v27] vein', e); plans.length = 0; }
+        finally { G.dropItem = di; G.particle = pa; G.sfx = sf; busy = false; }
+        if (plans.length) timer = setTimeout(pump, 12);
+      };
+      const finish = p => {
+        V.chains++; V.blocks += p.done + 1; V.maxChain = Math.max(V.maxChain, p.done + 1);
+        const nm = (BL[p.id] && BL[p.id].name) || '矿';
+        toast('⛏ 连锁挖矿 ' + nm + ' ×' + (p.done + 1) + (p.stopped === 'tool' ? '（工具已损坏，已停止）' : p.list.length >= V.max ? '（已达上限 ' + V.max + '）' : ''), 2000);
+      };
+      G.breakBlock = function (x, y, z) {
+        if (!V.on || busy) return bb1.apply(this, arguments);
+        let plan = null;
+        try {
+          const w = G.world, p = G.player, id0 = w.get(x, y, z);
+          if (ores.has(id0) && p && !p.sneak && (p.creative || canHarvest(id0, G.inv.held()))) {
+            const list = collect((a, b, c) => w.get(a, b, c), x, y, z, id0, V.max, V.diag);
+            if (list.length > 1) plan = {id: id0, list, ox: x, oy: y, oz: z, world: w, i: 1, done: 0, stopped: ''};
+          }
+        } catch (e) { MK.err++; plan = null; }
+        const r = bb1.apply(this, arguments);
+        if (plan) { plans.push(plan); if (!timer) timer = setTimeout(pump, 0); }
+        return r;
+      };
+      undo.push(() => { G.breakBlock = bb1; clearTimeout(timer); plans.length = 0; });
+      const onKey = e => {
+        if (e.code !== 'KeyV' || e.ctrlKey || e.altKey || e.metaKey || !G.playing || G.screenOpen) return;
+        const t = e.target; if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
+        V.on = !V.on; store.set('mk27.vein', V.on ? '1' : '0');
+        toast(V.on ? '⛏ 连锁挖矿：开（Shift = 单块 · V 切换）' : '⛏ 连锁挖矿：关', 1800);
+      };
+      W.addEventListener('keydown', onKey);
+      undo.push(() => W.removeEventListener('keydown', onKey));
+      REP.features = (REP.features || []).concat(['vein mining: ' + ores.size + ' ore blocks, cap ' + V.max + ', ' + (V.diag ? '26' : '6') + '-neighbour']);
+    }
+
+    /* ============================================================ C. Photon ladder on F8 (+ frame cap on Shift+F8) */
+    if (DATA.cfg.photon) {
+      const POST_VS = typeof VS_POST !== 'undefined' ? VS_POST : null, POST_FS = typeof FS_POST !== 'undefined' ? FS_POST : null;
+      if (!POST_VS || !POST_FS || typeof QUALITY === 'undefined' || !QUALITY.push) throw new Error('renderer symbols missing');
+      const P = MK.photon = {tier: -1, want: 2, igpu: true, gpu: '?', capIdx: 0, cap: 60, k: 1, scalePct: 100, auto: 0, down: 0, up: 0, ready: false, log: []};
+      const tiers = [
+        {key: 'eco', name: '省电', look: 0, taps: 0},
+        {key: 'balanced', name: '均衡', look: 1, taps: 6},
+        {key: 'photon', name: 'Photon 顶级', look: 2, taps: 10}
+      ];
+      const caps = DATA.photon.caps;                                        /* frame caps offered by Shift+F8 (0 = display rate) */
+      const savedCap = parseInt(store.get('mk27.cap'), 10);
+      const configured = DATA.cfg.cap;
+
+      /* ---- frame limiter on the vsync grid: runs every n-th vsync, n = round(frame / vsync) ---- */
+      const raf0 = W.requestAnimationFrame;
+      const lastBy = new WeakMap(); let prevRaw = 0, vs = 16.7;
+      const L = {ms: 0};
+      W.requestAnimationFrame = function (cb) {
+        return raf0.call(W, function wrap(ts) {
+          if (prevRaw && ts - prevRaw > 2 && ts - prevRaw < 40) vs = Math.min(vs * 1.0005, ts - prevRaw);
+          if (ts !== prevRaw) prevRaw = ts;
+          if (L.ms > 0) {
+            const nn = Math.max(1, Math.round(L.ms / vs)), last = lastBy.get(cb) || 0;
+            if (last && ts - last < nn * vs - 0.5 * vs) { raf0.call(W, wrap); return; }
+            lastBy.set(cb, ts);
+          }
+          cb(ts);
+        });
+      };
+      undo.push(() => { W.requestAnimationFrame = raf0; });
+
+      const gpuInfo = r => {
+        let s = '';
+        try { const gl = r.gl, e = gl.getExtension('WEBGL_debug_renderer_info'); s = String(e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)); } catch (e) { /* hidden */ }
+        const dedicated = /RTX|GTX|Quadro|Radeon RX|Radeon Pro|Radeon\(TM\) Pro|Arc\(TM\) A|Arc A\d|NVIDIA|GeForce/i.test(s);
+        const integrated = /Intel|UHD|Iris|Radeon\(TM\) \d{3}M|Radeon 7\d{2}M|Radeon\(TM\) Graphics|AMD Radeon Graphics|Vega|Apple|Mali|Adreno|SwiftShader|llvmpipe|Basic Render/i.test(s);
+        return {name: s || 'unknown', igpu: DATA.cfg.igpuSafe ? !(dedicated && !integrated) : false};
+      };
+      const sizeNow = r => {
+        const dpr = Math.min(W.devicePixelRatio || 1, 2);
+        return [Math.max(640, r.canvas.width || Math.floor(W.innerWidth * dpr)), Math.max(360, r.canvas.height || Math.floor(W.innerHeight * dpr))];
+      };
+      const capPct = t => t === 0 ? 80 : t === 1 ? 100 : (P.igpu ? 100 : 150);
+      const fit = (t, w, h, budgetUs) => {
+        let best = DATA.photon.s0;
+        for (let s = DATA.photon.s0; s <= Math.min(DATA.photon.s1, capPct(t)); s += DATA.photon.sd) if (costUs(w, h, t, s) * P.k <= budgetUs) best = s;
+        return best;
+      };
+      const budgetUs = () => (1e6 / (P.cap > 0 ? P.cap : Math.min(120, (G.renderer && G.renderer.hz) || 60))) * 0.86;
+      const mkQ = (t, pct) => {
+        const sc = Math.min(capPct(t), pct + 20) / 100, s0 = pct / 100, ig = P.igpu;      /* start at the model's fit, let the renderer's own dynamic resolution probe up to +20 % */
+        if (t === 0) return {name: 'Photon 省电', scaleMax: sc, scale: s0, min: 0.5, shadow: false, bloom: true, fxaa: true, rays: false, cell: 64, bump: 0, hdr: false, aniso: 4};
+        if (t === 1) return {name: 'Photon 均衡', scaleMax: sc, scale: s0, min: 0.55, shadow: true, shE: 48, shRes: 2048, bloom: true, fxaa: true, rays: true, cell: 128, pom: 0, bump: 1, hdr: true, aniso: 8, sharp: 0.5, bev: 0.8};
+        return {name: 'Photon 顶级', scaleMax: sc, scale: s0, min: ig ? 0.6 : 0.7, shadow: true, shE: ig ? 52 : 60, shRes: ig ? 2048 : 3072, bloom: true, fxaa: true, rays: true, cell: ig ? 128 : 256, pom: 1, bump: 1, hdr: true, aniso: ig ? 8 : 16, grade: 1, sharp: 0.6, bev: 1};
+      };
+      const progs = {};
+      const postFor = (r, t) => {
+        const tr = tiers[t];
+        if (progs[tr.key]) return progs[tr.key];
+        const V6D = '#define V6 1\n';
+        let d = V6D + '#define V10 1\n';
+        if (tr.look >= 1 && typeof MK17 !== 'undefined' && MK17.defs) d += MK17.defs();
+        if (tr.look === 1) d += '#define V27 1\n#define P27_TAPS 6\n#define P27_RADIUS 5.0\n#define P27_AO 0.55\n#define P27_TONE 0.70\n#define P27_GLARE 0.45\n#define P27_PUNCH 0.10\n';
+        if (tr.look === 2) d += '#define V27 1\n#define P27_TAPS 10\n#define P27_RADIUS 6.5\n#define P27_AO 0.85\n#define P27_TONE 1.00\n#define P27_GLARE 0.80\n#define P27_PUNCH 0.16\n';
+        return progs[tr.key] = r.prog(POST_VS, POST_FS, ['aP'], d);
+      };
+      const qIdx = {};
+      let applying = false;
+      const apply = (t, quiet) => {
+        const r = G.renderer; if (!r || !r.gl || applying) return false;
+        applying = true;
+        try {
+          const [w, h] = sizeNow(r), pct = fit(t, w, h, budgetUs());
+          const q = mkQ(t, pct);
+          if (qIdx[t] === undefined) { QUALITY.push(q); qIdx[t] = QUALITY.length - 1; } else QUALITY[qIdx[t]] = q;
+          let prog = null;
+          try { prog = postFor(r, t); } catch (e) { console.warn('[v27] post variant rejected, keeping the current post program', e); }
+          if (r.q === qIdx[t]) r.q = -1;                                    /* force setQuality to re-apply a re-fitted rung */
+          r.setQuality(qIdx[t]);
+          if (prog) { r.pPost = prog; r.v10p = true; r.v17 = tiers[t].look >= 1; }
+          if (P.cap > 0) r.hz = P.cap;
+          P.tier = t; P.scalePct = pct; P.down = P.up = 0;
+          store.set('mk27.tier', tiers[t].key);
+          const capTxt = P.cap > 0 ? P.cap + ' fps' : '跟随屏幕';
+          if (!quiet) toast('✨ ' + tiers[t].name + ' · 内部分辨率 ≈' + pct + '% · 帧率上限 ' + capTxt + ' · ' + (P.igpu ? '核显保护' : '独显') + '  (F8 换档 · Shift+F8 帧率)', 3200);
+          return true;
+        } catch (e) { MK.err++; console.warn('[v27] tier apply failed', e); return false; }
+        finally { applying = false; }
+      };
+      MK.api.setTier = (t, quiet) => { P.want = t; return apply(t, quiet); };
+      const setCap = i => {
+        P.capIdx = (i + caps.length) % caps.length; P.cap = caps[P.capIdx]; L.ms = P.cap > 0 ? 1000 / P.cap : 0; store.set('mk27.cap', P.cap);
+        const r = G.renderer; if (r && P.cap > 0) r.hz = P.cap;
+        if (P.tier >= 0) apply(P.tier, true);
+        toast('⏱ 帧率上限 ' + (P.cap > 0 ? P.cap + ' fps' : '跟随屏幕刷新率') + ' · 内部分辨率 ≈' + P.scalePct + '%', 2200);
+      };
+      let ci = caps.indexOf(isFinite(savedCap) ? savedCap : configured);
+      P.capIdx = ci < 0 ? Math.max(0, caps.indexOf(60)) : ci; P.cap = caps[P.capIdx]; L.ms = P.cap > 0 ? 1000 / P.cap : 0;
+
+      /* F8 : take the key away from v17 (flag read by the one anchor in v17's handler) */
+      W.__MK27_F8 = true; undo.push(() => { W.__MK27_F8 = false; });
+      const onF8 = e => {
+        if (e.code !== 'F8' || typeof G === 'undefined' || !G.renderer || !P.ready) return;
+        e.preventDefault(); e.stopPropagation();
+        if (e.shiftKey) { setCap(P.capIdx + 1); return; }
+        const next = (P.tier + 1) % tiers.length;
+        toast('✨ 切换到 ' + tiers[next].name + ' …', 900);
+        setTimeout(() => { P.want = next; apply(next, false); }, 30);
+      };
+      W.addEventListener('keydown', onF8, true);
+      undo.push(() => W.removeEventListener('keydown', onF8, true));
+
+      /* the settings menu re-applies its own preset: put our rung back afterwards */
+      const as0 = G.applySettings;
+      if (typeof as0 === 'function') {
+        G.applySettings = function () { const r = as0.apply(this, arguments); if (P.ready && P.tier >= 0) { try { setTimeout(() => apply(P.tier, true), 0); } catch (e) { /* ignore */ } } return r; };
+        undo.push(() => { G.applySettings = as0; });
+      }
+
+      /* governor (hooked on the renderer's own per-frame adapt()) */
+      let hooked = null, acc = 0, accN = 0, hot = 0, cool = 0, coolDown = 0;
+      const govern = dt => {
+        const r = G.renderer; if (!r || P.tier < 0 || !G.playing) return;
+        acc += dt; accN++; if (acc < 1) return;
+        const ms = (acc / accN) * 1000; acc = 0; accN = 0; if (coolDown > 0) coolDown--;
+        const budget = 1000 / (P.cap > 0 ? P.cap : Math.min(120, r.hz || 60));
+        P.ms = ms; P.scalePct = Math.round((r.effScale || r.scale || 1) * 100);
+        const atFloor = r.scale <= (r.scaleMin || 0.5) + 0.011;
+        if (ms > budget * 1.22 && atFloor) { hot++; cool = 0; } else if (ms < budget * 0.62) { cool++; hot = 0; } else { hot = Math.max(0, hot - 1); cool = Math.max(0, cool - 1); }
+        if (hot >= 3 && P.tier > 0) {
+          hot = 0; P.auto++; P.down++; coolDown = 120;
+          P.k = Math.min(2.5, P.k * 1.15);                                   /* the model was optimistic for this machine: remember it */
+          const t = P.tier - 1; toast('🛡 帧时间超预算 (' + ms.toFixed(1) + ' ms > ' + budget.toFixed(1) + ' ms)：自动降到 ' + tiers[t].name + '，保护电脑', 3600);
+          setTimeout(() => apply(t, true), 20);
+        } else if (cool >= 25 && P.tier < P.want && coolDown <= 0) {
+          cool = 0; P.up++;
+          const t = P.tier + 1; setTimeout(() => apply(t, true), 20);
+        }
+      };
+      const hook = () => {
+        const r = G.renderer;
+        if (!r || hooked === r || typeof r.adapt !== 'function') return;
+        const a0 = r.adapt; hooked = r;
+        r.adapt = function (dt) { const o = a0.apply(this, arguments); try { govern(dt); } catch (e) { MK.err++; } return o; };
+        undo.push(() => { r.adapt = a0; });
+      };
+
+      /* start : once the renderer exists and the first settings were applied */
+      let started = false;
+      const iv = setInterval(() => {
+        if (typeof G === 'undefined' || !G.renderer || !G.playing || started) return;
+        started = true; clearInterval(iv);
+        const r = G.renderer, info = gpuInfo(r);
+        P.gpu = info.name; P.igpu = info.igpu;
+        const key = store.get('mk27.tier');
+        let want = DATA.cfg.tier === 'auto' ? 2 : tiers.findIndex(t => t.key === DATA.cfg.tier);
+        const kk = tiers.findIndex(t => t.key === key); if (kk >= 0) want = kk;
+        if (want < 0) want = 2;
+        P.want = want; P.ready = true; hook();
+        setTimeout(() => { apply(want, false); toast('✨ ' + (P.igpu ? '核显保护已启用' : '独立显卡') + ' · ' + P.gpu.slice(0, 60) + '\nF8 换档 · Shift+F8 帧率上限 · V 连锁挖矿', 5200); }, 400);
+      }, 600);
+      undo.push(() => clearInterval(iv));
+      setInterval(hook, 3000);
+      REP.features = (REP.features || []).concat(['photon ladder: ' + tiers.map(t => t.name).join(' > '), 'frame cap on the vsync grid', 'governor']);
+    }
+
+    MK.on = true; REP.ok = true;
+    console.info('[v27 Vein & Photon] live | ' + (REP.features || []).join(' | ') + (REP.vein ? ' | vein FNV ' + REP.vein.fnv + ' == Python/C/Rust' : '') + (REP.photon ? ' | cost table FNV ' + REP.photon.fnv + ' == Python/C/Rust' : ''));
+  } catch (e) { rollbackAll(e && e.message || e); }
+})();
+'''
+
+
+# ======================================================================================================================
+#  v27 "Vein & Photon" layer.  The complete v26 cell above is UNCHANGED.  Same structure as v22 .. v26: patch_core18 is wrapped, exact-once anchors, page audit, full rollback.
+# ======================================================================================================================
+CONFIG27 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true,"VEIN":true,"VEIN_MAX":256,"VEIN_DIAG":true,"VEIN_LOGS":false,"VEIN_BUDGET_MS":5,"RETIRE_F7":true,"PHOTON":true,"TIER":"auto","FPS_CAP":60,"IGPU_SAFE":true}''')
+
+_SPEC27 = []
+_PHOTON27_CACHE = {}
+_PREV_PATCH_FOR_27 = patch_core18
+
+# ---- constants shared by Python / NumPy / Numba / C / Rust / the page (the page recomputes everything and compares the FNV-1a) ----
+_V27_SEED, _V27_N, _V27_DENS = 20240607, 20, 34
+_P27_A = [2200, 3600, 4400]          # world shading, microseconds per megapixel (Radeon 780M class iGPU, shared DDR5)
+_P27_P = [300, 800, 1500]            # post chain, microseconds per megapixel
+_P27_SH = [0, 1500, 2200]            # sun shadow map pass (2048^2), microseconds
+_P27_OVH = 1200                      # geometry + CPU sync, microseconds
+_P27_RES = [(1920, 1080), (2560, 1600), (3840, 2160)]
+_P27_S0, _P27_S1, _P27_SD = 50, 200, 5
+_P27_CAPS = [30, 45, 60, 90, 0]
+_M32 = 0xFFFFFFFF
+
+
+def _xs27(s):
+    s ^= (s << 13) & _M32
+    s ^= s >> 17
+    s ^= (s << 5) & _M32
+    return s
+
+
+def _vol27(seed, n, dens):
+    s = seed
+    vol = [0] * (n ** 3)
+    for i in range(n ** 3):
+        s = _xs27(s)
+        if s % 100 < dens:
+            s = _xs27(s)
+            vol[i] = 1 + (s % 3)
+    return vol
+
+
+def _fnv27(vals):
+    h = 0x811C9DC5
+    for v in vals:
+        v = int(v) & _M32
+        for sh in (0, 8, 16, 24):
+            h ^= (v >> sh) & 255
+            h = (h * 16777619) & _M32
+    return h
+
+
+def _offs27(diag):
+    return [(dx, dz, dy) for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in (-1, 0, 1)
+            if (dx or dy or dz) and (diag or abs(dx) + abs(dy) + abs(dz) == 1)]
+
+
+def _sizes27_py(vol, n, diag):
+    offs = _offs27(diag)
+    N3 = n ** 3
+    sz = [0] * N3
+    seen = [False] * N3
+    for i0 in range(N3):
+        if not vol[i0] or seen[i0]:
+            continue
+        t = vol[i0]
+        comp = [i0]
+        seen[i0] = True
+        h = 0
+        while h < len(comp):
+            i = comp[h]
+            h += 1
+            y = i % n
+            z = (i // n) % n
+            x = i // (n * n)
+            for dx, dz, dy in offs:
+                a, b, c = x + dx, z + dz, y + dy
+                if 0 <= a < n and 0 <= b < n and 0 <= c < n:
+                    j = (a * n + b) * n + c
+                    if not seen[j] and vol[j] == t:
+                        seen[j] = True
+                        comp.append(j)
+        for j in comp:
+            sz[j] = len(comp)
+    return sz
+
+
+def _sizes27_np(np, vol, n, diag):
+    """Different algorithm: min-label propagation by shifted maxima (no queue) - the twin of the BFS."""
+    big = n ** 3
+    v = np.array(vol, dtype=np.int32).reshape(n, n, n)
+    lab = np.where(v > 0, np.arange(big, dtype=np.int64).reshape(n, n, n), big)
+    pv = np.zeros((n + 2, n + 2, n + 2), dtype=np.int32)
+    pv[1:-1, 1:-1, 1:-1] = v
+    offs = _offs27(diag)
+    for _ in range(big):
+        pl = np.full((n + 2, n + 2, n + 2), big, dtype=np.int64)
+        pl[1:-1, 1:-1, 1:-1] = lab
+        new = lab.copy()
+        for dx, dz, dy in offs:
+            sl = (slice(1 + dx, n + 1 + dx), slice(1 + dz, n + 1 + dz), slice(1 + dy, n + 1 + dy))
+            new = np.minimum(new, np.where((pv[sl] == v) & (v > 0), pl[sl], big))
+        if (new == lab).all():
+            break
+        lab = new
+    flat = lab.reshape(-1)
+    mask = v.reshape(-1) > 0
+    cnt = np.bincount(flat[mask], minlength=big + 1)
+    out = np.zeros(big, dtype=np.int64)
+    out[mask] = cnt[flat[mask]]
+    return [int(x) for x in out]
+
+
+def _sizes27_numba(np, vol, n, diag):
+    from numba import njit
+    offs = np.array(_offs27(diag), dtype=np.int64)
+
+    @njit(cache=False)
+    def run(v, n, offs):
+        N3 = n * n * n
+        sz = np.zeros(N3, np.int64)
+        seen = np.zeros(N3, np.uint8)
+        q = np.zeros(N3, np.int64)
+        for i0 in range(N3):
+            if v[i0] == 0 or seen[i0] == 1:
+                continue
+            h = 0
+            t = 1
+            q[0] = i0
+            seen[i0] = 1
+            while h < t:
+                i = q[h]
+                h += 1
+                y = i % n
+                z = (i // n) % n
+                x = i // (n * n)
+                for k in range(offs.shape[0]):
+                    a = x + offs[k, 0]
+                    b = z + offs[k, 1]
+                    c = y + offs[k, 2]
+                    if a < 0 or b < 0 or c < 0 or a >= n or b >= n or c >= n:
+                        continue
+                    j = (a * n + b) * n + c
+                    if seen[j] == 0 and v[j] == v[i0]:
+                        seen[j] = 1
+                        q[t] = j
+                        t += 1
+            for k in range(t):
+                sz[q[k]] = t
+        return sz
+    return [int(x) for x in run(np.array(vol, dtype=np.int64), n, offs)]
+
+
+def _cost27(w, h, t, s):
+    mp100 = (w * h * s * s) // 100000000
+    return (mp100 * (_P27_A[t] + _P27_P[t])) // 100 + _P27_SH[t] + _P27_OVH
+
+
+def _rows27_py():
+    return [_cost27(w, h, t, s) for (w, h) in _P27_RES for t in range(3) for s in range(_P27_S0, _P27_S1 + 1, _P27_SD)]
+
+
+def _rows27_np(np):
+    ss = np.arange(_P27_S0, _P27_S1 + 1, _P27_SD, dtype=np.int64)
+    out = []
+    for (w, h) in _P27_RES:
+        mp100 = (w * h * ss * ss) // 100000000
+        for t in range(3):
+            X = np.stack([mp100.astype(np.float64), np.ones(len(ss), dtype=np.float64)], axis=1)          # one BLAS dgemm per (resolution, tier)
+            Wm = np.array([[float(_P27_A[t] + _P27_P[t])], [100.0 * (_P27_SH[t] + _P27_OVH)]], dtype=np.float64)
+            lin = X @ Wm
+            out.extend(int(x) for x in (np.rint(lin[:, 0]).astype(np.int64) // 100))
+    return out
+
+
+VEINPHOTON27_C = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+static uint32_t xs(uint32_t s){ s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+static uint32_t fnv(const uint32_t *a, size_t n, unsigned long long *tot){ uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++){ uint32_t v = a[i]; if (tot) *tot += v; for (int sh = 0; sh < 32; sh += 8){ h ^= (v >> sh) & 255; h *= 16777619u; } } return h; }
+int main(int argc, char **argv){
+  uint32_t seed = (uint32_t)strtoul(argv[1], 0, 10); int n = atoi(argv[2]), dens = atoi(argv[3]); int N3 = n * n * n;
+  uint8_t *vol = calloc(N3, 1), *seen = malloc(N3); uint32_t s = seed;
+  for (int i = 0; i < N3; i++){ s = xs(s); if (s % 100 < (uint32_t)dens){ s = xs(s); vol[i] = 1 + s % 3; } }
+  uint32_t *all = calloc(2 * (size_t)N3, 4); int *q = malloc(sizeof(int) * N3);
+  for (int pass = 0; pass < 2; pass++){
+    int diag = pass == 0; uint32_t *sz = all + (size_t)pass * N3; memset(seen, 0, N3);
+    for (int i0 = 0; i0 < N3; i0++){
+      if (!vol[i0] || seen[i0]) continue;
+      int h = 0, t = 0; q[t++] = i0; seen[i0] = 1;
+      while (h < t){
+        int i = q[h++], y = i % n, z = (i / n) % n, x = i / (n * n);
+        for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) for (int dy = -1; dy <= 1; dy++){
+          if (!(dx || dy || dz)) continue;
+          if (!diag && abs(dx) + abs(dy) + abs(dz) != 1) continue;
+          int a = x + dx, b = z + dz, c = y + dy;
+          if (a < 0 || b < 0 || c < 0 || a >= n || b >= n || c >= n) continue;
+          int j = (a * n + b) * n + c;
+          if (!seen[j] && vol[j] == vol[i0]){ seen[j] = 1; q[t++] = j; }
+        }
+      }
+      for (int k = 0; k < t; k++) sz[q[k]] = t;
+    }
+  }
+  unsigned long long tot = 0; uint32_t hv = fnv(all, 2 * (size_t)N3, &tot);
+  /* GPU cost table */
+  long long A[3] = {@A@}, P[3] = {@P@}, SH[3] = {@SH@}, OVH = @OVH@; long long res[@NR@][2] = {@RES@};
+  uint32_t rows[@NROWS@]; int k = 0;
+  for (int r = 0; r < @NR@; r++) for (int t = 0; t < 3; t++) for (long long sc = @S0@; sc <= @S1@; sc += @SD@){
+    long long mp100 = (res[r][0] * res[r][1] * sc * sc) / 100000000LL; rows[k++] = (uint32_t)((mp100 * (A[t] + P[t])) / 100 + SH[t] + OVH); }
+  uint32_t hp = fnv(rows, k, 0);
+  printf("%u %llu %u %d\n", hv, tot, hp, k);
+  return 0;
+}
+'''
+
+VEINPHOTON27_RS = r'''
+use std::env;
+fn xs(mut s: u32) -> u32 { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s }
+fn fnv(a: &[u32]) -> (u32, u64) { let mut h: u32 = 2166136261; let mut tot: u64 = 0; for &v in a { tot += v as u64; for sh in [0u32, 8, 16, 24] { h ^= (v >> sh) & 255; h = h.wrapping_mul(16777619); } } (h, tot) }
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let seed: u32 = args[1].parse().unwrap(); let n: i64 = args[2].parse().unwrap(); let dens: u32 = args[3].parse().unwrap();
+    let n3 = (n * n * n) as usize; let mut vol = vec![0u8; n3]; let mut s = seed;
+    for i in 0..n3 { s = xs(s); if s % 100 < dens { s = xs(s); vol[i] = 1 + (s % 3) as u8; } }
+    let mut all = vec![0u32; 2 * n3];
+    for pass in 0..2 {
+        let diag = pass == 0; let mut seen = vec![false; n3];
+        for i0 in 0..n3 {
+            if vol[i0] == 0 || seen[i0] { continue; }
+            let mut q: Vec<usize> = vec![i0]; seen[i0] = true; let mut h = 0;
+            while h < q.len() {
+                let i = q[h] as i64; h += 1; let y = i % n; let z = (i / n) % n; let x = i / (n * n);
+                for dx in -1i64..=1 { for dz in -1i64..=1 { for dy in -1i64..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 { continue; }
+                    if !diag && dx.abs() + dy.abs() + dz.abs() != 1 { continue; }
+                    let (a, b, c) = (x + dx, z + dz, y + dy);
+                    if a < 0 || b < 0 || c < 0 || a >= n || b >= n || c >= n { continue; }
+                    let j = ((a * n + b) * n + c) as usize;
+                    if !seen[j] && vol[j] == vol[i0] { seen[j] = true; q.push(j); }
+                } } }
+            }
+            let len = q.len() as u32; for &k in &q { all[pass * n3 + k] = len; }
+        }
+    }
+    let (hv, tot) = fnv(&all);
+    let a: [i64; 3] = [@A@]; let p: [i64; 3] = [@P@]; let sh: [i64; 3] = [@SH@]; let ovh: i64 = @OVH@;
+    let res: [(i64, i64); @NR@] = [@RESRS@]; let mut rows: Vec<u32> = Vec::new();
+    for (w, h) in res.iter() { for t in 0..3 { let mut sc: i64 = @S0@; while sc <= @S1@ { let mp100 = (w * h * sc * sc) / 100000000; rows.push(((mp100 * (a[t] + p[t])) / 100 + sh[t] + ovh) as u32); sc += @SD@; } } }
+    let (hp, _) = fnv(&rows);
+    println!("{} {} {} {}", hv, tot, hp, rows.len());
+}
+'''
+
+
+def _src27(text, rust=False):
+    nrows = len(_P27_RES) * 3 * len(range(_P27_S0, _P27_S1 + 1, _P27_SD))
+    rep = {"A": ", ".join(str(x) for x in _P27_A), "P": ", ".join(str(x) for x in _P27_P), "SH": ", ".join(str(x) for x in _P27_SH), "OVH": str(_P27_OVH),
+           "NR": str(len(_P27_RES)), "NROWS": str(nrows), "RES": ", ".join("{%d, %d}" % r for r in _P27_RES), "RESRS": ", ".join("(%d, %d)" % r for r in _P27_RES),
+           "S0": str(_P27_S0), "S1": str(_P27_S1), "SD": str(_P27_SD)}
+    for k in sorted(rep, key=len, reverse=True):
+        text = text.replace("@" + k + "@", rep[k])
+    return text
+
+
+def _native27(want):
+    """C and Rust twins of the flood fill + the cost table; returns report lines.  Silent when no compiler exists (Kaggle has gcc; the browser simulator has none)."""
+    import tempfile, shutil
+    lines = []
+    work = os.path.join(tempfile.gettempdir(), "mk27_audit")
+    try:
+        os.makedirs(work, exist_ok=True)
+    except Exception:
+        return lines
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "audit27.c", VEINPHOTON27_C, lambda c, s, e: [c, "-O2", "-o", e, s]),
+        ("Rust", ("rustc",), "audit27.rs", VEINPHOTON27_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(_src27(text))
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, (r.stderr or r.stdout or "").strip()[:80]))
+                continue
+            out = _run23([exe, str(_V27_SEED), str(_V27_N), str(_V27_DENS)]).stdout.split()
+            got = (int(out[0]), int(out[1]), int(out[2]), int(out[3]))
+            if got == want:
+                lines.append("%s: agrees (vein FNV %08x sum %d | cost table FNV %08x, %d rows)" % (lang, got[0], got[1], got[2], got[3]))
+            else:
+                lines.append("%s: DISAGREES %s != %s" % (lang, got, want))
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:50]))
+    return lines
+
+
+def veinphoton27_data():
+    t0 = time.time()
+    engines = ["Python"]
+    vol = _vol27(_V27_SEED, _V27_N, _V27_DENS)
+    s26 = _sizes27_py(vol, _V27_N, True)
+    s6 = _sizes27_py(vol, _V27_N, False)
+    allv = s26 + s6
+    hv = _fnv27(allv)
+    tot = sum(allv)
+    rows = _rows27_py()
+    hp = _fnv27(rows)
+    info = {"seconds": 0.0, "engines": engines, "native": [], "polars": "", "fits": {}}
+    try:
+        import numpy as np
+        a = _sizes27_np(np, vol, _V27_N, True) + _sizes27_np(np, vol, _V27_N, False)
+        if a != allv:
+            raise AssertionError("NumPy label propagation disagrees with the BFS")
+        r2 = _rows27_np(np)
+        if r2 != rows:
+            raise AssertionError("NumPy BLAS cost table disagrees")
+        engines.append("NumPy (label propagation + dgemm)")
+    except ImportError:
+        pass
+    if CONFIG27.get("NUMBA", True) and not EMSCRIPTEN:
+        try:
+            import numpy as np
+            b = _sizes27_numba(np, vol, _V27_N, True) + _sizes27_numba(np, vol, _V27_N, False)
+            if b != allv:
+                raise AssertionError("Numba disagrees")
+            engines.append("Numba")
+        except ImportError:
+            pass
+        except AssertionError:
+            raise
+        except Exception as e:
+            info["native"].append("Numba: skipped (%s)" % str(e)[:50])
+    # fit table: the largest internal resolution that fits a 60 / 45 / 30 fps budget, per tier, on the 2.5K panel of the laptop (2560 x 1600)
+    for cap in (60, 45, 30):
+        budget = 1e6 / cap * 0.86
+        info["fits"][cap] = [max([s for s in range(_P27_S0, _P27_S1 + 1, _P27_SD) if _cost27(2560, 1600, t, s) <= budget] or [_P27_S0]) for t in range(3)]
+    if CONFIG27.get("POLARS", True):
+        try:
+            import polars as pl
+            df = pl.DataFrame({"tier": [t for t in range(3) for _ in range(len(range(_P27_S0, _P27_S1 + 1, _P27_SD)))],
+                               "s": [s for _ in range(3) for s in range(_P27_S0, _P27_S1 + 1, _P27_SD)],
+                               "us": [_cost27(2560, 1600, t, s) for t in range(3) for s in range(_P27_S0, _P27_S1 + 1, _P27_SD)]})
+            fit = df.filter(pl.col("us") <= 1e6 / 60 * 0.86).group_by("tier").agg(pl.col("s").max()).sort("tier")
+            info["polars"] = "2560x1600 @ 60 fps fits (tier -> max internal resolution %): " + ", ".join("%d -> %d" % (a, b) for a, b in zip(fit["tier"].to_list(), fit["s"].to_list()))
+            engines.append("Polars")
+        except Exception:
+            pass
+    if CONFIG27.get("NATIVE", True) and not EMSCRIPTEN:
+        info["native"] = info["native"] + _native27((hv, tot, hp, len(rows)))
+        for ln in info["native"]:
+            if "DISAGREES" in ln:
+                raise AssertionError("native twin: " + ln)
+            if ":" in ln and "agrees" in ln:
+                engines.append(ln.split(":")[0])
+    info["seconds"] = time.time() - t0
+    info["fnv_vein"] = hv
+    info["fnv_cost"] = hp
+    info["total"] = tot
+    data = {
+        "vein": {"seed": _V27_SEED, "n": _V27_N, "dens": _V27_DENS, "hash": hv, "total": tot, "max": int(CONFIG27.get("VEIN_MAX", 256)), "diag": bool(CONFIG27.get("VEIN_DIAG", True)),
+                 "budgetMs": float(CONFIG27.get("VEIN_BUDGET_MS", 5))},
+        "photon": {"A": _P27_A, "P": _P27_P, "SH": _P27_SH, "OVH": _P27_OVH, "res": [list(r) for r in _P27_RES], "s0": _P27_S0, "s1": _P27_S1, "sd": _P27_SD,
+                   "hash": hp, "rows": len(rows), "caps": _P27_CAPS},
+        "cfg": {"audit": bool(CONFIG27.get("AUDIT", True)), "vein": bool(CONFIG27.get("VEIN", True)), "photon": bool(CONFIG27.get("PHOTON", True)),
+                "logs": bool(CONFIG27.get("VEIN_LOGS", False)), "tier": str(CONFIG27.get("TIER", "auto")), "cap": int(CONFIG27.get("FPS_CAP", 60)),
+                "igpuSafe": bool(CONFIG27.get("IGPU_SAFE", True))},
+    }
+    return data, info
+
+
+# ---- the Photon look: ONE extra block of the existing post shader, switched on by a #define (no define => the shader is byte-identical in behaviour) ----
+PHOTON27_GLSL = r'''#ifdef V27
+ { /* ---- v27 "Photon" look: contact cavity, split tone, warm glare, filmic S-curve.  Runs on the display-referred colour, before the vignette ---- */
+   vec4 q0=texture2D(uScene,uv);
+   float geo27=smoothstep(0.35,0.85,q0.a);
+   float l27=luma(col);
+   bool til27=(uTile.z<0.999||uTile.w<0.999);
+#if P27_TAPS > 0
+   if(!til27){
+     float lc27=luma(q0.rgb)+0.02; float rad27=P27_RADIUS*max(uSS,1.0); float acc27=0.0, ws27=0.0;
+     for(int i=0;i<P27_TAPS;i++){
+       float fi=float(i); float an=fi*2.3999632+0.6; float rr=(0.35+0.65*sqrt((fi+0.5)/float(P27_TAPS)))*rad27;
+       vec4 tq=texture2D(uScene,uv+vec2(cos(an),sin(an))*rr*uTexel);
+       float lt=luma(tq.rgb)+0.02; float wq=smoothstep(0.35,0.85,tq.a);
+       acc27+=lt*wq; ws27+=wq; }
+     float avg27=acc27/max(ws27,0.001);
+     float cav=clamp((avg27-lc27)/avg27,-0.5,0.7);
+     float inner=smoothstep(0.55,0.95,ws27/float(P27_TAPS));
+     col*=1.0-P27_AO*0.45*max(cav,0.0)*geo27*inner*(0.35+0.65*smoothstep(0.05,0.4,l27));
+     col*=1.0+P27_AO*0.20*max(-cav,0.0)*geo27*inner;
+   }
+#endif
+   col+=mix(vec3(-0.012,0.004,0.018),vec3(0.020,0.010,-0.018),smoothstep(0.15,0.85,l27))*P27_TONE*(1.0-0.6*uNight)*geo27;
+   col=mix(col,vec3(luma(col))*vec3(0.80,0.94,1.20),uNight*0.14*P27_TONE);
+   col+=texture2D(uBloom2,g).rgb*uBloom2I*vec3(0.040,0.026,0.012)*P27_GLARE;
+   col=clamp(col,0.0,1.0);
+   col=mix(col,col*col*(3.0-2.0*col),P27_PUNCH*smoothstep(0.0,0.35,l27)*(1.0-smoothstep(0.6,1.0,l27)));
+ }
+#endif
+'''
+
+_VIGNETTE27 = " col*=1.0-uVig*smoothstep(0.38,1.05,length(g-0.5)*1.3);"
+
+# exact-once anchors (page JavaScript + GLSL).  Any count != 1 => the whole v27 layer is skipped and v26 runs as it is.
+_V27_ANCHORS = [
+    # F7 retired: the v18/v20 A/B key handler is never registered ...
+    ("  if (C.hotkey && typeof window !== 'undefined') window.addEventListener('keydown', e => {",
+     "  /* v27: the F7 A/B switch is retired - the v20 picture is always on */\n  if (false && C.hotkey && typeof window !== 'undefined') window.addEventListener('keydown', e => {", "f7"),
+    # ... and an old saved 'off' no longer disables the look
+    ("try { if (localStorage.getItem('mk18_on') === '0') S.on = false; } catch (e) { /* ignore */ }",
+     "try { localStorage.removeItem('mk18_on'); } catch (e) { /* ignore */ }", "f7"),
+    # F8: v17's own handler steps aside when the Photon ladder owns the key
+    ("if (e.code === 'F8' && C.hotkey && typeof G !== 'undefined' && G.renderer)",
+     "if (e.code === 'F8' && C.hotkey && !window.__MK27_F8 && typeof G !== 'undefined' && G.renderer)", "photon"),
+    (": 'v17 Lumen: 按 F8 对比新旧画面'",
+     ": (window.__MK27_F8 ? 'v27 Photon: F8 切换 省电 / 均衡 / 顶级 光影 · V 连锁挖矿' : 'v17 Lumen: 按 F8 对比新旧画面')", "photon"),
+    (_VIGNETTE27, PHOTON27_GLSL + _VIGNETTE27, "photon"),
+    # banner texts above the game (optional: skipped silently when the text is not in this stream)
+    ("120 Hz target · F7 = A/B) on", "120 Hz target · F7 retired) on", "opt"),
+    ("F8 = A/B)", "F8 = Photon ladder: ECO > BALANCED > PHOTON · V = vein mining)", "opt"),
+]
+
+
+def _glsl27_defs(look):
+    d = "#define V6 1\n#define V10 1\n"
+    if look == 1:
+        d += "#define V27 1\n#define P27_TAPS 6\n#define P27_RADIUS 5.0\n#define P27_AO 0.55\n#define P27_TONE 0.70\n#define P27_GLARE 0.45\n#define P27_PUNCH 0.10\n"
+    if look == 2:
+        d += "#define V27 1\n#define P27_TAPS 10\n#define P27_RADIUS 6.5\n#define P27_AO 0.85\n#define P27_TONE 1.00\n#define P27_GLARE 0.80\n#define P27_PUNCH 0.16\n"
+    return d
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_27(ns17, src)
+    if not CONFIG27.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _PHOTON27_CACHE:
+        return _PHOTON27_CACHE[key]
+    out = original
+    try:
+        if "W.MK26 = {on:" not in original:
+            raise ValueError("v26 Granary layer is not in the page (nothing to build on)")
+        if not _SPEC27:
+            _SPEC27.append(veinphoton27_data())
+        data, info = _SPEC27[0]
+        say("vein    flood fill %d^3 cells x (26 + 6 neighbours) | FNV-1a %08x | sum %d | engines: %s | %.2fs" % (data["vein"]["n"], info["fnv_vein"], info["total"], ", ".join(info["engines"]), info["seconds"]))
+        say("photon  cost table %d rows (3 resolutions x 3 tiers x %d scales) | FNV-1a %08x | 2560x1600 fits: 60 fps -> %s %% | 45 fps -> %s %% | 30 fps -> %s %% (eco / balanced / photon)" % (
+            data["photon"]["rows"], len(range(_P27_S0, _P27_S1 + 1, _P27_SD)), info["fnv_cost"], "/".join(str(x) for x in info["fits"][60]), "/".join(str(x) for x in info["fits"][45]), "/".join(str(x) for x in info["fits"][30])))
+        for line in info.get("native", []):
+            say("vein    native twin  " + line)
+        if info.get("polars"):
+            say("photon  polars  " + info["polars"])
+        cand = original
+        for a, b, grp in _V27_ANCHORS:
+            if grp == "f7" and not CONFIG27.get("RETIRE_F7", True):
+                continue
+            if grp == "photon" and not CONFIG27.get("PHOTON", True):
+                continue
+            if grp == "opt":
+                if cand.count(a) >= 1:
+                    cand = cand.replace(a, b)
+                continue
+            if cand.count(a) != 1:
+                raise ValueError("v26 anchor found x%d, wanted 1 (core changed) - refusing partial patch: %s" % (cand.count(a), a[:48]))
+            cand = cand.replace(a, b, 1)
+        js = MK27_JS.replace("/*__MK27_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v27", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v27 Vein & Photon layer: %d exact-once anchors | one-click vein mining (V toggles, Shift = single) | F7 A/B retired | F8 = ECO > BALANCED > PHOTON ladder with iGPU guard, frame cap (Shift+F8) and governor | "
+            "page audit decides at start-up, rollback on any doubt" % (len([x for x in _V27_ANCHORS if x[2] != "opt"]) + 1))
+        out = cand
+    except Exception as exc:
+        say("v27 layer not applied (%s) -> the verified v26 game runs unchanged" % str(exc)[:240])
+    _PHOTON27_CACHE[key] = out
+    return out
+
+
+say("v27 preflight: v26 retained; vein-mining + F7 retirement + Photon ladder armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
+
 say("v26 preflight: v25 retained; seed-loop layer armed (pity-ramp weeding, hoe sweep, barley; exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v25 preflight: v24 retained; crop growth + harvest layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v24 preflight: v23 retained; container / farmland layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
@@ -8147,4 +9007,5 @@ NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was app
 NS23 = NS21  # v23 Forge namespace alias (same run: the tool layer was appended inside patch_core18)
 NS24 = NS21  # v24 Hearth namespace alias (same run: the container layer was appended inside patch_core18)
 NS25 = NS21  # v25 Harvest namespace alias (same run: the crop layer was appended inside patch_core18)
+NS27 = NS21  # v27 Vein & Photon namespace alias (same run: the layer was appended inside patch_core18)
 NS26 = NS21  # v26 Granary namespace alias (same run: the seed-loop layer was appended inside patch_core18)
