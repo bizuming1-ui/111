@@ -10455,6 +10455,399 @@ say("v25 preflight: v24 retained; crop growth + harvest layer armed (exact-once 
 say("v24 preflight: v23 retained; container / farmland layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v23 preflight: v22 retained; tool layer armed (exact-once anchor, page audit, full rollback); world / saves / recipes untouched")
 say("v21 preflight: original v20 retained; exact-once visual patch armed; gameplay/saves/recipes untouched")
+# ======================================================================================================================
+#  M I N E K A G G L E  v31 "Aqua"  -  genuinely transparent, depth-aware water.   Paste this block ABOVE the line  NS21 = run_v18()
+#  (the browser simulator's "Install Aqua v31" button does exactly that).  Everything below is ADDITIVE: world, saves, controls, multiplayer,
+#  recipes, tools, crops, shaders of v11 .. v30 are untouched; every edit is an exact-once anchor, the new GLSL is proven with glslangValidator,
+#  the page audits itself at start-up and any doubt = the classic v30 water (identical picture, identical frame graph).
+#
+#  WHY the old water looked opaque (measured in the v30 page core):
+#     * the water pass is one alpha-blended skin of faces (top faces + faces next to air) over the opaque world; alpha was a CONSTANT  a = mix(0.72, 0.94, fresnel)
+#     * the colour was the saturated blue water texture x sun light, so the sea floor under 72 % .. 94 % of bright blue never showed through
+#     * nothing knew HOW MUCH water lies between the eye and the sea floor, so 1 block and 30 blocks of water looked the same
+#  WHAT v31 does (screen-space Beer-Lambert, one extra depth texture, zero extra geometry passes):
+#     * the scene target gets a DEPTH_STENCIL TEXTURE instead of a depth renderbuffer (WEBGL_depth_texture, same memory); a colour-only twin framebuffer shares the colour texture
+#     * the water pass renders into that twin and reads the opaque depth: s = metres of water along the view ray (occlusion is a manual depth test because the real one is being sampled)
+#     * T = exp(-K s (1 + |dir.y|)) per channel (down + up path), out = behind T (1-F) + W (1-T)(1-F) + sky F + sun glint ;  shoreline -> alpha 0 (no hard edge), shallow = clear, deep = dark
+#     * K is DERIVED, not guessed: Python integrates a pure-water absorption spectrum (Pope & Fry style table + Rayleigh-like scattering + coastal turbidity) against R/G/B sensitivities
+#       (pure Python == NumPy == a C twin) -> red dies first, blue-green survives, the in-scattered body colour W(depth) comes from the same spectrum
+#     * diving: the camera depth below the surface (a column walk in the voxel window) shrinks the visibility range, dims the daylight per channel and tints the fog; Snell's window shows the sky
+#       from below with total internal reflection outside it; the HUD water tint follows the depth instead of a flat 38 %
+#  Switches: CONFIG31["ENABLED"] = False -> exactly v30.  CONFIG31["CLARITY"] = 0.5 (clearer) .. 2.0 (murkier).  In the game: Alt+F7 = A/B against the classic water (kept in localStorage).
+# ======================================================================================================================
+CONFIG31 = json.loads(r'''{"ENABLED":true,"CLARITY":1.0,"TURBIDITY":[0.042,0.036,0.03],"UNDERWATER":true,"LIGHT_DIM":0.55,"FOG_MAX":26,"AUDIT":true,"NATIVE":true,"VALIDATE":true}''')
+
+_PF31 = [(400, .0066), (425, .0049), (450, .0092), (475, .0113), (500, .0204), (525, .0379), (550, .0638), (575, .0895),
+         (600, .2224), (625, .2780), (650, .3410), (675, .4300), (700, .6240)]   # pure-water absorption a(lambda) [1/m], Pope & Fry (1997) style table
+_CH31 = [(610.0, 38.0), (545.0, 42.0), (460.0, 30.0)]                            # R, G, B sensitivity: centre, sigma [nm]
+_LREF31 = 6.0                                                                    # reference path [m] the effective coefficient is fitted at
+_STATE31 = {}
+
+
+def _grid31():
+    xs = list(range(400, 701, 5))
+    out = []
+    for lam in xs:
+        for i in range(len(_PF31) - 1):
+            l0, a0 = _PF31[i]
+            l1, a1 = _PF31[i + 1]
+            if l0 <= lam <= l1:
+                a = a0 + (a1 - a0) * (lam - l0) / float(l1 - l0)
+                break
+        bw = 0.00288 * (lam / 500.0) ** -4.32                                    # scattering of pure water [1/m]
+        out.append((float(lam), a, bw))
+    return out
+
+
+def _model31_py(turb):
+    g = _grid31()
+    ks, rs = [], []
+    for (mu, sg), tb in zip(_CH31, turb):
+        num = den = rnum = 0.0
+        for lam, a, bw in g:
+            w = math.exp(-0.5 * ((lam - mu) / sg) ** 2)
+            k = a + 0.5 * bw + tb
+            bb = 0.5 * bw + 0.012                                                # backscatter: molecular + a flat particulate part
+            num += w * math.exp(-k * _LREF31)
+            rnum += w * bb / (a + tb + bb)
+            den += w
+        ks.append(-math.log(num / den) / _LREF31)
+        rs.append(rnum / den)
+    return ks, rs
+
+
+def _model31_np(np, turb):
+    g = np.array(_grid31())
+    lam, a, bw = g[:, 0], g[:, 1], g[:, 2]
+    ks, rs = [], []
+    for (mu, sg), tb in zip(_CH31, turb):
+        w = np.exp(-0.5 * ((lam - mu) / sg) ** 2)
+        k = a + 0.5 * bw + tb
+        bb = 0.5 * bw + 0.012
+        ks.append(float(-np.log((w * np.exp(-k * _LREF31)).sum() / w.sum()) / _LREF31))
+        rs.append(float((w * bb / (a + tb + bb)).sum() / w.sum()))
+    return ks, rs
+
+
+AQUA31_C = r'''#include <stdio.h>
+#include <math.h>
+int main(void){
+  double L[13]={400,425,450,475,500,525,550,575,600,625,650,675,700};
+  double A[13]={.0066,.0049,.0092,.0113,.0204,.0379,.0638,.0895,.2224,.2780,.3410,.4300,.6240};
+  double mu[3]={610,545,460}, sg[3]={38,42,30}, tb[3]={@T0@,@T1@,@T2@}; int c, i, j;
+  for(c=0;c<3;c++){ double num=0,den=0,rn=0;
+    for(i=0;i<=60;i++){ double lam=400+5*i,a=0;
+      for(j=0;j<12;j++) if(lam>=L[j]&&lam<=L[j+1]){ a=A[j]+(A[j+1]-A[j])*(lam-L[j])/(L[j+1]-L[j]); break; }
+      double bw=0.00288*pow(lam/500.0,-4.32), w=exp(-0.5*pow((lam-mu[c])/sg[c],2)), k=a+0.5*bw+tb[c], bb=0.5*bw+0.012;
+      num+=w*exp(-k*6.0); rn+=w*bb/(a+tb[c]+bb); den+=w; }
+    printf("%.12f %.12f\n",-log(num/den)/6.0,rn/den); }
+  return 0; }
+'''
+
+
+def _native31(turb, want):
+    if EMSCRIPTEN or not CONFIG31.get("NATIVE", True):
+        return None
+    try:
+        import shutil, subprocess, tempfile
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            return None
+        src = AQUA31_C
+        for i in range(3):
+            src = src.replace("@T%d@" % i, repr(float(turb[i])))
+        with tempfile.TemporaryDirectory() as d:
+            c = os.path.join(d, "aqua31.c")
+            open(c, "w").write(src)
+            exe = os.path.join(d, "aqua31")
+            r = subprocess.run([cc, "-O2", "-o", exe, c, "-lm"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+            if r.returncode != 0:
+                return None
+            o = subprocess.run([exe], stdout=subprocess.PIPE, universal_newlines=True, timeout=30).stdout.split()
+        vals = [float(x) for x in o]
+        ks, rs = vals[0::2], vals[1::2]
+        err = max(abs(a - b) for a, b in zip(ks + rs, want[0] + want[1]))
+        return "C: %s (max |delta| %.1e)" % ("agrees" if err < 1e-9 else "DISAGREES", err)
+    except Exception as e:
+        return "C twin skipped (%s)" % str(e)[:60]
+
+
+def aqua31_data():
+    t0 = time.time()
+    turb = [float(x) for x in (CONFIG31.get("TURBIDITY") or [0.042, 0.036, 0.03])][:3]
+    while len(turb) < 3:
+        turb.append(turb[-1] if turb else 0.06)
+    ks, rs = _model31_py(turb)
+    engines = ["Python"]
+    try:
+        import numpy as np
+        k2, r2 = _model31_np(np, turb)
+        if max(abs(a - b) for a, b in zip(ks + rs, k2 + r2)) > 1e-9:
+            raise ValueError("NumPy disagrees with the Python reference")
+        engines.append("NumPy")
+    except ImportError:
+        pass
+    nat = _native31(turb, (ks, rs)) if CONFIG31.get("AUDIT", True) else None
+    clar = max(0.2, min(4.0, float(CONFIG31.get("CLARITY", 1.0))))
+    mx = max(rs) or 1.0
+    w0 = [min(1.0, ((r / mx) ** 0.8) * 0.48) for r in rs]                          # body colour of shallow water (daylight in-scatter)
+    w1 = [w0[i] * math.exp(-ks[i] * 10.0 * 0.5) * 0.6 for i in range(3)]          # ... and of deep water (attenuated on the way down)
+    data = {"enabled": True, "k": [round(k, 5) for k in ks], "w0": [round(x, 4) for x in w0], "w1": [round(x, 4) for x in w1], "clarity": clar,
+            "underwater": bool(CONFIG31.get("UNDERWATER", True)), "dim": float(CONFIG31.get("LIGHT_DIM", 0.55)), "fogMax": float(CONFIG31.get("FOG_MAX", 26)),
+            "turb": turb}
+    return data, {"engines": engines, "native": nat, "seconds": time.time() - t0}
+
+
+# ---------------------------------------------------------------------------------- GLSL proof (same tool as v18: glslangValidator, GLSL ES 1.00)
+def _glsl31_prove(ns17, before, after):
+    if EMSCRIPTEN or not CONFIG31.get("VALIDATE", True):
+        return None
+    try:
+        import tempfile, subprocess
+        tool = ns17["glslang"]()
+        if not tool:
+            return None
+        res = {}
+        with tempfile.TemporaryDirectory() as d:
+            for tag, text in (("before", before), ("after", after)):
+                m = re.search(r"const FS_WORLD = `(.*?)`;", text, re.S)
+                if not m or "${" in m.group(1):
+                    return None
+                for vname, defs in (("base", "#define HQ 1\n#define V9 1\n#define V6 1\n"), ("v14", "#define HQ 1\n#define V9 1\n#define V6 1\n#define V14 1\n")):
+                    p = os.path.join(d, "%s_%s.frag" % (tag, vname))
+                    open(p, "w", encoding="utf-8").write("#version 100\n#extension GL_OES_standard_derivatives : enable\n" + defs + m.group(1))
+                    r = subprocess.run([tool, "-S", "frag", p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=90)
+                    res[(tag, vname)] = (r.returncode == 0, r.stdout.strip()[-400:])
+        bad = [k for k in (("after", "base"), ("after", "v14")) if res[k][0] is False and res[("before", k[1])][0] is True]
+        if bad:
+            raise ValueError("glslangValidator rejects the Aqua shader (%s): %s" % (bad[0][1], res[bad[0]][1]))
+        return all(res[k][0] for k in res)
+    except ValueError:
+        raise
+    except Exception as e:
+        say("v31 GLSL proof skipped (%s)" % str(e)[:100])
+        return None
+
+
+AQUA31_GLSL = r'''/* ---- MineKaggle v31 "Aqua": depth-aware transparent water (GLSL ES 1.00) ----
+   Shared verbatim by the game patch (FS_WORLD) and the in-browser Aqua Lab.
+   Model (per water fragment, camera above the water):
+     s    = length of the view ray between the water surface and the opaque thing behind it   (from the scene depth texture)
+     T    = exp(-K * s * (1 + |dir.y|))     Beer-Lambert, per channel, two-way path (sun down + eye up)
+     out  = behind * T*(1-F)  +  W(depth) * (1-T)*(1-F)  +  sky * F  +  sun glint            (F = Fresnel)
+   K comes from a spectral model of water absorption (red dies first), W is the in-scattered daylight colour.
+   The frame buffer blend can only carry ONE alpha, so T is collapsed to a luminance weight; the colour of the
+   transmitted light is carried by W.  Occlusion against the opaque scene is done here (discard) because the
+   hardware depth buffer is the very texture being sampled.                                                   */
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+uniform sampler2D uDep; uniform float uAq, uAqD; uniform vec2 uAqRes, uAqNF; uniform vec3 uAqK, uAqW0, uAqW1;
+highp float aqLin(highp float z){ return 2.0*uAqNF.x*uAqNF.y/(uAqNF.y+uAqNF.x-(z*2.0-1.0)*(uAqNF.y-uAqNF.x)); }
+void aqWater(float dist, vec3 vdir, vec3 sky, vec3 spec, float fr, float foam0, float L, float top, float fn, out vec3 col, out float al){
+  highp float lw=aqLin(gl_FragCoord.z);
+  highp float lb=aqLin(texture2D(uDep,gl_FragCoord.xy*uAqRes).r);
+  if(lb<lw*0.9985) discard;                                   /* behind the opaque scene: hidden */
+  float s=min(float((lb-lw)*dist/lw),96.0);                   /* metres of water along the view ray */
+  float dy=abs(vdir.y);
+  float Dv=s*dy;                                              /* vertical water column under this pixel */
+  vec3 T=exp(-uAqK*s*(1.0+dy));
+  float Tl=dot(T,vec3(0.26,0.58,0.16));
+  vec3 W=mix(uAqW0,uAqW1,1.0-exp(-Dv*0.085))*L;
+  float Tt=Tl*(1.0-fr);
+  al=1.0-Tt;
+  col=(W*(1.0-Tl)*(1.0-fr)+sky*fr+spec)/max(al,0.02);
+  float fo=clamp(max(foam0,top*(1.0-smoothstep(0.04,0.55,Dv))*smoothstep(0.38,0.78,fn)*0.85),0.0,1.0);
+  col=mix(col,vec3(0.90,0.96,1.0)*max(L,0.30),fo*0.70);       /* crest foam + shoreline foam */
+  al=max(al,fo*0.92);
+}
+void aqUnder(vec3 vdir, float L, out vec3 col, out float al){
+  float up=clamp(vdir.y,0.0,1.0);
+  float ca=sqrt(max(1.0-1.7689*(1.0-up*up),0.0));             /* Snell: n = 1.33, cosine of the refracted (air side) ray */
+  float win=smoothstep(0.0,0.10,ca)*step(0.0001,vdir.y);      /* inside the window the sky shows, outside: total internal reflection */
+  vec3 att=exp(-uAqK*uAqD*0.55);                              /* daylight that survives the dive */
+  vec3 skyT=mix(uHorC,uZenC,pow(clamp(ca,0.0,1.0),0.5))*max(uDay,0.2)*att;
+  float F=0.02+0.98*pow(1.0-ca,5.0);
+  col=mix(uFog*0.85,skyT,win*(1.0-F));
+  al=0.96;
+}
+#endif
+'''
+
+AQUA31_BLOCK = r'''
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+ if(uAq>0.5){
+   float aqL=clamp(dot(lc,vec3(0.3333)),0.06,1.15);
+   vec3 aqS=uSunCol*spec*(1.0+uHDR*2.2);
+   float aqN=vn2(vW.xz*2.1+vec2(uTime*0.30,-uTime*0.21))*0.6+vn2(vW.xz*6.3-uTime*0.45)*0.4;
+   vec3 aqC; float aqA;
+   if(uAq<1.5) aqWater(vDist,vd,skyc,aqS,fr,aqFo,aqL,step(0.5,vN.y),aqN,aqC,aqA); else aqUnder(vd,aqL,aqC,aqA);
+   c=aqC; a=aqA;
+ }
+#endif
+'''
+
+_V31_ANCHORS = [
+    # (anchor, replacement)   every anchor must occur EXACTLY once in the v30 page core
+    ("void main(){ vec2 uvp=vUV; float pomAO=1.0;", "@GLSL@void main(){ vec2 uvp=vUV; float pomAO=1.0;"),
+    ("a=mix(0.72,0.94,fr);", "a=mix(0.72,0.94,fr); float aqFo=0.0;"),
+    ("a=max(a,fo*0.92); }", "a=max(a,fo*0.92); aqFo=fo; }"),
+    ("\n#endif\n }\n float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0);", "\n#endif\n@BLOCK@ }\n float fg=clamp((vDist-uFogR.x)/(uFogR.y-uFogR.x),0.0,1.0);"),
+    ("  mkTarget(w, h, depth, hdr) {",
+     "  mkTarget(w, h, depth, hdr) { const t = this.mkTarget0(w, h, depth, hdr); if (depth && window.MK31) { try { MK31.upgrade(this, t); } catch (eu) { MK31.fail(eu); } } return t; }\n  mkTarget0(w, h, depth, hdr) {"),
+    ("  freeTarget(t) { if (!t) return; const gl = this.gl;",
+     "  freeTarget(t) { if (!t) return; const gl = this.gl; if (t.dt) { gl.deleteTexture(t.dt); t.dt = null; } if (t.fbW) { gl.deleteFramebuffer(t.fbW); t.fbW = null; }"),
+    ("    if (fr.under === 'water') { fog = [0.06 * sp.light + 0.02, 0.2 * sp.light + 0.03, 0.42 * sp.light + 0.05]; fogR = [1, 26]; }",
+     "    if (fr.under === 'water') { fog = [0.06 * sp.light + 0.02, 0.2 * sp.light + 0.03, 0.42 * sp.light + 0.05]; fogR = [1, 26];\n"
+     "      if (window.MK31 && MK31.on) { try { const q = MK31.under(this, eye, sp, fog); if (q) { fog = q.fog; fogR = q.fogR; dayMul *= q.dim; } } catch (eq) { MK31.fail(eq); } } }"),
+    ("    p = this.pWorld; gl.useProgram(p); gl.uniform1f(p.u.uPass, 1);",
+     "    p = this.pWorld; gl.useProgram(p); gl.uniform1f(p.u.uPass, 1);\n"
+     "    let aqm = 0; try { if (window.MK31 && MK31.on) { let anyW = false; for (const c of vis) if (c.wn) { anyW = true; break; } aqm = MK31.begin(this, p, post ? this.scene : null, fr.under === 'water', anyW); } } catch (eq) { aqm = 0; MK31.fail(eq); }"),
+    ("    gl.uniform1f(p.u.uFade, 1);\n    gl.uniform3f(p.u.uMO, 0, 0, 0);\n    gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE);",
+     "    gl.uniform1f(p.u.uFade, 1);\n    gl.uniform3f(p.u.uMO, 0, 0, 0);\n    gl.depthMask(true); gl.disable(gl.BLEND); gl.enable(gl.CULL_FACE);\n"
+     "    if (aqm) { try { MK31.end(this, p, post ? this.scene : null, aqm); } catch (eq) { MK31.fail(eq); } }"),
+    ("else if (p.headIn === 'water') bg = 'rgba(20,70,180,0.38)';",
+     "else if (p.headIn === 'water') bg = (window.MK31 && MK31.on) ? MK31.hud() : 'rgba(20,70,180,0.38)';"),
+]
+
+AQUA31_JS = r'''/* ---- 16_aqua31.js : MineKaggle v31 "Aqua" - transparent, depth-aware water ----
+   Additive and transactional like v22 .. v30: the shader / renderer edits are exact-once Python anchors, this module owns the GL objects.
+   Any doubt (no WEBGL_depth_texture, incomplete framebuffer, a shader without the Aqua uniforms, 3 runtime errors) => MK31.on = false and the classic water is drawn
+   by the unmodified code path.   Alt+F7 = A/B against the classic water (saved in localStorage 'mk31.aqua').                                                    */
+(function () {
+  'use strict';
+  const W = window;
+  const DATA = /*__MK31_DATA__*/null;
+  const MK = W.MK31 = {on: false, err: 0, why: '', depth: 0, mode: 0, frames: 0, targets: 0, data: DATA};
+  if (!DATA || !DATA.enabled) { MK.why = 'no data'; return; }
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* blocked */ } }
+  };
+  MK.user = store.get('mk31.aqua') !== '0';
+  MK.on = MK.user;
+  MK.clarity = DATA.clarity || 1;
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2200); } catch (e) { /* HUD not ready */ } };
+  MK.fail = function (e) { MK.err++; try { console.warn('[v31 Aqua]', e); } catch (x) { /* console */ } if (MK.err >= 3 && MK.on) { MK.on = false; MK.why = 'switched off after 3 errors (classic water)'; } };
+
+  /* a DEPTH_STENCIL texture replaces the depth renderbuffer of a scene target; a colour-only twin framebuffer shares the colour texture */
+  MK.upgrade = function (r, t) {
+    if (!t || !t.ok || !t.rb || t.dt) return;
+    const gl = r.gl; if (!MK.ext) MK.ext = gl.getExtension('WEBGL_depth_texture');
+    if (!MK.ext) { MK.why = 'WEBGL_depth_texture unavailable (classic water)'; return; }
+    const dt = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, dt);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_STENCIL, t.w, t.h, 0, gl.DEPTH_STENCIL, MK.ext.UNSIGNED_INT_24_8_WEBGL, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fbD = gl.createFramebuffer(), fbW = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbD);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, dt, 0);
+    let ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbW);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+    ok = ok && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!ok) { gl.deleteFramebuffer(fbD); gl.deleteFramebuffer(fbW); gl.deleteTexture(dt); MK.why = 'depth-texture framebuffer incomplete (classic water)'; return; }
+    gl.deleteFramebuffer(t.fb); gl.deleteRenderbuffer(t.rb); t.rb = null; t.fb = fbD; t.fbW = fbW; t.dt = dt; MK.targets++;
+  };
+
+  /* camera depth below the water surface (walk up the water column of the voxel window) */
+  MK.under = function (r, eye, sp, fog) {
+    if (!DATA.underwater) return null;
+    const w = r.w, x = Math.floor(eye[0]), z = Math.floor(eye[2]); let top = Math.floor(eye[1]) + 1, n = 0;
+    while (n < 96 && isWater(w.get(x, top, z))) { top++; n++; }
+    const d = Math.max(0, (top - 0.12) - eye[1]); MK.depth = r.aqD = d;
+    const k = DATA.k, cl = MK.clarity, dm = DATA.dim, L = sp.light;
+    const base = [0.06 * L + 0.02, 0.2 * L + 0.03, 0.42 * L + 0.05];
+    const f = base.map((v, i) => v * Math.exp(-k[i] * cl * d * dm));            /* red goes first, blue last */
+    const end = Math.max(6, DATA.fogMax * (0.30 + 0.70 * Math.exp(-d * 0.06 * cl)));   /* the horizon closes in with depth */
+    return {fog: f, fogR: [1, end], dim: 0.30 + 0.70 * Math.exp(-d * 0.045 * cl)};
+  };
+
+  MK.hud = function () { const a = 0.10 + 0.30 * (1 - Math.exp(-MK.depth / 9)); return 'rgba(14,56,128,' + a.toFixed(3) + ')'; };
+
+  /* water pass bracket: 1 = screen-space transparency (camera above the water), 2 = camera inside the water (Snell window, depth fog), 0 = classic */
+  MK.begin = function (r, p, sc, under, anyWater) {
+    const gl = r.gl, U = p.u; if (!U.uAq || !U.uDep) { if (!MK.why) MK.why = 'world shader has no Aqua code (classic water)'; return 0; }
+    if (!under) { r.aqD = 0; MK.depth = 0; }
+    const k = DATA.k, c = MK.clarity;
+    gl.uniform3f(U.uAqK, k[0] * c, k[1] * c, k[2] * c); gl.uniform3f(U.uAqW0, DATA.w0[0], DATA.w0[1], DATA.w0[2]); gl.uniform3f(U.uAqW1, DATA.w1[0], DATA.w1[1], DATA.w1[2]);
+    gl.uniform2f(U.uAqNF, 0.06, 700); gl.uniform1f(U.uAqD, r.aqD || 0);
+    if (under) { gl.uniform1f(U.uAq, 2); MK.mode = 2; return 2; }
+    if (!anyWater || !sc || !sc.dt || !sc.fbW) { MK.mode = 0; return 0; }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sc.fbW); gl.disable(gl.DEPTH_TEST);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, sc.dt); gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(U.uDep, 4); gl.uniform2f(U.uAqRes, 1 / sc.w, 1 / sc.h); gl.uniform1f(U.uAq, 1);
+    MK.mode = 1; MK.frames++; return 1;
+  };
+  MK.end = function (r, p, sc, mode) {
+    const gl = r.gl; gl.uniform1f(p.u.uAq, 0);
+    if (mode === 1 && sc) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sc.fb); gl.enable(gl.DEPTH_TEST);
+      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, r.dummy); gl.activeTexture(gl.TEXTURE0);   /* the depth texture must not stay bound to a sampler of the framebuffer it is attached to */
+    }
+  };
+
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F7' || !e.altKey) return; e.preventDefault();
+    MK.user = !MK.user; MK.on = MK.user && MK.err < 3; store.set('mk31.aqua', MK.user ? '1' : '0');
+    toast(MK.on ? '\u2248 v31 Aqua: transparent depth-aware water' : 'classic water (v30)', 2200);
+  });
+  try { console.info('[v31 Aqua] ready', {k: DATA.k, w0: DATA.w0, w1: DATA.w1, clarity: MK.clarity}); } catch (e) { /* console */ }
+})();
+'''
+
+
+_ADD31 = []
+_CACHE31 = {}
+_PREV_PATCH_FOR_31 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_31(ns17, src)
+    if not CONFIG31.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE31:
+        return _CACHE31[key]
+    out = original
+    try:
+        if "W.MK27 = {on:" not in original:
+            raise ValueError("the v27+ page core is not there (nothing to build on)")
+        if not _ADD31:
+            _ADD31.append(aqua31_data())
+        data, info = _ADD31[0]
+        say("aqua   K = %s /m (R,G,B effective, path %.0f m) | shallow body colour %s -> deep %s | engines: %s%s | %.3fs" % (
+            " / ".join("%.3f" % k for k in data["k"]), _LREF31, data["w0"], data["w1"], ", ".join(info["engines"]), (" | " + info["native"]) if info.get("native") else "", info["seconds"]))
+        cand = original
+        for i, (a, b) in enumerate(_V31_ANCHORS):
+            n = cand.count(a)
+            if n != 1:
+                raise ValueError("anchor %d found x%d, wanted 1 (core changed) - refusing partial patch: %s" % (i, n, a[:48].replace("\n", " ")))
+            b = b.replace("@GLSL@", AQUA31_GLSL).replace("@BLOCK@", AQUA31_BLOCK)
+            cand = cand.replace(a, b, 1)
+        js = AQUA31_JS.replace("/*__MK31_DATA__*/null", json.dumps(data, separators=(",", ":")).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower() or "`" in AQUA31_GLSL or "${" in AQUA31_GLSL:
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v31", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        proof = _glsl31_prove(ns17, original, cand)
+        say("v31 Aqua layer: %d exact-once anchors | page JS syntax %s | GLSL ES 1.00 proof %s | depth texture + colour-only twin framebuffer | Beer-Lambert water, Snell window, depth fog | page audit decides at start-up, classic water on any doubt (Alt+F7 = A/B)" % (
+            len(_V31_ANCHORS), "OK" if syntax else "not checked", {True: "OK", False: "n/a (baseline also rejected)", None: "skipped"}[proof]))
+        out = cand
+    except Exception as exc:
+        say("v31 layer not applied (%s) -> the verified v30 game (classic water) runs unchanged" % str(exc)[:240])
+    _CACHE31[key] = out
+    return out
+
+
+say("v31 preflight: v30 retained; Aqua = transparent depth-aware water armed (exact-once anchors, glslang proof, depth-texture target, page audit, classic fallback); world / saves / recipes untouched")
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -10466,3 +10859,4 @@ NS26 = NS21  # v26 Granary namespace alias (same run: the seed-loop layer was ap
 NS28 = NS21  # v28 Cinema namespace alias (same run: the layer was appended inside patch_core18)
 NS29 = NS21  # v29 Iteration 3.2.0 namespace alias (same run: the layer was appended inside patch_core18)
 NS30 = NS21  # v30 Confluence namespace alias (same run: the prewarm wraps patch_core18)
+NS31 = NS21  # v31 Aqua namespace alias (same run: the layer wraps patch_core18)
