@@ -1,5 +1,19 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v26 "Granary"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v25 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, shaders, visuals).
+#  v26 only CLOSES THE SEED LOOP and proves its numbers first (Python / NumPy + BLAS / Numba / Polars / C / Rust / JS):
+#    weeding : cutting tall grass follows a PITY RAMP - after i cuts without a seed the chance is min(100, 6 + 3 i) %   (the old independent 14 % had long dry streaks);
+#              a wheat seed is guaranteed within a fixed number of cuts, on average every ~6 cuts.  Shears still return the grass itself.
+#    hoe     : a hoe weeds the whole 3 x 3 patch around the blade you hit (Shift = a single blade)
+#    sowing  : unchanged from v23 / v24 / v25 - right click seeds on farmland (also through tall grass)
+#    harvest : ripe wheat = 1 wheat + (1 + Binomial(3, 4/7)) wheat seeds [v25, unchanged] + (1 + Binomial(2, 1/4)) barley [new]; breaking AND right-click-harvest share one loot function
+#    barley  : food, and 3 barley (or 2 barley + 1 wheat) bake into barley bread (+6 hunger)
+#  Proof   : integer survival chain, FNV-1a, a Markov chain solved with LAPACK/BLAS (stationary seed rate == 1 / E), Numba, Polars, C and Rust twins, page-side recompute + simulation.
+#  Switch  : CONFIG26["ENABLED"] = False  ->  exactly v25.     CONFIG26["PITY_BASE"] / ["PITY_STEP"] / ["HOE_SWEEP"] / ["BARLEY"] tune it.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v25 "Harvest"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v24 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, shaders, visuals).
 #  v25 only gives the FARM a real life, by the Minecraft rules, and proves its numbers first (Python / NumPy / Numba / Polars / C / Rust / JS):
@@ -7670,6 +7684,459 @@ def patch_core18(ns17, src):
     return out
 
 
+# ===================== Granary v26 : weeding -> seeds -> sowing -> harvest (seeds + wheat + barley) =====================
+# The complete v25 cell above is unchanged. Required anchors are exact-once; any failure -> v25 runs exactly as before.
+CONFIG26 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true,"MARKOV":true,"PITY_BASE":6,"PITY_STEP":3,"HOE_SWEEP":true,"BARLEY":true}''')
+
+HARVEST26_JS = r'''/* ---- 13_granary26.js : MineKaggle v26 "Granary" - the seed loop is closed: weed -> seed -> sow -> grow -> harvest -> seed + wheat + barley ----
+   Additive and transactional, exactly like v22 .. v25.  Every hook WRAPS the previous function and calls it.  Nothing of v25's growth / saves / recipes is touched.
+     1. weeding : cutting tall grass used to roll an independent 14 % for a wheat seed (a streak of 30 blades with nothing was possible).
+                  Now a PITY RAMP decides: after i cuts without a seed the chance is min(100, base + step * i) %.  The table is proven by Python / NumPy / Numba / Polars / C / Rust
+                  and by a Markov chain solved with BLAS (stationary seed rate == 1 / E).  A seed is guaranteed within n cuts.  Shears still return the grass itself.
+     2. hoe     : a hoe cuts the 3 x 3 patch of tall grass around the blade you hit (Shift = single blade) - every blade rolls the ramp.  A real weeding tool.
+     3. barley  : a ripe wheat plant now yields   1 wheat  +  1 + Binomial(3, 4/7) wheat seeds (v25, unchanged)  +  1 + Binomial(2, 1/4) barley (new item, guaranteed >= 1).
+                  Barley is food and bakes (3 barley, or 2 barley + 1 wheat) into barley bread.  Both break-harvest and right-click-harvest use the same function.
+     4. inspector line of a ripe wheat plant shows the expected loot.
+   Order of work (any failure => full rollback of this module, v25 runs exactly as before):
+     audit pity table (FNV-1a + exact integer survival chain)  ->  audit barley pmf  ->  simulation (max gap, mean gap)  ->  items  ->  hooks  ->  recipes  ->  self check         */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK26 = {on: false, err: 0, api: {}};
+  const REP = MK.report = {ok: false, why: '', audit: null, features: [], items: 0, recipes: 0};
+  const DATA = /*__MK26_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollback = why => {
+    while (undo.length) { try { undo.pop()(); } catch (e) { /* keep unwinding */ } }
+    MK.on = false; W.__MK26_ON = false; W.__MK26_YIELD = null; W.__MK26_NOTE = ''; REP.ok = false; REP.why = String(why);
+    console.warn('[v26 Granary] rolled back: ' + REP.why);
+  };
+  try {
+    const M25 = W.MK25;
+    if (!(M25 && M25.on && M25.api && M25.api.K && M25.api.yieldOf)) throw new Error('v25 Harvest is not active (nothing to build on)');
+    const K25 = M25.api.K, K = DATA.ids;
+    const SEED = K25.wheat_seeds, WHEAT_ITEM = K25.wheat;
+    if (!SEED || !WHEAT_ITEM) throw new Error('wheat ids missing');
+
+    /* ============================================================ audits (pure functions; the game uses the SAME numbers) */
+    const fnv = arr => { let h = 0x811C9DC5; for (let i = 0; i < arr.length; i++) { const v = arr[i] | 0; for (let k = 0; k < 4; k++) { h ^= (v >>> (8 * k)) & 255; h = Math.imul(h, 16777619); } } return h >>> 0; };
+    const SCALE = 1000000000;
+    const pityTable = (base, step) => {                         /* p_i = min(100, base + step i) %, S_{i+1} = floor(S_i (100 - p_i) / 100) : integers only */
+      const p = [], S = [SCALE];
+      for (;;) {
+        const pi = Math.min(100, base + step * p.length); p.push(pi);
+        if (pi >= 100) break;
+        const a = S[S.length - 1] * (100 - pi); S.push((a - (a % 100)) / 100);
+        if (p.length > 4096) throw new Error('pity table does not terminate');
+      }
+      return {p, S};
+    };
+    if (!(DATA.base >= 1 && DATA.step >= 1)) throw new Error('bad pity parameters');
+    const PT = pityTable(DATA.base, DATA.step), PITY = PT.p;
+    const bpmf = [0, 1, 2].map(k => [1, 2, 1][k] * Math.pow(1, k) * Math.pow(3, 2 - k));          /* Binomial(2, 1/4) in 16ths : 9, 6, 1 */
+    const th = fnv(PT.p.concat(PT.S, bpmf));
+    if (th !== (DATA.thash >>> 0)) throw new Error('pity table FNV ' + th.toString(16) + ' != ' + (DATA.thash >>> 0).toString(16));
+    if (PITY.length !== DATA.n) throw new Error('pity table size ' + PITY.length + ' != ' + DATA.n);
+    if (bpmf.join(',') !== DATA.pmf.join(',')) throw new Error('barley pmf ' + bpmf.join(',') + ' != ' + DATA.pmf.join(','));
+    if (bpmf.reduce((a, b) => a + b, 0) !== 16) throw new Error('barley pmf does not sum to 1');
+    const sumS = PT.S.reduce((a, b) => a + b, 0);
+    if (sumS !== DATA.sumS) throw new Error('expected-cuts sum ' + sumS + ' != ' + DATA.sumS);
+    const E = sumS / SCALE;
+    /* deterministic simulation of the ramp: the maximum gap is bounded by the table, the mean gap equals E */
+    {
+      let s = 20240607; const rr = () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
+      let i = 0, seeds = 0, tot = 0, maxGap = 0;
+      for (let n = 0; n < 60000; n++) { if (rr() * 100 < PITY[Math.min(i, PITY.length - 1)]) { seeds++; tot += i + 1; if (i + 1 > maxGap) maxGap = i + 1; i = 0; } else i++; }
+      const mean = tot / seeds;
+      if (maxGap > PITY.length) throw new Error('simulated gap ' + maxGap + ' exceeds the guarantee ' + PITY.length);
+      if (Math.abs(mean - E) > 0.05 * E) throw new Error('simulated mean gap ' + mean.toFixed(3) + ' != ' + E.toFixed(3));
+      REP.audit = {pity: {entries: PITY.length, fnv: th.toString(16), expectedCuts: E, rate: 1 / E, maxGap, simMean: mean}, barley: bpmf.join('/') + ' of 16', python: (DATA.thash >>> 0).toString(16)};
+    }
+
+    /* ============================================================ helpers */
+    const rnd = Math.random;
+    const barleyOf = r01 => { let v = r01 * 16, k = 0; for (; k < 2; k++) { if (v < bpmf[k]) break; v -= bpmf[k]; } return 1 + k; };      /* 1 + Binomial(2, 1/4) */
+    const seedMean = 1 + [0, 1, 2, 3].reduce((a, k) => a + k * DATA.seedPmf[k], 0) / 343;
+    const barleyMean = 1 + (bpmf[1] + 2 * bpmf[2]) / 16;
+
+    /* ============================================================ A. items : barley + barley bread (ids from Python, art from the v22 icon set) */
+    if (DATA.barley) {
+      for (const it of DATA.items) {
+        defItem(it.id, it.name, it.food ? {food: it.food} : {});
+        W.MK22.icons[it.id] = it.icon; if (it.stack) W.MK22.stacks[it.id] = it.stack;
+        undo.push(() => { delete ITEMS[it.id]; delete W.MK22.icons[it.id]; delete W.MK22.stacks[it.id]; });
+      }
+      REP.items = DATA.items.length;
+      /* ripe wheat -> + barley.  v25's yieldOf calls this hook (one exact-once anchor) for ripe wheat only. */
+      W.__MK26_YIELD = (out, r2) => { out.push([K.barley, barleyOf(r2())]); };
+      W.__MK26_NOTE = ' · 战利品 小麦 1 / 种子 ≈' + seedMean.toFixed(1) + ' / 大麦 ≈' + barleyMean.toFixed(1);
+      undo.push(() => { W.__MK26_YIELD = null; W.__MK26_NOTE = ''; });
+    }
+    W.__MK26_ON = true; undo.push(() => { W.__MK26_ON = false; });
+
+    /* ============================================================ B. weeding : pity ramp for tall grass (replaces the independent 14 % roll of v23) */
+    const st = {i: 0, seeds: 0, cuts: 0};
+    try { const v = parseInt(localStorage.getItem('mk26.pity'), 10); if (v >= 0 && v < PITY.length) st.i = v; } catch (e) { /* storage may be blocked */ }
+    const save = () => { try { localStorage.setItem('mk26.pity', String(st.i)); } catch (e) { /* ignore */ } };
+    const dr1 = dropsOf;
+    dropsOf = function (id, held, rnd2) {
+      const r = dr1(id, held, rnd2);
+      if (!MK.on || id !== B.TALLGRASS || held === I.SHEARS) return r;
+      try {
+        const out = r.filter(e => e[0] !== SEED);                     /* the old independent roll is replaced, every other drop (carrot / potato ...) stays */
+        st.cuts++;
+        if (rnd2() * 100 < PITY[Math.min(st.i, PITY.length - 1)]) { out.push([SEED, 1]); st.i = 0; st.seeds++; } else st.i++;
+        save();
+        return out;
+      } catch (e) { MK.err++; if (MK.err < 4) console.warn('[v26] weeding', e); return r; }
+    };
+    undo.push(() => { dropsOf = dr1; });
+
+    /* ============================================================ C. hoe : cuts the 3 x 3 patch of tall grass around the blade that was hit (Shift = one blade) */
+    let hinted = false;
+    if (DATA.sweep && typeof G.breakBlock === 'function') {
+      const bb0 = G.breakBlock;
+      G.breakBlock = function (x, y, z) {
+        const w = G.world, p = G.player; let id0 = 0, held = 0;
+        try { id0 = w.get(x, y, z); held = G.inv.held(); } catch (e) { /* fall through to the original */ }
+        const r = bb0.apply(this, arguments);
+        if (MK.on && id0 === B.TALLGRASS && p && !p.sneak) {
+          try {
+            const ti = toolInfo(held);
+            if (ti && ti.type === 'hoe') {
+              let n = 0;
+              for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+                if ((dx || dz) && w.get(x + dx, y, z + dz) === B.TALLGRASS) { bb0.call(this, x + dx, y, z + dz); n++; }
+              }
+              if (n) { G.sfx('dig_grass', 0.45); if (!hinted) { hinted = true; HUD.toast('锄头除草：一次清除 3×3 的杂草（Shift = 单株）', 2600); } }
+            }
+          } catch (e) { MK.err++; if (MK.err < 4) console.warn('[v26] sweep', e); }
+        }
+        return r;
+      };
+      undo.push(() => { G.breakBlock = bb0; });
+    }
+
+    /* ============================================================ D. recipes (barley bread) - audited, dropped on any doubt (the rest of the module stays) */
+    if (DATA.barley) {
+      const nRec = RECIPES.length, wasSafe = RX.safe, wasReport = RX.report;
+      try {
+        shapeless([K.barley, K.barley, K.barley], K.barley_bread, 1);
+        shapeless([K.barley, K.barley, WHEAT_ITEM], K.barley_bread, 2);
+        RX.n = -1; rxBuild();
+        const rep = recipeAudit();
+        const bad = rep.shadowed.filter(i => i >= nRec);
+        if (!rep.ok || bad.length) throw new Error('recipe audit ' + JSON.stringify({ok: rep.ok, shadowed: bad.length}));
+        RX.report = rep; RX.safe = true; W.MK_RECIPE_REPORT = rep; REP.recipes = RECIPES.length - nRec;
+        undo.push(() => { RECIPES.length = nRec; RX.safe = wasSafe; RX.report = wasReport; RX.n = -1; try { rxBuild(); } catch (e) { RX.safe = false; } W.MK_RECIPE_REPORT = wasReport; });
+      } catch (e) {
+        RECIPES.length = nRec; RX.safe = wasSafe; RX.report = wasReport; RX.n = -1; try { rxBuild(); } catch (e2) { RX.safe = false; } W.MK_RECIPE_REPORT = wasReport; REP.recipes = 0;
+        console.warn('[v26] barley recipes dropped: ' + e.message);
+      }
+    }
+
+    /* ============================================================ E. self check : the v25 harvest function really carries the hook */
+    if (DATA.barley) {
+      const ripe = M25.api.yieldOf('wheat', true, () => 0.5), young = M25.api.yieldOf('wheat', false, () => 0.5);
+      if (!ripe.some(e => e[0] === K.barley && e[1] >= 1) || !ripe.some(e => e[0] === WHEAT_ITEM) || !ripe.some(e => e[0] === SEED)) throw new Error('ripe wheat yield lacks wheat / seeds / barley: ' + JSON.stringify(ripe));
+      if (young.some(e => e[0] === K.barley)) throw new Error('unripe wheat must not drop barley');
+    }
+    Object.assign(MK.api, {PITY, pityTable, barleyOf, st, E, K, fnv});
+    MK.on = true; REP.ok = true;
+    REP.features = ['pity-ramp weeding', 'hoe 3x3 sweep', 'barley', 'barley bread', 'inspector loot line'];
+    console.info('[v26 Granary] pity ramp ' + PITY.length + ' cells FNV ' + th.toString(16) + ' == Python/C/Rust | E ' + E.toFixed(3) + ' cuts per seed (' + (100 / E).toFixed(1) + ' %) | barley pmf ' + bpmf.join('/') + ' /16 | ' + REP.items + ' items, ' + REP.recipes + ' recipes');
+  } catch (e) { rollback(e && e.message || e); }
+})();
+'''
+
+AUDIT26_C = r'''
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+static uint32_t h = 0x811C9DC5u;
+static void feed(uint32_t d) { for (int k = 0; k < 4; k++) { h ^= (d >> (8 * k)) & 255u; h *= 16777619u; } }
+int main(int argc, char **argv) {
+    int base = argc > 1 ? atoi(argv[1]) : 6, step = argc > 2 ? atoi(argv[2]) : 3, n = 0, i;
+    int p[512]; int64_t S[513];
+    if (base < 1 || step < 1) return 2;
+    S[0] = 1000000000LL;
+    for (;;) {
+        int pi = base + step * n; if (pi > 100) pi = 100;
+        p[n] = pi;
+        if (pi >= 100) { n++; break; }
+        S[n + 1] = S[n] * (100 - pi) / 100;
+        n++;
+    }
+    int64_t sum = 0; for (i = 0; i < n; i++) sum += S[i];
+    for (i = 0; i < n; i++) feed((uint32_t)p[i]);
+    for (i = 0; i < n; i++) feed((uint32_t)S[i]);
+    feed(9); feed(6); feed(1);
+    printf("%u %d %lld\n", h, n, (long long)sum);
+    return 0;
+}
+'''
+
+AUDIT26_RS = r'''
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let base: i64 = if args.len() > 1 { args[1].parse().unwrap() } else { 6 };
+    let step: i64 = if args.len() > 2 { args[2].parse().unwrap() } else { 3 };
+    let mut p: Vec<i64> = Vec::new();
+    let mut s: Vec<i64> = vec![1_000_000_000];
+    loop {
+        let pi = std::cmp::min(100, base + step * p.len() as i64);
+        p.push(pi);
+        if pi >= 100 { break; }
+        let last = *s.last().unwrap();
+        s.push(last * (100 - pi) / 100);
+    }
+    let mut h: u32 = 0x811C9DC5;
+    let mut feed = |d: u32| { for k in 0..4u32 { h ^= (d >> (8 * k)) & 255; h = h.wrapping_mul(16777619); } };
+    for v in p.iter() { feed(*v as u32); }
+    for v in s.iter() { feed(*v as u32); }
+    feed(9); feed(6); feed(1);
+    let sum: i64 = s.iter().sum();
+    println!("{} {} {}", h, p.len(), sum);
+}
+'''
+
+_PMF26_BARLEY = [9, 6, 1]          # Binomial(2, 1/4) in 16ths: C(2,k) 1^k 3^(2-k)
+
+
+def _pity26_py(base, step):
+    """p_i = min(100, base + step i) percent; S_i = survival (no seed after i cuts) in 1e-9 units, integer arithmetic only."""
+    p, S = [], [10 ** 9]
+    while True:
+        pi = min(100, base + step * len(p))
+        p.append(pi)
+        if pi >= 100:
+            break
+        S.append(S[-1] * (100 - pi) // 100)
+    return p, S
+
+
+def _pity26_np(np, base, step):
+    p = np.minimum(100, base + step * np.arange(0, 100 // step + 2, dtype=np.int64))
+    n = int(np.argmax(p >= 100)) + 1
+    p = p[:n]
+    S = np.empty(n, dtype=np.int64)
+    S[0] = 10 ** 9
+    for i in range(n - 1):
+        S[i + 1] = S[i] * (100 - p[i]) // 100
+    return [int(x) for x in p], [int(x) for x in S]
+
+
+def _pity26_numba(base, step):
+    import numpy as np
+    from numba import njit
+
+    @njit(cache=False)
+    def kern(base, step, p, S):
+        n = 0
+        S[0] = 1000000000
+        while True:
+            pi = base + step * n
+            if pi > 100:
+                pi = 100
+            p[n] = pi
+            if pi >= 100:
+                return n + 1
+            S[n + 1] = S[n] * (100 - pi) // 100
+            n += 1
+
+    p = np.zeros(512, dtype=np.int64)
+    S = np.zeros(513, dtype=np.int64)
+    n = kern(base, step, p, S)
+    return [int(x) for x in p[:n]], [int(x) for x in S[:n]]
+
+
+def _markov26(np, p):
+    """long-run seed rate of the ramp as a Markov chain (state = cuts since the last seed), stationary distribution by a LAPACK/BLAS solve"""
+    n = len(p)
+    T = np.zeros((n, n))
+    for i in range(n):
+        T[i, 0] = p[i] / 100.0
+        if i + 1 < n:
+            T[i, i + 1] = 1.0 - p[i] / 100.0
+    A = T.T - np.eye(n)
+    A[-1, :] = 1.0
+    b = np.zeros(n)
+    b[-1] = 1.0
+    pi = np.linalg.solve(A, b)
+    return float(pi @ (np.array(p, dtype=float) / 100.0))
+
+
+def _native26(want, n, total, base, step):
+    import tempfile, shutil
+    work = os.path.join(tempfile.gettempdir(), "mk26_audit")
+    os.makedirs(work, exist_ok=True)
+    lines = []
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "audit26.c", AUDIT26_C, lambda c, s, e: [c, "-O2", "-o", e, s]),
+        ("Rust", ("rustc",), "audit26.rs", AUDIT26_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(text)
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, (r.stderr or r.stdout or "").strip()[:60]))
+                continue
+            out = _run23([exe, str(base), str(step)]).stdout.split()
+            if int(out[0]) == want and int(out[1]) == n and int(out[2]) == total:
+                lines.append("%s: agrees (FNV %08x, %d cells, sum %d)" % (lang, want, n, total))
+            else:
+                lines.append("%s: DISAGREES %s" % (lang, out))
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:40]))
+    return lines
+
+
+def harvest26_data():
+    """data for the page + info for the log.  Raises on any disagreement between the engines."""
+    t0 = time.time()
+    base, step = int(CONFIG26.get("PITY_BASE", 6)), int(CONFIG26.get("PITY_STEP", 3))
+    if base < 1 or step < 1 or base > 100 or step > 100:
+        raise ValueError("PITY_BASE / PITY_STEP must be 1..100")
+    d25, _info25 = _SPEC25[0]
+    d23 = _SPEC23[0][0]
+    used = set(v for v in d23["ids"].values() if v >= 256) | set(v for v in d25["ids"].values() if v >= 256) | set(it["id"] for it in d25["items"])
+    items, ids = [], {}
+    iid = 760
+    if CONFIG26.get("BARLEY", True):
+        for key, name, icon, extra in (
+            ("barley", "大麦", ["wheat", [206, 176, 84]], {"food": 1}),
+            ("barley_bread", "大麦面包", ["bread", [168, 122, 62]], {"food": 6}),
+        ):
+            while iid in used:
+                iid += 1
+            items.append(dict({"id": iid, "key": key, "name": name, "icon": icon}, **extra))
+            ids[key] = iid
+            used.add(iid)
+    p, S = _pity26_py(base, step)
+    tbl = p + S + _PMF26_BARLEY
+    h = _fnv23(tbl)
+    total = sum(S)
+    engines = ["Python"]
+    info = {"n": len(p), "fnv": h, "sum": total, "E": total / 1e9, "engines": engines, "native": []}
+    if CONFIG26.get("AUDIT", True):
+        try:
+            import numpy as np
+            pn, sn = _pity26_np(np, base, step)
+            if pn != p or sn != S:
+                raise ValueError("NumPy pity table differs from the Python reference")
+            engines.append("NumPy")
+            if CONFIG26.get("MARKOV", True):
+                rate = _markov26(np, p)
+                if abs(rate * (total / 1e9) - 1.0) > 1e-6:
+                    raise ValueError("Markov chain seed rate %.9f != 1/E %.9f" % (rate, 1e9 / total))
+                info["markov"] = "stationary seed rate %.6f == 1/E %.6f (%s solve, %dx%d)" % (rate, 1e9 / total, "LAPACK/BLAS" if not EMSCRIPTEN else "LAPACK", len(p), len(p))
+                engines.append("BLAS" if not EMSCRIPTEN else "LAPACK")
+            if CONFIG26.get("NUMBA", True) and not EMSCRIPTEN:
+                try:
+                    pb, sb = _pity26_numba(base, step)
+                    if pb != p or sb != S:
+                        raise ValueError("Numba pity table differs from the Python reference")
+                    engines.append("Numba")
+                except ImportError:
+                    pass
+        except ImportError:
+            pass
+        if CONFIG26.get("POLARS", True):
+            try:
+                import polars as pl
+                df = pl.DataFrame({"i": list(range(len(p))), "p": p, "S": S})
+                low = df.filter(pl.col("S") <= 500000000)
+                med = int(low.select(pl.col("i").min()).item()) if low.height else len(p)
+                info["polars"] = "ramp %d%% -> 100%%, median seed on cut %d, guaranteed on cut %d, E %.3f cuts" % (p[0], med, len(p), total / 1e9)
+                engines.append("Polars")
+            except Exception:
+                pass
+        if CONFIG26.get("NATIVE", True) and not EMSCRIPTEN:
+            try:
+                info["native"] = _native26(h, len(p), total, base, step)
+            except Exception as e:
+                info["native"] = ["skipped (%s)" % str(e)[:50]]
+            for ln in info["native"]:
+                if "DISAGREES" in ln:
+                    raise ValueError("native twin: " + ln)
+                if "agrees" in ln:
+                    engines.append(ln.split(":")[0])
+    data = {"thash": h, "n": len(p), "base": base, "step": step, "sumS": total, "pmf": _PMF26_BARLEY, "seedPmf": _PMF25, "items": items, "ids": ids,
+            "barley": bool(items), "sweep": bool(CONFIG26.get("HOE_SWEEP", True))}
+    info["seconds"] = time.time() - t0
+    return data, info
+
+
+_SPEC26 = []
+_PREV_PATCH_FOR_26 = patch_core18
+_HARVEST26_CACHE = {}
+_V26_ANCHORS = (
+    ("out.push([C.seed, 1 + binom3(r2())]); } else out.push([C.seed, 1]);",
+     "out.push([C.seed, 1 + binom3(r2())]); if (W.__MK26_ON === true && typeof W.__MK26_YIELD === 'function') W.__MK26_YIELD(out, r2); } else out.push([C.seed, 1]);"),
+    ("line += ' · 已成熟，'",
+     "line += (W.__MK26_ON === true && info.crop === 'wheat' ? (W.__MK26_NOTE || '') : '') + ' · 已成熟，'"),
+)
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_26(ns17, src)
+    if not CONFIG26.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _HARVEST26_CACHE:
+        return _HARVEST26_CACHE[key]
+    out = original
+    try:
+        if "W.MK25 = {on:" not in original or not _SPEC25:
+            raise ValueError("v25 Harvest layer is not in the page (nothing to build on)")
+        if not _SPEC26:
+            _SPEC26.append(harvest26_data())
+        data, info = _SPEC26[0]
+        say("granary  pity ramp %d cells (%d%% + %d%% per cut, guaranteed on cut %d) | FNV-1a %08x | E = %.3f cuts per seed (%.1f %%) | barley 1 + Binomial(2, 1/4) = %s /16 | engines: %s | %.2fs" % (
+            info["n"], data["base"], data["step"], info["n"], info["fnv"], info["E"], 100.0 / info["E"], "/".join(str(x) for x in _PMF26_BARLEY), ", ".join(info["engines"]), info["seconds"]))
+        for line in info.get("native", []):
+            say("granary  native twin  " + line)
+        if info.get("polars"):
+            say("granary  polars  " + info["polars"])
+        if info.get("markov"):
+            say("granary  markov  " + info["markov"])
+        cand = original
+        for a, b in _V26_ANCHORS:
+            if cand.count(a) != 1:
+                raise ValueError("v25 anchor found x%d, wanted 1 (core changed) - refusing partial patch: %s" % (cand.count(a), a[:40]))
+            cand = cand.replace(a, b, 1)
+        js = HARVEST26_JS.replace("/*__MK26_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v26", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v26 Granary layer: 2 exact-once anchors | tall grass uses a pity ramp (guaranteed wheat seed), the hoe weeds a 3x3 patch, ripe wheat gives wheat + seeds + barley, barley bakes into barley bread, "
+            "inspector shows the loot | page audit decides at start-up, rollback on any doubt")
+        out = cand
+    except Exception as exc:
+        say("v26 layer not applied (%s) -> the verified v25 game runs unchanged" % str(exc)[:240])
+    _HARVEST26_CACHE[key] = out
+    return out
+
+
+say("v26 preflight: v25 retained; seed-loop layer armed (pity-ramp weeding, hoe sweep, barley; exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v25 preflight: v24 retained; crop growth + harvest layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v24 preflight: v23 retained; container / farmland layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v23 preflight: v22 retained; tool layer armed (exact-once anchor, page audit, full rollback); world / saves / recipes untouched")
@@ -7680,3 +8147,4 @@ NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was app
 NS23 = NS21  # v23 Forge namespace alias (same run: the tool layer was appended inside patch_core18)
 NS24 = NS21  # v24 Hearth namespace alias (same run: the container layer was appended inside patch_core18)
 NS25 = NS21  # v25 Harvest namespace alias (same run: the crop layer was appended inside patch_core18)
+NS26 = NS21  # v26 Granary namespace alias (same run: the seed-loop layer was appended inside patch_core18)
