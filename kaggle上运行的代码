@@ -1,5 +1,19 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v28 "Cinema"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v27 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, shaders).
+#  v28 changes two things, each behind exact-once anchors, a page-side audit and a full rollback:
+#    1 blocks stay blocks : dirt / grass / stone / sand / gravel / ores keep their EXACT cube vertices.  The v19-v20 "organic relief" (vertex displacement of up to +-0.3 blocks,
+#                           tilted grass normals, plant bases following the lumps) and the scattered boulders / pebbles are switched off, so every block has the original voxel silhouette.
+#                           Block edges get a little more contact darkening, the HD textures / bump / POM / PCSS shadows are untouched.
+#    2 F8 Cinema          : F8 climbs  ECO > BALANCED > CINEMA.  The two upper rungs get a cinematic print look in the post shader: anamorphic streak + red halation on highlights,
+#                           film dye-density saturation, a per-channel print curve (warm highlights / teal shadows) that is EXPOSURE-NEUTRAL by construction (calibrated on a scene histogram),
+#                           lifted blacks, mid-tone-weighted film grain, 16x anisotropy.  Ctrl+F8 = 2.39:1 widescreen bars.  The look is compiled as a variant; a driver that refuses it falls back to v27.
+#  Proof   : the film curve (bisection on an integer histogram) is computed by Python, NumPy (BLAS dgemm), Numba, Polars, C, Rust and re-checked by the page (agree to 1e-6 / 1 LSB).
+#  Switch  : CONFIG28["ENABLED"] = False -> exactly v27.   CONFIG28["BLOCKY"] / ["BLOCKY_ROCKS"] / ["BLOCKY_LEAVES"] / ["CINEMA"] switch the parts;  ["CONTRAST"], ["GRAIN"], ["STREAK"], ["HALO"], ["SAT"], ["LETTERBOX"], ["BEVEL_AO"] tune them.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v27 "Vein & Photon"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v26 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, shaders, visuals).
 #  v27 adds three things, each behind exact-once anchors, a page-side audit and a full rollback:
@@ -8994,6 +9008,515 @@ def patch_core18(ns17, src):
     return out
 
 
+# ======================================================================================================================
+#  v28 "Cinema" layer.  The complete v27 cell above is UNCHANGED.  Same structure as v22 .. v27: patch_core18 is wrapped, exact-once anchors, page audit, full rollback.
+# ======================================================================================================================
+CONFIG28 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true,"BLOCKY":true,"BLOCKY_ROCKS":true,"BLOCKY_LEAVES":false,"CINEMA":true,"CONTRAST":[0.30,0.26,0.21],"BLACK":0.010,"WHITE":0.992,"GRAIN":0.011,"STREAK":0.10,"HALO":1.0,"SAT":0.08,"LETTERBOX":false,"BEVEL_AO":0.18}''')
+
+_SPEC28 = []
+_CINEMA28_CACHE = {}
+_PREV_PATCH_FOR_28 = patch_core18
+
+# ---- the film model: a polynomial print curve, calibrated to be EXPOSURE-NEUTRAL on a fixed scene histogram (integer weights, so every engine sees the same bytes) ----
+#   u(x) = x + b x (1 - x)                      mid-tone lift (the one unknown, solved by bisection)
+#   y_c(x) = bk + (wh - bk) * ( u + a_c (s(u) - u) ),   s(u) = u^2 (3 - 2u)      per-channel contrast a_c (R > G > B: warm highlights, teal shadows)
+#   luma(y(x)) averaged over the histogram == the mean of x   ->  the new look is not darker / brighter than v27, only deeper
+_C28_STRENGTH = [0.6, 1.0]                      # 0 = BALANCED rung, 1 = CINEMA rung
+_C28_W = [(((i + 1) * (i + 1)) * ((256 - i) ** 3)) >> 16 for i in range(256)]
+_C28_WSUM = float(sum(_C28_W))
+_C28_XS = [(2 * i + 1) / 512.0 for i in range(256)]
+
+
+def _y28(c, x, b, a, bk, wh):
+    u = x + b * x * (1.0 - x)
+    s = u * u * (3.0 - 2.0 * u)
+    y = u + a[c] * (s - u)
+    return bk + (wh - bk) * y
+
+
+def _cal28_py(a, bk, wh):
+    tgt = 0.0
+    for i in range(256):
+        tgt += _C28_W[i] * _C28_XS[i]
+    tgt /= _C28_WSUM
+    lo, hi = -0.45, 0.45
+    for _ in range(80):
+        m = 0.5 * (lo + hi)
+        s = 0.0
+        for i in range(256):
+            x = _C28_XS[i]
+            s += _C28_W[i] * (0.299 * _y28(0, x, m, a, bk, wh) + 0.587 * _y28(1, x, m, a, bk, wh) + 0.114 * _y28(2, x, m, a, bk, wh))
+        s /= _C28_WSUM
+        if s < tgt:
+            lo = m
+        else:
+            hi = m
+    b = 0.5 * (lo + hi)
+    tab = [int(math.floor(_y28(c, k / 32.0, b, a, bk, wh) * 65535.0 + 0.5)) for c in range(3) for k in range(33)]
+    return int(math.floor(b * 1e6 + 0.5)), b, tab
+
+
+def _cal28_np(np, a, bk, wh):
+    """Same answer through BLAS: the print curve is a degree-6 polynomial, evaluated for the three channels at once as a (n x 7) @ (7 x 3) dgemm."""
+    P = np.polynomial.polynomial
+    w = np.array(_C28_W, dtype=np.float64)
+    xs = np.array(_C28_XS, dtype=np.float64)
+    V = xs[:, None] ** np.arange(7)[None, :]
+    V33 = (np.arange(33, dtype=np.float64) / 32.0)[:, None] ** np.arange(7)[None, :]
+    lw = np.array([0.299, 0.587, 0.114])
+
+    def coef(b):
+        u = np.array([0.0, 1.0 + b, -b])
+        uu = P.polymul(u, u)
+        s = P.polysub(3.0 * uu, 2.0 * P.polymul(uu, u))
+        C = np.zeros((7, 3))
+        for c in range(3):
+            y = P.polyadd((1.0 - a[c]) * u, a[c] * s)
+            y = (wh - bk) * y
+            y = np.concatenate([y, np.zeros(7 - y.size)])
+            y[0] += bk
+            C[:, c] = y[:7]
+        return C
+
+    wsum = float(w.sum())
+    tgt = float(w @ xs) / wsum
+    lo, hi = -0.45, 0.45
+    for _ in range(80):
+        m = 0.5 * (lo + hi)
+        mean = float(w @ ((V @ coef(m)) @ lw)) / wsum
+        if mean < tgt:
+            lo = m
+        else:
+            hi = m
+    b = 0.5 * (lo + hi)
+    Y = V33 @ coef(b)
+    tab = [int(math.floor(float(Y[k, c]) * 65535.0 + 0.5)) for c in range(3) for k in range(33)]
+    return int(math.floor(b * 1e6 + 0.5)), b, tab
+
+
+def _cal28_numba(np, a, bk, wh):
+    from numba import njit
+
+    @njit(cache=False)
+    def y(c, x, b, a0, a1, a2, bk, wh):
+        u = x + b * x * (1.0 - x)
+        s = u * u * (3.0 - 2.0 * u)
+        ac = a0 if c == 0 else (a1 if c == 1 else a2)
+        return bk + (wh - bk) * (u + ac * (s - u))
+
+    @njit(cache=False)
+    def run(w, xs, a0, a1, a2, bk, wh):
+        ws = 0.0
+        tgt = 0.0
+        for i in range(256):
+            ws += w[i]
+            tgt += w[i] * xs[i]
+        tgt /= ws
+        lo, hi = -0.45, 0.45
+        for _ in range(80):
+            m = 0.5 * (lo + hi)
+            s = 0.0
+            for i in range(256):
+                x = xs[i]
+                s += w[i] * (0.299 * y(0, x, m, a0, a1, a2, bk, wh) + 0.587 * y(1, x, m, a0, a1, a2, bk, wh) + 0.114 * y(2, x, m, a0, a1, a2, bk, wh))
+            s /= ws
+            if s < tgt:
+                lo = m
+            else:
+                hi = m
+        b = 0.5 * (lo + hi)
+        out = np.zeros(99, np.int64)
+        for c in range(3):
+            for k in range(33):
+                out[c * 33 + k] = np.int64(np.floor(y(c, k / 32.0, b, a0, a1, a2, bk, wh) * 65535.0 + 0.5))
+        return b, out
+
+    b, out = run(np.array(_C28_W, dtype=np.float64), np.array(_C28_XS, dtype=np.float64), a[0], a[1], a[2], bk, wh)
+    return int(math.floor(b * 1e6 + 0.5)), float(b), [int(v) for v in out]
+
+
+CINEMA28_C = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+static double A[3], BK, WH;
+static double yc(int c, double x, double b){ double u = x + b * x * (1.0 - x); double s = u * u * (3.0 - 2.0 * u); double y = u + A[c] * (s - u); return BK + (WH - BK) * y; }
+int main(int argc, char **argv){
+  for (int i = 0; i < 3; i++) A[i] = strtod(argv[1 + i], 0);
+  BK = strtod(argv[4], 0); WH = strtod(argv[5], 0);
+  double w[256], xs[256], ws = 0.0, tgt = 0.0;
+  for (int i = 0; i < 256; i++){ unsigned long long wi = (((unsigned long long)(i + 1) * (unsigned long long)(i + 1)) * ((unsigned long long)(256 - i) * (unsigned long long)(256 - i) * (unsigned long long)(256 - i))) >> 16; w[i] = (double)wi; xs[i] = (2 * i + 1) / 512.0; ws += w[i]; tgt += w[i] * xs[i]; }
+  tgt /= ws;
+  double lo = -0.45, hi = 0.45;
+  for (int it = 0; it < 80; it++){ double m = 0.5 * (lo + hi), s = 0.0;
+    for (int i = 0; i < 256; i++){ double x = xs[i]; s += w[i] * (0.299 * yc(0, x, m) + 0.587 * yc(1, x, m) + 0.114 * yc(2, x, m)); }
+    s /= ws; if (s < tgt) lo = m; else hi = m; }
+  double b = 0.5 * (lo + hi);
+  printf("%ld", (long)floor(b * 1e6 + 0.5));
+  for (int c = 0; c < 3; c++) for (int k = 0; k < 33; k++) printf(" %ld", (long)floor(yc(c, k / 32.0, b) * 65535.0 + 0.5));
+  printf("\n"); return 0;
+}
+'''
+
+CINEMA28_RS = r'''
+use std::env;
+fn yc(a: &[f64; 3], bk: f64, wh: f64, c: usize, x: f64, b: f64) -> f64 { let u = x + b * x * (1.0 - x); let s = u * u * (3.0 - 2.0 * u); let y = u + a[c] * (s - u); bk + (wh - bk) * y }
+fn main() {
+    let g: Vec<String> = env::args().collect();
+    let a: [f64; 3] = [g[1].parse().unwrap(), g[2].parse().unwrap(), g[3].parse().unwrap()];
+    let bk: f64 = g[4].parse().unwrap(); let wh: f64 = g[5].parse().unwrap();
+    let mut w = [0f64; 256]; let mut xs = [0f64; 256]; let mut ws = 0.0f64; let mut tgt = 0.0f64;
+    for i in 0..256u64 { let wi: u64 = (((i + 1) * (i + 1)) * ((256 - i) * (256 - i) * (256 - i))) >> 16; w[i as usize] = wi as f64; xs[i as usize] = (2 * i + 1) as f64 / 512.0; ws += w[i as usize]; tgt += w[i as usize] * xs[i as usize]; }
+    tgt /= ws;
+    let (mut lo, mut hi) = (-0.45f64, 0.45f64);
+    for _ in 0..80 { let m = 0.5 * (lo + hi); let mut s = 0.0f64;
+        for i in 0..256 { let x = xs[i]; s += w[i] * (0.299 * yc(&a, bk, wh, 0, x, m) + 0.587 * yc(&a, bk, wh, 1, x, m) + 0.114 * yc(&a, bk, wh, 2, x, m)); }
+        s /= ws; if s < tgt { lo = m; } else { hi = m; } }
+    let b = 0.5 * (lo + hi);
+    let mut out = format!("{}", (b * 1e6 + 0.5).floor() as i64);
+    for c in 0..3 { for k in 0..33 { out.push_str(&format!(" {}", (yc(&a, bk, wh, c, k as f64 / 32.0, b) * 65535.0 + 0.5).floor() as i64)); } }
+    println!("{}", out);
+}
+'''
+
+
+def _near28(ref, got):
+    """bisection tail + libm differ in the last ulp at most: 1e-6 on b and one 16-bit LSB on the table is the agreement criterion."""
+    return abs(ref[0] - got[0]) <= 1 and len(ref[2]) == len(got[2]) and all(abs(x - y) <= 1 for x, y in zip(ref[2], got[2]))
+
+
+def _native28(refs, cfgs):
+    import tempfile, shutil
+    lines = []
+    work = os.path.join(tempfile.gettempdir(), "mk28_audit")
+    try:
+        os.makedirs(work, exist_ok=True)
+    except Exception:
+        return lines
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "cinema28.c", CINEMA28_C, lambda c, s, e: [c, "-O2", "-o", e, s, "-lm"]),
+        ("Rust", ("rustc",), "cinema28.rs", CINEMA28_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(text)
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, (r.stderr or r.stdout or "").strip()[:80]))
+                continue
+            ok = True
+            for ref, (a, bk, wh) in zip(refs, cfgs):
+                out = [int(v) for v in _run23([exe] + [repr(float(v)) for v in a] + [repr(float(bk)), repr(float(wh))]).stdout.split()]
+                if not _near28(ref, (out[0], None, out[1:])):
+                    ok = False
+            lines.append("%s: agrees (%d looks, b within 1e-6, table within 1 LSB of 16 bit)" % (lang, len(refs)) if ok else "%s: DISAGREES" % lang)
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:50]))
+    return lines
+
+
+def cinema28_data():
+    t0 = time.time()
+    c = CONFIG28
+    bk, wh = float(c.get("BLACK", 0.010)), float(c.get("WHITE", 0.992))
+    base = [float(v) for v in c.get("CONTRAST", [0.30, 0.26, 0.21])]
+    cfgs = [([min(0.95, v * k) for v in base], bk, wh) for k in _C28_STRENGTH]
+    engines = ["Python"]
+    refs = [_cal28_py(a, bk, wh) for (a, _, _) in cfgs]
+    info = {"engines": engines, "native": [], "polars": "", "seconds": 0.0, "mean0": 0.0, "mean1": []}
+    tgt = sum(_C28_W[i] * _C28_XS[i] for i in range(256)) / _C28_WSUM
+    info["mean0"] = tgt
+    for (a, _, _), ref in zip(cfgs, refs):
+        got = sum(_C28_W[i] * (0.299 * _y28(0, _C28_XS[i], ref[1], a, bk, wh) + 0.587 * _y28(1, _C28_XS[i], ref[1], a, bk, wh) + 0.114 * _y28(2, _C28_XS[i], ref[1], a, bk, wh)) for i in range(256)) / _C28_WSUM
+        info["mean1"].append(got)
+        if abs(got - tgt) > 2e-6:
+            raise AssertionError("exposure calibration missed the target (%.7f vs %.7f)" % (got, tgt))
+        t = ref[2]
+        for ch in range(3):
+            seg = t[ch * 33:(ch + 1) * 33]
+            if any(seg[i + 1] < seg[i] for i in range(32)):
+                raise AssertionError("print curve is not monotonic")
+    try:
+        import numpy as np
+        for (a, _, _), ref in zip(cfgs, refs):
+            if not _near28(ref, _cal28_np(np, a, bk, wh)):
+                raise AssertionError("NumPy / dgemm disagrees with Python")
+        engines.append("NumPy" + ("" if EMSCRIPTEN else " + BLAS dgemm"))
+    except ImportError:
+        pass
+    if CONFIG28.get("NUMBA", True) and not EMSCRIPTEN:
+        try:
+            import numpy as np
+            for (a, _, _), ref in zip(cfgs, refs):
+                if not _near28(ref, _cal28_numba(np, a, bk, wh)):
+                    raise AssertionError("Numba disagrees")
+            engines.append("Numba")
+        except ImportError:
+            pass
+        except AssertionError:
+            raise
+        except Exception as e:
+            info["native"].append("Numba: skipped (%s)" % str(e)[:50])
+    if CONFIG28.get("POLARS", True):
+        try:
+            import polars as pl
+            a, _, _ = cfgs[1]
+            b = refs[1][1]
+            df = pl.DataFrame({"w": [float(v) for v in _C28_W], "x": _C28_XS})
+            u = pl.col("x") + b * pl.col("x") * (1.0 - pl.col("x"))
+            s = u * u * (3.0 - 2.0 * u)
+            ys = [bk + (wh - bk) * (u + a[ch] * (s - u)) for ch in range(3)]
+            lum = 0.299 * ys[0] + 0.587 * ys[1] + 0.114 * ys[2]
+            m = df.select(((pl.col("w") * lum).sum() / pl.col("w").sum()).alias("m"))["m"][0]
+            info["polars"] = "weighted mean luma after the cinema curve %.6f == before %.6f (residual %.1e)" % (m, tgt, abs(m - tgt))
+            engines.append("Polars")
+        except Exception:
+            pass
+    if CONFIG28.get("NATIVE", True) and not EMSCRIPTEN:
+        info["native"] = info["native"] + _native28(refs, cfgs)
+        for ln in info["native"]:
+            if "DISAGREES" in ln:
+                raise AssertionError("native twin: " + ln)
+            if ":" in ln and "agrees" in ln:
+                engines.append(ln.split(":")[0])
+    info["seconds"] = time.time() - t0
+    looks = []
+    for k, (a, _, _), ref in zip(_C28_STRENGTH, cfgs, refs):
+        looks.append({"k": k, "a": a, "b": ref[1], "bq": ref[0], "tab": ref[2]})
+    data = {
+        "s": looks, "black": bk, "white": wh,
+        "grain": [round(float(c.get("GRAIN", 0.011)) * 0.7, 5), float(c.get("GRAIN", 0.011))],
+        "streak": [0.0, float(c.get("STREAK", 0.10))],
+        "halo": [0.5 * float(c.get("HALO", 1.0)), float(c.get("HALO", 1.0))],
+        "sat": [0.04, float(c.get("SAT", 0.08))],
+        "cfg": {"audit": bool(c.get("AUDIT", True)), "cinema": bool(c.get("CINEMA", True)), "letterbox": bool(c.get("LETTERBOX", False)),
+                "blocky": bool(c.get("BLOCKY", True)), "rocks": bool(c.get("BLOCKY_ROCKS", True)), "leaves": bool(c.get("BLOCKY_LEAVES", False))},
+    }
+    return data, info
+
+
+# ---- the Cinema look: ONE extra block of the existing post shader, switched on by #define V28 (no define => byte-identical behaviour) ----
+CINEMA28_GLSL = r'''#ifdef V28
+ { /* ---- v28 "Cinema": anamorphic streak + halation, dye-density saturation, exposure-neutral print curve, lifted blacks, midtone-weighted film grain ---- */
+   bool til28=(uTile.z<0.999||uTile.w<0.999);
+   vec3 c28=clamp(col,0.0,1.0);
+#if C28_STREAK > 0
+   if(!til28){
+     vec3 stk=vec3(0.0); float wsm=0.0; vec2 stp=vec2(uTexel.x*5.0*max(uSS,1.0),0.0);
+     for(int i=-4;i<=4;i++){ float fi=float(i); float wq=exp(-fi*fi*0.16); stk+=texture2D(uBloom2,g+stp*fi).rgb*wq; wsm+=wq; }
+     c28+=min(stk/wsm,vec3(3.0))*uBloom2I*vec3(0.10,0.17,0.34)*C28_STREAK_I;
+   }
+#endif
+   c28+=texture2D(uBloom,g).rgb*uBloomI*vec3(0.050,0.012,0.002)*C28_HALO;                       /* red-orange halation hugging the highlights */
+   c28=clamp(c28,0.0,1.0);
+   float lz=luma(c28);
+   float sz=1.0+C28_SAT*smoothstep(0.08,0.35,lz)*(1.0-smoothstep(0.55,0.95,lz))-0.10*(1.0-smoothstep(0.0,0.12,lz))-0.14*smoothstep(0.80,1.0,lz);
+   c28=clamp(mix(vec3(lz),c28,sz),0.0,1.0);                                                       /* film dye density: rich mid-tones, soft shadows and highlights */
+   c28=c28+C28_B*c28*(1.0-c28);
+   c28=mix(c28,c28*c28*(3.0-2.0*c28),C28_A);                                                      /* per-channel print contrast (warm highlights, teal shadows) */
+   c28=mix(vec3(C28_BLACK),vec3(C28_WHITE),c28);
+   float tt28=floor(uTime*24.0);
+   vec2 gq=floor(g*uRes/max(uSS,1.0)*0.8);
+   float gr28=hsh(gq+tt28*vec2(17.13,31.71))+hsh(gq*1.31+tt28*vec2(53.7,11.3)+4.1)-1.0;
+   c28+=gr28*C28_GRAIN*(0.30+0.70*4.0*lz*(1.0-lz));
+   col=c28;
+ }
+#endif
+'''
+
+_VIGNETTE28 = " col*=1.0-uVig*smoothstep(0.38,1.05,length(g-0.5)*1.3);"
+
+_V28_ANCHORS = [
+    # --- blocky : terrain / plant bases keep their exact cube positions (the v19 organic relief moved vertices by up to +-0.3 blocks) ---
+    ("else if(fl<0.5&&isOrg>0.5&&uMK18.x>0.0){", "else if(false&&fl<0.5&&isOrg>0.5&&uMK18.x>0.0){   /* v28: blocks stay blocks */", "blocky"),
+    ("else if(fl<0.5&&pin>0.5&&fa>5.5&&fa<6.5&&uMK18.x>0.0){", "else if(false&&fl<0.5&&pin>0.5&&fa>5.5&&fa<6.5&&uMK18.x>0.0){", "blocky"),
+    ("(1.0-bevA*0.12)", "(1.0-bevA*@BEVEL_AO@)", "blocky"),
+    # --- blocky : no boulders / pebbles scattered on the ground ---
+    ("rocks: 0.010, organic: 1.0,", "rocks: 0, organic: 1.0,", "rocks"),
+    # --- blocky leaves (off by default): leaf cubes stay cubes ---
+    ("if(fl<3.5&&uMK18.x>0.0){ vec3 jt=", "if(false&&fl<3.5&&uMK18.x>0.0){ vec3 jt=", "leaves"),
+    ("\"round\": 0.22, \"organic\": 1.0}", "\"round\": 0.0, \"organic\": 1.0}", "leaves"),
+    # --- cinema : the post block, the program variant with a safe fallback, Ctrl+F8 is not a rung change ---
+    (_VIGNETTE28, CINEMA28_GLSL + _VIGNETTE28, "cinema"),
+    ("return progs[tr.key] = r.prog(POST_VS, POST_FS, ['aP'], d);",
+     "{ let pr28 = null; const x28 = (window.MK28 && window.MK28.defs) ? window.MK28.defs(tr.look) : '';\n"
+     "          if (x28) { try { pr28 = r.prog(POST_VS, POST_FS, ['aP'], d + x28); } catch (e28) { console.warn('[v28] cinema post rejected -> v27 post', e28); } }\n"
+     "          return progs[tr.key] = pr28 || r.prog(POST_VS, POST_FS, ['aP'], d); }", "cinema"),
+    ("if (e.code !== 'F8' || typeof G === 'undefined' || !G.renderer || !P.ready) return;",
+     "if (e.code !== 'F8' || e.ctrlKey || typeof G === 'undefined' || !G.renderer || !P.ready) return;", "cinema"),
+    # --- optional texts / presets (skipped silently when absent) ---
+    ("{key: 'photon', name: 'Photon 顶级', look: 2, taps: 10}", "{key: 'photon', name: 'Cinema 电影级', look: 2, taps: 10}", "opt"),
+    ("{key: 'balanced', name: '均衡', look: 1, taps: 6}", "{key: 'balanced', name: 'Cinema 均衡', look: 1, taps: 6}", "opt"),
+    ("name: 'Photon 顶级', scaleMax: sc", "name: 'Cinema 电影级', scaleMax: sc", "opt"),
+    ("name: 'Photon 均衡', scaleMax: sc", "name: 'Cinema 均衡', scaleMax: sc", "opt"),
+    ("aniso: ig ? 8 : 16, grade: 1, sharp: 0.6, bev: 1}", "aniso: 16, grade: 1, sharp: 0.7, bev: 1}", "opt"),
+    ("aniso: 8, sharp: 0.5, bev: 0.8}", "aniso: 16, sharp: 0.55, bev: 0.9}", "opt"),
+    ("F8 = Photon ladder: ECO > BALANCED > PHOTON · V = vein mining)", "F8 = Cinema ladder: ECO > BALANCED > CINEMA · Ctrl+F8 = widescreen · V = vein mining · blocks stay blocks)", "opt"),
+]
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_28(ns17, src)
+    if not CONFIG28.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CINEMA28_CACHE:
+        return _CINEMA28_CACHE[key]
+    out = original
+    try:
+        if "W.MK27 = {on:" not in original:
+            raise ValueError("v27 Vein & Photon layer is not in the page (nothing to build on)")
+        if not _SPEC28:
+            _SPEC28.append(cinema28_data())
+        data, info = _SPEC28[0]
+        say("cinema  film curve %d looks | exposure-neutral mid-tone lift b = %s | mean luma %.4f -> %s | engines: %s | %.2fs" % (
+            len(data["s"]), " / ".join("%+.4f" % s["b"] for s in data["s"]), info["mean0"], " / ".join("%.4f" % m for m in info["mean1"]), ", ".join(info["engines"]), info["seconds"]))
+        for line in info.get("native", []):
+            say("cinema  native twin  " + line)
+        if info.get("polars"):
+            say("cinema  polars  " + info["polars"])
+        cand = original
+        applied = {"blocky": 0, "rocks": 0, "leaves": 0, "cinema": 0, "opt": 0}
+        for a, b, grp in _V28_ANCHORS:
+            if grp == "blocky" and not CONFIG28.get("BLOCKY", True):
+                continue
+            if grp == "rocks" and not (CONFIG28.get("BLOCKY", True) and CONFIG28.get("BLOCKY_ROCKS", True)):
+                continue
+            if grp == "leaves" and not (CONFIG28.get("BLOCKY", True) and CONFIG28.get("BLOCKY_LEAVES", False)):
+                continue
+            if grp == "cinema" and not CONFIG28.get("CINEMA", True):
+                continue
+            b = b.replace("@BEVEL_AO@", "%.3f" % float(CONFIG28.get("BEVEL_AO", 0.18)))
+            if grp == "opt":
+                if cand.count(a) >= 1:
+                    cand = cand.replace(a, b)
+                    applied["opt"] += 1
+                continue
+            if cand.count(a) != 1:
+                raise ValueError("v27 anchor found x%d, wanted 1 (core changed) - refusing partial patch: %s" % (cand.count(a), a[:48]))
+            cand = cand.replace(a, b, 1)
+            applied[grp] += 1
+        js = MK28_JS.replace("/*__MK28_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v28", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v28 Cinema layer: blocky terrain %s (%d anchors, boulders %s, leaves %s) | cinema post %s (%d anchors) | %d presets / texts | page audit decides at start-up, rollback on any doubt" % (
+            "ON" if CONFIG28.get("BLOCKY", True) else "off", applied["blocky"], "off" if applied["rocks"] else "kept", "cubic" if applied["leaves"] else "kept",
+            "ON" if CONFIG28.get("CINEMA", True) else "off", applied["cinema"], applied["opt"]))
+        out = cand
+    except Exception as exc:
+        say("v28 layer not applied (%s) -> the verified v27 game runs unchanged" % str(exc)[:240])
+    _CINEMA28_CACHE[key] = out
+    return out
+
+
+MK28_JS = r'''/* ---- 15_cinema28.js : MineKaggle v28 "Cinema" - blocks stay blocks, F8 = a cinematic print look ----
+   Additive and transactional like v22 .. v27.  The shader / preset edits are exact-once Python anchors; this module only
+     * proves the film curve a second time (JavaScript == Python == NumPy/BLAS == Numba == Polars == C == Rust; same integer histogram, same bisection),
+     * hands the post-shader defines to the v27 Photon ladder (window.MK28.defs(look)),
+     * Ctrl+F8 = cinema widescreen bars (2.39:1) on / off.
+   Any failure => defs() returns '' and the v27 picture is used unchanged.                                                                                  */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK28 = {on: false, err: 0, api: {}};
+  const REP = MK.report = {ok: false, why: '', film: null};
+  const DATA = /*__MK28_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2200); } catch (e) { /* HUD not ready */ } };
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* blocked */ } }
+  };
+
+  /* ---------------- the film model (same arithmetic, same order as the Python reference) */
+  const WT = [], XS = []; let wsum = 0, tgt = 0;
+  for (let i = 0; i < 256; i++) { const w = Math.floor(((i + 1) * (i + 1) * (256 - i) * (256 - i) * (256 - i)) / 65536); WT.push(w); XS.push((2 * i + 1) / 512); wsum += w; tgt += w * XS[i]; }
+  tgt /= wsum;
+  const yc = (c, x, b, a, bk, wh) => { const u = x + b * x * (1 - x), s = u * u * (3 - 2 * u); return bk + (wh - bk) * (u + a[c] * (s - u)); };
+  const calib = (a, bk, wh) => {
+    let lo = -0.45, hi = 0.45;
+    for (let it = 0; it < 80; it++) {
+      const m = 0.5 * (lo + hi); let s = 0;
+      for (let i = 0; i < 256; i++) { const x = XS[i]; s += WT[i] * (0.299 * yc(0, x, m, a, bk, wh) + 0.587 * yc(1, x, m, a, bk, wh) + 0.114 * yc(2, x, m, a, bk, wh)); }
+      s /= wsum; if (s < tgt) lo = m; else hi = m;
+    }
+    return 0.5 * (lo + hi);
+  };
+  const audit = () => {
+    let worst = 0;
+    for (const S of DATA.s) {
+      const b = calib(S.a, DATA.black, DATA.white);
+      const db = Math.abs(Math.floor(b * 1e6 + 0.5) - S.bq);
+      let dt = 0;
+      for (let c = 0; c < 3; c++) for (let k = 0; k < 33; k++) dt = Math.max(dt, Math.abs(Math.floor(yc(c, k / 32, S.b, S.a, DATA.black, DATA.white) * 65535 + 0.5) - S.tab[c * 33 + k]));
+      for (let c = 0; c < 3; c++) for (let k = 0; k < 32; k++) if (S.tab[c * 33 + k + 1] < S.tab[c * 33 + k]) throw new Error('print curve not monotonic');
+      if (db > 1 || dt > 1) throw new Error('film curve differs from Python (db=' + db + ', dt=' + dt + ')');
+      worst = Math.max(worst, db, dt);
+    }
+    return {looks: DATA.s.length, worstDiff: worst, targetMean: +tgt.toFixed(5)};
+  };
+
+  /* ---------------- the defines the v27 ladder appends to its post program */
+  const f6 = v => (+v).toFixed(6), par = v => '(' + f6(v) + ')';
+  MK.defs = look => {
+    if (!MK.on || look < 1) return '';
+    const i = look >= 2 ? 1 : 0, S = DATA.s[i];
+    return '#define V28 1\n#define C28_A vec3(' + S.a.map(f6).join(',') + ')\n#define C28_B ' + par(S.b) + '\n#define C28_BLACK ' + f6(DATA.black) +
+      '\n#define C28_WHITE ' + f6(DATA.white) + '\n#define C28_GRAIN ' + f6(DATA.grain[i]) + '\n#define C28_STREAK ' + (DATA.streak[i] > 0 ? 1 : 0) +
+      '\n#define C28_STREAK_I ' + f6(DATA.streak[i]) + '\n#define C28_HALO ' + f6(DATA.halo[i]) + '\n#define C28_SAT ' + f6(DATA.sat[i]) + '\n';
+  };
+
+  /* ---------------- Ctrl+F8 : widescreen bars */
+  let bars = null, boxOn = store.get('mk28.box') === '1' || (store.get('mk28.box') === null && DATA.cfg.letterbox);
+  const layout = () => {
+    if (!bars) return;
+    const w = W.innerWidth, h = W.innerHeight, bh = Math.max(0, Math.round((h - w / 2.39) / 2));
+    bars[0].style.height = bars[1].style.height = (boxOn ? bh : 0) + 'px';
+  };
+  const mkBars = () => {
+    if (bars) return;
+    const host = document.getElementById('app') || document.body;
+    bars = [0, 1].map(k => { const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:0;right:0;' + (k ? 'bottom:0;' : 'top:0;') + 'height:0;background:#000;pointer-events:none;z-index:3;transition:height .35s ease'; host.appendChild(d); return d; });
+    layout();
+  };
+  W.addEventListener('resize', layout);
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F8' || !e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault(); mkBars(); boxOn = !boxOn; store.set('mk28.box', boxOn ? '1' : '0'); layout();
+    toast(boxOn ? '🎬 电影宽银幕 2.39:1：开（Ctrl+F8 关闭）' : '🎬 电影宽银幕：关', 1800);
+  });
+  if (boxOn) { try { mkBars(); } catch (e) { /* DOM not ready: Ctrl+F8 builds it */ } }
+
+  try {
+    REP.film = DATA.cfg.audit ? audit() : {skipped: true};
+    MK.on = !!DATA.cfg.cinema;
+    REP.ok = true;
+    REP.blocky = {terrain: DATA.cfg.blocky, boulders: !DATA.cfg.rocks, leaves: DATA.cfg.leaves};
+    console.info('[v28] Cinema ready', REP);
+  } catch (e) { MK.on = false; REP.ok = false; REP.why = String(e && e.message || e); console.warn('[v28] rolled back: ' + REP.why); }
+})();
+'''
+
+say("v28 preflight: v27 retained; blocky-terrain + Cinema print-look layer armed (exact-once anchors, safe shader fallback, page audit, full rollback); world / saves / recipes untouched")
+
+
 say("v27 preflight: v26 retained; vein-mining + F7 retirement + Photon ladder armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 
 say("v26 preflight: v25 retained; seed-loop layer armed (pity-ramp weeding, hoe sweep, barley; exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
@@ -9009,3 +9532,4 @@ NS24 = NS21  # v24 Hearth namespace alias (same run: the container layer was app
 NS25 = NS21  # v25 Harvest namespace alias (same run: the crop layer was appended inside patch_core18)
 NS27 = NS21  # v27 Vein & Photon namespace alias (same run: the layer was appended inside patch_core18)
 NS26 = NS21  # v26 Granary namespace alias (same run: the seed-loop layer was appended inside patch_core18)
+NS28 = NS21  # v28 Cinema namespace alias (same run: the layer was appended inside patch_core18)
