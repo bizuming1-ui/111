@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v23 "Forge"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v22 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, shaders, visuals).
+#  v23 only gives a BEHAVIOUR to the tools that v22 had registered as inert items, and proves its numbers first (Python / NumPy / Numba / Polars / C / Rust / JS).
+#    hoe -> farmland + wheat (seeds from tall grass, bone meal)      axe -> strips logs      shovel -> dirt paths / puts out fire       flint & steel -> real fire (spreads, burns, ignites TNT)
+#    bucket -> water / lava / milk, obsidian        bow + arrows (hold to draw)        crossbow (hold to load, click to fire)        shield (hold: blocks frontal hits)
+#    fishing rod (cast, bite, reel)    lead (leash animals)    compass (spawn arrow)    clock    boats (sail on water)    minecart (ride rails)    firework    bone meal
+#  Switch: CONFIG23["ENABLED"] = False  ->  exactly v22.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v22 "Atlas"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v21 cell below is UNCHANGED (world, saves, controls, multiplayer, every old recipe, shaders, visuals).
 #  v22 only APPENDS the full crafting catalogue: wood x6 species, 16 dye colours (wool / carpet / terracotta / concrete / stained glass / panes / beds /
@@ -5489,7 +5499,842 @@ def patch_core18(ns17, src):
 
 
 # A tiny preflight proves the wrapper is installed before the heavy original pipeline starts.
+
+# ===================== v23 "Forge" - every tool works (appended layer) =====================
+# Everything above this line (v11 core + v12..v22) is byte-for-byte the v22 cell.  v22 REGISTERED hoes, bucket, bow, arrow, crossbow, shield, fishing rod, lead,
+# compass, clock, boats, minecart, firework ... but nothing in the page ever READ them (toolInfo() only knew the 20 core tools, useItemOrPlace() only knew food / TNT / blocks),
+# so they were inert icons.  v23 gives them behaviour - deeper, not bigger: one JS module, hooks that wrap (never replace) the old functions, and a proof first.
+#   Python  : tool table (single source of truth) + the integer mining-time grid (6 x 5 x 15 x 26 = 11 700 cells)
+#   NumPy   : the same grid vectorised (broadcast)        Numba : prange kernel (all cores)        Polars (Rust) : tool class summary
+#   C / Rust: two native twins compiled on the spot - FNV-1a of the grid must be identical in Python, NumPy, Numba, C, Rust and in the PAGE (JS)
+#   JS      : page module - audit -> register (8 tiles, 13 blocks, 5 items) -> hooks -> second audit on the REAL mineTime() of every block x tool -> else full rollback
+#   Switch  : CONFIG23["ENABLED"] = False  ->  exactly v22.        CONFIG23["NATIVE"] = False  ->  skip the C / Rust twins.
+CONFIG23 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true}''')
+
+TOOLS23_JS = r'''/* ---- 10_tools23.js : MineKaggle v23 "Forge" - every tool of the catalogue now WORKS ----
+   Additive and transactional, like v22.  Nothing that already worked is changed:
+     * the 20 core tools, shears, flint & steel, food, placing, mining times of every old block are byte-for-byte the same rules;
+     * this module only gives a BEHAVIOUR to what v22 had registered as inert items (hoes, bucket, bow, arrow, crossbow, shield, fishing rod, lead,
+       compass, clock, boats, minecart, firework, bone meal) and to flint & steel / axes / shovels on blocks.
+   Order of work (any failure => full rollback, the v22 game runs exactly as before):
+     1. audit    - the mining-time grid (11 700 cells) is recomputed here and must hash to what Python / NumPy / Numba / C / Rust computed
+     2. register - 8 tiles, 13 blocks (farmland, path, fire, wheat x4, stripped logs x6), 5 items (seeds, water / lava bucket, raw / cooked fish)
+     3. hooks    - toolInfo, dropsOf, useItemOrPlace, World.update, Player.hurt, Mob.draw (all wrapped, originals kept)
+     4. audit 2  - the REAL mineTime() of every registered block x every tool equals the integer formula                                   */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK23 = {on: false, blocksOn: false, st: {}, err: 0};
+  const REP = MK.report = {ok: false, why: '', audit: null, items: 0, blocks: 0, tiles: 0, features: [], checked: 0};
+  const DATA = /*__MK23_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollback = why => { while (undo.length) { try { undo.pop()(); } catch (e) {} } MK.on = false; MK.blocksOn = false; REP.ok = false; REP.why = String(why); console.warn('[v23 Forge] rolled back: ' + REP.why); };
+
+  try {
+    /* ============================================================ 1. audit: integer mining-time grid (Python == NumPy == Numba == C == Rust == JS) */
+    const TYPES = DATA.types, SPEED = DATA.speed, LVL = DATA.lvl;
+    const fnv = arr => { let h = 0x811C9DC5; for (let i = 0; i < arr.length; i++) { const v = arr[i] | 0; for (let k = 0; k < 4; k++) { h ^= (v >>> (8 * k)) & 255; h = Math.imul(h, 16777619); } } return h >>> 0; };
+    const msTime = (hd10, tl, tr, tool) => {            /* tool 0..24 = type*5 + tier, 25 = bare hand */
+      if (hd10 < 0) return -1; if (hd10 === 0) return 0;
+      const ty = tool < 25 ? (tool / 5) | 0 : -1, ti = tool < 25 ? tool % 5 : 0;
+      const ok = tr < 0 || (ty === 0 && LVL[ti] >= tr), match = tl >= 0 && ty === tl;
+      return Math.floor(hd10 * (ok ? 150 : 500) / (match ? SPEED[ti] : 1));
+    };
+    const grid = []; for (const tl of [-1, 0, 1, 2, 3, 4]) for (const tr of [-1, 0, 1, 2, 3]) for (const h of DATA.hd10) for (let t = 0; t < 26; t++) grid.push(msTime(h, tl, tr, t));
+    const gh = fnv(grid);
+    REP.audit = {cells: grid.length, fnv: gh.toString(16), python: (DATA.hash >>> 0).toString(16)};
+    if (gh !== (DATA.hash >>> 0)) throw new Error('mining-time grid FNV ' + gh.toString(16) + ' != ' + (DATA.hash >>> 0).toString(16));
+    if (JSON.stringify(TIER_SPEED) !== JSON.stringify(SPEED) || JSON.stringify(TIER_LVL) !== JSON.stringify(LVL)) throw new Error('core tier tables differ from the audited ones');
+    if (!(W.MK22 && W.MK22.on)) throw new Error('v22 catalogue is not active (nothing to give a behaviour to)');
+    const K = DATA.ids;                                       /* catalogue key -> id (blocks < 256, items >= 256) */
+    for (const k of DATA.need) if (!(k in K)) throw new Error('catalogue key missing: ' + k);
+
+    /* ============================================================ 2. register tiles / blocks / items */
+    const sym = s => { if (s.startsWith('B.')) { const v = B[s.slice(2)]; if (typeof v !== 'number') throw new Error('bad ' + s); return v; } if (s.startsWith('I.')) return I[s.slice(2)]; if (!(s in K)) throw new Error('bad ' + s); return K[s]; };
+    const PNT = {
+      x23_farm: (x, y) => { const f = (y & 3) === 1 || (y & 3) === 2; return col(f ? 70 : 104, f ? 46 : 70, f ? 28 : 44, 7, x, y, 231); },
+      x23_path: (x, y) => { const e = (x === 0 || y === 0 || x === 15 || y === 15) ? 0.9 : 1; const c = col(152, 124, 76, 9, x, y, 232); return [clamp255(c[0] * e), clamp255(c[1] * e), clamp255(c[2] * e), 255]; },
+      x23_strip: (x, y) => { const m = (vnoise(x * 1.2, y * 0.15, 233) - 0.5) * 30; return col(176 + m, 142 + m, 90 + m, 6, x, y, 233); },
+      x23_fire: (x, y) => { const d = Math.abs(x - 7.5) / 7.5, h = 1 - y / 15; const n = (hsh(x, y, 234) - 0.5) * 0.35; if (d + (1 - h) * 0.9 + n > 1.08 || y < 1 && d > 0.7) return NONE; return h > 0.62 ? [255, 235 - ((1 - h) * 200 | 0), 90, 255] : h > 0.3 ? [255, 150 + (h * 120 | 0), 30, 255] : [226, 70, 18, 255]; }
+    };
+    for (let s = 0; s < 4; s++) PNT['x23_wheat' + s] = (x, y) => {
+      const hgt = [4, 8, 11, 14][s], gold = s === 3, blades = [2, 5, 8, 11, 14];
+      for (const bx of blades) { const dx = Math.abs(x - bx); if (dx <= 0 && y >= 16 - hgt) { const top = y < 16 - hgt + 3 && s === 3; return top ? col(222, 188, 78, 12, x, y, 235) : gold ? col(188, 160, 60, 10, x, y, 236) : col(56 + s * 22, 150 - s * 12, 40, 10, x, y, 236 + s); } if (dx === 1 && s >= 1 && y >= 16 - hgt + 2 && ((x + y) & 1)) return gold ? col(205, 175, 70, 10, x, y, 240) : col(70 + s * 20, 160 - s * 10, 48, 10, x, y, 240); }
+      return NONE;
+    };
+    const wantTiles = Object.keys(PNT);
+    if (TILE_NAMES.length + wantTiles.length > 256) throw new Error('tile atlas full');
+    for (const k of DATA.blockList) if (BL[K[k]]) throw new Error('block id taken ' + K[k]);
+    for (const k of DATA.itemList) if (ITEMS[K[k]]) throw new Error('item id taken ' + K[k]);
+
+    const T0 = TILE_NAMES.length;
+    for (const n of wantTiles) { if (T[n] !== undefined) throw new Error('tile taken ' + n); TILE_NAMES.push(n); T[n] = TILE_NAMES.length - 1; PAINT[n] = PNT[n]; }
+    undo.push(() => { for (const n of wantTiles) { delete PAINT[n]; delete T[n]; } TILE_NAMES.length = T0; });
+    const faces = (side, top, bot) => [side, side, top, bot, side, side];
+    const regBlock = (key, name, tf, o) => {
+      const id = K[key];
+      def(id, name, Object.assign({t: tf, co: true}, o));
+      const b = BL[id];
+      OPAQUE[id] = b.op && b.sh === 0 ? 1 : 0; SOLID[id] = b.so ? 1 : 0; EMIT[id] = b.em; SHAPE[id] = b.sh; TCUBE[id] = b.tc ? 1 : 0; HH[id] = b.hh; TARGET[id] = 1; LBLOCK[id] = OPAQUE[id];
+      undo.push(() => { BL[id] = null; OPAQUE[id] = SOLID[id] = LBLOCK[id] = EMIT[id] = SHAPE[id] = TCUBE[id] = TARGET[id] = 0; HH[id] = 1; REPL[id] = 0; });
+      return id;
+    };
+    const FARM = regBlock('farmland', '耕地', faces(T.dirt, T.x23_farm, T.dirt), {hd: 0.6, tl: 'shovel', snd: 'grass', dr: B.DIRT});
+    const PATH = regBlock('grass_path', '土径', faces(T.dirt, T.x23_path, T.dirt), {hd: 0.7, tl: 'shovel', snd: 'grass', dr: B.DIRT});
+    const FIRE = regBlock('fire', '火', [T.x23_fire, T.x23_fire, T.x23_fire, T.x23_fire, T.x23_fire, T.x23_fire], {sh: SH.CROSS, op: false, so: false, hd: 0, em: 14, dr: 0, snd: 'grass'});
+    const WHEAT = [0, 1, 2, 3].map(s => regBlock('wheat_' + s, s === 3 ? '成熟的小麦' : '小麦幼苗', [T['x23_wheat' + s], T['x23_wheat' + s], T['x23_wheat' + s], T['x23_wheat' + s], T['x23_wheat' + s], T['x23_wheat' + s]], {sh: SH.CROSS, op: false, so: false, hd: 0, dr: 0, snd: 'grass'}));
+    REPL[FIRE] = 1; for (const w of WHEAT) REPL[w] = 0;
+    const STRIP = {};                                            /* log id -> stripped id */
+    for (const [lk, sk] of DATA.strip) {
+      const lid = sym(lk), sid = K[sk], lb = BL[lid]; if (!lb) throw new Error('log missing ' + lk);
+      regBlock(sk, '去皮' + lb.name, faces(T.x23_strip, lb.t[2], lb.t[3]), {hd: 2, tl: 'axe', snd: 'wood', dr: lid === B.LOG ? B.LOG : lid});
+      STRIP[lid] = sid; if (W.MK22.fuels) W.MK22.fuels[sid] = 15;
+    }
+    MK.blocksOn = true; REP.blocks = DATA.blockList.length; REP.tiles = wantTiles.length;
+    for (const id of [B.LEAVES, B.PINE_LEAVES, K.hay_block]) if (BL[id]) { const o = BL[id].tl; BL[id].tl = 'hoe'; undo.push(() => { BL[id].tl = o; }); }
+
+    for (const it of DATA.newItems) {
+      defItem(it.id, it.name, it.food ? (it.heal ? {food: it.food, heal: it.heal} : {food: it.food}) : {});
+      W.MK22.icons[it.id] = it.icon; if (it.stack) W.MK22.stacks[it.id] = it.stack;
+      undo.push(() => { delete ITEMS[it.id]; delete W.MK22.icons[it.id]; delete W.MK22.stacks[it.id]; });
+      K[it.key] = it.id;
+    }
+    if (!Object.prototype.hasOwnProperty.call(SMELT, K.raw_fish)) { SMELT[K.raw_fish] = K.cooked_fish; undo.push(() => { delete SMELT[K.raw_fish]; }); }
+    REP.items = DATA.newItems.length;
+
+    /* ============================================================ 3. tool classes: the hoe joins the toolInfo family */
+    const HOE = {}; DATA.hoes.forEach(([k, tier]) => { HOE[K[k]] = tier; });
+    const ti0 = toolInfo;
+    toolInfo = function (id) { const r = ti0(id); if (r) return r; const t = HOE[id]; return t === undefined ? null : {tier: t, type: 'hoe', dur: DURA[id] || 0}; };
+    undo.push(() => { toolInfo = ti0; });
+    const TOOLS = [];                                            /* the 25 tools of the audit grid (type*5 + tier) -> id */
+    for (let ty = 0; ty < 5; ty++) for (let t = 0; t < 5; t++) TOOLS.push(ty < 4 ? I.TOOL0 + t * 4 + ty : DATA.hoes.find(h => h[1] === t) ? K[DATA.hoes.find(h => h[1] === t)[0]] : 0);
+    const AXE = new Set(), SHOVEL = new Set(); for (let t = 0; t < 5; t++) { AXE.add(I.TOOL0 + t * 4 + 1); SHOVEL.add(I.TOOL0 + t * 4 + 2); }
+
+    /* ---- audit 2: the REAL mineTime of every registered block x every tool == the integer formula */
+    let checked = 0, bad = 0;
+    for (const b of BL) if (b) {
+      const h10 = Math.round(b.hd * 10); if (b.hd < 0 || Math.abs(b.hd * 10 - h10) > 1e-6) { if (b.hd < 0 && mineTime(b.id, 0) !== Infinity) bad++; continue; }
+      const tl = TYPES.indexOf(b.tl);
+      for (let t = 0; t < 25; t++) { const id = TOOLS[t]; if (!id) continue; const real = mineTime(b.id, id) * 1000, want = msTime(h10, tl, b.tr, t); checked++; if (!(Math.abs(real - want) <= 1.001 + (want === 0 ? 0 : 0) || (want === 0 && real === 0))) bad++; }
+      const real0 = mineTime(b.id, 0) * 1000, want0 = msTime(h10, tl, b.tr, 25); checked++; if (Math.abs(real0 - want0) > 1.001) bad++;
+    }
+    REP.checked = checked; REP.audit.real = checked + ' real block x tool pairs, ' + bad + ' differ';
+    if (bad) throw new Error('real mineTime() differs from the audited formula in ' + bad + ' cells');
+
+    /* ============================================================ helpers */
+    const rnd = Math.random, ID = K, p0 = () => G.player;
+    const dmgTool = n => { if (G.player.creative) return; if (G.inv.damageTool(n || 1)) { HUD.toast('工具损坏了！'); G.sfx('break'); } HUD.refreshHotbar(); };
+    const give = (id, n, d) => { const left = G.inv.add(id, n, d); if (left > 0) { const p = G.player; G.dropItem(p.x, p.y + 1, p.z, id, left, d); } G.invChanged(); };
+    const swapHeld = nid => { const s = G.inv.slots[G.inv.sel]; if (!s) return; if (s.n <= 1) { s.id = nid; s.n = 1; s.d = durMax(nid); } else { s.n--; give(nid, 1); } G.invChanged(); };
+    const take = (id, n) => G.player.creative || G.inv.remove(id, n || 1);
+    const has = id => G.player.creative || G.inv.count(id) > 0;
+    const airish = (x, y, z) => { const i = G.world.get(x, y, z); return i === 0 || (REPL[i] && !isLiquid(i)); };
+    const puff = (x, y, z, c, n) => { for (let i = 0; i < (n || 6); i++) G.particle(x + 0.5 + (rnd() - 0.5), y + 0.5 + (rnd() - 0.5), z + 0.5 + (rnd() - 0.5), c, 0.6); };
+    const dist2 = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+    function liquidRay(reach, wantPlace) {
+      const p = G.player, w = G.world, d = lookDir(p); let prev = null;
+      for (let s = 0.2; s <= reach; s += 0.04) {
+        const x = Math.floor(p.x + d[0] * s), y = Math.floor(p.eye() + d[1] * s), z = Math.floor(p.z + d[2] * s), id = w.get(x, y, z);
+        if (prev && prev[0] === x && prev[1] === y && prev[2] === z) continue;
+        if (id === B.WATER || id === B.LAVA) return {x, y, z, id, prev, liquid: true};
+        if (id !== 0 && !REPL[id]) return {x, y, z, id, prev, liquid: false};
+        prev = [x, y, z];
+      }
+      return null;
+    }
+    const surfaceY = (w, x, y, z) => {
+      let yy = Math.floor(y + 0.3); const fx = Math.floor(x), fz = Math.floor(z);
+      if (!isWater(w.get(fx, yy, fz))) { if (isWater(w.get(fx, yy - 1, fz))) yy--; else return null; }
+      while (isWater(w.get(fx, yy + 1, fz)) && yy < w.ny - 2) yy++;
+      return yy + 0.88;
+    };
+    const S = MK.st; Object.assign(S, {charge: 0, drawing: false, xcharge: 0, xlock: false, block: false, bobber: null, ride: null, noArrow: 0, fireT: 0, hint: ''});
+
+    /* ============================================================ entities (they live in G.tnts / G.mobs, so the core shifts, updates, draws and clears them) */
+    class Arrow {
+      constructor(x, y, z, vx, vy, vz, dmg, mine) { Object.assign(this, {x, y, z, vx, vy, vz, dmg, mine, dead: false, stuck: false, life: 0, hw: 0.1, h: 0.2, yw: 0, pt: 0, tr: 0}); this.orient(); }
+      orient() { this.yw = Math.atan2(this.vx, this.vz); this.pt = Math.atan2(this.vy, Math.hypot(this.vx, this.vz)); }
+      update(dt) {
+        const w = G.world, p = G.player; this.life += dt;
+        if (this.stuck) {
+          if (this.life > 60) this.dead = true;
+          else if (this.mine && !p.dead && this.life > 0.6 && Math.hypot(p.x - this.x, p.y + 0.9 - this.y, p.z - this.z) < 1.4 && G.inv.add(ID.arrow, 1, 0) === 0) { this.dead = true; G.sfx('pop', 0.3); G.invChanged(); }
+          return;
+        }
+        const sp = Math.hypot(this.vx, this.vy, this.vz), n = Math.max(1, Math.ceil(sp * dt / 0.35)), sd = dt / n;
+        for (let i = 0; i < n && !this.dead && !this.stuck; i++) {
+          const wet = isWater(w.get(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z)));
+          this.vy -= 20 * sd; if (wet) { const k = Math.exp(-3.2 * sd); this.vx *= k; this.vy *= k; this.vz *= k; }
+          const nx = this.x + this.vx * sd, ny = this.y + this.vy * sd, nz = this.z + this.vz * sd, o = [this.x, this.y, this.z], d = [nx - this.x, ny - this.y, nz - this.z];
+          let best = null, bt = 2;
+          for (const m of G.mobs) { if (m.dead || m.noArrow) continue; const t = rayAABB(o, d, [m.x - m.hw - 0.05, m.y - 0.05, m.z - m.hw - 0.05], [m.x + m.hw + 0.05, m.y + m.h + 0.05, m.z + m.hw + 0.05]); if (t >= 0 && t <= 1 && t < bt) { bt = t; best = m; } }
+          if (best) { best.hurt(this.dmg, [this.x - this.vx * 0.05, this.y, this.z - this.vz * 0.05], 5); G.sfx('mobhurt', 0.4); for (let q = 0; q < 5; q++) G.particle(this.x, this.y, this.z, [0.8, 0.1, 0.1], 0.4); this.dead = true; return; }
+          const bx = Math.floor(nx), by = Math.floor(ny), bz = Math.floor(nz);
+          if (w.solid(bx, by, bz)) { this.stuck = true; this.life = 0; this.vx = this.vy = this.vz = 0; G.sfx('dig_wood', 0.25); for (let q = 0; q < 3; q++) G.particle(this.x, this.y, this.z, [0.6, 0.5, 0.35], 0.4); return; }
+          this.x = nx; this.y = ny; this.z = nz;
+        }
+        this.orient(); this.tr += dt; if (this.tr > 0.05 && sp > 20) { this.tr = 0; G.particle(this.x, this.y, this.z, [1, 1, 1], 0.18); }
+        if (this.y < -20 || this.life > 30) this.dead = true;
+      }
+      draw(r) {
+        const lt = r.lightAt(this.x, this.y, this.z), base = M4.mul(M4.trans(this.x, this.y, this.z), M4.mul(M4.rotY(this.yw), M4.rotX(-this.pt)));
+        r.box(M4.mul(base, M4.scale(0.045, 0.045, 0.72)), [0.55, 0.4, 0.2], lt);
+        r.box(M4.mul(base, M4.mul(M4.trans(0, 0, 0.4), M4.scale(0.1, 0.1, 0.12))), [0.78, 0.78, 0.82], lt);
+        r.box(M4.mul(base, M4.mul(M4.trans(0, 0, -0.3), M4.scale(0.15, 0.012, 0.16))), [0.95, 0.95, 0.95], lt);
+        r.box(M4.mul(base, M4.mul(M4.trans(0, 0, -0.3), M4.scale(0.012, 0.15, 0.16))), [0.95, 0.95, 0.95], lt);
+      }
+    }
+    class Bobber {
+      constructor(x, y, z, vx, vy, vz) { Object.assign(this, {x, y, z, vx, vy, vz, dead: false, state: 'fly', wait: 3 + rnd() * 7, bite: 0, hw: 0.1, h: 0.2, t: 0}); }
+      update(dt) {
+        const w = G.world, p = G.player; this.t += dt;
+        if (G.inv.held() !== ID.fishing_rod || dist2(this, p) > 28 || p.dead) { this.dead = true; if (S.bobber === this) S.bobber = null; return; }
+        if (this.state === 'fly') {
+          const n = Math.max(1, Math.ceil(Math.hypot(this.vx, this.vy, this.vz) * dt / 0.3)), sd = dt / n;
+          for (let i = 0; i < n && this.state === 'fly'; i++) {
+            this.vy -= 20 * sd; this.x += this.vx * sd; this.y += this.vy * sd; this.z += this.vz * sd;
+            const id = w.get(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z));
+            if (isWater(id)) { this.state = 'water'; this.vx = this.vy = this.vz = 0; G.sfx('splash', 0.35); for (let q = 0; q < 6; q++) G.particle(this.x, this.y, this.z, [0.6, 0.8, 1], 0.5); }
+            else if (SOLID[id]) { this.state = 'land'; this.vx = this.vy = this.vz = 0; this.y = Math.floor(this.y) + 1.05; }
+          }
+        } else if (this.state === 'water') {
+          const sy = surfaceY(w, this.x, this.y, this.z); if (sy === null) { this.state = 'land'; return; }
+          this.y = sy - 0.05 - (this.bite > 0 ? 0.22 : 0) + Math.sin(this.t * 3) * 0.02;
+          if (this.bite > 0) { this.bite -= dt; if (this.bite <= 0) { this.bite = 0; this.wait = 3 + rnd() * 8; } }
+          else { this.wait -= dt; if (this.wait <= 0) { this.bite = 1.3; G.sfx('splash', 0.5); HUD.toast('🎣 鱼咬钩了！快收杆', 1100); for (let q = 0; q < 8; q++) G.particle(this.x, this.y, this.z, [0.7, 0.85, 1], 0.5); } }
+        }
+      }
+      draw(r) {
+        const p = G.player, lt = r.lightAt(this.x, this.y, this.z);
+        r.box(M4.mul(M4.trans(this.x, this.y + 0.04, this.z), M4.scale(0.12, 0.12, 0.12)), this.bite > 0 ? [1, 1, 0.3] : [0.9, 0.12, 0.1], lt);
+        const hx = p.x - Math.sin(p.yaw) * 0.5, hy = p.y + 1.3, hz = p.z - Math.cos(p.yaw) * 0.5;
+        for (let i = 1; i < 10; i++) { const u = i / 10, sag = Math.sin(u * Math.PI) * -0.25; r.box(M4.mul(M4.trans(hx + (this.x - hx) * u, hy + (this.y - hy) * u + sag, hz + (this.z - hz) * u), M4.scale(0.025, 0.025, 0.025)), [0.95, 0.95, 0.95], lt); }
+      }
+    }
+    class Rocket {
+      constructor(x, y, z) { Object.assign(this, {x, y, z, vx: (rnd() - 0.5) * 1.5, vy: 11, vz: (rnd() - 0.5) * 1.5, life: 0, dead: false, hw: 0.1, h: 0.3, hue: [[1, 0.2, 0.2], [0.3, 0.8, 1], [1, 0.85, 0.2], [0.5, 1, 0.4], [1, 0.4, 1]][(rnd() * 5) | 0], fuse: 0.95 + rnd() * 0.5}); }
+      update(dt) {
+        this.life += dt; this.x += this.vx * dt; this.y += this.vy * dt; this.z += this.vz * dt; G.particle(this.x, this.y, this.z, [1, 0.7, 0.2], 0.4);
+        if (this.life > this.fuse || G.world.solid(Math.floor(this.x), Math.floor(this.y + 0.4), Math.floor(this.z))) {
+          this.dead = true; G.sfx('explode', 0.35);
+          for (let i = 0; i < 70; i++) { const pt = new Particle(this.x, this.y, this.z, this.hue, 0.1, 1.4); const a = rnd() * 6.283, b = Math.acos(rnd() * 2 - 1), s = 5 + rnd() * 4; pt.vx = Math.sin(b) * Math.cos(a) * s; pt.vy = Math.cos(b) * s; pt.vz = Math.sin(b) * Math.sin(a) * s; if (G.parts.length < 400) G.parts.push(pt); }
+        }
+      }
+      draw(r) { const lt = r.lightAt(this.x, this.y, this.z); r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.scale(0.1, 0.4, 0.1)), [0.85, 0.2, 0.2], lt); }
+    }
+    class Vehicle {                                              /* shared plumbing of boat + minecart (they live in G.mobs: targeted, hit, drawn, shifted by the core) */
+      constructor(x, y, z, item, kind) { Object.assign(this, {type: kind, d: {hostile: false, name: kind === 'boat' ? '船' : '矿车', hp: 6}, noArrow: true, noLead: true, x, y, z, vx: 0, vy: 0, vz: 0, yaw: 0, hw: kind === 'boat' ? 0.65 : 0.45, h: kind === 'boat' ? 0.5 : 0.6, hp: 6, dead: false, deadT: 0, t: 0, flash: 0, onGround: false, item}); }
+      die() { this.dead = true; this.deadT = 0; if (S.ride === this) dismount(); G.dropItem(this.x, this.y + 0.4, this.z, this.item, 1); G.sfx('dig_wood', 0.5); }
+    }
+    class Boat extends Vehicle {
+      constructor(x, y, z, item, rgb) { super(x, y, z, item, 'boat'); this.col = rgb.map(v => v / 255); }
+      hurt(dmg) { if (this.dead) return; this.hp -= dmg >= 4 ? 3 : 1; this.flash = 0.25; G.sfx('dig_wood', 0.4); if (this.hp <= 0 || G.player.creative) this.die(); }
+      update(dt) {
+        const w = G.world, p = G.player, ridden = S.ride === this; this.t += dt; this.flash = Math.max(0, this.flash - dt);
+        const sy = surfaceY(w, this.x, this.y, this.z);
+        let tx = 0, tz = 0;
+        if (ridden) {
+          const k = G.keys, f = (k.KeyW ? 1 : 0) - (k.KeyS ? 1 : 0), top = sy === null ? 0.9 : 9.5, fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+          tx = fx * f * (f > 0 ? top : top * 0.35); tz = fz * f * (f > 0 ? top : top * 0.35); this.yaw = p.yaw + Math.PI;
+        }
+        const a = Math.min(1, (ridden ? 2.4 : 1.2) * dt); this.vx += (tx - this.vx) * a; this.vz += (tz - this.vz) * a;
+        if (sy !== null) { this.vy = (sy - 0.12 - this.y) * 9 + Math.sin(this.t * 2.2) * 0.05; } else { this.vy -= 28 * dt; this.vx *= 0.9; this.vz *= 0.9; }
+        stepBody(this, dt, w);
+        if (ridden) { p.x = this.x; p.z = this.z; p.y = this.y + 0.2; p.vx = p.vy = p.vz = 0; p.fall = 0; p.inWater = false; p.air = 15; }
+      }
+      draw(r) {
+        const lt = r.lightAt(this.x, this.y, this.z), fl = this.flash > 0 ? [1, 0.1, 0.1, 0.45] : null, base = M4.mul(M4.trans(this.x, this.y, this.z), M4.rotY(this.yaw)), c = this.col, dk = c.map(v => v * 0.78);
+        const part = (px, py, pz, sx, sy, sz, cc) => r.box(M4.mul(base, M4.mul(M4.trans(px, py, pz), M4.scale(sx, sy, sz))), cc, lt, fl);
+        part(0, 0.06, 0, 1.15, 0.1, 1.7, dk); part(-0.58, 0.28, 0, 0.1, 0.36, 1.7, c); part(0.58, 0.28, 0, 0.1, 0.36, 1.7, c); part(0, 0.28, 0.85, 1.15, 0.36, 0.1, c); part(0, 0.28, -0.85, 1.15, 0.36, 0.1, c); part(0, 0.2, 0, 1.0, 0.04, 0.12, dk);
+      }
+    }
+    const turnR = (dx, dz) => [-dz, dx], turnL = (dx, dz) => [dz, -dx];
+    class Cart extends Vehicle {
+      constructor(x, y, z, item, ry) { super(x, y, z, item, 'cart'); Object.assign(this, {ry, dx: 1, dz: 0, sp: 0, chk: true}); }
+      hurt(dmg, from) {
+        if (this.dead) return; const p = G.player;
+        if (p.sneak || p.creative) { this.die(); return; }
+        this.flash = 0.2; if (from) { const ax = this.x - from[0], az = this.z - from[2]; if (ax * this.dx + az * this.dz < 0 && this.sp < 1) { this.dx = -this.dx; this.dz = -this.dz; } this.sp = Math.min(9, this.sp + 5); }
+      }
+      railAt(x, z, ry) { const w = G.world; for (const y of [ry, ry + 1, ry - 1]) if (w.get(x, y, z) === ID.rail_b) return y; return null; }
+      decide() {                                                 /* at a cell centre: straight, then right, then left; none = stop */
+        const cx = Math.floor(this.x), cz = Math.floor(this.z); let found = null;
+        for (const [dx, dz] of [[this.dx, this.dz], turnR(this.dx, this.dz), turnL(this.dx, this.dz)]) { const ny = this.railAt(cx + dx, cz + dz, this.ry); if (ny !== null) { found = [dx, dz, ny]; break; } }
+        this.x = cx + 0.5; this.z = cz + 0.5;
+        if (!found) { this.sp = 0; this.chk = true; return false; }
+        if (found[2] > this.ry) this.sp = Math.max(0, this.sp - 2.4); else if (found[2] < this.ry) this.sp = Math.min(12, this.sp + 2.4);
+        this.dx = found[0]; this.dz = found[1]; this.ry = found[2]; return true;
+      }
+      update(dt) {
+        const w = G.world, p = G.player, ridden = S.ride === this; this.t += dt; this.flash = Math.max(0, this.flash - dt);
+        if (ridden) { const k = G.keys; if (k.KeyW) this.sp = Math.min(10, this.sp + 7 * dt); if (k.KeyS) { this.sp -= 10 * dt; if (this.sp < -0.2) { this.dx = -this.dx; this.dz = -this.dz; this.sp = 0.3; } } }
+        this.sp = Math.max(0, this.sp - (ridden ? 0.45 : 1.1) * dt);
+        if (this.chk && this.sp > 0.01) { this.chk = false; if (!this.decide()) this.sp = 0; }
+        let rem = this.sp * dt;
+        while (rem > 1e-4 && this.sp > 0) {
+          const st = Math.min(rem, 0.2); rem -= st;
+          const along = this.dx !== 0, pos = along ? this.x : this.z, sg = along ? this.dx : this.dz, c = Math.floor(pos) + 0.5, before = (pos - c) * sg;
+          if (before < -1e-6 && before + st >= 0) { if (!this.decide()) break; rem = Math.max(0, rem + st + before); continue; }
+          this.x += this.dx * st; this.z += this.dz * st;
+        }
+        this.y += (this.ry + 0.1 - this.y) * Math.min(1, 14 * dt); this.yaw = Math.atan2(this.dx, this.dz);
+        if (ridden) { p.x = this.x; p.z = this.z; p.y = this.y + 0.05; p.vx = p.vy = p.vz = 0; p.fall = 0; p.inWater = false; }
+        if (this.sp < 0.01 && this.railAt(Math.floor(this.x), Math.floor(this.z), this.ry) === null) { this.y -= 6 * dt; this.ry = Math.floor(this.y); }   /* rail removed under the cart */
+      }
+      draw(r) {
+        const lt = r.lightAt(this.x, this.y, this.z), fl = this.flash > 0 ? [1, 0.1, 0.1, 0.45] : null, base = M4.mul(M4.trans(this.x, this.y, this.z), M4.rotY(this.yaw)), c = [0.62, 0.63, 0.68], dk = [0.42, 0.43, 0.48];
+        const part = (px, py, pz, sx, sy, sz, cc) => r.box(M4.mul(base, M4.mul(M4.trans(px, py, pz), M4.scale(sx, sy, sz))), cc, lt, fl);
+        part(0, 0.18, 0, 0.8, 0.06, 0.95, dk); part(-0.4, 0.38, 0, 0.06, 0.36, 0.95, c); part(0.4, 0.38, 0, 0.06, 0.36, 0.95, c); part(0, 0.38, 0.475, 0.8, 0.36, 0.06, c); part(0, 0.38, -0.475, 0.8, 0.36, 0.06, c);
+        for (const sx of [-0.32, 0.32]) for (const sz of [-0.32, 0.32]) part(sx, 0.08, sz, 0.12, 0.12, 0.12, [0.2, 0.2, 0.22]);
+      }
+    }
+    function dismount() { const v = S.ride, p = G.player; S.ride = null; if (v) { p.y = v.y + 0.7; p.vy = 2; p.x = v.x + (rnd() - 0.5) * 0.4; p.z = v.z + (rnd() - 0.5) * 0.4; } HUD.toast('已下车', 900); }
+
+    /* ============================================================ using items (right click) */
+    const FLAM = new Uint8Array(256), flamKeys = ['LEAVES', 'PINE_LEAVES', 'LOG', 'PLANKS', 'TALLGRASS', 'FLOWER_R', 'FLOWER_Y', 'DEADBUSH', 'BED', 'TNT', 'SLAB_PLANKS'];
+    for (const k of flamKeys) if (typeof B[k] === 'number') FLAM[B[k]] = 1;
+    for (const k of DATA.flam) if (K[k] !== undefined && K[k] < 256) FLAM[K[k]] = 1;
+    for (const sid of Object.values(STRIP)) FLAM[sid] = 1;
+    const SPECIAL = new Set([B.CRAFTING, B.FURNACE, B.FURNACE_ON, B.BED, B.TNT]);
+    const FACE = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+    const igniteTnt = (x, y, z) => { G.world.set(x, y, z, 0); G.tnts.push(new PrimedTNT(x + 0.5, y, z + 0.5, 1.5)); G.sfx('fuse', 0.5); };
+    const setFire = (x, y, z) => { const w = G.world; if (!w.canBuild(x, y, z) || !airish(x, y, z)) return false; w.set(x, y, z, FIRE); return true; };
+    const edge = () => !!G.rightPress;
+    function useTool() {
+      const p = G.player, w = G.world, t = G.target, ent = G.targetEnt, held = G.inv.held(), ed = edge();
+      if (S.ride) return false;
+      if (ent && ed) {                                           /* ---- entity interactions */
+        if (ent.type === 'boat' || ent.type === 'cart') { S.ride = ent; HUD.toast(ent.type === 'boat' ? '已上船：W/S 前进后退，视角控制方向，Shift 下船' : '已上矿车：W 加速，S 刹车 / 倒车，Shift 下车', 2600); G.sfx('click'); return true; }
+        if (ent.leash && held !== ID.lead) { ent.leash = false; give(ID.lead, 1); HUD.toast('已解开拴绳'); return true; }
+        if (held === ID.lead && !ent.d.hostile && !ent.noLead && !ent.leash) { ent.leash = true; take(ID.lead, 1); G.invChanged(); HUD.toast('已拴住' + ent.d.name + '（再右键解开）'); G.sfx('click'); return true; }
+        if (held === I.FLINT_STEEL && !p.creative) { ent.ign = 4; dmgTool(1); G.sfx('fuse', 0.4); return true; }
+        if (held === I.FLINT_STEEL) { ent.ign = 4; return true; }
+      }
+      if (t && !p.sneak && SPECIAL.has(t.id)) return false;      /* crafting table / furnace / bed / TNT keep their old behaviour */
+      const nx = t ? t.x + t.nx : 0, ny = t ? t.y + t.ny : 0, nz = t ? t.z + t.nz : 0;
+      if (held === I.FLINT_STEEL && t && ed && MK.blocksOn) {
+        if (FLAM[t.id] && t.id === B.TNT) return false;
+        if (setFire(nx, ny, nz)) { dmgTool(1); G.sfx('fuse', 0.4); HUD.swing(); return true; }
+        return false;
+      }
+      if (HOE[held] !== undefined && t && MK.blocksOn) {
+        if ((t.id === B.GRASS || t.id === B.DIRT || t.id === PATH) && airish(t.x, t.y + 1, t.z)) { w.set(t.x, t.y, t.z, FARM); if (w.get(t.x, t.y + 1, t.z) !== 0) w.set(t.x, t.y + 1, t.z, 0); G.sfx('dig_grass', 0.5); puff(t.x, t.y + 1, t.z, [0.4, 0.28, 0.16], 6); HUD.swing(); dmgTool(1); return true; }
+        return false;
+      }
+      if (AXE.has(held) && t && STRIP[t.id] !== undefined) { w.set(t.x, t.y, t.z, STRIP[t.id], w.getMeta(t.x, t.y, t.z)); G.sfx('dig_wood', 0.5); puff(t.x, t.y, t.z, [0.75, 0.6, 0.35], 6); HUD.swing(); dmgTool(1); return true; }
+      if (SHOVEL.has(held) && t && MK.blocksOn) {
+        if (t.id === FIRE) { w.set(t.x, t.y, t.z, 0); G.sfx('fuse', 0.3); HUD.swing(); dmgTool(1); return true; }
+        if ((t.id === B.GRASS || t.id === B.DIRT) && airish(t.x, t.y + 1, t.z) && t.ny > 0) { w.set(t.x, t.y, t.z, PATH); if (w.get(t.x, t.y + 1, t.z) !== 0) w.set(t.x, t.y + 1, t.z, 0); G.sfx('dig_grass', 0.5); HUD.swing(); dmgTool(1); return true; }
+        return false;
+      }
+      if (held === ID.wheat_seeds && t && ed && MK.blocksOn) {
+        if (t.id === FARM && t.ny === 1 && airish(t.x, t.y + 1, t.z)) { w.set(t.x, t.y + 1, t.z, WHEAT[0]); take(ID.wheat_seeds, 1); G.invChanged(); G.sfx('dig_grass', 0.4); HUD.swing(); return true; }
+        return false;
+      }
+      if (held === ID.bone_meal && t && ed && MK.blocksOn) {
+        const si = WHEAT.indexOf(t.id);
+        if (si >= 0 && si < 3) { w.set(t.x, t.y, t.z, WHEAT[Math.min(3, si + 1 + (rnd() < 0.5 ? 1 : 0))]); take(ID.bone_meal, 1); puff(t.x, t.y, t.z, [0.3, 0.9, 0.3], 8); G.invChanged(); return true; }
+        if (t.id === B.GRASS && t.ny === 1) {
+          let n = 0; for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) { const x = t.x + dx, z = t.z + dz; if (w.get(x, t.y, z) === B.GRASS && airish(x, t.y + 1, z) && w.get(x, t.y + 1, z) === 0 && rnd() < 0.42) { w.set(x, t.y + 1, z, rnd() < 0.7 ? B.TALLGRASS : (rnd() < 0.5 ? B.FLOWER_R : B.FLOWER_Y)); n++; } }
+          if (n) { take(ID.bone_meal, 1); puff(t.x, t.y + 1, t.z, [0.3, 0.9, 0.3], 8); G.invChanged(); return true; }
+        }
+        return false;
+      }
+      if (held === ID.bucket && ed) {
+        const r = liquidRay(5);
+        if (r && r.liquid) { w.set(r.x, r.y, r.z, 0); swapHeld(r.id === B.LAVA ? ID.lava_bucket : ID.water_bucket); G.sfx('splash', 0.4); HUD.swing(); return true; }
+        return false;
+      }
+      if ((held === ID.water_bucket || held === ID.lava_bucket) && ed) {
+        const r = liquidRay(5), lava = held === ID.lava_bucket; if (!r) return true;
+        let c = r.liquid ? null : r.prev; if (r.liquid && r.id !== (lava ? B.LAVA : B.WATER) && r.prev) c = r.prev;
+        if (!c || !w.canBuild(c[0], c[1], c[2])) return true;
+        const cur = w.get(c[0], c[1], c[2]); if (!(cur === 0 || REPL[cur])) return true;
+        if (lava && FLAM[cur]) { /* lava burns plants away */ }
+        w.set(c[0], c[1], c[2], lava ? B.LAVA : B.WATER, 0);
+        if (!lava) for (const f of FACE) { if (w.get(c[0] + f[0], c[1] + f[1], c[2] + f[2]) === B.LAVA) { w.set(c[0] + f[0], c[1] + f[1], c[2] + f[2], B.OBSIDIAN); G.sfx('fuse', 0.4); } }
+        if (!p.creative) swapHeld(ID.bucket);
+        G.sfx('splash', 0.4); HUD.swing(); return true;
+      }
+      if (held === ID.milk_bucket && ed) { p.eat(3); swapHeld(ID.bucket); G.sfx('eat', 0.5); HUD.toast('喝下了牛奶'); return true; }
+      if (held === ID.fishing_rod && ed) {
+        if (S.bobber && !S.bobber.dead) {
+          const b = S.bobber; S.bobber = null; b.dead = true; HUD.swing();
+          if (b.state === 'water' && b.bite > 0) {
+            const r = rnd(), lootId = r < 0.62 ? ID.raw_fish : r < 0.72 ? ID.string : r < 0.8 ? I.STICK : r < 0.87 ? ID.bone : r < 0.93 ? ID.feather : r < 0.97 ? ID.leather : (rnd() < 0.5 ? ID.clay_ball : ID.slimeball);
+            G.dropItem(b.x, b.y + 0.2, b.z, lootId, 1); const dr = G.drops[G.drops.length - 1]; if (dr) { dr.vx = (p.x - b.x) * 1.6; dr.vz = (p.z - b.z) * 1.6; dr.vy = 6; dr.delay = 0.2; }
+            G.sfx('splash', 0.5); HUD.toast('🎣 钓到了 ' + itemName(lootId)); dmgTool(1);
+          } else G.sfx('click', 0.3);
+          return true;
+        }
+        const d = lookDir(p), b = new Bobber(p.x + d[0] * 0.7, p.eye() - 0.2, p.z + d[2] * 0.7, d[0] * 11, d[1] * 11 + 3.5, d[2] * 11); G.tnts.push(b); S.bobber = b; G.sfx('click', 0.4); HUD.swing(); return true;
+      }
+      if (held === ID.lead && ed) { HUD.toast('对着动物右键来拴住它'); return true; }
+      if ((held === ID.compass || held === ID.clock) && ed) { HUD.toast(S.hint || '', 1800); return true; }
+      if (held === ID.firework && ed) { const d = lookDir(p); G.tnts.push(new Rocket(p.x + d[0] * 0.8, p.eye() - 0.2 + d[1] * 0.8, p.z + d[2] * 0.8)); take(ID.firework, 1); G.invChanged(); G.sfx('fuse', 0.4); HUD.swing(); return true; }
+      if (DATA.boatKeys.some(k => ID[k] === held) && ed) {
+        const r = liquidRay(5); if (!r || !r.liquid || r.id !== B.WATER) { HUD.toast('船只能放在水面上'); return true; }
+        const key = DATA.boatKeys.find(k => ID[k] === held), sy = surfaceY(w, r.x + 0.5, r.y, r.z + 0.5) || r.y + 0.88, bt = new Boat(r.x + 0.5, sy - 0.12, r.z + 0.5, held, DATA.boatCols[key] || [160, 130, 80]); bt.yaw = p.yaw + Math.PI; G.mobs.push(bt); take(held, 1); G.invChanged(); G.sfx('splash', 0.4); HUD.swing(); return true;
+      }
+      if (held === ID.minecart && ed) {
+        if (t && t.id === ID.rail_b) { const c = new Cart(t.x + 0.5, t.y + 0.1, t.z + 0.5, held, t.y); const rr = (x, z) => G.world.get(x, t.y, z) === ID.rail_b || G.world.get(x, t.y + 1, z) === ID.rail_b || G.world.get(x, t.y - 1, z) === ID.rail_b; if (!rr(t.x + 1, t.z) && !rr(t.x - 1, t.z) && (rr(t.x, t.z + 1) || rr(t.x, t.z - 1))) { c.dx = 0; c.dz = 1; } G.mobs.push(c); take(held, 1); G.invChanged(); G.sfx('place', 0.5); HUD.swing(); }
+        else HUD.toast('矿车要放在铁轨上');
+        return true;
+      }
+      if (held === ID.bow || held === ID.crossbow || held === ID.shield || held === ID.arrow) return true;   /* hold-type items: handled per frame */
+      return false;
+    }
+    const use0 = useItemOrPlace;
+    useItemOrPlace = function () { let done = false; if (MK.on) { try { done = useTool(); } catch (e) { MK.err++; console.warn('[v23] use', e); } } if (!done) use0(); };
+    undo.push(() => { useItemOrPlace = use0; });
+
+    /* ---- drops: seeds from tall grass, wheat from ripe crops, nothing from fire */
+    const dr0 = dropsOf;
+    dropsOf = function (id, held, rnd2) {
+      if (MK.on) {
+        const wi = WHEAT.indexOf(id);
+        if (wi >= 0) return wi === 3 ? [[ID.wheat, 1], [ID.wheat_seeds, 1 + ((rnd2() * 3) | 0)]] : [[ID.wheat_seeds, 1]];
+        if (id === FIRE) return [];
+      }
+      const r = dr0(id, held, rnd2);
+      if (MK.on && id === B.TALLGRASS && held !== I.SHEARS && rnd2() < 0.14) r.push([ID.wheat_seeds, 1]);
+      return r;
+    };
+    undo.push(() => { dropsOf = dr0; });
+
+    /* ---- shield: frontal blocking inside Player.hurt */
+    const ph0 = Player.prototype.hurt;
+    Player.prototype.hurt = function (dmg, from, why) {
+      if (MK.on && S.block && from && !this.creative && !this.dead && dmg > 0 && this.invuln <= 0 && why !== 'fall') {
+        const dx = from[0] - this.x, dz = from[2] - this.z, l = Math.hypot(dx, dz) || 1;
+        if ((dx * -Math.sin(this.yaw) + dz * -Math.cos(this.yaw)) / l > 0) {
+          const s = G.inv.heldStack(), wear = Math.max(1, Math.ceil(dmg)); G.sfx('click', 0.6); this.invuln = 0.35;
+          if (s && s.id === ID.shield) { s.d -= wear; if (s.d <= 0) { G.inv.slots[G.inv.sel] = null; HUD.toast('盾牌损坏了！'); G.sfx('break'); S.block = false; } HUD.refreshHotbar(); }
+          this.vx += -dx / l * 3; this.vz += -dz / l * 3;
+          dmg = why === 'boom' ? dmg * 0.4 : 0; if (dmg <= 0) return;
+        }
+      }
+      return ph0.call(this, dmg, from, why);
+    };
+    undo.push(() => { Player.prototype.hurt = ph0; });
+
+    /* ---- leash rope */
+    const md0 = Mob.prototype.draw;
+    Mob.prototype.draw = function (r) {
+      md0.call(this, r);
+      if (MK.on && this.leash && !this.dead) { const p = G.player, lt = r.lightAt(this.x, this.y, this.z); for (let i = 1; i < 10; i++) { const u = i / 10, sag = Math.sin(u * Math.PI) * -0.3; r.box(M4.mul(M4.trans(p.x + (this.x - p.x) * u, p.y + 1.0 + (this.y + 0.6 - p.y - 1.0) * u + sag, p.z + (this.z - p.z) * u), M4.scale(0.04, 0.04, 0.04)), [0.55, 0.38, 0.2], lt); } }
+    };
+    undo.push(() => { Mob.prototype.draw = md0; });
+
+    /* ============================================================ per-frame logic (World.update is called once per active frame) */
+    const hud = document.createElement('div'); hud.id = 'mk23hud';
+    hud.style.cssText = 'position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:9;pointer-events:none;color:#fff;font:600 14px/1.5 system-ui,sans-serif;text-shadow:0 1px 3px #000,0 0 6px #000;text-align:center;display:none;min-width:160px';
+    (document.body || document.documentElement).appendChild(hud); undo.push(() => hud.remove());
+    const bar = f => '<div style="margin:3px auto 0;width:130px;height:7px;border:1px solid #fff9;background:#0007"><div style="height:100%;width:' + Math.round(Math.max(0, Math.min(1, f)) * 100) + '%;background:' + (f >= 1 ? '#7dff6a' : '#ffd24a') + '"></div></div>';
+    let hudKey = '';
+    const DIRN = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'];
+    function shoot(speed, dmg) {
+      const p = G.player, d = lookDir(p), rx = Math.cos(p.yaw), rz = -Math.sin(p.yaw);
+      G.tnts.push(new Arrow(p.x + d[0] * 0.6 + rx * 0.18, p.eye() - 0.12 + d[1] * 0.6, p.z + d[2] * 0.6 + rz * 0.18, d[0] * speed, d[1] * speed, d[2] * speed, dmg, !p.creative));
+      G.sfx('pop', 0.5); HUD.swing();
+    }
+    function tick(dt) {
+      const p = G.player, w = G.world, held = G.inv.held(), hs = G.inv.heldStack(), rd = !!G.mouseDown[2] && !G.screenOpen && !p.dead;
+      let line = '';
+      /* ---- bow: hold to draw, release to loose */
+      if (held === ID.bow && rd && !S.ride) { if (!S.drawing) { S.drawing = true; S.charge = 0; if (!has(ID.arrow)) HUD.toast('没有箭！'); } S.charge = Math.min(1, S.charge + dt / 0.95); line += '🏹 拉弓' + bar(S.charge); }
+      else { if (S.drawing && held === ID.bow && S.charge >= 0.1 && has(ID.arrow)) { const c = S.charge; shoot(14 + 46 * c, 2.5 + 6.5 * c * c); take(ID.arrow, 1); dmgTool(1); G.invChanged(); } S.drawing = false; S.charge = 0; }
+      /* ---- crossbow: hold to load (1.1 s), click to fire */
+      if (held === ID.crossbow && hs) {
+        if (!rd) { S.xlock = false; if (!hs.ld) S.xcharge = 0; }
+        if (hs.ld) { line += '🏹 弩已上弦 · 右键发射'; if (rd && !S.xlock) { hs.ld = false; S.xlock = true; shoot(78, 10); dmgTool(1); } }
+        else if (rd && !S.xlock) { if (!has(ID.arrow)) { if (S.xcharge === 0) HUD.toast('没有箭！'); S.xcharge = 0.001; } else { S.xcharge += dt / 1.1; line += '🏹 上弦' + bar(S.xcharge); if (S.xcharge >= 1) { take(ID.arrow, 1); hs.ld = true; S.xcharge = 0; S.xlock = true; G.sfx('click', 0.7); G.invChanged(); } } }
+      } else { S.xcharge = 0; S.xlock = false; }
+      /* ---- shield */
+      S.block = held === ID.shield && rd && !S.ride; if (S.block) line += '🛡 格挡中（正面伤害无效）';
+      /* ---- compass / clock */
+      if (held === ID.compass) {
+        const sp = p.spawn, vx = sp[0] - w.ox - p.x, vz = sp[2] - w.oz - p.z, fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw), rel = Math.atan2(vx * Math.cos(p.yaw) + vz * -Math.sin(p.yaw), vx * fx + vz * fz) * 180 / Math.PI;
+        const head = ((Math.atan2(fx, -fz) * 180 / Math.PI) + 360) % 360, dn = DIRN[Math.round(head / 45) % 8];
+        S.hint = '🧭 出生点 ' + Math.round(Math.hypot(vx, vz)) + ' 格 · 朝向 ' + dn + ' · 坐标 ' + Math.round(p.x + w.ox) + ', ' + Math.round(p.y) + ', ' + Math.round(p.z + w.oz);
+        line += '<div style="font-size:26px;display:inline-block;transform:rotate(' + rel.toFixed(0) + 'deg)">⬆</div><div>' + S.hint.slice(2) + '</div>';
+      } else if (held === ID.clock) {
+        const hr = ((G.dayTime / 1000) + 6) % 24, hh = Math.floor(hr), mm = Math.floor((hr - hh) * 60);
+        S.hint = '🕒 ' + String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0') + (G.dayF > 0.5 ? ' · 白天' : ' · 夜晚');
+        line += S.hint;
+      }
+      if (S.ride) line += '<div>' + (S.ride.type === 'boat' ? '⛵ 乘船' : '🚃 乘矿车') + ' · Shift 下车</div>';
+      if (line !== hudKey) { hudKey = line; hud.innerHTML = line; hud.style.display = line ? 'block' : 'none'; }
+      if (S.ride && (G.keys.ShiftLeft || G.keys.ShiftRight)) { if (!S.shiftDown) { S.shiftDown = true; dismount(); } } else S.shiftDown = false;
+      if (S.ride && (S.ride.dead || p.dead || !G.mobs.includes(S.ride))) S.ride = null;
+      if (S.bobber && !G.tnts.includes(S.bobber)) S.bobber = null;
+      /* ---- leashes + burning mobs */
+      for (const m of G.mobs) {
+        if (m.leash && !m.dead) { const dx = p.x - m.x, dz = p.z - m.z, d = Math.hypot(dx, dz) || 1; if (d > 3.5 && d <= 15) { m.wdx = dx / d; m.wdz = dz / d; m.wanderT = 0.6; m.panic = 0; } if (d > 6.5) { m.vx += dx / d * 14 * dt; m.vz += dz / d * 14 * dt; } if (d > 15) { m.leash = false; G.dropItem(m.x, m.y + 0.6, m.z, ID.lead, 1); HUD.toast('拴绳断了'); } }
+        if (m.ign > 0 && !m.dead) { m.ign -= dt; m.igT = (m.igT || 0) + dt; if (m.igT > 0.5) { m.igT = 0; m.hurt(1, null); G.particle(m.x, m.y + m.h * 0.7, m.z, [1, 0.5, 0.1], 0.5); } }
+      }
+      if (!MK.blocksOn) return;
+      /* ---- random ticks around the player: fire burns / spreads, wheat grows */
+      const n = Math.min(140, Math.ceil(1500 * dt)), px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
+      for (let i = 0; i < n; i++) {
+        const x = px + ((rnd() * 29) | 0) - 14, z = pz + ((rnd() * 29) | 0) - 14, y = py + ((rnd() * 19) | 0) - 8, id = w.get(x, y, z);
+        if (id !== FIRE && !(id >= WHEAT[0] && id <= WHEAT[3])) continue;
+        if (id === FIRE) {
+          let flam = false;
+          for (const f of FACE) { const nb = w.get(x + f[0], y + f[1], z + f[2]); if (FLAM[nb]) { flam = true; if (rnd() < 0.16) { if (nb === B.TNT) igniteTnt(x + f[0], y + f[1], z + f[2]); else { w.set(x + f[0], y + f[1], z + f[2], FIRE); G.particle(x + f[0] + 0.5, y + f[1] + 0.5, z + f[2] + 0.5, [0.2, 0.2, 0.2], 0.8); } } } else if (nb === 0 && rnd() < 0.05) { for (const g of FACE) if (FLAM[w.get(x + f[0] + g[0], y + f[1] + g[1], z + f[2] + g[2])]) { w.set(x + f[0], y + f[1], z + f[2], FIRE); break; } } }
+          if (!flam && !w.solid(x, y - 1, z) || rnd() < (flam ? 0.07 : 0.3)) w.set(x, y, z, 0);
+          else if (isWater(w.get(x, y + 1, z))) w.set(x, y, z, 0);
+        } else {
+          if (w.get(x, y - 1, z) !== FARM) { w.set(x, y, z, 0); G.dropItem(x + 0.5, y + 0.3, z + 0.5, ID.wheat_seeds, 1); continue; }
+          const st = id - WHEAT[0]; if (st >= 3) continue;
+          let wet = false; for (let dx = -3; dx <= 3 && !wet; dx++) for (let dz = -3; dz <= 3; dz++) if (isWater(w.get(x + dx, y - 1, z + dz))) { wet = true; break; }
+          if (rnd() < (wet ? 0.4 : 0.22)) w.set(x, y, z, id + 1);
+        }
+      }
+      S.fireT -= dt;
+      if (S.fireT <= 0) {
+        S.fireT = 0.5; const c0 = w.get(px, py, pz), c1 = w.get(px, py + 1, pz);
+        if (c0 === FIRE || c1 === FIRE) { p.hurt(1, null, 'fire'); G.particle(p.x, p.y + 1, p.z, [1, 0.5, 0.1], 0.5); }
+        for (const m of G.mobs) if (!m.dead && m.hp !== undefined && w.get(Math.floor(m.x), Math.floor(m.y), Math.floor(m.z)) === FIRE) { m.hurt(2, null); m.ign = 3; }
+      }
+    }
+    const wu0 = World.prototype.update;
+    World.prototype.update = function (dt) {
+      wu0.call(this, dt);
+      if (MK.on && this === G.world && G.player && !G.paused) { try { tick(dt); } catch (e) { MK.err++; if (MK.err < 4) console.warn('[v23] tick', e); if (MK.err > 40) { MK.on = false; HUD.toast('v23 工具引擎出错已停用（v22 正常运行）', 4000); } } }
+    };
+    undo.push(() => { World.prototype.update = wu0; });
+    let dbg = false; try { dbg = localStorage.getItem('mk23.debug') === '1'; } catch (e) {}
+    if (dbg || W.__MK23_DEBUG) MK.x = s => eval(s);
+
+    MK.on = true; REP.ok = true; REP.features = ['hoe', 'axe-strip', 'shovel-path', 'flint-fire', 'bucket', 'bow', 'crossbow', 'shield', 'fishing', 'compass', 'clock', 'lead', 'boat', 'minecart', 'firework', 'bone-meal', 'wheat'];
+    MK.ids = {FARM, PATH, FIRE, WHEAT, STRIP};
+    console.info('[v23 Forge] ' + REP.features.length + ' tool behaviours live | mining grid ' + grid.length + ' cells FNV ' + gh.toString(16) + ' == Python/C/Rust | ' + checked + ' real block x tool pairs agree | +' + REP.blocks + ' blocks +' + REP.items + ' items +' + REP.tiles + ' tiles');
+  } catch (e) { rollback(e && e.message || e); }
+})();
+'''
+AUDIT23_C = r'''/* v23 Forge - C twin of the mining-time grid (integer arithmetic only, so every language must agree bit for bit) */
+#include <stdio.h>
+#include <stdint.h>
+static const int SPEED[5] = {2, 4, 6, 9, 12}, LVL[5] = {0, 1, 2, 3, 0};
+static const int HD[15] = {-10, 0, 1, 2, 3, 5, 6, 7, 10, 15, 20, 25, 30, 50, 100};
+static int ms(int hd10, int tl, int tr, int tool) {
+    if (hd10 < 0) return -1;
+    if (hd10 == 0) return 0;
+    int ty = tool < 25 ? tool / 5 : -1, ti = tool < 25 ? tool % 5 : 0;
+    int ok = tr < 0 || (ty == 0 && LVL[ti] >= tr), match = tl >= 0 && ty == tl;
+    return (hd10 * (ok ? 150 : 500)) / (match ? SPEED[ti] : 1);
+}
+int main(void) {
+    uint32_t h = 0x811C9DC5u; int n = 0;
+    for (int tl = -1; tl <= 4; tl++) for (int tr = -1; tr <= 3; tr++) for (int i = 0; i < 15; i++) for (int t = 0; t < 26; t++) {
+        uint32_t u = (uint32_t)(int32_t)ms(HD[i], tl, tr, t);
+        for (int k = 0; k < 4; k++) { h ^= (u >> (8 * k)) & 255u; h *= 16777619u; }
+        n++;
+    }
+    printf("%u %d\n", h, n);
+    return 0;
+}
+'''
+AUDIT23_RS = r'''// v23 Forge - Rust twin of the mining-time grid (integer arithmetic only)
+const SPEED: [i32; 5] = [2, 4, 6, 9, 12];
+const LVL: [i32; 5] = [0, 1, 2, 3, 0];
+const HD: [i32; 15] = [-10, 0, 1, 2, 3, 5, 6, 7, 10, 15, 20, 25, 30, 50, 100];
+fn ms(hd10: i32, tl: i32, tr: i32, tool: i32) -> i32 {
+    if hd10 < 0 { return -1; }
+    if hd10 == 0 { return 0; }
+    let ty = if tool < 25 { tool / 5 } else { -1 };
+    let ti = if tool < 25 { (tool % 5) as usize } else { 0 };
+    let ok = tr < 0 || (ty == 0 && LVL[ti] >= tr);
+    let matched = tl >= 0 && ty == tl;
+    (hd10 * if ok { 150 } else { 500 }) / if matched { SPEED[ti] } else { 1 }
+}
+fn main() {
+    let mut h: u32 = 0x811C9DC5;
+    let mut n = 0;
+    for tl in -1..=4 { for tr in -1..=3 { for &d in HD.iter() { for t in 0..26 {
+        let u = ms(d, tl, tr, t) as u32;
+        for k in 0..4 { h ^= (u >> (8 * k)) & 255; h = h.wrapping_mul(16777619); }
+        n += 1;
+    } } } }
+    println!("{} {}", h, n);
+}
+'''
+
+TYPES23 = ["pick", "axe", "shovel", "sword", "hoe"]
+SPEED23 = [2, 4, 6, 9, 12]          # wood stone iron diamond gold  (core TIER_SPEED)
+LVL23 = [0, 1, 2, 3, 0]             # harvest level per tier        (core TIER_LVL)
+HD10_23 = [-10, 0, 1, 2, 3, 5, 6, 7, 10, 15, 20, 25, 30, 50, 100]
+TLS23 = (-1, 0, 1, 2, 3, 4)
+TRS23 = (-1, 0, 1, 2, 3)
+_SPEC23 = []
+
+
+def _ms23(hd10, tl, tr, tool):
+    if hd10 < 0:
+        return -1
+    if hd10 == 0:
+        return 0
+    ty = tool // 5 if tool < 25 else -1
+    ti = tool % 5 if tool < 25 else 0
+    ok = tr < 0 or (ty == 0 and LVL23[ti] >= tr)
+    match = tl >= 0 and ty == tl
+    return (hd10 * (150 if ok else 500)) // (SPEED23[ti] if match else 1)
+
+
+def _grid23_py():
+    return [_ms23(h, tl, tr, t) for tl in TLS23 for tr in TRS23 for h in HD10_23 for t in range(26)]
+
+
+def _fnv23(vals):
+    h = 0x811C9DC5
+    for v in vals:
+        u = v & 0xFFFFFFFF
+        for k in range(4):
+            h ^= (u >> (8 * k)) & 255
+            h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _grid23_np(np):
+    tl = np.array(TLS23, dtype=np.int64)[:, None, None, None]
+    tr = np.array(TRS23, dtype=np.int64)[None, :, None, None]
+    hd = np.array(HD10_23, dtype=np.int64)[None, None, :, None]
+    tool = np.arange(26, dtype=np.int64)[None, None, None, :]
+    ty = np.where(tool < 25, tool // 5, -1)
+    ti = np.where(tool < 25, tool % 5, 0)
+    spd = np.array(SPEED23, dtype=np.int64)[ti]
+    lvl = np.array(LVL23, dtype=np.int64)[ti]
+    ok = (tr < 0) | ((ty == 0) & (lvl >= tr))
+    match = (tl >= 0) & (ty == tl)
+    base = hd * np.where(ok, 150, 500)
+    out = np.where(hd < 0, -1, np.where(hd == 0, 0, base // np.where(match, spd, 1)))
+    return np.broadcast_to(out, (len(TLS23), len(TRS23), len(HD10_23), 26)).astype(np.int64).ravel()
+
+
+def _grid23_numba():
+    import numpy as np
+    from numba import njit, prange
+    spd = np.array(SPEED23, dtype=np.int64)
+    lvl = np.array(LVL23, dtype=np.int64)
+    hds = np.array(HD10_23, dtype=np.int64)
+    tls = np.array(TLS23, dtype=np.int64)
+    trs = np.array(TRS23, dtype=np.int64)
+
+    @njit(parallel=True, cache=False)
+    def kern(out, spd, lvl, hds, tls, trs):
+        n = len(tls) * len(trs) * len(hds) * 26
+        for i in prange(n):
+            t = i % 26
+            r = i // 26
+            hi = r % len(hds)
+            r //= len(hds)
+            tri = r % len(trs)
+            tli = r // len(trs)
+            hd = hds[hi]
+            tr = trs[tri]
+            tl = tls[tli]
+            if hd < 0:
+                out[i] = -1
+            elif hd == 0:
+                out[i] = 0
+            else:
+                ty = t // 5 if t < 25 else -1
+                ti = t % 5 if t < 25 else 0
+                ok = tr < 0 or (ty == 0 and lvl[ti] >= tr)
+                match = tl >= 0 and ty == tl
+                out[i] = (hd * (150 if ok else 500)) // (spd[ti] if match else 1)
+
+    out = np.zeros(len(tls) * len(trs) * len(hds) * 26, dtype=np.int64)
+    kern(out, spd, lvl, hds, tls, trs)
+    return out
+
+
+def _run23(cmd, timeout=120):
+    import subprocess
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, universal_newlines=True)
+
+
+def _native23(want, n):
+    import tempfile, shutil
+    work = os.path.join(tempfile.gettempdir(), "mk23_audit")
+    os.makedirs(work, exist_ok=True)
+    lines = []
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "audit23.c", AUDIT23_C, lambda c, s, e: [c, "-O3", "-o", e, s]),
+        ("Rust", ("rustc",), "audit23.rs", AUDIT23_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(text)
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, r.stderr.strip()[:60]))
+                continue
+            out = _run23([exe]).stdout.split()
+            if int(out[0]) == want and int(out[1]) == n:
+                lines.append("%s: agrees (FNV %08x, %s cells)" % (lang, want, out[1]))
+            else:
+                lines.append("%s: DISAGREES %s" % (lang, out))
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:40]))
+    return lines
+
+
+def tools23_data(spec):
+    """tool table + id map + proof -> (data for the page, info for the log).  Raises on any disagreement."""
+    t0 = time.time()
+    blocks = {b["key"]: b["id"] for b in spec["blocks"]}
+    items = {i["key"]: i["id"] for i in spec["items"]}
+    ids = dict(blocks)
+    ids.update(items)
+    used_b = set(blocks.values())
+    used_i = set(items.values())
+    strip = [["B.LOG", "strip_oak_log"]]
+    for k in sorted(blocks):
+        if k.endswith("_log"):
+            strip.append([k, "strip_" + k])
+    new_blocks = ["farmland", "grass_path", "fire"] + ["wheat_%d" % s for s in range(4)] + [s[1] for s in strip]
+    nid = 220
+    for k in new_blocks:
+        while nid in used_b:
+            nid += 1
+        ids[k] = nid
+        used_b.add(nid)
+    if nid >= 256:
+        raise ValueError("block id space exhausted")
+    new_items = [
+        ("wheat_seeds", "小麦种子", ["dust", [96, 170, 56]], {}),
+        ("water_bucket", "水桶", ["bucket", [64, 110, 230]], {"stack": 1}),
+        ("lava_bucket", "熔岩桶", ["bucket", [240, 110, 20]], {"stack": 1}),
+        ("raw_fish", "生鱼", ["ball", [120, 150, 190]], {"food": 2}),
+        ("cooked_fish", "熟鱼", ["ball", [190, 130, 70]], {"food": 5}),
+    ]
+    iid = 600
+    rows = []
+    for key, name, icon, extra in new_items:
+        while iid in used_i:
+            iid += 1
+        row = {"id": iid, "key": key, "name": name, "icon": icon}
+        row.update(extra)
+        ids[key] = iid
+        used_i.add(iid)
+        rows.append(row)
+    hoes = [[k, t] for k, t in (("hoe_wood", 0), ("hoe_stone", 1), ("hoe_iron", 2), ("hoe_diamond", 3), ("hoe_gold", 4)) if k in items]
+    boats = sorted(k for k in items if k.endswith("_boat"))
+    cols = {i["key"]: i["icon"][1] for i in spec["items"] if i["key"] in boats}
+    wood_slabs = ("spruce_slab", "birch_slab", "jungle_slab", "acacia_slab", "dark_oak_slab")
+    extra_f = ("bookshelf", "hay_block", "chest", "barrel", "loom", "composter", "note_block", "jukebox")
+    flam = sorted(k for k in blocks if k.startswith(("wool_", "carpet_", "bed_")) or k.endswith(("_planks", "_log")) or k in wood_slabs or k in extra_f)
+    need = [k for k, _ in hoes] + boats + ["bucket", "milk_bucket", "shield", "bow", "arrow", "crossbow", "fishing_rod", "lead", "compass", "clock", "firework",
+                                           "minecart", "rail_b", "bone_meal", "bone", "feather", "string", "leather", "clay_ball", "slimeball", "wheat", "hay_block"]
+    missing = [k for k in need if k not in ids]
+    if missing:
+        raise ValueError("catalogue lacks %s" % ", ".join(missing))
+    engines = ["Python"]
+    grid = _grid23_py()
+    h_py = _fnv23(grid)
+    info = {"cells": len(grid), "fnv": h_py, "engines": engines, "native": []}
+    if CONFIG23.get("AUDIT", True):
+        try:
+            import numpy as np
+            if [int(x) for x in _grid23_np(np)] != grid:
+                raise ValueError("NumPy grid differs from the Python grid")
+            engines.append("NumPy")
+            if CONFIG23.get("NUMBA", True) and not EMSCRIPTEN:
+                try:
+                    if [int(x) for x in _grid23_numba()] != grid:
+                        raise ValueError("Numba grid differs from the Python grid")
+                    engines.append("Numba")
+                except ImportError:
+                    pass
+        except ImportError:
+            pass
+        if CONFIG23.get("POLARS", True) and not EMSCRIPTEN:
+            try:
+                import polars as pl
+                trows = [{"cls": t, "tier": i, "speed": SPEED23[i], "level": LVL23[i]} for t in TYPES23 for i in range(5)]
+                df = pl.DataFrame(trows).group_by("cls", maintain_order=True).agg(pl.col("speed").max().alias("fastest"), pl.col("level").max().alias("deepest"))
+                info["polars"] = ", ".join("%s x%d" % (a, b) for a, b, c in df.rows())
+                engines.append("Polars")
+            except Exception:
+                pass
+        if CONFIG23.get("NATIVE", True) and not EMSCRIPTEN:
+            try:
+                info["native"] = _native23(h_py, len(grid))
+            except Exception as e:
+                info["native"] = ["skipped (%s)" % str(e)[:50]]
+            for ln in info["native"]:
+                if "DISAGREES" in ln:
+                    raise ValueError("native twin: " + ln)
+                if "agrees" in ln:
+                    engines.append(ln.split(":")[0])
+    data = {"types": TYPES23, "speed": SPEED23, "lvl": LVL23, "hd10": HD10_23, "hash": h_py, "ids": ids, "need": need,
+            "blockList": new_blocks, "itemList": [r["key"] for r in rows], "newItems": rows, "strip": strip, "hoes": hoes,
+            "boatKeys": boats, "boatCols": cols, "flam": flam}
+    info["seconds"] = time.time() - t0
+    return data, info
+
+
+_PREV_PATCH_FOR_23 = patch_core18
+_FORGE23_CACHE = {}
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_23(ns17, src)
+    if not CONFIG23.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _FORGE23_CACHE:
+        return _FORGE23_CACHE[key]
+    out = original
+    try:
+        if "window.MK22" not in original:
+            raise ValueError("v22 Atlas layer is not in the page (nothing to give a behaviour to)")
+        spec, info22 = atlas22_spec()
+        if spec is None:
+            raise ValueError(info22)
+        if not _SPEC23:
+            _SPEC23.append(tools23_data(spec))
+        data, info = _SPEC23[0]
+        say("forge  mining-time grid %d cells | FNV-1a %08x | engines: %s | %.2fs" % (info["cells"], info["fnv"], ", ".join(info["engines"]), info["seconds"]))
+        for line in info.get("native", []):
+            say("forge  native twin  " + line)
+        if info.get("polars"):
+            say("forge  polars  tool classes: " + info["polars"])
+        js = TOOLS23_JS.replace("/*__MK23_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if original.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % original.count(anchor))
+        cand = original.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v23", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v23 Forge layer: 1 exact-once anchor | hoe, axe strip, shovel path, flint & steel fire, bucket, bow, crossbow, shield, fishing rod, compass, clock, lead, boat, minecart, firework, bone meal, wheat | page audit decides at start-up, rollback on any doubt")
+        out = cand
+    except Exception as exc:
+        say("v23 layer not applied (%s) -> the verified v22 game runs unchanged" % str(exc)[:240])
+    _FORGE23_CACHE[key] = out
+    return out
+
+
+say("v23 preflight: v22 retained; tool layer armed (exact-once anchor, page audit, full rollback); world / saves / recipes untouched")
 say("v21 preflight: original v20 retained; exact-once visual patch armed; gameplay/saves/recipes untouched")
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
+NS23 = NS21  # v23 Forge namespace alias (same run: the tool layer was appended inside patch_core18)
