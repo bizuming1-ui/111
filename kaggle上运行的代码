@@ -1,4 +1,4 @@
-# MineKaggle v33 "Verdant" - complete cell (v32 + stairs / growth layer). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
+# MineKaggle v34 "Ascent" - complete cell (v33 + step-up / step-down / stair shading layer). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
 #  M I N E K A G G L E  v30 "Confluence" (Iteration 3.3.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
@@ -12053,6 +12053,489 @@ def run_v18():
 
 say("v33 preflight: v32 retained; Verdant = real stair blocks (shape / collision / aiming / facing / placement) + no-two-alike audit of every placement + crops that grow without water or fertiliser (water and bone meal speed them up) armed; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v34 "Ascent" (Iteration 3.6.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v33 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, Cinema look, AA, Aqua water, Distinct audit, real stairs).
+#  v34 answers one question - "why do I still have to jump on a stair?" - and finds the cause one level below v33: the engine has no STEP HEIGHT.  World.collideAxis() treats every solid box that overlaps
+#  the body as a wall, so a 0.5-high tread stops a walker exactly like a 1-high block.  v33 made the stair a real shape; v34 lets the body use it:
+#    1 step up     : a grounded player stopped by an obstacle retries the move from STEP (0.6) higher, settles down onto what is there and keeps its speed.  The retry is accepted only when it gained height,
+#                    landed and the move went through - otherwise the exact old result is restored.  Slabs, stairs, carpets, snow, beds: walkable.  Full blocks, fences, farmland edges: still walls (the jump stays useful).
+#    2 step down   : a body that was standing (not jumping, sneaking, swimming or flying) is kept on the floor when it is at most DOWN (0.55) lower: a flight of stairs is walked, not hopped.
+#    3 contact AO  : the upper half step of a stair is shaded where the riser meets the tread (per-vertex shade through the v33 mesh hook; vertex count unchanged, exposure-neutral away from the crease).
+#  Scope   : only the player body (instanceof Player).  Mobs, items, boats, arrows, flying / dead / swimming bodies run the v33 code path unchanged.  World, saves, recipes, multiplayer: untouched.
+#  Proof   : node runs the finished page on a private world: a 10-stair flight climbed and descended with the space bar never pressed (v33 reference: the same walker stays at the first stair), slab climbed, full
+#            block still a wall, jump still works, flying / mobs unchanged, 20-row step-height table, 360-vertex AO table.  Python, NumPy, Numba, Polars, C and Rust re-derive the tables and must agree.
+#            Browser tab: the page self test decides (it runs the same checks at start-up and rolls the layer back on any doubt).
+#  Switch  : CONFIG34["ENABLED"] = False -> exactly v33.   ["STEP"] / ["DOWN"] set the heights (0 DOWN = no glue), ["AO"] = 1.0 switches the stair shading off, ["SNEAK"] = False: no assist while sneaking.
+#            env MK34_CONFIG='{"STEP":0.5}' does the same.   In the game: window.MK34.report / MK34.stats (steps taken) / MK34.cfg.
+# ======================================================================================================================
+CONFIG34 = json.loads(r'''{"ENABLED":true,"STEP":0.6,"DOWN":0.55,"AO":0.78,"SNEAK":true,"VERIFY":true,"NATIVE":true,"NUMBA":true,"POLARS":true}''')
+try:
+    CONFIG34.update(json.loads(os.environ.get("MK34_CONFIG") or "{}"))
+except Exception as _e34:
+    print("[v34] MK34_CONFIG ignored: %s" % _e34)
+
+ASCENT34_JS = r'''/* ---- 18_ascent34.js : MineKaggle v34 "Ascent" - walk UP and DOWN stairs / slabs without jumping, stairs that are shaded like real steps ----
+   Why v33 stairs still needed the space bar: the engine's collideAxis() stops a walker at ANY solid box that overlaps its body, so a 0.5-high tread is a wall for a body that is
+   standing on the floor.  v34 adds the one rule every voxel game has and v11 .. v33 lack - a STEP HEIGHT - without touching what a wall is:
+     1  step up    : a grounded player that is stopped by an obstacle retries the same move from STEP higher (headroom clamped by ceilings), then settles down onto whatever is there.
+                     The retry is accepted only if it really gained height (> 1/64 block), landed, and the horizontal move went through.  Otherwise the exact old result is restored.
+                     STEP = 0.6: slabs, stairs, carpets, snow, beds, trapdoors are walkable; a full block (1.0), a fence (1.5), a farmland edge (0.94) are still walls -> the jump stays useful.
+     2  step down  : a player that was standing and is not jumping / sneaking / swimming / flying is glued to the floor when it is at most DOWN blocks lower, so a flight of stairs is
+                     walked at full speed (no 0.5 block hop per tread, no air control, no fall counter).
+     3  momentum   : a successful step does not zero the velocity, so a stair is climbed at walking / sprinting speed (about one tread per 1/speed seconds).
+     4  shading    : the upper half step of a v33 stair gets ambient occlusion where the riser meets the tread (per-vertex shade, vertex count unchanged).
+   Scope : only `instanceof Player` bodies.  Mobs, items, boats, arrows keep the v33 behaviour exactly.  Flying, dead, swimming bodies keep it too.
+   Armed behind a page-side self test on a private world (stairs, slab, wall, jump, descent, 25-row step table) and rolled back completely on any doubt: the v33 game then runs unchanged.     */
+(function () {
+  'use strict';
+  const W = (typeof window !== 'undefined') ? window : globalThis;
+  const MK = W.MK34 = {on: false, err: 0, cfg: null, stats: {up: 0, down: 0, refused: 0}, report: {ok: false, why: '', selfTest: false, ao: false}};
+  const REP = MK.report;
+  const CFG = /*__MK34_DATA__*/null;
+  if (!CFG) { REP.why = 'no data'; return; }
+  const undo = [];
+  const STEP = Math.max(0, Math.min(0.9, +CFG.step || 0)), DOWN = Math.max(0, Math.min(0.9, +CFG.down || 0)), AO = Math.max(0.3, Math.min(1, +CFG.ao || 1));
+  MK.cfg = {step: STEP, down: DOWN, ao: AO, sneak: CFG.sneak !== false};
+  const rollback = why => {
+    for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e) { /* keep rolling back */ } }
+    MK.on = false; REP.ok = false; REP.ao = false; REP.why = String(why);
+    if (typeof console !== 'undefined') console.warn('[v34 Ascent] off: ' + why);
+  };
+
+  /* ---------------------------------------------------------------- the law (pure, mirrored by Python / NumPy / Numba / Polars / C / Rust) */
+  MK.canStep = h => h > 1e-9 && h <= STEP + 1e-9;
+  /* contact shading of the upper half step: facing d (0 +x, 1 -x, 2 +z, 3 -z), face slot q (0 top, 1 outer, 2 riser, 3/4 sides), vertex (lx, ly, lz) inside the cell */
+  MK.ao = function (d, q, lx, ly, lz) {
+    if (AO >= 0.999 || ly > 0.5 + 1e-9) return 1;                         /* only the vertices that touch the tread (y = 0.5) can be occluded */
+    if (q === 2) return AO;                                                /* the riser meets the tread along its whole foot */
+    if (q === 3 || q === 4) { const c = d < 2 ? lx : lz; return Math.abs(c - 0.5) < 1e-9 ? 1 - (1 - AO) * 0.5 : 1; }   /* side faces: only the corner next to the riser */
+    return 1;
+  };
+
+  try {
+    if (typeof stepBody !== 'function' || typeof World !== 'function' || typeof Player !== 'function') throw new Error('page core layout unexpected (stepBody / World / Player)');
+    if (STEP <= 0) throw new Error('STEP is 0');
+    const sb0 = stepBody;
+
+    /* ------------------------------------------------------------ 1. the walker */
+    const stepAxis = (e, axis, d, w, grounded) => {
+      const a0 = e[axis], y0 = e.y, g0 = e.onGround;
+      if (!w.collideAxis(e, axis, d)) return 0;                            /* free: nothing to do */
+      if (!grounded) return 1;
+      const aB = e[axis], yB = e.y;                                        /* the plain result: flush against the obstacle */
+      let ok = false;
+      e[axis] = a0; e.y = y0;
+      w.collideAxis(e, 'y', STEP);                                         /* head room: a ceiling clamps the lift */
+      const lift = e.y - y0;
+      if (lift > 1 / 64) {
+        const blocked = w.collideAxis(e, axis, d);                         /* the same move, from higher up */
+        if (!blocked) {
+          e.onGround = false;
+          w.collideAxis(e, 'y', -(lift + 0.002));                          /* settle down onto the tread */
+          const gain = e.y - y0;
+          ok = e.onGround && gain > 1 / 64 && gain <= STEP + 0.01 && !(w.inLiquid(e, 'water') || w.inLiquid(e, 'lava'));
+        }
+      }
+      if (ok) { MK.stats.up++; return 2; }
+      e[axis] = aB; e.y = yB; e.onGround = g0; MK.stats.refused++;         /* exactly the old result */
+      return 1;
+    };
+
+    stepBody = function (e, dt, w) {
+      if (!MK.on || !(e instanceof Player) || e.flying || e.dead || e.inWater || (e.sneak && !MK.cfg.sneak)) return sb0(e, dt, w);
+      const was = !!e.onGround && e.vy <= 0.01;                            /* standing at the start of the frame, not leaving the floor */
+      e.onGround = false; e.hitX = false; e.hitZ = false;
+      const steps = Math.max(1, Math.ceil(Math.max(Math.abs(e.vx), Math.abs(e.vy), Math.abs(e.vz)) * dt / 0.35)), sd = dt / steps;
+      for (let s = 0; s < steps; s++) {
+        const gr = was || e.onGround;
+        const rx = stepAxis(e, 'x', e.vx * sd, w, gr && e.vy <= 0.01);
+        if (rx === 1) { e.vx = 0; e.hitX = true; }
+        const gr2 = was || e.onGround;
+        const rz = stepAxis(e, 'z', e.vz * sd, w, gr2 && e.vy <= 0.01);
+        if (rz === 1) { e.vz = 0; e.hitZ = true; }
+        if (w.collideAxis(e, 'y', e.vy * sd)) e.vy = 0;
+      }
+      if (was && !e.onGround && e.vy <= 0 && !e.sneak && DOWN > 0) {       /* stairs down: stay on the floor when it is at most DOWN lower */
+        const y0 = e.y;
+        if (w.collideAxis(e, 'y', -DOWN) && e.onGround) { e.vy = 0; MK.stats.down++; } else { e.y = y0; e.onGround = false; }
+      }
+    };
+    undo.push(() => { stepBody = sb0; });
+    MK.on = true;
+
+    /* ------------------------------------------------------------ 2. private worlds for the self test / the Python proof */
+    const makeWorld = () => {
+      const CC = 2, w = new World(CC, 64); w.record = false;
+      for (let i = 0; i < CC; i++) for (let j = 0; j < CC; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; } w.installChunk(i, j, {blocks: bl, biomes: bi}); }
+      return w;
+    };
+    const mkPlayer = (w, x, y, z, yaw) => { const p = new Player(w); p.x = x; p.y = y; p.z = z; p.yaw = yaw; p.food = 20; p.health = 20; return p; };
+    const PX = -Math.PI / 2, NX = Math.PI / 2;                              /* yaw for +x / -x */
+    const run = (p, keys, secs, until) => {
+      const dt = 1 / 60, n = Math.round(secs * 60); let t = 0, air = 0, maxAir = 0, maxVy = 0;
+      for (let i = 0; i < n; i++) {
+        p.update(dt, keys); t = (i + 1) * dt;
+        if (!p.onGround) { air++; maxAir = Math.max(maxAir, air); } else air = 0;
+        maxVy = Math.max(maxVy, p.vy);
+        if (until && until(p)) break;
+      }
+      return {t, maxAir, maxVy};
+    };
+    const FWD = {f: true};
+    const row = (w, id, x0, x1, y) => { for (let x = x0; x <= x1; x++) w.set(x, y === undefined ? 10 : y, 5, id, 0); };
+    const walkRamp = (w, N, sid, x0, hold) => {
+      for (let k = 0; k < N; k++) w.set(x0 + k, 10 + k, 5, sid, 0);
+      const p = mkPlayer(w, x0 - 1.5, 10, 5.5, PX);
+      const r = run(p, hold || FWD, 10, q => q.x > x0 + N - 1 + 0.7);
+      return {p, r};
+    };
+
+    MK.probe = function (h16) {                                             /* one block of height h16/16 in front of a walker: did it get on top? */
+      const w = makeWorld(), keep = HH[B.COBBLE];
+      try {
+        HH[B.COBBLE] = h16 / 16; row(w, B.COBBLE, 8, 16);
+        const p = mkPlayer(w, 6.5, 10, 5.5, PX); run(p, FWD, 1.6);
+        return p.y > 10 + 1 / 64 && p.x > 8.0 ? 1 : 0;
+      } finally { HH[B.COBBLE] = keep; }
+    };
+
+    MK.measure = function () {
+      const out = {};
+      const stairId = (W.MK33 && W.MK33.on && W.MK33.stairs && W.MK33.stairs.length) ? W.MK33.stairs[0].id : 0;
+      const N = 10;
+      if (stairId) {                                                        /* a flight of 10 stairs, the space bar is never pressed */
+        const w = makeWorld(), a = walkRamp(w, N, stairId, 8);
+        out.stairs = {N, top: 10 + N, y: a.p.y, x: a.p.x, t: a.r.t, maxVy: a.r.maxVy, hp: a.p.health, speed: 4.3};
+        const w2 = makeWorld(); for (let k = 0; k < N; k++) w2.set(8 + k, 10 + k, 5, stairId, 0);   /* ... and down again */
+        const q = mkPlayer(w2, 8 + N - 1 + 0.75, 10 + N, 5.5, NX), rd = run(q, FWD, 12, p2 => p2.x < 6.5 && p2.onGround);
+        out.down = {y: q.y, x: q.x, t: rd.t, maxAir: rd.maxAir, hp: q.health};
+      }
+      const ws = makeWorld(); row(ws, B.SLAB_STONE, 8, 16);             /* slab */
+      const ps = mkPlayer(ws, 6.5, 10, 5.5, PX); run(ps, FWD, 1.5); out.slab = {y: ps.y, x: ps.x};
+      const ww = makeWorld(); row(ww, B.STONE, 8, 16);                  /* full block: still a wall ... */
+      const pw = mkPlayer(ww, 6.5, 10, 5.5, PX); run(pw, FWD, 1.5); out.wall = {y: pw.y, x: pw.x};
+      const pj = mkPlayer(ww, 6.5, 10, 5.5, PX); run(pj, {f: true, jump: true}, 1.5); out.jump = {y: pj.y, x: pj.x};   /* ... and the jump still gets over it */
+      const wf = makeWorld(); wf.set(8, 10, 5, B.SLAB_STONE, 0);             /* flying bodies are not assisted */
+      const pf = mkPlayer(wf, 6.5, 10.2, 5.5, PX); pf.flying = true; run(pf, FWD, 0.8); out.fly = {y: pf.y};
+      const wm = makeWorld(); wm.set(8, 10, 5, B.SLAB_STONE, 0);             /* a mob is not assisted */
+      const mob = {x: 7.2, y: 10, z: 5.5, hw: 0.3, h: 1.8, vx: 3, vy: 0, vz: 0, onGround: true}; for (let i = 0; i < 60; i++) stepBody(mob, 1 / 60, wm); out.mob = {x: mob.x, y: mob.y};
+      out.table = []; for (let h = 1; h <= 20; h++) out.table.push([h, MK.probe(h)]);
+      return out;
+    };
+
+    MK.baseline = function () {                                             /* the same flight with the assist switched off = exactly the v33 walker */
+      const stairId = (W.MK33 && W.MK33.on && W.MK33.stairs && W.MK33.stairs.length) ? W.MK33.stairs[0].id : 0;
+      if (!stairId) return null;
+      const was = MK.on; MK.on = false;
+      try { const a = walkRamp(makeWorld(), 10, stairId, 8); return {y: a.p.y, x: a.p.x, t: a.r.t}; } finally { MK.on = was; }
+    };
+    MK.aoTable = function () {                                              /* every (facing, face slot, vertex) of the upper step: the Python / NumPy reference must give the same shade */
+      const rows = [];
+      for (let d = 0; d < 4; d++) for (let q = 0; q < 5; q++) for (const lx of [0, 0.5, 1]) for (const ly of [0.5, 1]) for (const lz of [0, 0.5, 1]) rows.push([d, q, lx, ly, lz, MK.ao(d, q, lx, ly, lz)]);
+      return rows;
+    };
+
+    MK.selfTest = function () {
+      const m = MK.measure();
+      if (m.stairs) {
+        const s = m.stairs;
+        if (!(s.x > 8 + s.N - 1 + 0.5) || Math.abs(s.y - s.top) > 0.01) throw new Error('flight of ' + s.N + ' stairs not climbed without jumping: ' + JSON.stringify(s));
+        if (s.maxVy > 0.5) throw new Error('the climb used a jump (vy ' + s.maxVy + ')');
+        if (s.t > s.N / s.speed + 3) throw new Error('the climb is too slow: ' + s.t + ' s');
+        if (m.down.hp < 20 || !(m.down.x < 6.5) || Math.abs(m.down.y - 10) > 0.01) throw new Error('descent failed ' + JSON.stringify(m.down));
+      }
+      if (!(Math.abs(m.slab.y - 10.5) < 0.01 && m.slab.x > 8)) throw new Error('slab not climbed ' + JSON.stringify(m.slab));
+      if (!(m.wall.x < 8 - 0.3 + 0.01 && Math.abs(m.wall.y - 10) < 0.01)) throw new Error('a full block is not a wall any more ' + JSON.stringify(m.wall));
+      if (!(m.jump.y > 10.99 && m.jump.x > 8)) throw new Error('the jump no longer gets onto a full block ' + JSON.stringify(m.jump));
+      if (!(m.fly.y > 10.0)) throw new Error('flying changed ' + JSON.stringify(m.fly));
+      if (!(m.mob.x < 7.7 + 1e-6 && Math.abs(m.mob.y - 10) < 1e-6)) throw new Error('mobs changed ' + JSON.stringify(m.mob));
+      for (const [h, ok] of m.table) if (ok !== (MK.canStep(h / 16) ? 1 : 0)) throw new Error('step table row ' + h + '/16: page ' + ok + ' law ' + MK.canStep(h / 16));
+      return m;
+    };
+    const m = MK.selfTest();
+    REP.selfTest = true; REP.measure = m;
+
+    /* ------------------------------------------------------------ 3. contact shading of the stairs (the mesh itself is edited by exact-once anchors in the Python layer) */
+    REP.ao = !!CFG.aoMesh && AO < 0.999 && typeof W.MK33 === 'object' && W.MK33.on === true;
+    REP.ok = true;
+    if (typeof console !== 'undefined') console.info('[v34 Ascent] step ' + STEP + ' up / ' + DOWN + ' down | ' + (m.stairs ? ('10 stairs climbed without a jump in ' + m.stairs.t.toFixed(2) + ' s') : 'no stairs') + ' | wall, jump, flight, mobs unchanged | step table 20/20 | stair contact shading ' + (REP.ao ? 'on' : 'off'));
+  } catch (e) { rollback(e && e.message || e); }
+
+  MK.export = function () {
+    const out = {report: REP, cfg: MK.cfg, stats: MK.stats, measure: null, table: null};
+    try { if (MK.measure && REP.ok) { const m = MK.measure(); out.measure = m; out.table = m.table; out.baseline = MK.baseline(); out.aoTable = MK.aoTable(); } } catch (e) { out.error = String(e && e.message || e); }
+    return out;
+  };
+})();
+'''
+
+# exact-once anchors inside the v33 stair mesher (applied only when ALL are found exactly once; otherwise the assist runs without the shading)
+_AO_ANCHORS34 = [
+    ("vars", "const pts = [], us = [], vs = [];", "const pts = [], us = [], vs = [], aos = [];"),
+    ("corner", "pts.push([x + lx - x0, y + ly, z + lz - z0]); us.push(tileUV(tiles[f], u)); vs.push(tileV(tiles[f], v));",
+     "pts.push([x + lx - x0, y + ly, z + lz - z0]); us.push(tileUV(tiles[f], u)); vs.push(tileV(tiles[f], v)); aos.push((typeof MK34 === 'object' && MK34.on) ? MK34.ao(d, q, lx, ly, lz) : 1);"),
+    ("emit", "for (const k of [0, 1, 2, 0, 2, 3]) vtx(pts[k][0], pts[k][1], pts[k][2], us[k], vs[k], P);",
+     "for (const k of [0, 1, 2, 0, 2, 3]) vtx(pts[k][0], pts[k][1], pts[k][2], us[k], vs[k], aos[k] >= 0.999 ? P : ((pack(s / 15 * 255, bl / 15 * 255, F.sh * 255 * 0.94 * aos[k], f << 4) | 0x10000) >>> 0));"),
+]
+
+
+def step_rows34(step, n=20):
+    """The step law, pure Python reference: row h = obstacle height h/16 block -> 1 when a grounded walker gets on top of it."""
+    return [(h, 1 if (h > 0 and h / 16.0 <= step + 1e-9) else 0) for h in range(1, n + 1)]
+
+
+def ao_ref34(d, q, lx, ly, lz, a):
+    """Contact shade of one vertex of the upper half step (reference of MK34.ao)."""
+    if a >= 0.999 or ly > 0.5 + 1e-9:
+        return 1.0
+    if q == 2:
+        return a
+    if q in (3, 4):
+        c = lx if d < 2 else lz
+        return 1 - (1 - a) * 0.5 if abs(c - 0.5) < 1e-9 else 1.0
+    return 1.0
+
+
+def transform34(original, cfg):
+    """(patched page source, info).  Pure text -> text; raises ValueError when the page layout is not the expected one."""
+    cand, info = original, {"ao_mesh": False}
+    ao = float(cfg.get("AO", 0.78))
+    if ao < 0.999:
+        bad = [n for n, a, _b in _AO_ANCHORS34 if cand.count(a) != 1]
+        if bad:
+            say("v34 stair shading not armed: anchors %s not found exactly once (v33 stair mesher absent or changed) - the step assist itself does not need them" % bad)
+        else:
+            for _n, a, b in _AO_ANCHORS34:
+                cand = cand.replace(a, b, 1)
+            info["ao_mesh"] = True
+    data = {"step": float(cfg.get("STEP", 0.6)), "down": float(cfg.get("DOWN", 0.55)), "ao": ao, "sneak": bool(cfg.get("SNEAK", True)), "aoMesh": info["ao_mesh"]}
+    js = ASCENT34_JS.replace("/*__MK34_DATA__*/null", json.dumps(data, separators=(",", ":")))
+    if "'''" in js or '"""' in js or "</script" in js.lower():
+        raise ValueError("module text unsafe for embedding")
+    for need in ("function stepBody(", "class Player", "class World"):
+        if cand.count(need) != 1:
+            raise ValueError("page core layout unexpected: %r found x%d, wanted 1 (the engine changed)" % (need, cand.count(need)))
+    anchor = "\nboot();\n"
+    if cand.count(anchor) != 1:
+        raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+    cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+    return cand, info
+
+
+_CACHE34 = {}
+_PREV_PATCH_FOR_34 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_34(ns17, src)
+    if not CONFIG34.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE34:
+        return _CACHE34[key]
+    out = original
+    try:
+        cand, info = transform34(original, CONFIG34)
+        builtins.compile(cand, "mc-v34", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v34 Ascent layer: step up %.2f / glue down %.2f blocks (player only) | stair contact shading %s (x%.2f at the riser foot) | page JS syntax %s | the page self-tests a 10-stair flight at start-up and rolls back on any doubt" % (
+            CONFIG34["STEP"], CONFIG34["DOWN"], "on" if info["ao_mesh"] else "OFF", CONFIG34["AO"], "OK" if syntax else "not checked"))
+        out = cand
+    except Exception as exc:
+        say("v34 layer not applied (%s) -> the verified v33 game runs unchanged" % str(exc)[:240])
+    _CACHE34[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- independent proof: node runs the finished page, Python / NumPy / Numba / Polars / C / Rust re-derive the tables
+_C34 = r'''
+#include <stdio.h>
+int main(int argc, char **argv) {   /* step law twin: argv[1] = STEP; one line per obstacle height h/16, h = 1..20 */
+    double step = 0; if (argc < 2 || sscanf(argv[1], "%lf", &step) != 1) return 2;
+    for (int h = 1; h <= 20; h++) printf("%d\n", (h / 16.0 <= step + 1e-9) ? 1 : 0);
+    return 0;
+}
+'''
+
+_RS34 = r'''
+// v34 Ascent - Rust twin of the step law (std only): one line per obstacle height h/16, h = 1..20
+use std::env;
+fn main() {
+    let step: f64 = env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    for h in 1..=20 {
+        let ok = (h as f64) / 16.0 <= step + 1e-9;
+        println!("{}", if ok { 1 } else { 0 });
+    }
+}
+'''
+
+
+def _run_native34(work, name, src, step, kind):
+    """Compile + run one twin; returns the list of ints or None (tool missing / failed)."""
+    import shutil
+    path = os.path.join(work, name)
+    open(path, "w", encoding="utf-8").write(src)
+    exe = os.path.join(work, name.split(".")[0] + "_" + kind)
+    if kind == "c":
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            return None
+        cmd = [cc, "-O2", "-o", exe, path]
+    else:
+        rc = shutil.which("rustc") or (os.path.expanduser("~/.cargo/bin/rustc") if os.path.isfile(os.path.expanduser("~/.cargo/bin/rustc")) else None)
+        if not rc:
+            return None
+        cmd = [rc, "-O", "-o", exe, path]
+    if _sp32.run(cmd, stdout=_sp32.PIPE, stderr=_sp32.PIPE, timeout=120).returncode != 0:
+        return None
+    r = _sp32.run([exe, repr(float(step))], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=30)
+    return [int(x) for x in r.stdout.split()] if r.returncode == 0 else None
+
+
+def verify34(ns=None):
+    if not CONFIG34.get("ENABLED", True) or not CONFIG34.get("VERIFY", True):
+        return None
+    if EMSCRIPTEN:
+        say("v34 proof: the page self-tests the stair flight, slab, wall, jump, flight and mobs at start-up (see the browser console); the NumPy / Numba / Polars / C / Rust twins need node and run on Kaggle, not in a tab")
+        return None
+    t0 = time.time()
+    try:
+        import shutil
+        node, path = shutil.which("node"), _pages33()
+        if not node or not path:
+            say("v34 proof skipped (%s)" % ("no node" if not node else "page file not found"))
+            return None
+        html = open(path, encoding="utf-8").read()
+        body = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "function buildAtlas()" in s]
+        if not body or "MK34" not in body[0]:
+            say("v34 proof skipped (the page does not contain the v34 module)")
+            return None
+        body = body[0]
+        cut = body.rindex("\nboot();")
+        work = _tf32.mkdtemp(prefix="mk34_")
+        open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut] + "\nconsole.log('@@MK34' + JSON.stringify(MK34.export()));\n")
+        open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(STUB32_JS)
+        r = _sp32.run([node, os.path.join(work, "run.js"), os.path.join(work, "page.js")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=120)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK34")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        data = json.loads(line[-1][6:])
+        rep, problems, engines = data["report"], [], ["Python"]
+        if not rep.get("ok"):
+            problems.append("the step assist is OFF in the page: %s" % rep.get("why"))
+            say("v34 proof: %s" % "; ".join(problems))
+            return {"problems": problems}
+        step = float(CONFIG34["STEP"])
+        page_tab = [tuple(x) for x in (data.get("table") or [])]
+        ref = step_rows34(step)
+        if page_tab != ref:
+            problems.append("step table: page != Python law")
+        hs = [h for h, _ in ref]
+        want = [v for _, v in ref]
+        try:
+            import numpy as np
+            engines.append("NumPy")
+            h = np.arange(1, 21, dtype=np.float64)
+            npv = ((h / 16.0) <= step + 1e-9).astype(np.int64).tolist()
+            if npv != want:
+                problems.append("NumPy step table != Python")
+        except Exception:
+            np = None
+        ao_rows = data.get("aoTable") or []
+        a_ = float(CONFIG34["AO"])
+        refv = [ao_ref34(int(x[0]), int(x[1]), x[2], x[3], x[4], a_) for x in ao_rows]
+        if any(abs(x[5] - v) > 1e-12 for x, v in zip(ao_rows, refv)) or len(refv) != len(ao_rows):
+            problems.append("stair AO table: page != Python")
+        nshade = sum(1 for v in refv if v < 0.999)
+        if np is not None and ao_rows:
+            if float(np.abs(np.array([x[5] for x in ao_rows]) - np.array(refv)).max()) > 1e-12:
+                problems.append("stair AO table: page != NumPy")
+        if CONFIG34.get("NUMBA", True) and np is not None:
+            try:
+                from numba import njit
+
+                @njit(cache=False)
+                def _law34(hh, st):
+                    out = np.empty(hh.shape[0], dtype=np.int64)
+                    for i in range(hh.shape[0]):
+                        out[i] = 1 if (hh[i] / 16.0 <= st + 1e-9) else 0
+                    return out
+                nb = _law34(np.arange(1, 21, dtype=np.float64), step).tolist()
+                engines.append("Numba")
+                if nb != want:
+                    problems.append("Numba step table != Python")
+            except Exception:
+                pass
+        if CONFIG34.get("POLARS", True):
+            try:
+                import polars as pl
+                df = pl.DataFrame({"h": hs, "page": [v for _, v in page_tab] or want}).with_columns(((pl.col("h") / 16.0) <= step + 1e-9).cast(pl.Int64).alias("law"))
+                bad = df.filter(pl.col("law") != pl.col("page")).height
+                engines.append("Polars")
+                if bad:
+                    problems.append("Polars: %d step rows differ" % bad)
+            except Exception:
+                pass
+        if CONFIG34.get("NATIVE", True):
+            for kind, nm, src, label in (("c", "step34.c", _C34, "C"), ("rs", "step34.rs", _RS34, "Rust")):
+                try:
+                    got = _run_native34(work, nm, src, step, kind)
+                except Exception:
+                    got = None
+                if got is None:
+                    continue
+                engines.append(label)
+                if got != want:
+                    problems.append("%s step table != Python" % label)
+        # ---- physics: the flight of stairs
+        m, base = data.get("measure") or {}, data.get("baseline")
+        s, dn = m.get("stairs"), m.get("down")
+        line = "no stair blocks in the page"
+        if s:
+            dist = s["x"] - 6.5
+            flat = dist / s["speed"]
+            eff = flat / s["t"]
+            if eff < 0.85:
+                problems.append("the climb is slower than 85%% of flat walking (%.0f%%)" % (100 * eff))
+            if s["maxVy"] > 0.5:
+                problems.append("the flight was climbed with a jump")
+            if abs(s["y"] - s["top"]) > 0.01:
+                problems.append("flight not climbed to the top (y %.3f)" % s["y"])
+            if dn is None or dn["hp"] < 20 or abs(dn["y"] - 10) > 0.01 or dn["maxAir"] > 2:
+                problems.append("descent hopped / hurt: %s" % json.dumps(dn))
+            line = "10 stairs climbed in %.2f s with the space bar never pressed (flat ground %.2f s = %.0f%% of walking speed), walked down again without a hop (air frames %d)%s" % (
+                s["t"], flat, 100 * eff, dn["maxAir"] if dn else -1, " | v33 reference: the same walker is stuck at x=%.2f for %.0f s" % (base["x"], base["t"]) if base else "")
+            if base and base["x"] > 8:
+                problems.append("v33 reference walker was not stuck (x=%.2f): the baseline of the proof is wrong" % base["x"])
+        for nm, ok_ in (("slab", abs(m.get("slab", {}).get("y", 0) - 10.5) < 0.01), ("wall", abs(m.get("wall", {}).get("y", 0) - 10) < 0.01 and m.get("wall", {}).get("x", 99) < 7.71),
+                        ("jump", m.get("jump", {}).get("y", 0) > 10.99), ("fly", m.get("fly", {}).get("y", 0) > 10.0), ("mob", abs(m.get("mob", {}).get("y", 0) - 10) < 1e-6)):
+            if not ok_:
+                problems.append("physics check '%s' failed: %s" % (nm, json.dumps(m.get(nm))))
+        say("v34 proof: %s | slab climbed, full block still a wall, jump / flight / mobs unchanged | step table 20/20 rows (steps up to %.4f) | stair contact shading %d of %d vertices%s | engines: %s%s | %.1fs" % (
+            line, step, nshade, len(data.get("aoTable") or []), "" if rep.get("ao") else " (mesh hook off)", ", ".join(engines), (" | PROBLEMS: " + "; ".join(problems)) if problems else "", time.time() - t0))
+        return {"problems": problems, "engines": engines}
+    except Exception as e:
+        import traceback as _tb34
+        _tb34.print_exc()
+        say("v34 proof skipped (%s)" % str(e)[:200])
+        return None
+
+
+_RUN_V18_FOR_34 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_34()
+    verify34(ns)
+    return ns
+
+
+say("v34 preflight: v33 retained; Ascent = step-up / step-down for the player body (slabs, stairs, carpets walkable without jumping; full blocks still walls) + riser contact shading armed; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -12067,3 +12550,4 @@ NS30 = NS21  # v30 Confluence namespace alias (same run: the prewarm wraps patch
 NS31 = NS21  # v31 Aqua namespace alias (same run: the layer wraps patch_core18)
 NS32 = NS21  # v32 Distinct namespace alias
 NS33 = NS21  # v33 Verdant namespace alias (same run: the layer wraps patch_core18)
+NS34 = NS21  # v34 Ascent namespace alias (same run: the layer wraps patch_core18)
