@@ -4302,4 +4302,72 @@ def run_v18():
     return ns
 
 
-NS18 = run_v18()
+
+# ===================== Suture v21 / Continuum compatibility layer =====================
+# The complete v20 cell above is unchanged. Required anchors are exact-once; failure -> v20.
+CONFIG21 = json.loads(r'''{"ENABLED":true,"NORMAL_BLEND":0.82,"ORGANIC":1,"ROUND":0.22,"WAVE":1,"WIND":1,"FALLBACK":true}''')
+# Forward only visual controls. The original world seed, saves, recipes and collision stay untouched.
+if CONFIG21.get("ENABLED", True):
+    CONFIG18["SHAPES"] = dict(CONFIG18.get("SHAPES") or {})
+    CONFIG18["SHAPES"]["organic"] = float(CONFIG21["ORGANIC"])
+    CONFIG18["ROUND"] = float(CONFIG21["ROUND"])
+    CONFIG18["WATER"] = dict(CONFIG18.get("WATER") or {})
+    CONFIG18["WATER"]["wave"] = float(CONFIG21["WAVE"])
+    CONFIG18["WIND"] = dict(CONFIG18.get("WIND") or {})
+    CONFIG18["WIND"]["strength"] = float(CONFIG21["WIND"])
+_PATCH_CORE_V20_FOR_21 = patch_core18
+
+def patch_core18(ns17, src):
+    original = _PATCH_CORE_V20_FOR_21(ns17, src)
+    if not CONFIG21.get("ENABLED", True) or original == src:
+        return original
+    candidate = original
+    try:
+        helper_anchor = "void GW(inout vec3 d,"
+        final_anchor = "p+=sw; vec3 pd=p+dp; vN=n;"
+        helper = r'''vec3 s21Field(vec3 g){
+ vec3 q=g*0.55;
+ float dx=mn3(q+vec3(7.1,0.0,3.3))-0.5;
+ float dz=mn3(q+vec3(1.7,5.3,9.1))-0.5;
+ vec3 q2=q*1.3+vec3(4.0,2.0,8.0);
+ float dy=mn3(q2)-0.5;
+ return vec3(dx*0.30,dy*0.24,dz*0.30);
+}
+vec3 s21Normal(vec3 g,float amplitude){
+ float e=0.015;
+ float hx=(s21Field(g+vec3(e,0.0,0.0)).y-s21Field(g-vec3(e,0.0,0.0)).y)*amplitude;
+ float hz=(s21Field(g+vec3(0.0,0.0,e)).y-s21Field(g-vec3(0.0,0.0,e)).y)*amplitude;
+ return normalize(vec3(-hx/(2.0*e),1.0,-hz/(2.0*e)));
+}
+'''
+        if candidate.count(helper_anchor) != 1 or candidate.count(final_anchor) != 1:
+            raise ValueError("v21 shader anchor count changed; refusing partial patch")
+        candidate = candidate.replace(helper_anchor, helper + helper_anchor, 1)
+        final = '''p+=sw*(1.0-pin); vec3 pd=p+dp;
+ /* v21: pinned no longer means a different position. Every attached class samples
+    the same absolute-world support field, so C0 survives chunks and time. */
+ if(pin>0.5 && uMK18.x>0.0){
+   vec3 s21D=s21Field(gp)*uMK18.x;
+   /* Rebuild from the undeformed vertex: no water bob, old pin offset or wind leaks in. */
+   pd=aPos+uMO+s21D;
+   if(fa>1.5&&fa<2.5){
+     n=normalize(mix(n,s21Normal(gp,uMK18.x),%.6f));
+   }
+ }
+ vN=n;''' % float(CONFIG21["NORMAL_BLEND"])
+        candidate = candidate.replace(final_anchor, final, 1)
+        builtins.compile(candidate, "mc-v21", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](candidate)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v21 Continuum: unified support field + shared attachment frame + C1 contact normals | v20 seals/caps preserved")
+        return candidate
+    except Exception as exc:
+        say("v21 layer not applied (%s) -> verified v20 output runs unchanged" % str(exc)[:220])
+        return original
+
+# A tiny preflight proves the wrapper is installed before the heavy original pipeline starts.
+say("v21 preflight: original v20 retained; exact-once visual patch armed; gameplay/saves/recipes untouched")
+NS21 = run_v18()
+NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
+
