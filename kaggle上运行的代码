@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v24 "Hearth"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v23 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every v23 tool, shaders, visuals).
+#  v24 only gives a BEHAVIOUR to what v23 still left inert, and proves its rules first (Python / NumPy / Numba / Polars / C / Rust / JS):
+#    chest (double chest = 54 slots) / barrel / hopper / dispenser / dropper OPEN: left / right click, Shift quick-move, saved, spilled on break;  smoker + blast furnace open the furnace screen
+#    hopper: container above -> hopper -> container / furnace below, dropped items are sucked in        farmland: hydrated (water within 4) <-> dry, dries to dirt, trampled by falls, covered -> dirt
+#    hoe / shovel / seeds / bone meal aim THROUGH tall grass and flowers to the soil under them (the plant used to take the click)
+#  Switch: CONFIG24["ENABLED"] = False  ->  exactly v23.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v23 "Forge"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v22 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, shaders, visuals).
 #  v23 only gives a BEHAVIOUR to the tools that v22 had registered as inert items, and proves its numbers first (Python / NumPy / Numba / Polars / C / Rust / JS).
@@ -6332,9 +6342,708 @@ def patch_core18(ns17, src):
     return out
 
 
+# ===================== v24 "Hearth" - containers open, farmland lives, tools reach the ground (appended layer) =====================
+# Everything above this line (v11 core + v12..v23) is byte-for-byte the v23 cell.  v23 gave a behaviour to the tools, but the catalogue's CONTAINERS (chest, barrel, hopper,
+# dispenser, dropper, smoker, blast furnace) were still decoration: right-click did nothing, nothing could be stored.  Farmland had one state and could never dry out,
+# and a hoe / shovel / seed aimed at tall grass hit the PLANT instead of the soil under it.  v24 fixes exactly that - deeper, not bigger: one JS module, hooks that wrap
+# (never replace) the old functions, and the two rules it depends on are PROVEN first:
+#   rule A  farmland hydration (water within 4 blocks, same level or one above)  : Python loops == NumPy (vectorised) == Numba prange == C == Rust == the PAGE (JS)
+#   rule B  quick-move / merge-then-fill stack transfer (items never lost or duplicated) : Python == NumPy conservation law == the PAGE (JS)
+#   Polars (Rust) summarises the hydration volume;  C and Rust are compiled on the spot (skipped silently when no compiler exists, e.g. inside the browser simulator).
+#   The page repeats both audits with its own code at start-up; any difference => the whole v24 module rolls back and v23 runs exactly as before.
+#   Switch: CONFIG24["ENABLED"] = False  ->  exactly v23.        CONFIG24["NATIVE"] = False  ->  skip the C / Rust twins.
+CONFIG24 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true}''')
+
+HEARTH24_JS = r'''/* ---- 11_hearth24.js : MineKaggle v24 "Hearth" - containers that OPEN, farmland that lives, tools that reach the ground ----
+   Additive and transactional, exactly like v22 / v23.  Nothing that already worked is changed: every hook WRAPS the previous function and calls it.
+     1. containers : chest (27, two side by side = 54), barrel, hopper (5), dispenser, dropper (9) open a real storage screen (left / right click, Shift = quick move),
+                     the contents survive saves + exported saves, drop when the block breaks / explodes, hoppers move items (above -> hopper -> below, drops are sucked in)
+                     smoker + blast furnace open the furnace screen (the old furnace engine smelts in them)
+     2. farmland   : hydrated (water within 4 blocks, same level or one above - the Minecraft rule) <-> dry, dry bare farmland dries back to dirt, a block on top turns it to dirt,
+                     landing on it from a height tramples it; seeds / bone meal / crops accept both variants
+     3. tools      : hoe / shovel / seeds / bone meal aimed at tall grass or a flower now reach the soil UNDER it (before, the plant took the click and nothing happened)
+   Order of work (any failure => full rollback of this module, v23 runs exactly as before):
+     audit A  hydration rule  : the page recomputes a 20x5x20 random volume with the same LCG; FNV-1a must equal Python / NumPy / Numba / C / Rust
+     audit B  quick-move rule : 48 random inventories pushed into a chest; FNV-1a must equal Python and the stack-conservation law must hold
+     register -> hooks -> self check                                                                                                                      */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK24 = {on: false, st: {}, err: 0, wet: null, api: {}};
+  const REP = MK.report = {ok: false, why: '', audit: null, containers: 0, wet: false, features: []};
+  const DATA = /*__MK24_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollback = why => { while (undo.length) { try { undo.pop()(); } catch (e) {} } MK.on = false; W.__MK24_WET = undefined; REP.ok = false; REP.why = String(why); console.warn('[v24 Hearth] rolled back: ' + REP.why); };
+
+  try {
+    if (!(W.MK23 && W.MK23.on && W.MK23.ids && W.MK23.blocksOn)) throw new Error('v23 Forge is not active (nothing to build on)');
+    const K = DATA.ids, M23 = W.MK23.ids, FARM = M23.FARM, WHEAT = M23.WHEAT;
+
+    /* ============================================================ audits (pure functions first, the game uses the SAME functions) */
+    const fnv = arr => { let h = 0x811C9DC5; for (let i = 0; i < arr.length; i++) { const v = arr[i] | 0; for (let k = 0; k < 4; k++) { h ^= (v >>> (8 * k)) & 255; h = Math.imul(h, 16777619); } } return h >>> 0; };
+    const lcg = seed => { let s = seed >>> 0; return () => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return s >>> 16; }; };
+    /* Minecraft rule: a farmland block is hydrated when water is within 4 blocks horizontally, on its own level or on the level above */
+    const hydrated = (waterAt, x, y, z) => {
+      for (let dy = 0; dy <= 1; dy++) for (let dz = -4; dz <= 4; dz++) for (let dx = -4; dx <= 4; dx++) if (waterAt(x + dx, y + dy, z + dz)) return 1;
+      return 0;
+    };
+    const HX = DATA.hx, HY = DATA.hy, HZ = DATA.hz;
+    const hvol = new Uint8Array(HX * HY * HZ); { const r = lcg(DATA.hseed); for (let i = 0; i < hvol.length; i++) { const v = r() % 1000; hvol[i] = v < 12 ? 1 : v < 312 ? 2 : v < 552 ? 3 : 0; } }
+    const hwater = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < HX && y < HY && z < HZ && hvol[(y * HZ + z) * HX + x] === 1;
+    const hout = []; for (let y = 0; y < HY; y++) for (let z = 0; z < HZ; z++) for (let x = 0; x < HX; x++) hout.push(hvol[(y * HZ + z) * HX + x] === 2 ? hydrated(hwater, x, y, z) : -1);
+    const hh = fnv(hout);
+    if (hh !== (DATA.hhash >>> 0)) throw new Error('hydration FNV ' + hh.toString(16) + ' != ' + (DATA.hhash >>> 0).toString(16));
+
+    const msx = id => id % 7 === 0 ? 1 : id % 5 === 0 ? 16 : 64;           /* audit stack table (the game passes the real maxStack) */
+    /* merge into equal stacks first, then fill empty slots; mutates `st`, returns what did not fit */
+    const pushRange = (arr, lo, hi, st, ms) => {
+      const m = ms(st.id);
+      if (m > 1) for (let k = lo; k < hi && st.n > 0; k++) { const d = arr[k]; if (d && d.id === st.id && d.n < m) { const t = Math.min(st.n, m - d.n); d.n += t; st.n -= t; } }
+      for (let k = lo; k < hi && st.n > 0; k++) if (!arr[k]) { const t = Math.min(m, st.n); arr[k] = {id: st.id, n: t, d: st.d}; st.n -= t; }
+      return st.n;
+    };
+    const tout = []; let conserved = true;
+    { const r = lcg(DATA.tseed);
+      for (let tr = 0; tr < DATA.trials; tr++) {
+        const inv = [], ch = [], tot = {};
+        for (let i = 0; i < 36; i++) { if (r() % 100 < 30) inv.push(null); else { const id = 1 + r() % 12, n = 1 + r() % msx(id); inv.push({id, n, d: 0}); tot[id] = (tot[id] || 0) + n; } }
+        for (let i = 0; i < 27; i++) { if (r() % 100 < 60) ch.push(null); else { const id = 1 + r() % 12, n = 1 + r() % msx(id); ch.push({id, n, d: 0}); tot[id] = (tot[id] || 0) + n; } }
+        for (let i = 0; i < 36; i++) { const s = inv[i]; if (!s) continue; const left = pushRange(ch, 0, 27, s, msx); inv[i] = left > 0 ? s : null; }
+        const now = {};
+        for (const arr of [inv, ch]) for (const s of arr) { if (s) { now[s.id] = (now[s.id] || 0) + s.n; if (s.n < 1 || s.n > msx(s.id)) conserved = false; } tout.push(s ? s.id : 0, s ? s.n : 0); }
+        for (const k in tot) if (now[k] !== tot[k]) conserved = false;
+        for (const k in now) if (now[k] !== tot[k]) conserved = false;
+      } }
+    const th = fnv(tout);
+    if (!conserved) throw new Error('quick-move rule loses or creates items');
+    if (th !== (DATA.thash >>> 0)) throw new Error('quick-move FNV ' + th.toString(16) + ' != ' + (DATA.thash >>> 0).toString(16));
+    REP.audit = {hydration: {cells: hout.length, fnv: hh.toString(16)}, quickMove: {trials: DATA.trials, fnv: th.toString(16)}, python: [(DATA.hhash >>> 0).toString(16), (DATA.thash >>> 0).toString(16)], conserved};
+
+    /* ============================================================ helpers */
+    const rnd = Math.random;
+    const MS = id => maxStack(id);
+    const push = (arr, st) => pushRange(arr, 0, arr.length, st, MS);
+    const itemsIn = c => c.slots.some(Boolean);
+
+    /* ============================================================ A. wet farmland (a second block id; v23's soil checks were widened to accept it) */
+    let WET = null;
+    if (DATA.wetId !== null && DATA.wetId !== undefined) {
+      try {
+        const id = DATA.wetId; if (BL[id]) throw new Error('id taken');
+        if (TILE_NAMES.length + 1 > 256) throw new Error('tile atlas full');
+        const T0 = TILE_NAMES.length, name = 'x24_wet';
+        TILE_NAMES.push(name); T[name] = TILE_NAMES.length - 1;
+        PAINT[name] = (x, y) => { const f = (y & 3) === 1 || (y & 3) === 2; return col(f ? 40 : 62, f ? 26 : 40, f ? 15 : 24, 7, x, y, 241); };
+        def(id, '湿润的耕地', {t: [T.dirt, T.dirt, T[name], T.dirt, T.dirt, T.dirt], co: true, hd: 0.6, tl: 'shovel', snd: 'grass', dr: B.DIRT});
+        const b = BL[id];
+        OPAQUE[id] = b.op && b.sh === 0 ? 1 : 0; SOLID[id] = b.so ? 1 : 0; EMIT[id] = b.em; SHAPE[id] = b.sh; TCUBE[id] = b.tc ? 1 : 0; HH[id] = b.hh; TARGET[id] = 1; LBLOCK[id] = OPAQUE[id];
+        undo.push(() => { BL[id] = null; OPAQUE[id] = SOLID[id] = LBLOCK[id] = EMIT[id] = SHAPE[id] = TCUBE[id] = TARGET[id] = 0; HH[id] = 1; REPL[id] = 0; delete PAINT[name]; delete T[name]; TILE_NAMES.length = T0; });
+        REPL[id] = 0; WET = id; W.__MK24_WET = id; MK.wet = id; REP.wet = true;
+      } catch (e) { console.warn('[v24] wet farmland off: ' + e.message); WET = null; W.__MK24_WET = undefined; }
+    }
+    const isSoil = id => id === FARM || (WET !== null && id === WET);
+    const isCrop = id => id >= WHEAT[0] && id <= WHEAT[3];
+
+    /* ============================================================ B. containers */
+    const CONT = {};                                           /* block id -> {key, size, cols, name} */
+    for (const [key, size, cols, name] of DATA.cont) { const id = K[key]; if (id === undefined || id >= 256 || !BL[id]) throw new Error('container block missing: ' + key); CONT[id] = {key, size, cols, name}; }
+    const FURN = new Set(DATA.furn.map(k => K[k]).filter(id => id !== undefined && id < 256 && BL[id]));
+    const CHEST = K.chest, HOPPER = K.hopper;
+    const CT = new Map();                                      /* "gx,y,gz" -> {id, gx, y, gz, slots}  (global x / z: survives world re-centering) */
+    const gk = (x, y, z) => { const w = G.world; return (x + w.ox) + ',' + y + ',' + (z + w.oz); };
+    const spill = (c, x, y, z) => { for (const s of c.slots) if (s) G.dropItem(x + 0.5, y + 0.5, z + 0.5, s.id, s.n, s.d); c.slots.fill(null); };
+    const getC = (x, y, z, create) => {
+      const w = G.world, id = w.get(x, y, z), spec = CONT[id]; if (!spec) return null;
+      const k = gk(x, y, z); let c = CT.get(k);
+      if (c && c.id !== id) { spill(c, x, y, z); CT.delete(k); c = null; }
+      if (!c && create) { c = {id, gx: x + w.ox, y, gz: z + w.oz, slots: new Array(spec.size).fill(null)}; CT.set(k, c); }
+      return c || null;
+    };
+    const partnerOf = (x, y, z) => {                           /* double chest: the neighbouring chest on the X or Z axis */
+      const w = G.world; if (w.get(x, y, z) !== CHEST) return null;
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (w.get(x + dx, y, z + dz) === CHEST) return [x + dx, z + dz];
+      return null;
+    };
+    const blockedTop = (x, y, z) => { const id = G.world.get(x, y + 1, z); return !!OPAQUE[id] && !!SOLID[id]; };
+    function openContainer(x, y, z) {
+      const w = G.world, id = w.get(x, y, z), spec = CONT[id];
+      if (id === CHEST && blockedTop(x, y, z)) { HUD.toast('箱子上方有方块挡住了，打不开', 1600); G.sfx('click', 0.3); return true; }
+      const main = getC(x, y, z, true); let parts = [main], title = spec.name;
+      if (id === CHEST) { const pr = partnerOf(x, y, z); if (pr && !blockedTop(pr[0], y, pr[1])) { const other = getC(pr[0], y, pr[1], true); if (other) { parts = (main.gx + main.gz * 1e6 <= other.gx + other.gz * 1e6) ? [main, other] : [other, main]; title = '大型箱子'; } } }
+      G.sfx('dig_wood', 0.35); G.sfx('click', 0.35);
+      SCR.open('chest', {title, parts, cols: spec.cols});
+      MK.st.opened++;
+      return true;
+    }
+    function openFurnaceLike(x, y, z) { SCR.open('furnace', getFurnace(x, y, z)); G.sfx('click', 0.35); return true; }
+
+    /* --- screen: the old SCR.render only knows craft / furnace / inventory -> a 'chest' type is drawn here (everything else is delegated untouched) */
+    const rd0 = SCR.render;
+    SCR.render = function () {
+      if (this.type !== 'chest') return rd0.call(this);
+      if (!G.screenOpen) return; this._rq = false;
+      const root = $('screen'), inv = G.inv, ct = this.furnace; this.recalc();
+      const panel = el('div', 'panel'); panel.style.maxHeight = '96vh'; panel.style.overflowY = 'auto';
+      panel.appendChild(el('div', 'ptitle', '<span>' + ct.title + '</span>'));
+      for (const part of ct.parts) {
+        const g = el('div', 'igrid'); g.style.gridTemplateColumns = 'repeat(' + ct.cols + ',42px)'; g.style.width = 'max-content'; g.style.margin = '0 auto 6px';
+        for (let i = 0; i < part.slots.length; i++) g.appendChild(this.slot(part.slots, i));
+        panel.appendChild(g);
+      }
+      panel.appendChild(el('div', 'ptitle', '<span style="font-size:13px;opacity:.8">背包</span>'));
+      const invg = el('div', 'igrid'); for (let i = 9; i < 36; i++) invg.appendChild(this.slot(inv.slots, i));
+      const hot = el('div', 'igrid hot'); for (let i = 0; i < 9; i++) hot.appendChild(this.slot(inv.slots, i));
+      panel.append(invg, hot);
+      const old = root.querySelector('.panel'); if (old) root.replaceChild(panel, old); else root.insertBefore(panel, root.firstChild);
+      const bk = root.querySelector('.rbook'); if (bk) bk.remove(); this.bookKey = null; this.bookUI = null;
+      this.renderCursor();
+    };
+    undo.push(() => { SCR.render = rd0; });
+    const sc0 = slotClick;
+    slotClick = function (arr, i, btn, shift, kind) {
+      if (MK.on && SCR.type === 'chest' && shift && !kind && arr[i]) {
+        const s = arr[i], ct = SCR.furnace;
+        if (arr === G.inv.slots) { for (const part of ct.parts) { if (push(part.slots, s) <= 0) break; } arr[i] = s.n > 0 ? s : null; }
+        else { const left = G.inv.add(s.id, s.n, s.d); if (left > 0) s.n = left; else arr[i] = null; }
+        MK.st.moves++; G.sfx('click', 0.25); G.invChanged(); return;
+      }
+      return sc0(arr, i, btn, shift, kind);
+    };
+    undo.push(() => { slotClick = sc0; });
+
+    /* --- persistence: a side key (cheap, every save) + the exported save file */
+    const serial = () => { const out = []; for (const c of CT.values()) if (itemsIn(c) || c.id === HOPPER) out.push([c.gx, c.y, c.gz, c.id, c.slots.map(s => s ? [s.id, s.n, s.d | 0] : 0)]); return out; };
+    const restore = list => {
+      CT.clear();
+      for (const e of list || []) { try { const [gx, y, gz, id, sl] = e; if (!CONT[id]) continue; const size = CONT[id].size, slots = new Array(size).fill(null); for (let i = 0; i < size && i < sl.length; i++) if (sl[i]) slots[i] = {id: sl[i][0], n: sl[i][1], d: sl[i][2]}; CT.set(gx + ',' + y + ',' + gz, {id, gx, y, gz, slots}); } catch (er) {} }
+    };
+    const sideKey = () => { try { return G.saveKey() + '.mk24'; } catch (e) { return 'mk24.containers'; } };
+    const gs0 = G.save;
+    G.save = function (toast) {
+      gs0.call(G, toast);
+      if (!MK.on || !G.playing) return;
+      try { const list = serial(); if (G.lastSave) G.lastSave.containers = list; localStorage.setItem(sideKey(), JSON.stringify(list)); } catch (e) {}
+    };
+    undo.push(() => { G.save = gs0; });
+    const sg0 = G.startGame;
+    G.startGame = function (mode, load) { CT.clear(); return sg0.call(this, mode, load); };
+    undo.push(() => { G.startGame = sg0; });
+    const ap0 = G.applySave;
+    G.applySave = function (d) {
+      let list = d && d.containers; if (!list) { try { list = JSON.parse(localStorage.getItem(sideKey()) || 'null'); } catch (e) { list = null; } }
+      restore(list); return ap0.call(this, d);
+    };
+    undo.push(() => { G.applySave = ap0; });
+
+    /* --- breaking a container (or an explosion removing it) spills the contents */
+    const bb0 = G.breakBlock;
+    G.breakBlock = function (x, y, z) {
+      if (MK.on) { try {
+        const w = G.world, id = w.get(x, y, z);
+        if (CONT[id]) { const k = gk(x, y, z), c = CT.get(k); if (c) { spill(c, x, y, z); CT.delete(k); } }
+        else if (FURN.has(id)) { const k = w.idx(x, y, z), f = w.furnaces.get(k); if (f) { f.slots.forEach(s => { if (s) G.dropItem(x + 0.5, y + 0.5, z + 0.5, s.id, s.n, s.d); }); w.furnaces.delete(k); } }
+      } catch (e) { MK.err++; } }
+      return bb0.call(this, x, y, z);
+    };
+    undo.push(() => { G.breakBlock = bb0; });
+
+    /* ============================================================ C. using blocks / items (right click) */
+    const HOES = new Set(DATA.hoes.map(k => K[k])), SHOVELS = new Set(); for (let t = 0; t < 5; t++) SHOVELS.add(I.TOOL0 + t * 4 + 2);
+    const SEEDS = K.wheat_seeds, BONE = K.bone_meal;
+    const isPlant = id => id !== 0 && !!REPL[id] && !isLiquid(id) && !SOLID[id];
+    const SOIL_UNDER = id => id === B.GRASS || id === B.DIRT || isSoil(id) || id === M23.PATH;
+    /* a plant on top of the soil takes the crosshair: aim through it to the block under it, for the tools that work on soil */
+    function retarget() {
+      const t = G.target, w = G.world, held = G.inv.held(); if (!t) return null;
+      if (!(HOES.has(held) || SHOVELS.has(held) || held === SEEDS || held === BONE)) return null;
+      if (!isPlant(t.id)) return null;
+      if (isCrop(t.id)) return null;
+      const below = w.get(t.x, t.y - 1, t.z); if (!SOIL_UNDER(below)) return null;
+      const old = t; G.target = Object.assign({}, t, {y: t.y - 1, id: below, nx: 0, ny: 1, nz: 0}); return old;
+    }
+    function refreshSoil(x, y, z, noDecay) {                              /* hydrated <-> dry, dry & bare -> dirt, covered -> dirt */
+      const w = G.world, id = w.get(x, y, z); if (!isSoil(id) || WET === null) return false;
+      const above = w.get(x, y + 1, z);
+      if (above !== 0 && OPAQUE[above] && SOLID[above]) { w.set(x, y, z, B.DIRT); return true; }
+      const hyd = hydrated((a, b, c) => isWater(w.get(a, b, c)), x, y, z);
+      if (hyd && id === FARM) { w.set(x, y, z, WET); return true; }
+      if (!hyd && id === WET) { w.set(x, y, z, FARM); return true; }
+      if (!hyd && id === FARM && !noDecay && !isCrop(above) && rnd() < 0.5) { w.set(x, y, z, B.DIRT); return true; }
+      return false;
+    }
+    const use0 = useItemOrPlace;
+    useItemOrPlace = function () {
+      if (!MK.on) return use0();
+      const p = G.player, t = G.target;
+      try {
+        if (t && !p.sneak) {
+          if (CONT[t.id]) { openContainer(t.x, t.y, t.z); return; }
+          if (FURN.has(t.id)) { openFurnaceLike(t.x, t.y, t.z); return; }
+        }
+      } catch (e) { MK.err++; console.warn('[v24] open', e); }
+      let old = null; try { old = retarget(); } catch (e) { MK.err++; }
+      const had = !!G.target, sx = had ? G.target.x : 0, sy = had ? G.target.y : 0, sz = had ? G.target.z : 0;
+      try { use0(); } finally { if (old) G.target = old; }
+      try { if (had && WET !== null) refreshSoil(sx, sy, sz, true); } catch (e) { MK.err++; }
+    };
+    undo.push(() => { useItemOrPlace = use0; });
+    const tp0 = tryPlace;
+    tryPlace = function () {
+      const held = G.inv.held(), t = G.target, r = tp0();
+      if (r && MK.on && held === HOPPER && t) { const w = G.world; for (const c of [[t.x + t.nx, t.y + t.ny, t.z + t.nz], [t.x, t.y, t.z]]) if (w.get(c[0], c[1], c[2]) === HOPPER) { getC(c[0], c[1], c[2], true); break; } }
+      return r;
+    };
+    undo.push(() => { tryPlace = tp0; });
+
+    /* ============================================================ D. per-frame logic */
+    Object.assign(MK.st, {t: 0, opened: 0, moves: 0, hop: 0, airY: -1e9, wasGround: true, trampled: 0, hyd: 0, dry: 0, reverted: 0});
+    function hoppers() {
+      const w = G.world, p = G.player; let moved = 0;
+      for (const c of Array.from(CT.values())) {
+        if (c.id !== HOPPER) continue;
+        const x = c.gx - w.ox, y = c.y, z = c.gz - w.oz;
+        if (Math.abs(x - p.x) > 44 || Math.abs(z - p.z) > 44 || w.get(x, y, z) !== HOPPER) continue;
+        const up = getC(x, y + 1, z, false), upId = w.get(x, y + 1, z);
+        if (up) {                                                /* pull one item from the container above */
+          for (let i = 0; i < up.slots.length; i++) { const s = up.slots[i]; if (!s) continue; const one = {id: s.id, n: 1, d: s.d}; if (push(c.slots, one) === 0) { s.n--; if (s.n <= 0) up.slots[i] = null; moved++; } break; }
+        } else if (!CONT[upId]) {                                /* suck dropped items from the cell above */
+          for (const d of G.drops) { if (d.dead || Math.floor(d.x) !== x || Math.floor(d.z) !== z || d.y < y + 0.9 || d.y > y + 2.1) continue; const st = {id: d.id, n: d.n, d: d.d}; const left = push(c.slots, st); if (left < d.n) { moved += d.n - left; d.n = left; if (left <= 0) d.dead = true; } break; }
+        }
+        if (c.slots.some(Boolean)) {                             /* push one item into the block below (container or furnace) */
+          const bid = w.get(x, y - 1, z), dn = CONT[bid] ? getC(x, y - 1, z, true) : null;
+          for (let i = 0; i < c.slots.length; i++) {
+            const s = c.slots[i]; if (!s) continue;
+            if (dn && dn !== c) { const one = {id: s.id, n: 1, d: s.d}; if (push(dn.slots, one) === 0) { s.n--; if (s.n <= 0) c.slots[i] = null; moved++; break; } }
+            else if (bid === B.FURNACE || bid === B.FURNACE_ON || FURN.has(bid)) { const f = getFurnace(x, y - 1, z), tgt = SMELT[s.id] !== undefined ? 0 : fuelOf(s.id) > 0 ? 1 : -1; if (tgt >= 0) { const d = f.slots[tgt]; if (!d || (d.id === s.id && d.n < MS(s.id))) { f.slots[tgt] = d ? {id: d.id, n: d.n + 1, d: d.d} : {id: s.id, n: 1, d: s.d}; s.n--; if (s.n <= 0) c.slots[i] = null; moved++; break; } } }
+          }
+        }
+      }
+      if (moved) { MK.st.hop += moved; if (G.screenOpen && SCR.type === 'chest') SCR.request(); }
+    }
+    function gc() {                                              /* containers whose block vanished (explosion, creative removal) spill their items */
+      const w = G.world, p = G.player;
+      for (const [k, c] of Array.from(CT.entries())) {
+        const x = c.gx - w.ox, y = c.y, z = c.gz - w.oz;
+        if (Math.abs(x - p.x) > 30 || Math.abs(z - p.z) > 30 || !w.inb(x, y, z)) continue;
+        if (w.get(x, y, z) !== c.id) { spill(c, x, y, z); CT.delete(k); }
+      }
+    }
+    function tick(dt) {
+      const S = MK.st, p = G.player, w = G.world;
+      S.t += dt; if (S.t >= 0.4) { S.t = 0; if (CT.size) { hoppers(); gc(); } }
+      if (WET === null || G.paused) return;
+      /* landing on farmland tramples it (Minecraft: a fall of more than ~0.5 block) */
+      if (!p.onGround) { S.airY = Math.max(S.airY, p.y); S.wasGround = false; }
+      else { if (!S.wasGround && S.airY - p.y > 0.7 && !p.flying) { const bx = Math.floor(p.x), by = Math.floor(p.y - 0.2), bz = Math.floor(p.z), id = w.get(bx, by, bz); if (isSoil(id) && rnd() < Math.min(1, 0.3 + (S.airY - p.y) * 0.25)) { w.set(bx, by, bz, B.DIRT); if (isCrop(w.get(bx, by + 1, bz))) { w.set(bx, by + 1, bz, 0); } S.trampled++; G.sfx('dig_grass', 0.4); } } S.wasGround = true; S.airY = -1e9; }
+      /* random ticks of the soil near the player */
+      const n = Math.min(90, Math.ceil(1100 * dt)), px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
+      for (let i = 0; i < n; i++) {
+        const x = px + ((rnd() * 33) | 0) - 16, z = pz + ((rnd() * 33) | 0) - 16, y = py + ((rnd() * 17) | 0) - 8, id = w.get(x, y, z);
+        if (id === FARM || id === WET) { const was = id; if (refreshSoil(x, y, z)) { const now = w.get(x, y, z); if (now === WET) S.hyd++; else if (now === B.DIRT) S.reverted++; else if (was === WET) S.dry++; } }
+      }
+    }
+    const wu0 = World.prototype.update;
+    World.prototype.update = function (dt) {
+      wu0.call(this, dt);
+      if (MK.on && this === G.world && G.player && !G.paused) { try { tick(dt); } catch (e) { MK.err++; if (MK.err < 4) console.warn('[v24] tick', e); if (MK.err > 40) { MK.on = false; HUD.toast('v24 容器 / 耕地引擎出错已停用（v23 正常运行）', 4000); } } }
+    };
+    undo.push(() => { World.prototype.update = wu0; });
+
+    /* ============================================================ testing surface */
+    Object.assign(MK.api, {CT, CONT, open: openContainer, getC, push, pushRange, hydrated, refreshSoil, serial, restore, hoppers, tick, gc, ids: {WET, FARM, CHEST, HOPPER}, retarget});
+    MK.on = true; REP.ok = true; REP.containers = Object.keys(CONT).length + FURN.size;
+    REP.features = ['chest', 'double-chest', 'barrel', 'hopper', 'dispenser', 'dropper', 'smoker', 'blast-furnace', 'quick-move', 'container-saves', 'container-spill'].concat(WET !== null ? ['farmland-moisture', 'dry-revert', 'trample'] : []).concat(['aim-through-plants']);
+    console.info('[v24 Hearth] ' + REP.features.length + ' behaviours live | hydration grid ' + hout.length + ' cells FNV ' + hh.toString(16) + ' == Python/C/Rust | quick-move ' + DATA.trials + ' trials FNV ' + th.toString(16) + ' == Python | wet farmland ' + (WET !== null ? 'id ' + WET : 'off'));
+  } catch (e) { rollback(e && e.message || e); }
+})();
+'''
+
+H24 = {"hx": 20, "hy": 5, "hz": 20, "hseed": 24024, "tseed": 2424, "trials": 48}
+CONT24 = [["chest", 27, 9, "箱子"], ["barrel", 27, 9, "木桶"], ["hopper", 5, 5, "漏斗"], ["dispenser", 9, 3, "发射器"], ["dropper", 9, 3, "投掷器"]]
+FURN24 = ["smoker", "blast_furnace"]
+_SPEC24 = []
+
+AUDIT24_C = r'''
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+static uint32_t s;
+static uint32_t rn(void) { s = s * 1103515245u + 12345u; return s >> 16; }
+int main(void) {
+    const int X = @X@, Y = @Y@, Z = @Z@;
+    uint8_t *v = (uint8_t *)malloc((size_t)X * Y * Z);
+    s = @SEED@u;
+    for (int i = 0; i < X * Y * Z; i++) { uint32_t r = rn() % 1000; v[i] = r < 12 ? 1 : r < 312 ? 2 : r < 552 ? 3 : 0; }
+    uint32_t h = 0x811C9DC5u; long n = 0;
+    for (int y = 0; y < Y; y++) for (int z = 0; z < Z; z++) for (int x = 0; x < X; x++) {
+        int val = -1;
+        if (v[(y * Z + z) * X + x] == 2) {
+            n++; val = 0;
+            for (int dy = 0; dy <= 1 && !val; dy++) for (int dz = -4; dz <= 4 && !val; dz++) for (int dx = -4; dx <= 4; dx++) {
+                int a = x + dx, b = y + dy, c = z + dz;
+                if (a >= 0 && b >= 0 && c >= 0 && a < X && b < Y && c < Z && v[(b * Z + c) * X + a] == 1) { val = 1; break; }
+            }
+        }
+        uint32_t u = (uint32_t)val;
+        for (int k = 0; k < 4; k++) { h ^= (u >> (8 * k)) & 255u; h *= 16777619u; }
+    }
+    printf("%u %ld\n", h, n);
+    return 0;
+}
+'''
+
+AUDIT24_RS = r'''
+fn main() {
+    let (x_n, y_n, z_n): (i32, i32, i32) = (@X@, @Y@, @Z@);
+    let mut s: u32 = @SEED@;
+    let mut v = vec![0u8; (x_n * y_n * z_n) as usize];
+    for i in 0..v.len() {
+        s = s.wrapping_mul(1103515245).wrapping_add(12345);
+        let r = (s >> 16) % 1000;
+        v[i] = if r < 12 { 1 } else if r < 312 { 2 } else if r < 552 { 3 } else { 0 };
+    }
+    let mut h: u32 = 0x811C9DC5;
+    let mut n: i64 = 0;
+    for y in 0..y_n { for z in 0..z_n { for x in 0..x_n {
+        let mut val: i32 = -1;
+        if v[((y * z_n + z) * x_n + x) as usize] == 2 {
+            n += 1; val = 0;
+            'o: for dy in 0..=1 { for dz in -4..=4 { for dx in -4..=4 {
+                let (a, b, c) = (x + dx, y + dy, z + dz);
+                if a >= 0 && b >= 0 && c >= 0 && a < x_n && b < y_n && c < z_n && v[((b * z_n + c) * x_n + a) as usize] == 1 { val = 1; break 'o; }
+            } } }
+        }
+        let u = val as u32;
+        for k in 0..4 { h ^= (u >> (8 * k)) & 255; h = h.wrapping_mul(16777619); }
+    } } }
+    println!("{} {}", h, n);
+}
+'''
+
+
+def _lcg24(seed):
+    s = seed & 0xFFFFFFFF
+    while True:
+        s = (s * 1103515245 + 12345) & 0xFFFFFFFF
+        yield s >> 16
+
+
+def _hvol24():
+    r = _lcg24(H24["hseed"])
+    return [(lambda v: 1 if v < 12 else 2 if v < 312 else 3 if v < 552 else 0)(next(r) % 1000) for _ in range(H24["hx"] * H24["hy"] * H24["hz"])]
+
+
+def _hyd_py(vol):
+    X, Y, Z = H24["hx"], H24["hy"], H24["hz"]
+    out = []
+    for y in range(Y):
+        for z in range(Z):
+            for x in range(X):
+                if vol[(y * Z + z) * X + x] != 2:
+                    out.append(-1)
+                    continue
+                v = 0
+                for dy in (0, 1):
+                    for dz in range(-4, 5):
+                        for dx in range(-4, 5):
+                            a, b, c = x + dx, y + dy, z + dz
+                            if 0 <= a < X and 0 <= b < Y and 0 <= c < Z and vol[(b * Z + c) * X + a] == 1:
+                                v = 1
+                                break
+                        if v:
+                            break
+                    if v:
+                        break
+                out.append(v)
+    return out
+
+
+def _hyd_np(np, vol):
+    X, Y, Z = H24["hx"], H24["hy"], H24["hz"]
+    a = np.array(vol, dtype=np.int8).reshape(Y, Z, X)
+    water = (a == 1)
+    pad = np.zeros((Y + 1, Z + 8, X + 8), dtype=bool)          # one spare layer above, four on every horizontal side
+    pad[:Y, 4:4 + Z, 4:4 + X] = water
+    hit = np.zeros((Y, Z, X), dtype=bool)
+    for dy in (0, 1):
+        for dz in range(9):
+            for dx in range(9):
+                hit |= pad[dy:dy + Y, dz:dz + Z, dx:dx + X]
+    return np.where(a == 2, hit.astype(np.int64), -1).ravel()
+
+
+def _hyd_numba(vol):
+    import numpy as np
+    from numba import njit, prange
+    X, Y, Z = H24["hx"], H24["hy"], H24["hz"]
+    arr = np.array(vol, dtype=np.int8)
+
+    @njit(parallel=True, cache=False)
+    def kern(arr, out, X, Y, Z):
+        for i in prange(X * Y * Z):
+            x = i % X
+            z = (i // X) % Z
+            y = i // (X * Z)
+            if arr[i] != 2:
+                out[i] = -1
+            else:
+                v = 0
+                for dy in range(2):
+                    for dz in range(-4, 5):
+                        for dx in range(-4, 5):
+                            a = x + dx
+                            b = y + dy
+                            c = z + dz
+                            if a >= 0 and b >= 0 and c >= 0 and a < X and b < Y and c < Z and arr[(b * Z + c) * X + a] == 1:
+                                v = 1
+                out[i] = v
+
+    out = np.zeros(X * Y * Z, dtype=np.int64)
+    kern(arr, out, X, Y, Z)
+    return out
+
+
+def _msx24(i):
+    return 1 if i % 7 == 0 else 16 if i % 5 == 0 else 64
+
+
+def _transfer_py():
+    """48 random (inventory -> chest) quick-moves with the merge-then-fill rule.  Returns (flat [id, n, ...] list, per-trial before / after totals, law_ok)."""
+    r = _lcg24(H24["tseed"])
+    out, law_ok, books = [], True, []
+    for _ in range(H24["trials"]):
+        inv, ch, tot = [], [], {}
+        for i in range(36):
+            if next(r) % 100 < 30:
+                inv.append(None)
+            else:
+                i0 = 1 + next(r) % 12
+                n = 1 + next(r) % _msx24(i0)
+                inv.append([i0, n])
+                tot[i0] = tot.get(i0, 0) + n
+        for i in range(27):
+            if next(r) % 100 < 60:
+                ch.append(None)
+            else:
+                i0 = 1 + next(r) % 12
+                n = 1 + next(r) % _msx24(i0)
+                ch.append([i0, n])
+                tot[i0] = tot.get(i0, 0) + n
+        for i in range(36):
+            s = inv[i]
+            if not s:
+                continue
+            m = _msx24(s[0])
+            if m > 1:
+                for k in range(27):
+                    d = ch[k]
+                    if s[1] > 0 and d and d[0] == s[0] and d[1] < m:
+                        t = min(s[1], m - d[1])
+                        d[1] += t
+                        s[1] -= t
+            for k in range(27):
+                if s[1] > 0 and not ch[k]:
+                    t = min(m, s[1])
+                    ch[k] = [s[0], t]
+                    s[1] -= t
+            inv[i] = s if s[1] > 0 else None
+        now = {}
+        for arr in (inv, ch):
+            for s in arr:
+                if s:
+                    now[s[0]] = now.get(s[0], 0) + s[1]
+                    if s[1] < 1 or s[1] > _msx24(s[0]):
+                        law_ok = False
+                out.extend([s[0], s[1]] if s else [0, 0])
+        if now != tot:
+            law_ok = False
+        books.append((tot, now))
+    return out, books, law_ok
+
+
+def _transfer_np(np, out):
+    """NumPy check of the conservation law on the flat result: per trial, per id, count before == after is verified by the Python books; here the invariants are vectorised."""
+    a = np.array(out, dtype=np.int64).reshape(H24["trials"], 63, 2)
+    ids, ns = a[:, :, 0], a[:, :, 1]
+    ms = np.where(ids % 7 == 0, 1, np.where(ids % 5 == 0, 16, 64))
+    ok_cap = bool(np.all((ns <= ms) | (ids == 0)))
+    ok_empty = bool(np.all((ids == 0) == (ns == 0)))
+    return ok_cap and ok_empty
+
+
+def _native24(want, n):
+    import tempfile, shutil
+    work = os.path.join(tempfile.gettempdir(), "mk24_audit")
+    os.makedirs(work, exist_ok=True)
+    lines = []
+    sub = {"@X@": str(H24["hx"]), "@Y@": str(H24["hy"]), "@Z@": str(H24["hz"]), "@SEED@": str(H24["hseed"])}
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "audit24.c", AUDIT24_C, lambda c, s, e: [c, "-O3", "-o", e, s]),
+        ("Rust", ("rustc",), "audit24.rs", AUDIT24_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        for k, v in sub.items():
+            text = text.replace(k, v)
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(text)
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, r.stderr.strip()[:60]))
+                continue
+            out = _run23([exe]).stdout.split()
+            if int(out[0]) == want and int(out[1]) == n:
+                lines.append("%s: agrees (FNV %08x, %d farmland cells)" % (lang, want, n))
+            else:
+                lines.append("%s: DISAGREES %s" % (lang, out))
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:40]))
+    return lines
+
+
+def hearth24_data(spec):
+    """data for the page + info for the log.  Raises on any disagreement between the engines."""
+    t0 = time.time()
+    d23 = _SPEC23[0][0]
+    ids23 = d23["ids"]
+    for k in [c[0] for c in CONT24] + FURN24 + ["wheat_seeds", "bone_meal"] + [h[0] for h in d23["hoes"]]:
+        if k not in ids23:
+            raise ValueError("catalogue lacks %s" % k)
+    used = set(v for v in ids23.values() if v < 256)
+    wet = 220
+    while wet in used:
+        wet += 1
+    wet = wet if wet < 256 else None
+    engines = ["Python"]
+    vol = _hvol24()
+    hyd = _hyd_py(vol)
+    h_hyd = _fnv23(hyd)
+    n_farm = sum(1 for v in hyd if v >= 0)
+    info = {"cells": len(hyd), "farm": n_farm, "wet": sum(1 for v in hyd if v == 1), "fnv": h_hyd, "engines": engines, "native": []}
+    tout, books, law = _transfer_py()
+    if not law:
+        raise ValueError("quick-move law violated in the Python reference")
+    h_tr = _fnv23(tout)
+    info["tfnv"] = h_tr
+    if CONFIG24.get("AUDIT", True):
+        try:
+            import numpy as np
+            if [int(x) for x in _hyd_np(np, vol)] != hyd:
+                raise ValueError("NumPy hydration differs from the Python reference")
+            if not _transfer_np(np, tout):
+                raise ValueError("NumPy quick-move invariants violated")
+            engines.append("NumPy")
+            if CONFIG24.get("NUMBA", True) and not EMSCRIPTEN:
+                try:
+                    if [int(x) for x in _hyd_numba(vol)] != hyd:
+                        raise ValueError("Numba hydration differs from the Python reference")
+                    engines.append("Numba")
+                except ImportError:
+                    pass
+        except ImportError:
+            pass
+        if CONFIG24.get("POLARS", True):
+            try:
+                import polars as pl
+                df = pl.DataFrame({"state": ["hydrated" if v == 1 else "dry" for v in hyd if v >= 0]}).group_by("state").len().sort("state")
+                info["polars"] = ", ".join("%s %d" % (a, b) for a, b in df.rows())
+                engines.append("Polars")
+            except Exception:
+                pass
+        if CONFIG24.get("NATIVE", True) and not EMSCRIPTEN:
+            try:
+                info["native"] = _native24(h_hyd, n_farm)
+            except Exception as e:
+                info["native"] = ["skipped (%s)" % str(e)[:50]]
+            for ln in info["native"]:
+                if "DISAGREES" in ln:
+                    raise ValueError("native twin: " + ln)
+                if "agrees" in ln:
+                    engines.append(ln.split(":")[0])
+    keys = [c[0] for c in CONT24] + FURN24 + ["wheat_seeds", "bone_meal"] + [h[0] for h in d23["hoes"]] + ["chest", "hopper"]
+    data = dict(H24)
+    data.update({"hhash": h_hyd, "thash": h_tr, "ids": {k: ids23[k] for k in sorted(set(keys))}, "cont": CONT24, "furn": FURN24,
+                 "hoes": [h[0] for h in d23["hoes"]], "wetId": wet})
+    info["seconds"] = time.time() - t0
+    return data, info
+
+
+_PREV_PATCH_FOR_24 = patch_core18
+_HEARTH24_CACHE = {}
+_V23_FIXES = [
+    ("if (w.get(x, y - 1, z) !== FARM) { w.set(x, y, z, 0);",
+     "if (w.get(x, y - 1, z) !== FARM && w.get(x, y - 1, z) !== window.__MK24_WET) { w.set(x, y, z, 0);"),
+    ("let wet = false; for (let dx = -3;",
+     "let wet = w.get(x, y - 1, z) === window.__MK24_WET; for (let dx = -3;"),
+    ("if (t.id === FARM && t.ny === 1 && airish(t.x, t.y + 1, t.z)) { w.set(t.x, t.y + 1, t.z, WHEAT[0]);",
+     "if ((t.id === FARM || t.id === window.__MK24_WET) && t.ny === 1 && airish(t.x, t.y + 1, t.z)) { w.set(t.x, t.y + 1, t.z, WHEAT[0]);"),
+]
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_24(ns17, src)
+    if not CONFIG24.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _HEARTH24_CACHE:
+        return _HEARTH24_CACHE[key]
+    out = original
+    try:
+        if "W.MK23 = {on:" not in original:
+            raise ValueError("v23 Forge layer is not in the page (nothing to build on)")
+        spec, info22 = atlas22_spec()
+        if spec is None:
+            raise ValueError(info22)
+        if not _SPEC24:
+            _SPEC24.append(hearth24_data(spec))
+        data, info = _SPEC24[0]
+        say("hearth  hydration grid %d cells (%d farmland, %d hydrated) | FNV-1a %08x | quick-move %d trials FNV-1a %08x | engines: %s | %.2fs" % (
+            info["cells"], info["farm"], info["wet"], info["fnv"], H24["trials"], info["tfnv"], ", ".join(info["engines"]), info["seconds"]))
+        for line in info.get("native", []):
+            say("hearth  native twin  " + line)
+        if info.get("polars"):
+            say("hearth  polars  farmland states: " + info["polars"])
+        cand = original
+        fixed = all(cand.count(a) == 1 for a, _ in _V23_FIXES)
+        if fixed:
+            for a, b in _V23_FIXES:
+                cand = cand.replace(a, b, 1)
+        else:
+            data = dict(data, wetId=None)
+            say("hearth  v23 soil anchors changed -> wet farmland off (containers + tool aiming stay on)")
+        js = HEARTH24_JS.replace("/*__MK24_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v24", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v24 Hearth layer: 1 exact-once anchor + %d v23 soil anchors | chest / double chest / barrel / hopper / dispenser / dropper open and store, smoker + blast furnace open, wet farmland, hoe / shovel / seeds reach the soil under plants | page audit decides at start-up, rollback on any doubt" % (len(_V23_FIXES) if fixed else 0))
+        out = cand
+    except Exception as exc:
+        say("v24 layer not applied (%s) -> the verified v23 game runs unchanged" % str(exc)[:240])
+    _HEARTH24_CACHE[key] = out
+    return out
+
+
+say("v24 preflight: v23 retained; container / farmland layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v23 preflight: v22 retained; tool layer armed (exact-once anchor, page audit, full rollback); world / saves / recipes untouched")
 say("v21 preflight: original v20 retained; exact-once visual patch armed; gameplay/saves/recipes untouched")
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
 NS23 = NS21  # v23 Forge namespace alias (same run: the tool layer was appended inside patch_core18)
+NS24 = NS21  # v24 Hearth namespace alias (same run: the container layer was appended inside patch_core18)
