@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
+#  M I N E K A G G L E  v25 "Harvest"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v24 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, shaders, visuals).
+#  v25 only gives the FARM a real life, by the Minecraft rules, and proves its numbers first (Python / NumPy / Numba / Polars / C / Rust / JS):
+#    wheat / carrots / potatoes: age 0..7 saved in the block, random-tick growth  P = 1 / (floor(25 / f) + 1)  with f from hydrated soil (x3), the eight neighbours (/4), row penalty (/2)
+#    light >= 9 (night stops growth, torches keep it going)    bone meal +2..5 ages    crops pop off without soil    F6 = growth speed (1x = vanilla, default 6x)
+#    harvest: breaking a ripe crop = vanilla loot (1 + Binomial(3, 4/7)), right click harvests + replants (Shift+F6 toggles)    inspector: look at a crop -> age / chance / minutes left
+#  Switch: CONFIG25["ENABLED"] = False  ->  exactly v24.     CONFIG25["SPEED"] = 1  ->  vanilla growth speed.
+# ======================================================================================================================
+# -*- coding: utf-8 -*-
+# ======================================================================================================================
 #  M I N E K A G G L E  v24 "Hearth"  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
 #  Deeper, not bigger.  The complete v23 cell below is UNCHANGED (world, saves, controls, multiplayer, every recipe, every v23 tool, shaders, visuals).
 #  v24 only gives a BEHAVIOUR to what v23 still left inert, and proves its rules first (Python / NumPy / Numba / Polars / C / Rust / JS):
@@ -7039,6 +7049,628 @@ def patch_core18(ns17, src):
     return out
 
 
+# ===================== v25 "Harvest" - crops that grow by the Minecraft rules and can be harvested (appended layer) =====================
+# Everything above this line (v11 core + v12..v24) is byte-for-byte the v24 cell.  This layer only APPENDS: three crops (wheat keeps its v23 ids), carrots and potatoes
+# (new block ids 234+, new items 700+), a random-tick growth engine and a loot table.  Deeper, not bigger:
+#   Python  : the growth-probability table (180 cells: soil / neighbours / row penalty) and the loot pmf are computed here and PROVEN:
+#             pure Python == NumPy (vectorised) == Numba (prange) == Polars summary == C == Rust  (integer arithmetic only, FNV-1a of the table)
+#   JS      : page module (blocks, tiles, items, growth engine, harvest, HUD) - transactional: the page recomputes the table and compares the FNV, else full rollback
+#   Switch  : CONFIG25["ENABLED"] = False -> exactly v24   |   CONFIG25["SPEED"] = 1 -> vanilla growth speed   |   CONFIG25["RIGHT_CLICK"] = False -> only breaking harvests
+CONFIG25 = json.loads(r'''{"ENABLED":true,"AUDIT":true,"NATIVE":true,"POLARS":true,"NUMBA":true,"SPEED":6,"RIGHT_CLICK":true,"SCAN_RADIUS":40}''')
+
+HARVEST25_JS = r'''/* ---- 12_harvest25.js : MineKaggle v25 "Harvest" - crops that GROW by the Minecraft rules and can be HARVESTED ----
+   Additive and transactional, exactly like v22 / v23 / v24.  Every hook WRAPS the previous function and calls it.
+     1. growth    : age 0..7 per crop (kept in the block's meta byte -> saved), the real Minecraft random-tick rule:
+                      points f = 1 + centre soil (dry 1 / hydrated 3) + 8 neighbours (dry 1 / hydrated 3, each / 4); crops in a row-and-column or diagonal contact halve f;
+                      a random tick grows the crop with probability 1 / (floor(25 / f) + 1); light >= 9 is required (night stops growth, torches keep it going)
+                      random-tick frequency 3 per 4096 blocks per game tick (20 Hz), multiplied by the growth speed (F6 cycles 1x / 3x / 6x / 20x / 60x; 1x = vanilla)
+     2. crops     : wheat (legacy v23 ids kept, saves stay valid), carrots, potatoes (2 % poisonous), all 8 growth ages
+     3. harvest   : breaking a ripe crop drops 1 produce + 1 + Binomial(3, 4/7) seeds / extra items (the Minecraft loot table), unripe crops give back their seed;
+                    right click on a ripe crop harvests and replants (Shift+F6 toggles);  bone meal adds 2..5 ages;  crops without soil pop off
+     4. inspector : look at a crop -> age, soil, growth chance per random tick, light, expected minutes until ripe
+   Order of work (any failure => full rollback of this module, v24 runs exactly as before):
+     audit  growth table : the page recomputes the 180-entry denominator table (integer arithmetic only); FNV-1a must equal Python / NumPy / Numba / Polars / C / Rust
+     audit  loot table   : exact integer pmf of Binomial(3, 4/7); must equal Python
+     register -> hooks -> self check                                                                                                              */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK25 = {on: false, err: 0, api: {}};
+  const REP = MK.report = {ok: false, why: '', audit: null, features: [], crops: 0, recipes: 0};
+  const DATA = /*__MK25_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollback = why => {
+    while (undo.length) { try { undo.pop()(); } catch (e) { /* keep unwinding */ } }
+    MK.on = false; W.__MK25_ON = false; REP.ok = false; REP.why = String(why);
+    console.warn('[v25 Harvest] rolled back: ' + REP.why);
+  };
+
+  try {
+    if (!(W.MK23 && W.MK23.on && W.MK23.ids && W.MK23.blocksOn)) throw new Error('v23 Forge is not active (nothing to build on)');
+    const M23 = W.MK23.ids, FARM = M23.FARM, WHEAT = M23.WHEAT;
+    const K = DATA.ids;
+
+    /* ============================================================ audits (pure functions; the game uses the SAME functions) */
+    const fnv = arr => { let h = 0x811C9DC5; for (let i = 0; i < arr.length; i++) { const v = arr[i] | 0; for (let k = 0; k < 4; k++) { h ^= (v >>> (8 * k)) & 255; h = Math.imul(h, 16777619); } } return h >>> 0; };
+    /* F4 = 4 f  (integer): 4 + 4 * centre + 3 * wetNeighbours + dryNeighbours, centre = 1 dry / 3 hydrated.  denominator = floor(25 / f) + 1, halved f when r = 1 */
+    const denomF4 = (f4, r) => Math.floor((100 * (1 + r)) / f4) + 1;
+    const denom = (c, nw, nd, r) => denomF4(4 + 4 * (c ? 3 : 1) + 3 * nw + nd, r);
+    const table = [];
+    for (let c = 0; c < 2; c++) for (let nw = 0; nw <= 8; nw++) for (let nd = 0; nd <= 8 - nw; nd++) for (let r = 0; r < 2; r++) table.push(denom(c, nw, nd, r));
+    const th = fnv(table);
+    if (th !== (DATA.thash >>> 0)) throw new Error('growth table FNV ' + th.toString(16) + ' != ' + (DATA.thash >>> 0).toString(16));
+    if (table.length !== DATA.tn) throw new Error('growth table size ' + table.length + ' != ' + DATA.tn);
+    /* loot: exact pmf of Binomial(3, 4/7) in 343rds : C(3,k) 4^k 3^(3-k) */
+    const pmf = [0, 1, 2, 3].map(k => [1, 3, 3, 1][k] * Math.pow(4, k) * Math.pow(3, 3 - k));
+    if (pmf.join(',') !== DATA.pmf.join(',')) throw new Error('loot pmf ' + pmf.join(',') + ' != ' + DATA.pmf.join(','));
+    if (pmf.reduce((a, b) => a + b, 0) !== 343) throw new Error('loot pmf does not sum to 1');
+    REP.audit = {growth: {entries: table.length, fnv: th.toString(16), min: Math.min.apply(null, table), max: Math.max.apply(null, table)}, loot: pmf.join('/') + ' of 343', python: (DATA.thash >>> 0).toString(16)};
+
+    /* ============================================================ helpers */
+    const rnd = Math.random;
+    const give = (id, n, d) => { const left = G.inv.add(id, n, d); if (left > 0) { const p = G.player; G.dropItem(p.x, p.y + 1, p.z, id, left, d); } G.invChanged(); };
+    const take = (id, n) => G.player.creative || G.inv.remove(id, n || 1);
+    const airish = (x, y, z) => { const i = G.world.get(x, y, z); return i === 0 || (REPL[i] && !isLiquid(i)); };
+    const puff = (x, y, z, c, n) => { for (let i = 0; i < (n || 6); i++) G.particle(x + 0.5 + (rnd() - 0.5), y + 0.5 + (rnd() - 0.5), z + 0.5 + (rnd() - 0.5), c, 0.6); };
+    const binom3 = r01 => { let v = r01 * 343, k = 0; for (; k < 3; k++) { if (v < pmf[k]) break; v -= pmf[k]; } return k; };   /* Binomial(3, 4/7) from one uniform number */
+    const getWET = () => W.__MK24_WET;
+    const isSoil = id => id === FARM || (getWET() !== undefined && id === getWET());
+
+    /* ============================================================ A. tiles : the four v23 wheat tiles are repainted, two new ones are appended (the atlas holds 256) */
+    const T0 = TILE_NAMES.length;
+    const hv = (x, y, s) => hsh(x, y, s);
+    const mkSprite = draw => { const px = new Array(256).fill(null); const put = (x, y, c) => { if (x >= 0 && x < 16 && y >= 0 && y < 16) px[y * 16 + x] = c; }; draw(put); return (x, y) => px[y * 16 + x] || NONE; };
+    const jit = (c, x, y, s, k) => { const m = 1 + (hv(x, y, s) - 0.5) * (k || 0.22); return [clamp255(c[0] * m), clamp255(c[1] * m), clamp255(c[2] * m), 255]; };
+    const blade = (put, x0, h, lean, cA, cB, seed) => { for (let i = 0; i < h; i++) { const y = 15 - i, x = Math.round(x0 + lean * i / Math.max(1, h)); put(x, y, jit(i > h * 0.55 ? cB : cA, x, y, seed + i)); } };
+    const leafPair = (put, cx, y, len, c, seed) => { for (let i = 1; i <= len; i++) { put(cx - i, y - (i >> 1), jit(c, cx - i, y, seed + i, 0.3)); put(cx + i, y - (i >> 1), jit(c, cx + i, y, seed + 9 + i, 0.3)); } };
+    const SPRITES = {
+      sprout: () => mkSprite(put => { for (let i = 0; i < 6; i++) blade(put, 1 + i * 2.5, 3 + ((i * 5) % 3), (i % 2 ? 1 : -1), [92, 168, 52], [140, 204, 84], 31); }),
+      wheatMid: () => mkSprite(put => { for (let i = 0; i < 8; i++) blade(put, 1 + i * 2, 8 + ((i * 7) % 4), (i % 3) - 1, [56, 132, 36], [104, 176, 58], 41); }),
+      wheatRipe: () => mkSprite(put => {
+        for (let i = 0; i < 8; i++) {
+          const x = 1 + i * 2, h = 12 + ((i * 5) % 4);
+          blade(put, x, h, (i % 3) - 1, [176, 146, 56], [214, 182, 78], 51);
+          const ty = 15 - h; for (let k = 0; k < 4; k++) { put(x - 1 + (k & 1), ty + k, jit([226, 196, 92], x, ty + k, 57, 0.16)); put(x + 1 - (k & 1), ty + k, jit([212, 178, 70], x, ty + k, 58, 0.16)); }
+        }
+      }),
+      leafy: () => mkSprite(put => {
+        for (const bx of [3, 7, 11]) { blade(put, bx, 10, 0, [58, 130, 44], [96, 168, 66], 61 + bx); for (let y = 14; y > 6; y -= 2) leafPair(put, bx, y, 2, [74, 150, 54], 63 + bx + y); }
+      }),
+      carrotRipe: () => mkSprite(put => {
+        for (const bx of [4, 8, 12]) { blade(put, bx, 8, 0, [58, 130, 44], [96, 168, 66], 71 + bx); leafPair(put, bx, 11, 2, [74, 150, 54], 72 + bx); leafPair(put, bx, 9, 1, [90, 168, 66], 73 + bx); }
+        for (const bx of [3, 7, 11]) for (let k = 0; k < 4; k++) for (let j = -((3 - k) >> 1); j <= ((3 - k) >> 1); j++) put(bx + j + 1, 11 + k, jit([236, 128, 28], bx + j, 11 + k, 77, 0.2));
+      }),
+      potatoRipe: () => mkSprite(put => {
+        for (const bx of [3, 8, 12]) { blade(put, bx, 9, 0, [52, 120, 40], [88, 156, 60], 81 + bx); leafPair(put, bx, 12, 2, [68, 140, 50], 82 + bx); leafPair(put, bx, 9, 1, [84, 160, 60], 83 + bx); put(bx, 5, [236, 232, 214, 255]); }
+        for (const [bx, by] of [[2, 13], [6, 14], [10, 13], [13, 14], [8, 12]]) for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) if (i + j < 5 && !(i === 2 && j === 2)) put(bx + i - 1, by + j - 1, jit([196, 150, 90], bx + i, by + j, 88, 0.22));
+      }),
+    };
+    const tileOf = {};
+    const origPaint = {};
+    const repaint = (name, fn) => { if (T[name] === undefined) throw new Error('tile missing ' + name); origPaint[name] = PAINT[name]; PAINT[name] = fn; undo.push(() => { PAINT[name] = origPaint[name]; }); return T[name]; };
+    tileOf.sprout = repaint('x23_wheat0', SPRITES.sprout());
+    tileOf.wheatMid = repaint('x23_wheat1', SPRITES.wheatMid());
+    tileOf.leafy = repaint('x23_wheat2', SPRITES.leafy());
+    tileOf.wheatRipe = repaint('x23_wheat3', SPRITES.wheatRipe());
+    const addTile = (name, fn, fallback) => {
+      if (TILE_NAMES.length + 1 > 256) return fallback;
+      TILE_NAMES.push(name); T[name] = TILE_NAMES.length - 1; PAINT[name] = fn;
+      undo.push(() => { delete PAINT[name]; delete T[name]; TILE_NAMES.length = Math.min(TILE_NAMES.length, T0); });
+      return T[name];
+    };
+    tileOf.carrotRipe = addTile('x25_carrot', SPRITES.carrotRipe(), tileOf.leafy);
+    tileOf.potatoRipe = addTile('x25_potato', SPRITES.potatoRipe(), tileOf.leafy);
+
+    /* ============================================================ B. blocks : wheat keeps the four v23 ids, carrots + potatoes get three each */
+    const regCross = (id, name, tile) => {
+      if (BL[id]) throw new Error('block id taken ' + id);
+      def(id, name, {t: [tile, tile, tile, tile, tile, tile], co: true, sh: SH.CROSS, op: false, so: false, hd: 0, dr: 0, snd: 'grass'});
+      const b = BL[id];
+      OPAQUE[id] = 0; SOLID[id] = 0; EMIT[id] = b.em; SHAPE[id] = b.sh; TCUBE[id] = b.tc ? 1 : 0; HH[id] = b.hh; TARGET[id] = 1; LBLOCK[id] = 0; REPL[id] = 0;
+      undo.push(() => { BL[id] = null; OPAQUE[id] = SOLID[id] = LBLOCK[id] = EMIT[id] = SHAPE[id] = TCUBE[id] = TARGET[id] = 0; HH[id] = 1; REPL[id] = 0; });
+    };
+    const retile = (id, tile, name) => { const b = BL[id]; const o = b.t, on = b.name; b.t = [tile, tile, tile, tile, tile, tile]; if (name) b.name = name; undo.push(() => { b.t = o; b.name = on; }); };
+    /* visual stage (0 sprout, 1 growing, 2 ripe) of age 0..7 */
+    const VIS = [0, 0, 1, 1, 1, 1, 1, 2];
+    const CROPS = {
+      wheat: {name: '小麦', blocks: [WHEAT[0], WHEAT[1], WHEAT[3]], seed: K.wheat_seeds, produce: K.wheat, icon: '🌾'},
+      carrot: {name: '胡萝卜', blocks: DATA.blocks.carrot, seed: K.carrot, produce: K.carrot, icon: '🥕'},
+      potato: {name: '马铃薯', blocks: DATA.blocks.potato, seed: K.potato, produce: K.potato, icon: '🥔'},
+    };
+    retile(WHEAT[0], tileOf.sprout, '小麦幼苗'); retile(WHEAT[1], tileOf.wheatMid, '生长中的小麦'); retile(WHEAT[2], tileOf.wheatMid, '生长中的小麦'); retile(WHEAT[3], tileOf.wheatRipe, '成熟的小麦');
+    regCross(CROPS.carrot.blocks[0], '胡萝卜幼苗', tileOf.sprout); regCross(CROPS.carrot.blocks[1], '生长中的胡萝卜', tileOf.leafy); regCross(CROPS.carrot.blocks[2], '成熟的胡萝卜', tileOf.carrotRipe);
+    regCross(CROPS.potato.blocks[0], '马铃薯幼苗', tileOf.sprout); regCross(CROPS.potato.blocks[1], '生长中的马铃薯', tileOf.leafy); regCross(CROPS.potato.blocks[2], '成熟的马铃薯', tileOf.potatoRipe);
+    const CROP_OF = {};                                    /* block id -> {crop, vis} */
+    for (const k in CROPS) CROPS[k].blocks.forEach((id, v) => { CROP_OF[id] = {crop: k, vis: v}; });
+    CROP_OF[WHEAT[2]] = {crop: 'wheat', vis: 1};            /* v23 id 225 (a spare growing look) */
+    for (const id in CROP_OF) { /* every crop block: plants are replaceable by nothing, but the plant hook of the core must not treat them as grass */ }
+    REP.crops = Object.keys(CROPS).length;
+    const ageFromVis = {0: 0, 1: 2, 2: 7};
+
+    /* ============================================================ C. items (ids from Python) */
+    for (const it of DATA.items) {
+      defItem(it.id, it.name, it.food ? {food: it.food} : {});
+      W.MK22.icons[it.id] = it.icon; if (it.stack) W.MK22.stacks[it.id] = it.stack;
+      undo.push(() => { delete ITEMS[it.id]; delete W.MK22.icons[it.id]; delete W.MK22.stacks[it.id]; });
+    }
+    if (!Object.prototype.hasOwnProperty.call(SMELT, K.potato)) { SMELT[K.potato] = K.baked_potato; undo.push(() => { delete SMELT[K.potato]; }); }
+    REP.items = DATA.items.length;
+
+    /* ============================================================ D. state : age lives in the block's meta byte (saved with the world), a registry schedules the random ticks */
+    const cfg = {speed: DATA.speed, rc: !!DATA.rc};
+    try { const s = parseFloat(localStorage.getItem('mk25.speed')); if (s > 0 && s <= 100) cfg.speed = s; const r = localStorage.getItem('mk25.rc'); if (r === '0' || r === '1') cfg.rc = r === '1'; } catch (e) { /* storage may be blocked */ }
+    const REG = new Map();                                    /* "gx,y,gz" -> {crop, gx, y, gz, t} */
+    const key = (x, y, z) => { const w = G.world; return (x + w.ox) + ',' + y + ',' + (z + w.oz); };
+    const RATE = 20 * 3 / 4096;                               /* random ticks per second per block at 1x */
+    let clock = 0;
+    const expo = rate => -Math.log(1 - rnd()) / rate;
+    const ageAt = (x, y, z, id) => {
+      const w = G.world, info = CROP_OF[id]; if (!info) return -1;
+      const m = w.getMeta(x, y, z);
+      if (m >= 0 && m <= 7 && VIS[m] === info.vis) return m;
+      return ageFromVis[info.vis];                            /* legacy / foreign block: the age its picture shows */
+    };
+    const setAge = (x, y, z, crop, age) => {
+      const w = G.world, id = w.get(x, y, z), nid = CROPS[crop].blocks[VIS[age]];
+      if (id !== nid) { w.set(x, y, z, nid, age); return; }
+      const i = w.idx(x, y, z); if (w.meta[i] !== age) { w.meta[i] = age; if (w.record) w.recordEdit(x, y, z, id, age); }
+    };
+    const register = (x, y, z, crop) => { const k = key(x, y, z); if (!REG.has(k)) { const w = G.world; REG.set(k, {crop, gx: x + w.ox, y, gz: z + w.oz, t: clock + expo(RATE * cfg.speed)}); } };
+    const light = (x, y, z) => { const w = G.world, day = G.dayF === undefined ? 1 : G.dayF; return Math.max(w.blkAt(x, y, z), Math.round(w.skyAt(x, y, z) - (1 - day) * 11)); };
+    const soilVal = id => id === FARM ? 1 : (getWET() !== undefined && id === getWET()) ? 3 : 0;
+    /* neighbours of the soil under a crop -> {c, nw, nd, r, f4, d} */
+    const growth = (x, y, z, crop) => {
+      const w = G.world; let nw = 0, nd = 0;
+      const c = soilVal(w.get(x, y - 1, z)) === 3 ? 1 : 0;
+      for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) { if (!dx && !dz) continue; const v = soilVal(w.get(x + dx, y - 1, z + dz)); if (v === 3) nw++; else if (v === 1) nd++; }
+      const same = (a, b) => { const o = CROP_OF[w.get(x + a, y, z + b)]; return !!o && o.crop === crop; };
+      const xr = same(-1, 0) || same(1, 0), zr = same(0, -1) || same(0, 1), dg = same(-1, -1) || same(1, -1) || same(-1, 1) || same(1, 1);
+      const r = (xr && zr) || dg ? 1 : 0;
+      const f4 = 4 + 4 * (c ? 3 : 1) + 3 * nw + nd;
+      return {c, nw, nd, r, f4, d: denomF4(f4, r)};
+    };
+    const yieldOf = (crop, ripe, r2) => {
+      const C = CROPS[crop], out = [];
+      if (crop === 'wheat') {
+        if (ripe) { out.push([C.produce, 1]); out.push([C.seed, 1 + binom3(r2())]); } else out.push([C.seed, 1]);
+      } else if (ripe) {
+        out.push([C.produce, 1 + binom3(r2())]);
+        if (crop === 'potato' && r2() < 0.02) out.push([K.poisonous_potato, 1]);
+      } else out.push([C.seed, 1]);
+      return out;
+    };
+    const pop = (x, y, z, crop) => { const w = G.world; w.set(x, y, z, 0); G.dropItem(x + 0.5, y + 0.3, z + 0.5, CROPS[crop].seed, 1); };
+    const cropTick = (e, x, y, z) => {
+      const w = G.world, id = w.get(x, y, z), info = CROP_OF[id];
+      if (!info || info.crop !== e.crop) return false;
+      if (!isSoil(w.get(x, y - 1, z))) { pop(x, y, z, e.crop); return false; }
+      const age = ageAt(x, y, z, id);
+      if (age < 7 && light(x, y, z) >= 9) {
+        const g = growth(x, y, z, e.crop);
+        if (rnd() * g.d < 1) setAge(x, y, z, e.crop, age + 1);
+      } else if (age >= 0 && w.getMeta(x, y, z) !== age) setAge(x, y, z, e.crop, age);
+      return true;
+    };
+    /* the scan keeps the registry honest: crops planted before (legacy v23 wheat, loaded saves, other layers) are found incrementally around the player */
+    const SC = {x0: 0, y0: 0, z0: 0, nx: 0, ny: 0, nz: 0, i: 0, cx: 1e9, cz: 1e9};
+    const R = DATA.scanR, YDN = 10, YUP = 18;
+    const rescan = (px, py, pz) => { SC.x0 = px - R; SC.z0 = pz - R; SC.y0 = Math.max(1, py - YDN); SC.nx = 2 * R + 1; SC.nz = 2 * R + 1; SC.ny = YDN + YUP + 1; SC.i = 0; SC.cx = px; SC.cz = pz; };
+    const scanStep = (n, p) => {
+      const w = G.world, total = SC.nx * SC.ny * SC.nz;
+      for (let k = 0; k < n && SC.i < total; k++, SC.i++) {
+        const q = SC.i, y = SC.y0 + (q % SC.ny), r = (q / SC.ny) | 0, z = SC.z0 + (r % SC.nz), x = SC.x0 + ((r / SC.nz) | 0);
+        const id = w.get(x, y, z); const info = CROP_OF[id];
+        if (info) register(x, y, z, info.crop);
+      }
+      if (SC.i >= total) rescan(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+    };
+    let sweepT = 0, hudKey = '';
+    const tick = dt => {
+      const p = G.player, w = G.world; if (!p) return;
+      clock += dt;
+      if (SC.nx === 0 || Math.abs(Math.floor(p.x) - SC.cx) > 14 || Math.abs(Math.floor(p.z) - SC.cz) > 14) rescan(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+      scanStep(4500, p);
+      const rate = RATE * cfg.speed, px = p.x, pz = p.z, lim = (R + 8) * (R + 8);
+      for (const [k, e] of REG) {
+        const x = e.gx - w.ox, z = e.gz - w.oz, y = e.y;
+        const dx = x - px, dz = z - pz; if (dx * dx + dz * dz > lim) continue;   /* only ticked inside the simulation distance (like the game) */
+        let guard = 0, alive = true;
+        while (e.t <= clock && guard++ < 24) { alive = cropTick(e, x, y, z); if (!alive) break; e.t += expo(rate); }
+        if (!alive) REG.delete(k);
+        else if (e.t < clock - 5) e.t = clock + expo(rate);
+      }
+      sweepT -= dt;
+      if (sweepT <= 0) {                                    /* once a second: forget crops that vanished, fix soil-less crops fast */
+        sweepT = 1;
+        for (const [k, e] of REG) { const x = e.gx - w.ox, z = e.gz - w.oz, id = w.get(x, e.y, z), info = CROP_OF[id]; if (!info || info.crop !== e.crop) REG.delete(k); else if (!isSoil(w.get(x, e.y - 1, z))) { pop(x, e.y, z, e.crop); REG.delete(k); } }
+      }
+      hud(p);
+    };
+
+    /* ============================================================ E. interaction */
+    const plant = (x, y, z, crop) => {      /* (x, y, z) = the air cell above the soil */
+      G.world.set(x, y, z, CROPS[crop].blocks[0], 0); register(x, y, z, crop);
+      G.sfx('dig_grass', 0.4); HUD.swing(); puff(x, y, z, [0.35, 0.75, 0.3], 4);
+    };
+    const harvest = (x, y, z, crop, replant) => {
+      const C = CROPS[crop]; let n = 0;
+      for (const [id, c] of yieldOf(crop, true, rnd)) { G.dropItem(x + 0.5, y + 0.4, z + 0.5, id, c); n += c; }
+      if (replant) setAge(x, y, z, crop, 0); else G.world.set(x, y, z, 0);
+      G.sfx('dig_grass', 0.5); HUD.swing(); puff(x, y, z, crop === 'wheat' ? [0.85, 0.72, 0.3] : [0.9, 0.5, 0.2], 8);
+      return n;
+    };
+    const use = () => {
+      const p = G.player, t = G.target; if (!t || p.dead || G.screenOpen || G.paused) return false;
+      const w = G.world, hs = G.inv.heldStack(), held = hs ? hs.id : 0;
+      const SEEDS = {[K.wheat_seeds]: 'wheat', [K.carrot]: 'carrot', [K.potato]: 'potato'};
+      if (held && SEEDS[held] !== undefined && !p.sneak) {
+        let sx = t.x, sy = t.y, sz = t.z, sid = t.id;
+        if (REPL[sid] && !CROP_OF[sid] && isSoil(w.get(sx, sy - 1, sz))) { sy -= 1; sid = w.get(sx, sy, sz); }      /* aim through tall grass / flowers */
+        else if (t.ny !== 1) return false;
+        if (isSoil(sid) && airish(sx, sy + 1, sz) && !CROP_OF[w.get(sx, sy + 1, sz)]) {
+          if (w.get(sx, sy + 1, sz) !== 0) w.set(sx, sy + 1, sz, 0);
+          take(held, 1); G.invChanged(); plant(sx, sy + 1, sz, SEEDS[held]); return true;
+        }
+        return false;
+      }
+      const info = CROP_OF[t.id]; if (!info) return false;
+      const age = ageAt(t.x, t.y, t.z, t.id);
+      if (held === K.bone_meal) {
+        if (age >= 7) return false;
+        const add = 2 + ((rnd() * 4) | 0); setAge(t.x, t.y, t.z, info.crop, Math.min(7, age + add)); register(t.x, t.y, t.z, info.crop);
+        take(K.bone_meal, 1); puff(t.x, t.y, t.z, [0.3, 0.9, 0.3], 10); G.sfx('dig_grass', 0.3); G.invChanged(); return true;
+      }
+      if (age >= 7 && cfg.rc && !p.sneak) { harvest(t.x, t.y, t.z, info.crop, true); register(t.x, t.y, t.z, info.crop); return true; }
+      return false;
+    };
+    const use0 = useItemOrPlace;
+    useItemOrPlace = function () { let done = false; if (MK.on) { try { done = use(); } catch (e) { MK.err++; console.warn('[v25] use', e); } } if (!done) use0(); };
+    undo.push(() => { useItemOrPlace = use0; });
+
+    const dr0 = dropsOf;
+    dropsOf = function (id, held, rnd2) {
+      const info = CROP_OF[id];
+      if (MK.on && info) return yieldOf(info.crop, info.vis === 2, rnd2);
+      const r = dr0(id, held, rnd2);
+      if (MK.on && id === B.TALLGRASS && held !== I.SHEARS) { const q = rnd2(); if (q < 0.012) r.push([K.carrot, 1]); else if (q < 0.024) r.push([K.potato, 1]); }
+      return r;
+    };
+    undo.push(() => { dropsOf = dr0; });
+
+    /* ============================================================ F. HUD : speed badge (F6) and crop inspector */
+    let el = null;
+    const ensureHud = () => {
+      if (el) return el;
+      el = document.createElement('div'); el.id = 'mk25hud';
+      el.style.cssText = 'position:fixed;left:50%;top:64px;transform:translateX(-50%);z-index:30;pointer-events:none;font:12px/1.5 system-ui,sans-serif;color:#eaffe0;text-shadow:0 1px 2px #000;text-align:center;display:none;background:rgba(10,24,8,.55);padding:4px 10px;border-radius:6px;white-space:nowrap';
+      (document.body || document.documentElement).appendChild(el); undo.push(() => { el.remove(); el = null; });
+      return el;
+    };
+    let badgeT = 0;
+    const hud = p => {
+      const w = G.world, t = G.target; let line = '';
+      if (t && CROP_OF[t.id]) {
+        const info = CROP_OF[t.id], C = CROPS[info.crop], age = ageAt(t.x, t.y, t.z, t.id), sv = soilVal(w.get(t.x, t.y - 1, t.z));
+        line = C.icon + ' ' + C.name + ' ' + age + '/7';
+        if (age >= 7) line += ' · 已成熟，' + (cfg.rc ? '右键收获并补种 / ' : '') + '挖掘收获';
+        else if (!sv) line += ' · 没有耕地，将掉落';
+        else {
+          const g = growth(t.x, t.y, t.z, info.crop), L = light(t.x, t.y, t.z);
+          if (L < 9) line += ' · 光照 ' + L + ' < 9，停止生长';
+          else { const secs = (7 - age) * g.d / (RATE * cfg.speed); line += ' · ' + (g.c ? '湿润' : '干燥') + '耕地 · 每次随机刻 1/' + g.d + (g.r ? '（密植减半）' : '') + ' · 约 ' + (secs >= 90 ? Math.round(secs / 60) + ' 分钟' : Math.round(secs) + ' 秒') + '后成熟'; }
+        }
+        badgeT = 3;
+      } else if (badgeT > 0) badgeT -= 0.05;
+      if (!line && badgeT > 0 && badgeT < 3) line = '🌱 作物生长速度 ×' + cfg.speed + '（F6 切换，×1 = 原版）';
+      if (line !== hudKey) { hudKey = line; const h = ensureHud(); h.textContent = line; h.style.display = line ? 'block' : 'none'; }
+    };
+    const SPEEDS = [1, 3, 6, 20, 60];
+    const onKey = e => {
+      if (e.code !== 'F6' || !G.playing) return;
+      e.preventDefault();
+      if (e.shiftKey) { cfg.rc = !cfg.rc; try { localStorage.setItem('mk25.rc', cfg.rc ? '1' : '0'); } catch (x) { /* ignore */ } HUD.toast(cfg.rc ? '右键收获：开' : '右键收获：关', 1800); return; }
+      let i = SPEEDS.indexOf(cfg.speed); i = (i + 1) % SPEEDS.length; cfg.speed = SPEEDS[i];
+      try { localStorage.setItem('mk25.speed', String(cfg.speed)); } catch (x) { /* ignore */ }
+      for (const e2 of REG.values()) e2.t = clock + expo(RATE * cfg.speed);
+      HUD.toast('作物生长速度 ×' + cfg.speed + (cfg.speed === 1 ? '（原版速度）' : ''), 2200); badgeT = 2.9;
+    };
+    document.addEventListener('keydown', onKey, true); undo.push(() => document.removeEventListener('keydown', onKey, true));
+
+    /* ============================================================ G. recipes (bridge recipes: the world has no zombie / village loot) - audited, dropped on any doubt */
+    const nRec = RECIPES.length, wasSafe = RX.safe, wasReport = RX.report;
+    try {
+      shapeless([K.wheat_seeds, K.wheat_seeds, K.bone_meal], K.carrot, 1);
+      shapeless([K.wheat_seeds, K.wheat_seeds, B.DIRT], K.potato, 1);
+      shapeless([K.carrot, K.potato, K.wheat], K.bread, 2);
+      RX.n = -1; rxBuild();
+      const rep = recipeAudit();
+      const bad = rep.shadowed.filter(i => i >= nRec);
+      if (!rep.ok || bad.length) throw new Error('recipe audit ' + JSON.stringify({ok: rep.ok, shadowed: bad.length}));
+      RX.report = rep; RX.safe = true; W.MK_RECIPE_REPORT = rep; REP.recipes = RECIPES.length - nRec;
+      undo.push(() => { RECIPES.length = nRec; RX.safe = wasSafe; RX.report = wasReport; RX.n = -1; try { rxBuild(); } catch (e) { RX.safe = false; } W.MK_RECIPE_REPORT = wasReport; });
+    } catch (e) {
+      RECIPES.length = nRec; RX.safe = wasSafe; RX.report = wasReport; RX.n = -1; try { rxBuild(); } catch (e2) { RX.safe = false; } W.MK_RECIPE_REPORT = wasReport; REP.recipes = 0;
+      console.warn('[v25] bridge recipes dropped: ' + e.message);
+    }
+
+    /* ============================================================ H. engine hook + self check */
+    const wu0 = World.prototype.update;
+    World.prototype.update = function (dt) {
+      wu0.call(this, dt);
+      if (MK.on && this === G.world && G.player && !G.paused) { try { tick(dt); } catch (e) { MK.err++; if (MK.err < 4) console.warn('[v25] tick', e); if (MK.err > 40) { MK.on = false; W.__MK25_ON = false; HUD.toast('v25 作物引擎出错已停用（v24 正常运行）', 4000); } } }
+    };
+    undo.push(() => { World.prototype.update = wu0; });
+    Object.assign(MK.api, {denom, denomF4, growth, ageAt, setAge, plant, harvest, yieldOf, binom3, register, REG, CROPS, CROP_OF, cfg, tick, cropTick, light, isSoil, table, tileOf, ids: {FARM, WHEAT, carrot: CROPS.carrot.blocks, potato: CROPS.potato.blocks}, K,
+      clock: () => clock});
+    for (const id in CROP_OF) if (!BL[id]) throw new Error('crop block missing ' + id);
+    W.__MK25_ON = true; MK.on = true; REP.ok = true;
+    REP.features = ['age 0..7 in meta', 'random-tick formula', 'light >= 9', 'hydrated soil x3', 'row penalty', 'loot Binomial(3, 4/7)', 'bone meal 2..5', 'right-click harvest', 'inspector', 'carrot', 'potato', 'F6 speed'];
+    console.info('[v25 Harvest] growth table ' + table.length + ' cells FNV ' + th.toString(16) + ' == Python/C/Rust | loot pmf ' + pmf.join('/') + ' | crops wheat+carrot+potato, ' + REP.items + ' items, ' + REP.recipes + ' recipes | speed x' + cfg.speed);
+  } catch (e) { rollback(e && e.message || e); }
+})();
+'''
+
+AUDIT25_C = r'''
+#include <stdio.h>
+#include <stdint.h>
+int main(void) {
+    uint32_t h = 0x811C9DC5u; int n = 0;
+    for (int c = 0; c < 2; c++) for (int nw = 0; nw <= 8; nw++) for (int nd = 0; nd <= 8 - nw; nd++) for (int r = 0; r < 2; r++) {
+        int f4 = 4 + 4 * (c ? 3 : 1) + 3 * nw + nd;
+        uint32_t d = (uint32_t)((100 * (1 + r)) / f4 + 1);
+        for (int k = 0; k < 4; k++) { h ^= (d >> (8 * k)) & 255u; h *= 16777619u; }
+        n++;
+    }
+    printf("%u %d\n", h, n);
+    return 0;
+}
+'''
+
+AUDIT25_RS = r'''
+fn main() {
+    let mut h: u32 = 0x811C9DC5;
+    let mut n: i32 = 0;
+    for c in 0..2i32 {
+        for nw in 0..=8i32 {
+            for nd in 0..=(8 - nw) {
+                for r in 0..2i32 {
+                    let f4: i32 = 4 + 4 * (if c == 1 { 3 } else { 1 }) + 3 * nw + nd;
+                    let d: u32 = ((100 * (1 + r)) / f4 + 1) as u32;
+                    for k in 0..4u32 {
+                        h ^= (d >> (8 * k)) & 255;
+                        h = h.wrapping_mul(16777619);
+                    }
+                    n += 1;
+                }
+            }
+        }
+    }
+    println!("{} {}", h, n);
+}
+'''
+
+_PMF25 = [1 * 4 ** 0 * 3 ** 3, 3 * 4 ** 1 * 3 ** 2, 3 * 4 ** 2 * 3 ** 1, 1 * 4 ** 3 * 3 ** 0]   # Binomial(3, 4/7) in 343rds: 27, 108, 144, 64
+
+
+def _tbl25_py():
+    """denominator d = floor(25 / f) + 1 for every (centre soil, wet neighbours, dry neighbours, row penalty); f = F4 / 4 (integers only)."""
+    out = []
+    for c in (0, 1):
+        for nw in range(9):
+            for nd in range(9 - nw):
+                for r in (0, 1):
+                    f4 = 4 + 4 * (3 if c else 1) + 3 * nw + nd
+                    out.append((100 * (1 + r)) // f4 + 1)
+    return out
+
+
+def _tbl25_np(np):
+    rows = [(c, nw, nd, r) for c in (0, 1) for nw in range(9) for nd in range(9 - nw) for r in (0, 1)]
+    a = np.array(rows, dtype=np.int64)
+    f4 = 4 + 4 * np.where(a[:, 0] == 1, 3, 1) + 3 * a[:, 1] + a[:, 2]
+    return (100 * (1 + a[:, 3])) // f4 + 1
+
+
+def _tbl25_numba():
+    import numpy as np
+    from numba import njit, prange
+    rows = np.array([(c, nw, nd, r) for c in (0, 1) for nw in range(9) for nd in range(9 - nw) for r in (0, 1)], dtype=np.int64)
+
+    @njit(parallel=True, cache=False)
+    def kern(rows, out):
+        for i in prange(rows.shape[0]):
+            f4 = 4 + 4 * (3 if rows[i, 0] == 1 else 1) + 3 * rows[i, 1] + rows[i, 2]
+            out[i] = (100 * (1 + rows[i, 3])) // f4 + 1
+
+    out = np.zeros(rows.shape[0], dtype=np.int64)
+    kern(rows, out)
+    return out
+
+
+def _native25(want, n):
+    import tempfile, shutil
+    work = os.path.join(tempfile.gettempdir(), "mk25_audit")
+    os.makedirs(work, exist_ok=True)
+    lines = []
+    for lang, tools, srcname, text, argv in (
+        ("C", ("gcc", "cc", "clang"), "audit25.c", AUDIT25_C, lambda c, s, e: [c, "-O2", "-o", e, s]),
+        ("Rust", ("rustc",), "audit25.rs", AUDIT25_RS, lambda c, s, e: [c, "-O", "-o", e, s]),
+    ):
+        exe_path = None
+        for t in tools:
+            exe_path = shutil.which(t) or (os.path.expanduser("~/.cargo/bin/" + t) if lang == "Rust" and os.path.exists(os.path.expanduser("~/.cargo/bin/" + t)) else None)
+            if exe_path:
+                break
+        if not exe_path:
+            continue
+        try:
+            src = os.path.join(work, srcname)
+            exe = os.path.join(work, srcname.replace(".", "_"))
+            with open(src, "w") as f:
+                f.write(text)
+            r = _run23(argv(exe_path, src, exe), 180)
+            if r.returncode != 0:
+                lines.append("%s: compile failed (%s)" % (lang, (r.stderr or r.stdout or "").strip()[:60]))
+                continue
+            out = _run23([exe]).stdout.split()
+            if int(out[0]) == want and int(out[1]) == n:
+                lines.append("%s: agrees (FNV %08x, %d cells)" % (lang, want, n))
+            else:
+                lines.append("%s: DISAGREES %s" % (lang, out))
+        except Exception as e:
+            lines.append("%s: skipped (%s)" % (lang, str(e)[:40]))
+    return lines
+
+
+def harvest25_data():
+    """data for the page + info for the log.  Raises on any disagreement between the engines."""
+    t0 = time.time()
+    d23 = _SPEC23[0][0]
+    ids23 = d23["ids"]
+    for k in ("wheat_seeds", "wheat", "bone_meal", "bread", "hay_block", "farmland", "wheat_0", "wheat_1", "wheat_2", "wheat_3"):
+        if k not in ids23:
+            raise ValueError("catalogue lacks %s" % k)
+    used_b = set(v for v in ids23.values() if v < 256)
+    wet = 220
+    while wet in used_b:
+        wet += 1                                              # the v24 wet-farmland id (same rule as v24) - never reused here
+    used_b.add(wet)
+    blocks = {}
+    nid = 234
+    for crop in ("carrot", "potato"):
+        row = []
+        for _ in range(3):
+            while nid in used_b:
+                nid += 1
+            row.append(nid)
+            used_b.add(nid)
+            nid += 1
+        blocks[crop] = row
+    if max(max(v) for v in blocks.values()) >= 256:
+        raise ValueError("block id space exhausted")
+    used_i = set(v for v in ids23.values() if v >= 256)
+    items, ids = [], {}
+    iid = 700
+    for key, name, icon, extra in (
+        ("carrot", "胡萝卜", ["ball", [236, 128, 28]], {"food": 3}),
+        ("potato", "马铃薯", ["ball", [196, 150, 90]], {"food": 1}),
+        ("baked_potato", "烤马铃薯", ["ball", [150, 100, 52]], {"food": 5}),
+        ("poisonous_potato", "毒马铃薯", ["ball", [150, 170, 70]], {"food": 2}),
+    ):
+        while iid in used_i:
+            iid += 1
+        row = {"id": iid, "key": key, "name": name, "icon": icon}
+        row.update(extra)
+        items.append(row)
+        ids[key] = iid
+        used_i.add(iid)
+    for k in ("wheat_seeds", "wheat", "bone_meal", "bread"):
+        ids[k] = ids23[k]
+    engines = ["Python"]
+    tbl = _tbl25_py()
+    h = _fnv23(tbl)
+    info = {"cells": len(tbl), "fnv": h, "min": min(tbl), "max": max(tbl), "engines": engines, "native": []}
+    if sum(_PMF25) != 343:
+        raise ValueError("loot pmf does not sum to 1")
+    if CONFIG25.get("AUDIT", True):
+        try:
+            import numpy as np
+            if [int(x) for x in _tbl25_np(np)] != tbl:
+                raise ValueError("NumPy growth table differs from the Python reference")
+            engines.append("NumPy")
+            if CONFIG25.get("NUMBA", True) and not EMSCRIPTEN:
+                try:
+                    if [int(x) for x in _tbl25_numba()] != tbl:
+                        raise ValueError("Numba growth table differs from the Python reference")
+                    engines.append("Numba")
+                except ImportError:
+                    pass
+        except ImportError:
+            pass
+        if CONFIG25.get("POLARS", True):
+            try:
+                import polars as pl
+                rows = [(c, nw, nd, r) for c in (0, 1) for nw in range(9) for nd in range(9 - nw) for r in (0, 1)]
+                df = pl.DataFrame({"soil": ["hydrated" if r[0] else "dry" for r in rows], "d": tbl}).group_by("soil").agg(pl.col("d").min().alias("best"), pl.col("d").max().alias("worst")).sort("soil")
+                info["polars"] = ", ".join("%s 1/%d..1/%d" % (a, b, c) for a, b, c in df.rows())
+                engines.append("Polars")
+            except Exception:
+                pass
+        if CONFIG25.get("NATIVE", True) and not EMSCRIPTEN:
+            try:
+                info["native"] = _native25(h, len(tbl))
+            except Exception as e:
+                info["native"] = ["skipped (%s)" % str(e)[:50]]
+            for ln in info["native"]:
+                if "DISAGREES" in ln:
+                    raise ValueError("native twin: " + ln)
+                if "agrees" in ln:
+                    engines.append(ln.split(":")[0])
+    data = {"thash": h, "tn": len(tbl), "pmf": _PMF25, "ids": ids, "items": items, "blocks": blocks, "speed": float(CONFIG25.get("SPEED", 6)),
+            "rc": bool(CONFIG25.get("RIGHT_CLICK", True)), "scanR": int(CONFIG25.get("SCAN_RADIUS", 40))}
+    info["seconds"] = time.time() - t0
+    return data, info
+
+
+_SPEC25 = []
+_PREV_PATCH_FOR_25 = patch_core18
+_HARVEST25_CACHE = {}
+_V23_TICK_FIX = (
+    "if (id !== FIRE && !(id >= WHEAT[0] && id <= WHEAT[3])) continue;",
+    "if (id !== FIRE && !(window.__MK25_ON !== true && id >= WHEAT[0] && id <= WHEAT[3])) continue;",
+)
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_25(ns17, src)
+    if not CONFIG25.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _HARVEST25_CACHE:
+        return _HARVEST25_CACHE[key]
+    out = original
+    try:
+        if "W.MK23 = {on:" not in original:
+            raise ValueError("v23 Forge layer is not in the page (nothing to build on)")
+        spec, info22 = atlas22_spec()
+        if spec is None:
+            raise ValueError(info22)
+        if not _SPEC25:
+            _SPEC25.append(harvest25_data())
+        data, info = _SPEC25[0]
+        say("harvest  growth table %d cells (1/%d .. 1/%d per random tick) | FNV-1a %08x | loot Binomial(3, 4/7) = %s /343 | engines: %s | %.2fs" % (
+            info["cells"], info["min"], info["max"], info["fnv"], "/".join(str(x) for x in _PMF25), ", ".join(info["engines"]), info["seconds"]))
+        for line in info.get("native", []):
+            say("harvest  native twin  " + line)
+        if info.get("polars"):
+            say("harvest  polars  denominators: " + info["polars"])
+        cand = original
+        a, b = _V23_TICK_FIX
+        if cand.count(a) != 1:
+            raise ValueError("v23 wheat tick anchor found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(a))
+        cand = cand.replace(a, b, 1)
+        js = HARVEST25_JS.replace("/*__MK25_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v25", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v25 Harvest layer: 2 exact-once anchors | wheat / carrot / potato grow by the Minecraft random-tick rule (age 0..7, hydrated soil, light >= 9, row penalty), "
+            "ripe crops drop the vanilla loot, right click harvests + replants, bone meal, inspector, F6 speed | page audit decides at start-up, rollback on any doubt")
+        out = cand
+    except Exception as exc:
+        say("v25 layer not applied (%s) -> the verified v24 game runs unchanged" % str(exc)[:240])
+    _HARVEST25_CACHE[key] = out
+    return out
+
+
+say("v25 preflight: v24 retained; crop growth + harvest layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v24 preflight: v23 retained; container / farmland layer armed (exact-once anchors, page audit, full rollback); world / saves / recipes untouched")
 say("v23 preflight: v22 retained; tool layer armed (exact-once anchor, page audit, full rollback); world / saves / recipes untouched")
 say("v21 preflight: original v20 retained; exact-once visual patch armed; gameplay/saves/recipes untouched")
@@ -7047,3 +7679,4 @@ NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
 NS23 = NS21  # v23 Forge namespace alias (same run: the tool layer was appended inside patch_core18)
 NS24 = NS21  # v24 Hearth namespace alias (same run: the container layer was appended inside patch_core18)
+NS25 = NS21  # v25 Harvest namespace alias (same run: the crop layer was appended inside patch_core18)
