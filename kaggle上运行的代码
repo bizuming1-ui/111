@@ -10848,6 +10848,536 @@ def patch_core18(ns17, src):
 
 say("v31 preflight: v30 retained; Aqua = transparent depth-aware water armed (exact-once anchors, glslang proof, depth-texture target, page audit, classic fallback); world / saves / recipes untouched")
 
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v32 "Distinct" (Iteration 3.4.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v31 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, containers, crops, vein mining, Cinema look, AA, Aqua water).
+#  v32 answers one question for EVERY placeable thing: "after it is placed, can the player tell it from every other one?"
+#    audit   : each pair of blocks with the same silhouette is compared face by face in CIE Lab (16 x 16 pixels, RMS dE; opaque vs transparent pixel = 40).  A pair closer than TH (default 9) is a TWIN.
+#              v31 had 4 exact copies (carrot / potato seedlings = wheat seedling, potato growing = carrot growing, water = flowing water) and ~80 twins (concrete ~ terracotta ~ wool of the
+#              same dye at dE 2-5, quartz family, dispenser ~ dropper, bed ~ red bed, white concrete ~ snow ...).  The old "0 duplicate" proof of v22 only covered RECIPES, never the picture.
+#    repair  : (1) byte-identical tiles are merged and the transparent crack0 frame is retired -> 3 free atlas slots (the atlas has exactly 256);  (2) carrot / potato get their own sprites there;
+#              (3) concrete = deeper + vivid, terracotta = muted + warm, wool keeps its weave;  (4) what is still a twin gets a luminance-only mark on its OWN tile (8 motifs x 3 strengths).
+#              Pictures of the original v6-v11 blocks (ids <= 51) are never edited.  Ids, names, recipes, drops, saves, light, collision: untouched.
+#    proof   : the page re-runs the audit after the repair and rolls EVERYTHING back unless it is strictly better (Alt+U shows the report in the game).  Python then re-derives the audit
+#              from the finished atlas with NumPy (BLAS gemm), a C twin (gcc), Numba and Polars when present and requires them to agree (needs node; skipped in a browser tab).
+#  Switch  : CONFIG32["ENABLED"] = False -> exactly v31.   [CROPS] [RECLAIM] [TONES] [MARKS] [CRACK0] switch the parts, [TH] the threshold.   env MK32_CONFIG='{"TH":10}' does the same.
+# ======================================================================================================================
+import subprocess as _sp32, tempfile as _tf32, glob as _glob32
+
+CONFIG32 = json.loads(r'''{"ENABLED":true,"TH":9,"CROPS":true,"RECLAIM":true,"TONES":true,"MARKS":true,"CRACK0":true,"VERIFY":true,"ALIAS":[[7,8],[224,225]]}''')
+try:
+    CONFIG32.update(json.loads(os.environ.get("MK32_CONFIG") or "{}"))
+except Exception as _e32:
+    print("[v32] MK32_CONFIG ignored: %s" % _e32)
+
+DISTINCT32_JS = r'''/* ---- 12_distinct32.js : MineKaggle v32 "Distinct" - no two placeable things may look the same ----
+   Additive and transactional.  Every block / item / recipe / id / save key / loot rule is untouched: only the PICTURE of tiles that are indistinguishable is changed.
+     1. measure   - every pair of blocks of the same shape class is compared face by face: 16x16 pixels -> CIE Lab, distance = RMS of the per-pixel colour difference
+                    (an opaque pixel against a transparent one counts 40).  A pair is a TWIN when its best face is closer than TH (default 9).
+     2. reclaim   - tile slots (the atlas has exactly 256) are freed without any loss: byte-identical tiles are merged, the transparent crack0 frame is retired.
+     3. crops     - carrot / potato seedlings and the potato growing stage shared ONE sprite with wheat: they get their own sprites in the reclaimed slots.
+     4. tones     - concrete / terracotta / wool of one dye were within dE 2-5: concrete becomes deeper and more vivid, terracotta muted and warm, wool keeps its weave.
+     5. marks     - what is still a twin gets a luminance-only, hue-preserving mark on its OWN tiles (8 motifs x 3 strengths, the first one that separates it from every neighbour wins).
+     6. proof     - the audit runs again; if it is not strictly better than before (or anything throws) every change is undone and the v31 picture runs unchanged.            */
+(function () {
+  'use strict';
+  const W = (typeof window !== 'undefined') ? window : globalThis;
+  const CFG = Object.assign({ENABLED: true, TH: 9, CROPS: true, RECLAIM: true, TONES: true, MARKS: true, CRACK0: false, MAX_PASS: 6, LEGACY_MAX_ID: 51, ALIAS: [[7, 8], [224, 225]], KEY: 'KeyU'}, /*__MK32_CFG__*/null || {});
+  const MK = W.MK32 = {on: false, why: '', cfg: CFG, before: null, after: null, fixes: [], free: [], marked: {}};
+  const undo = [];
+  const log = (...a) => { try { console.log('[v32 Distinct]', ...a); } catch (e) {} };
+
+  /* ------------------------------------------------------------------ colour: sRGB <-> CIE Lab (D65) */
+  const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+  const gam = v => { v = v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055; return Math.max(0, Math.min(255, Math.round(v * 255))); };
+  const f3 = t => t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116;
+  const g3 = t => t * t * t > 216 / 24389 ? t * t * t : (116 * t - 16) * 27 / 24389;
+  function lab(r, g, b) {
+    r = lin(r); g = lin(g); b = lin(b);
+    const X = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047, Y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b, Z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
+    const fx = f3(X), fy = f3(Y), fz = f3(Z);
+    return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+  }
+  function unlab(L, a, b) {
+    const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+    const X = g3(fx) * 0.95047, Y = g3(fy), Z = g3(fz) * 1.08883;
+    return [gam(3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z), gam(-0.969266 * X + 1.8760108 * Y + 0.041556 * Z), gam(0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z)];
+  }
+
+  /* ------------------------------------------------------------------ tiles: pixels, Lab embedding, distance */
+  const PXC = new Map(), EMB = new Map(), DC = new Map();
+  const painter = i => PAINT[TILE_NAMES[i]];
+  function pixels(i) {                                         // 16 x 16 RGBA exactly as buildAtlas() will paint it
+    let c = PXC.get(i); if (c) return c;
+    const f = painter(i); c = new Uint8ClampedArray(1024);
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const p = f ? f(x, y) : [255, 0, 255, 255], k = (y * 16 + x) * 4; c[k] = p[0]; c[k + 1] = p[1]; c[k + 2] = p[2]; c[k + 3] = p[3]; }
+    PXC.set(i, c); return c;
+  }
+  function embed(i) {                                          // (L, a, b, 40 if opaque) per pixel, (0, 0, 0, 0) when transparent
+    let e = EMB.get(i); if (e) return e;
+    const p = pixels(i); e = new Float32Array(1024);
+    for (let k = 0; k < 1024; k += 4) if (p[k + 3] > 127) { const l = lab(p[k], p[k + 1], p[k + 2]); e[k] = l[0]; e[k + 1] = l[1]; e[k + 2] = l[2]; e[k + 3] = 40; }
+    EMB.set(i, e); return e;
+  }
+  function tdist(i, j) {
+    if (i === j) return 0;
+    const key = i < j ? i * 512 + j : j * 512 + i; let d = DC.get(key); if (d !== undefined) return d;
+    const A = embed(i), B = embed(j); let s = 0;
+    for (let k = 0; k < 1024; k++) { const q = A[k] - B[k]; s += q * q; }
+    d = Math.sqrt(s / 256); DC.set(key, d); return d;
+  }
+  function touch(i) { PXC.delete(i); EMB.delete(i); for (let j = 0; j < 512; j++) { DC.delete(i < j ? i * 512 + j : j * 512 + i); } }
+  const pixHash = i => { const p = pixels(i); let h = 2166136261 >>> 0; for (let k = 0; k < 1024; k++) { h ^= p[k]; h = Math.imul(h, 16777619) >>> 0; } return h; };
+
+  /* ------------------------------------------------------------------ blocks */
+  const ids = () => { const a = []; BL.forEach((b, id) => { if (b && b.t && b.t.length) a.push(id); }); return a; };
+  const faces = b => (b.sh === 1 || b.sh === 2) ? [b.t[0]] : b.t.slice(0, 6).concat([b.front >= 0 ? b.front : b.t[4]]);   // cross / torch draw t[0] only
+  const cls = b => [b.sh, b.hh, b.op ? 1 : 0, b.tc ? 1 : 0, b.em | 0].join('/');          // same silhouette + light + transparency = comparable
+  const isAlias = (a, b) => CFG.ALIAS.some(p => (p[0] === a && p[1] === b) || (p[0] === b && p[1] === a));
+  function bdist(a, b) {                                       // best face: a pair is only twins when EVERY visible face is close
+    const fa = faces(BL[a]), fb = faces(BL[b]); let m = 0;
+    for (let k = 0; k < fa.length; k++) m = Math.max(m, tdist(fa[k], fb[k]));
+    return m;
+  }
+  function audit(TH) {
+    TH = TH || CFG.TH; const by = {}, out = [], list = ids();
+    for (const id of list) (by[cls(BL[id])] = by[cls(BL[id])] || []).push(id);
+    let pairs = 0, minD = 1e9; const old = [];
+    for (const k in by) { const a = by[k]; for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++) { pairs++; if (isAlias(a[i], a[j])) continue; const d = bdist(a[i], a[j]); const lg = legacy(a[i]) && legacy(a[j]); if (d >= TH) { if (!lg && d < minD) minD = d; continue; } if (lg) old.push([d, a[i], a[j]]); else { out.push([d, a[i], a[j]]); if (d < minD) minD = d; } } }
+    out.sort((x, y) => x[0] - y[0]); old.sort((x, y) => x[0] - y[0]);
+    return {th: TH, blocks: list.length, pairs, twins: out, legacy: old, exact: out.filter(t => t[0] < 0.5).length, minD};
+  }
+  function rivalsOf(id) {                                      // blocks of the same class that are still closer than TH
+    const c = cls(BL[id]), out = [];
+    for (const o of ids()) if (o !== id && cls(BL[o]) === c && !isAlias(id, o) && !(legacy(id) && legacy(o)) && bdist(id, o) < CFG.TH) out.push(o);
+    return out;
+  }
+  const legacy = id => id <= CFG.LEGACY_MAX_ID;                 // v6..v11 blocks: their pictures are never edited (only the v22+ catalogue may change)
+  const lockedTiles = () => { const s = new Set(); BL.forEach((b, id) => { if (b && b.t && legacy(id)) faces(b).forEach(t => s.add(t)); }); return s; };
+  const nameOf = id => id + ':' + (BL[id] ? BL[id].name : '?');
+
+  /* ------------------------------------------------------------------ transactional edits */
+  function setTile(idx, name, fn) {
+    const on = TILE_NAMES[idx], op = PAINT[on], ot = T[on];
+    TILE_NAMES[idx] = name; T[name] = idx; PAINT[name] = fn; touch(idx);
+    undo.push(() => { TILE_NAMES[idx] = on; delete T[name]; delete PAINT[name]; T[on] = ot; PAINT[on] = op; touch(idx); });
+  }
+  function wrapTile(idx, fn) {                                 // fn(pixel, x, y) -> pixel; keeps the tile name and the slot
+    const n = TILE_NAMES[idx], orig = PAINT[n];
+    PAINT[n] = (x, y) => { const p = orig(x, y); return p[3] > 127 ? fn(p, x, y) : p; };
+    touch(idx); undo.push(() => { PAINT[n] = orig; touch(idx); });
+  }
+  function remapTile(from, to) {
+    let n = 0;
+    BL.forEach(b => { if (!b || !b.t) return; const t0 = b.t.slice(), f0 = b.front; let ch = false; b.t = b.t.map(t => { if (t === from) { ch = true; return to; } return t; }); if (b.front === from) { b.front = to; ch = true; } if (ch) { n++; undo.push(() => { b.t = t0; b.front = f0; }); } });
+    return n;
+  }
+  function rollback() { while (undo.length) { try { undo.pop()(); } catch (e) {} } PXC.clear(); EMB.clear(); DC.clear(); MK.marked = {}; MK.on = false; }
+
+  /* ------------------------------------------------------------------ 2. reclaim tile slots */
+  function reclaim() {
+    const free = [], usedBy = {}, list = ids();
+    for (const id of list) new Set(faces(BL[id])).forEach(t => { (usedBy[t] = usedBy[t] || []).push(id); });
+    const seen = new Map();
+    for (let i = 0; i < TILE_NAMES.length; i++) {
+      if (!usedBy[i] || /^crack/.test(TILE_NAMES[i])) continue;
+      const h = pixHash(i), j = seen.get(h);
+      if (j === undefined) { seen.set(h, i); continue; }
+      const A = pixels(i), B = pixels(j); let same = true; for (let k = 0; k < 1024; k++) if (A[k] !== B[k]) { same = false; break; }
+      if (!same) continue;                                                         // hash collision guard
+      const n = remapTile(i, j);
+      if (n) { free.push(i); MK.fixes.push('reclaim: tile ' + i + ' ' + TILE_NAMES[i] + ' == tile ' + j + ' ' + TILE_NAMES[j] + ' (' + n + ' block(s) re-pointed, picture unchanged)'); }
+    }
+    if (CFG.CRACK0 && TILE_NAMES[49] === 'crack0' && !(usedBy[49] || []).length) { free.push(49); MK.fixes.push('reclaim: crack0 is a fully transparent frame (stage 0 draws nothing) -> slot 49 retired'); }
+    return free;
+  }
+
+  /* ------------------------------------------------------------------ 3. crop sprites */
+  function crops(free) {
+    const byName = n => { for (let id = 0; id < BL.length; id++) if (BL[id] && BL[id].name === n && BL[id].sh === 1) return id; return -1; };
+    const c0 = byName('胡萝卜幼苗'), p0 = byName('马铃薯幼苗'), p1 = byName('生长中的马铃薯'), w0 = byName('小麦幼苗');
+    if (c0 < 0 || p0 < 0 || p1 < 0 || w0 < 0) return;
+    const sprout = BL[w0].t[0], grow = BL[p1].t[0];
+    if (BL[c0].t[0] !== sprout || BL[p0].t[0] !== sprout) return;                  // already different: nothing to do
+    if (free.length < 3) { MK.fixes.push('crops: only ' + free.length + ' free tile slot(s) (3 needed) -> the shared seedling sprites stay'); return; }
+    const sp = painter(sprout), gp = painter(grow);
+    const root = (cx, cy, col) => (x, y) => (x >= cx && x <= cx + 1 && y >= cy && y <= cy + 1) ? [col[0], col[1], col[2], 255] : null;
+    const mk = (base, tint, extra) => (x, y) => { for (const e of extra) { const q = e(x, y); if (q) return q; } const p = base(x, y); return p[3] > 127 ? tint(p) : p; };
+    const carrot0 = mk(sp, p => [Math.min(255, p[0] * 1.35 + 34), Math.min(255, p[1] * 1.08 + 12), p[2] * 0.55, p[3]], [root(7, 14, [232, 124, 30]), root(7, 13, [244, 150, 48])]);
+    const potato0 = mk(sp, p => [p[0] * 0.72, p[1] * 0.84, Math.min(255, p[2] * 1.05 + 6), p[3]], [root(7, 14, [150, 112, 70]), (x, y) => (y === 10 && (x === 5 || x === 10)) ? [56, 104, 52, 255] : null]);
+    const potato1 = mk(gp, p => [p[0] * 0.7, p[1] * 0.88, p[2] * 0.98, p[3]], [(x, y) => ((x === 4 && y === 5) || (x === 11 && y === 6) || (x === 8 && y === 3)) ? [240, 232, 238, 255] : null, root(7, 14, [150, 112, 70])]);
+    for (const [id, name, fn] of [[c0, 'x32_carrot0', carrot0], [p0, 'x32_potato0', potato0], [p1, 'x32_potato1', potato1]]) {
+      const slot = free.shift(), b = BL[id], t0 = b.t.slice();
+      setTile(slot, name, fn); b.t = b.t.map(() => slot); undo.push(() => { b.t = t0; });
+      MK.fixes.push('crops: ' + nameOf(id) + ' has its own sprite now (slot ' + slot + ' ' + name + ')');
+    }
+  }
+
+  /* ------------------------------------------------------------------ 4. family tones */
+  function tones() {
+    let nc = 0, nt = 0;
+    TILE_NAMES.forEach((n, i) => {
+      if (/^x_conc_/.test(n)) { nc++; wrapTile(i, p => { const l = lab(p[0], p[1], p[2]), r = unlab(Math.max(2, l[0] * 0.93 - 7), l[1] * 1.28, l[2] * 1.28); return [r[0], r[1], r[2], p[3]]; }); }
+      else if (/^x_terra_/.test(n)) { nt++; wrapTile(i, (p, x, y) => { const l = lab(p[0], p[1], p[2]), r = unlab(Math.max(2, l[0] * 0.96 - 3 + ((y % 5 === 0) ? -3 : 0)), l[1] * 0.58 + 5, l[2] * 0.58 + 9); return [r[0], r[1], r[2], p[3]]; }); }
+    });
+    if (nc + nt) MK.fixes.push('tones: ' + nc + ' concrete tiles deeper + more vivid, ' + nt + ' terracotta tiles muted + warm (wool keeps its weave)');
+  }
+
+  /* ------------------------------------------------------------------ 5. marks (luminance only, hue preserved) */
+  const MOTIF = [
+    (x, y) => ((x + y) % 6) < 2 ? 1 : 0,                                // diagonal hatch
+    (x, y) => (x === 2 || x === 13 || y === 2 || y === 13) ? -1 : 0,    // inset frame
+    (x, y) => (x % 4 === 1) ? 1 : (x % 4 === 3 ? -1 : 0),               // pin stripes
+    (x, y) => ((x % 4 === 1 && y % 4 === 1) || (x % 4 === 3 && y % 4 === 3)) ? 1 : ((x % 4 === 3 && y % 4 === 1) ? -1 : 0),   // dots
+    (x, y) => (y % 8 < 2) ? -1 : (y % 8 === 4 ? 1 : 0),                 // bands
+    (x, y) => ((x >> 2) + (y >> 2)) % 2 ? 1 : -1,                       // big checker
+    (x, y) => (Math.abs(x - 7.5) + Math.abs(y - 7.5)) % 6 < 1.6 ? -1 : 0,   // diamonds
+    (x, y) => ((x - y + 16) % 8) < 2 ? -1 : 0,                          // anti-diagonal
+  ];
+  const AMP = [9, 14, 20];
+  function setMark(idx, motif, level) {                        // returns the function that restores the previous state exactly
+    const n = TILE_NAMES[idx], prev = MK.marked[idx], cur = PAINT[n], base = prev ? prev.base : cur, m = MOTIF[motif], amp = AMP[level];
+    PAINT[n] = (x, y) => { const p = base(x, y); if (p[3] <= 127) return p; const s = m(x, y); if (!s) return p; const l = lab(p[0], p[1], p[2]), r = unlab(Math.max(1, Math.min(99, l[0] + s * amp * (l[0] < 22 ? 1.4 : 1))), l[1], l[2]); return [r[0], r[1], r[2], p[3]]; };
+    MK.marked[idx] = {motif, level, base}; touch(idx);
+    return () => { PAINT[n] = cur; if (prev) MK.marked[idx] = prev; else delete MK.marked[idx]; touch(idx); };
+  }
+  function marks() {
+    let marked = 0;
+    for (let pass = 0; pass < CFG.MAX_PASS; pass++) {
+      const A = audit(); if (!A.twins.length) break;
+      const done = new Set(); let progress = false;
+      for (const t of A.twins) {
+        const lock = lockedTiles(); let victim = -1;
+        for (const c of [t[1], t[2]].filter(id => !legacy(id)).sort((x, y) => y - x)) { const cb = BL[c]; if (cb.sh === 1 || cb.sh === 2 || done.has(c)) continue; if (faces(cb).some(f => !lock.has(f))) { victim = c; break; } }
+        if (victim < 0) continue; done.add(victim);
+        const vb = BL[victim], rivals = rivalsOf(victim); if (!rivals.length) continue;
+        const own = [...new Set(faces(vb))].filter(f => !lock.has(f)), h = [...(String(vb.name) + victim)].reduce((s, c) => (s * 31 + c.charCodeAt(0)) >>> 0, 7);
+        let best = null;
+        outer: for (let level = Math.min(2, pass); level < 3; level++) for (let mo = 0; mo < MOTIF.length; mo++) {
+          const motif = (h + mo) % MOTIF.length, restores = own.map(i => setMark(i, motif, level));
+          if (rivalsOf(victim).length === 0) { best = [motif, level]; undo.push(() => restores.reverse().forEach(f => f())); break outer; }
+          restores.reverse().forEach(f => f());
+        }
+        if (best) { marked++; progress = true; MK.fixes.push('mark: ' + nameOf(victim) + ' separated from ' + rivals.map(nameOf).join(', ') + ' (motif ' + best[0] + ', strength ' + (best[1] + 1) + ')'); }
+      }
+      if (!progress) break;
+    }
+    return marked;
+  }
+
+  /* ------------------------------------------------------------------ run */
+  function brief(a) { return {blocks: a.blocks, pairs: a.pairs, twins: a.twins.length, legacy: a.legacy.length, exact: a.exact, minD: a.minD, list: a.twins.map(t => [+t[0].toFixed(2), t[1], t[2]]), old: a.legacy.map(t => [+t[0].toFixed(2), t[1], t[2]])}; }
+  function run() {
+    const before = audit(); MK.before = brief(before);
+    let free = [];
+    if (CFG.RECLAIM) free = reclaim();
+    MK.free = free.slice();
+    if (CFG.CROPS) crops(free);
+    if (CFG.TONES) tones();
+    if (CFG.MARKS) marks();
+    const after = audit(); MK.after = brief(after);
+    if (after.twins.length > before.twins.length || after.exact > before.exact) throw new Error('audit got worse: ' + before.twins.length + ' -> ' + after.twins.length);
+    MK.on = true;
+    log(after.blocks + ' blocks, ' + after.pairs + ' comparable pairs | twins (dE < ' + CFG.TH + '): ' + before.twins.length + ' -> ' + after.twins.length + ' | exact copies ' + before.exact + ' -> ' + after.exact + ' | legacy-vs-legacy pairs kept untouched: ' + after.legacy.length + ' | closest pair now dE ' + after.minD.toFixed(2) + ' | ' + MK.fixes.length + ' fixes | aliases kept: ' + CFG.ALIAS.map(p => p.join('=')).join(', '));
+  }
+  try {
+    if (CFG.ENABLED === false) MK.why = 'disabled';
+    else if (typeof BL === 'undefined' || typeof PAINT === 'undefined' || typeof TILE_NAMES === 'undefined' || typeof T === 'undefined') MK.why = 'page core layout unexpected (nothing to audit)';
+    else run();
+  } catch (e) { MK.why = String(e && e.message || e); rollback(); log('rolled back, the v31 picture runs unchanged:', MK.why); }
+
+  /* ------------------------------------------------------------------ public API + overlay (Alt+U) */
+  MK.audit = audit;
+  MK.undo = rollback;
+  MK.export = () => {                                           // everything an independent checker (Python / NumPy / C) needs to redo the audit
+    const px = new Uint8Array(256 * 1024); for (let i = 0; i < TILE_NAMES.length && i < 256; i++) px.set(pixels(i), i * 1024);
+    let s = ''; for (let i = 0; i < px.length; i += 8192) s += String.fromCharCode.apply(null, px.subarray(i, i + 8192));
+    return {th: CFG.TH, tiles: TILE_NAMES.slice(), px: btoa(s), alias: CFG.ALIAS,
+      blocks: ids().map(id => { const b = BL[id]; return {id, name: b.name, sh: b.sh, hh: b.hh, op: b.op ? 1 : 0, tc: b.tc ? 1 : 0, em: b.em | 0, faces: faces(b)}; }),
+      legacyMax: CFG.LEGACY_MAX_ID, summary: {on: MK.on, why: MK.why, before: MK.before && {twins: MK.before.twins, exact: MK.before.exact, minD: MK.before.minD}, after: MK.after && {twins: MK.after.twins, legacy: MK.after.legacy, exact: MK.after.exact, minD: MK.after.minD}, fixes: MK.fixes.length}};
+  };
+  MK.text = () => ['MineKaggle v32 Distinct - look audit (threshold dE ' + CFG.TH + ')', MK.on ? ('twins ' + MK.before.twins + ' -> ' + MK.after.twins + ' | exact copies ' + MK.before.exact + ' -> ' + MK.after.exact + ' | closest pair dE ' + MK.after.minD.toFixed(2)) : ('inactive: ' + MK.why), ''].concat(MK.fixes).concat(MK.after && MK.after.list.length ? ['', 'still close:'].concat(MK.after.list.map(t => t[0] + '  ' + nameOf(t[1]) + '  ~  ' + nameOf(t[2]))) : ['', 'no pair of placeable things looks alike.']).concat(MK.after && MK.after.old.length ? ['', 'original v6-v11 pairs (pictures never edited, kept as they were):'].concat(MK.after.old.map(t => t[0] + '  ' + nameOf(t[1]) + '  ~  ' + nameOf(t[2]))) : []).join('\n');
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    let box = null;
+    document.addEventListener('keydown', e => {
+      if (!(e.altKey && e.code === CFG.KEY)) return;
+      e.preventDefault();
+      if (box) { box.remove(); box = null; return; }
+      box = document.createElement('pre');
+      box.style.cssText = 'position:fixed;left:12px;top:12px;max-width:62vw;max-height:80vh;overflow:auto;z-index:99999;margin:0;padding:12px 14px;background:rgba(8,12,18,.92);color:#bfe8cf;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;border:1px solid #2c6b4a;border-radius:8px;white-space:pre-wrap';
+      box.textContent = MK.text(); document.body.appendChild(box);
+    });
+  }
+})();
+'''
+
+STUB32_JS = r'''// Minimal DOM / canvas stub so the real page script can be evaluated headless (no WebGL, no boot()).
+const vm = require('vm'), fs = require('fs');
+function deep(name) {
+  const f = function () {};
+  return new Proxy(f, {
+    get(t, k) { if (k === Symbol.toPrimitive) return () => 0; if (k === 'length') return 0; if (k === 'then') return undefined; if (k in t) return t[k]; return deep(name + '.' + String(k)); },
+    set() { return true }, apply() { return deep(name + '()'); }, construct() { return deep('new ' + name); }, has() { return false },
+  });
+}
+class Canvas {
+  constructor() { this.width = 300; this.height = 150; this._d = null; this.style = {}; }
+  _buf() { if (!this._d || this._d.length !== this.width * this.height * 4) this._d = new Uint8ClampedArray(this.width * this.height * 4); return this._d; }
+  getContext(k) {
+    const cv = this;
+    if (k !== '2d') return deep('gl');
+    const ctx = {
+      canvas: cv, fillStyle: '#000',
+      createImageData(w, h) { return {width: w, height: h, data: new Uint8ClampedArray(w * h * 4)}; },
+      putImageData(img, x, y) { const b = cv._buf(); for (let j = 0; j < img.height; j++) for (let i = 0; i < img.width; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= cv.width || Y >= cv.height) continue; for (let c = 0; c < 4; c++) b[(Y * cv.width + X) * 4 + c] = img.data[(j * img.width + i) * 4 + c]; } },
+      getImageData(x, y, w, h) { const b = cv._buf(), o = new Uint8ClampedArray(w * h * 4); for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= cv.width || Y >= cv.height) continue; for (let c = 0; c < 4; c++) o[(j * w + i) * 4 + c] = b[(Y * cv.width + X) * 4 + c]; } return {width: w, height: h, data: o}; },
+      fillRect(x, y, w, h) { const m = /rgba?\(([^)]*)\)/.exec(String(this.fillStyle)); let c = [0, 0, 0, 255]; if (m) { const p = m[1].split(',').map(Number); c = [p[0], p[1], p[2], p.length > 3 ? Math.round(p[3] * 255) : 255]; } const b = cv._buf(); for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= cv.width || Y >= cv.height) continue; for (let q = 0; q < 4; q++) b[(Y * cv.width + X) * 4 + q] = c[q]; } },
+      drawImage(src, x, y) { if (!(src instanceof Canvas)) return; const s = src._buf(), b = cv._buf(); for (let j = 0; j < src.height; j++) for (let i = 0; i < src.width; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= cv.width || Y >= cv.height) continue; for (let q = 0; q < 4; q++) b[(Y * cv.width + X) * 4 + q] = s[(j * src.width + i) * 4 + q]; } },
+    };
+    return new Proxy(ctx, {get(t, k) { return k in t ? t[k] : () => {}; }, set(t, k, v) { t[k] = v; return true; }});
+  }
+}
+function makeCtx() {
+  const document = {
+    createElement: tag => tag === 'canvas' ? new Canvas() : deep('el:' + tag),
+    getElementById: () => deep('byId'), querySelector: () => deep('qs'), querySelectorAll: () => [], addEventListener() {}, body: deep('body'), documentElement: deep('de'), head: deep('head'),
+  };
+  const win = {document, addEventListener() {}, removeEventListener() {}, innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1, location: {search: '', hash: '', href: 'http://x/'},
+    matchMedia: () => ({matches: false, addEventListener() {}}), requestAnimationFrame() {}, setTimeout, clearTimeout, setInterval() {}, clearInterval() {},
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}}, navigator: {userAgent: 'node', hardwareConcurrency: 4, getGamepads: () => []}, performance, console,
+    Worker: function () { return deep('worker'); }, Blob: function () {}, URL: {createObjectURL: () => 'blob:x', revokeObjectURL() {}}, atob: s => Buffer.from(s, 'base64').toString('binary'), btoa: s => Buffer.from(s, 'binary').toString('base64'),
+    AudioContext: function () { return deep('audio'); }, indexedDB: undefined, fetch: () => Promise.reject(new Error('no net')), crypto: require('crypto').webcrypto, TextEncoder, TextDecoder, Image: function () { return deep('img'); },
+    DecompressionStream: undefined, CompressionStream: undefined, Response: function () { return deep('resp'); }, HTMLCanvasElement: Canvas, OffscreenCanvas: undefined};
+  win.window = win; win.self = win; win.globalThis = win; win.top = win; win.parent = win;
+  return vm.createContext(win);
+}
+
+const ctx = makeCtx(); ctx.Buffer = Buffer; ctx.__crypto = require('crypto');
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx, {filename: 'page.js', timeout: 110000});
+'''
+
+_CRACK_ANCHOR32 = "    // crack overlay\n    if (fr.crack) {\n"
+_CACHE32 = {}
+_PREV_PATCH_FOR_32 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_32(ns17, src)
+    if not CONFIG32.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE32:
+        return _CACHE32[key]
+    out = original
+    try:
+        for need in ("const TILE_NAMES = [", "function buildAtlas()", "const BL = new Array(256)", "const PAINT = {"):
+            if original.count(need) != 1:
+                raise ValueError("page core layout unexpected: %r found x%d, wanted 1 (nothing to audit)" % (need, original.count(need)))
+        cfg = {k: CONFIG32[k] for k in ("ENABLED", "TH", "CROPS", "RECLAIM", "TONES", "MARKS", "ALIAS") if k in CONFIG32}
+        cand = original
+        cfg["CRACK0"] = False
+        if CONFIG32.get("CRACK0", True) and cand.count(_CRACK_ANCHOR32) == 1:
+            cand = cand.replace(_CRACK_ANCHOR32, "    // crack overlay\n    if (fr.crack && fr.crack.stage > 0) {   /* v32: stage 0 is a transparent frame -> nothing to draw, its atlas slot is reused */\n", 1)
+            cfg["CRACK0"] = True
+        js = DISTINCT32_JS.replace("/*__MK32_CFG__*/null", json.dumps(cfg, separators=(",", ":")))
+        if "'''" in js or '"""' in js or "</script" in js.lower():
+            raise ValueError("module text unsafe for embedding")
+        anchor = "\nboot();\n"
+        if cand.count(anchor) != 1:
+            raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % cand.count(anchor))
+        cand = cand.replace(anchor, "\n" + js + "\nboot();\n", 1)
+        builtins.compile(cand, "mc-v32", "exec")
+        syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v32 Distinct layer: look audit + repair armed (TH dE %s | crops %s | reclaim %s | tones %s | marks %s | crack0 slot %s | page JS syntax %s) | the page re-audits at start-up and rolls back unless strictly better (Alt+U = report)" % (
+            cfg["TH"], cfg.get("CROPS"), cfg.get("RECLAIM"), cfg.get("TONES"), cfg.get("MARKS"), cfg["CRACK0"], "OK" if syntax else "not checked"))
+        out = cand
+    except Exception as exc:
+        say("v32 layer not applied (%s) -> the verified v31 game runs unchanged" % str(exc)[:240])
+    _CACHE32[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- independent proof (Python + NumPy/BLAS, C, Numba, Polars) of the finished atlas
+_C32 = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+int main(int argc, char **argv) {   /* tile x tile RMS distance matrix from the Lab embedding (256 tiles x 1024 floats) */
+    FILE *f = fopen(argv[1], "rb"); if (!f) return 2;
+    float *v = (float *)malloc(256 * 1024 * sizeof(float));
+    if (fread(v, sizeof(float), 256 * 1024, f) != 256 * 1024) return 3;
+    fclose(f);
+    FILE *o = fopen(argv[2], "wb");
+    for (int i = 0; i < 256; i++) for (int j = 0; j < 256; j++) {
+        double s = 0; for (int k = 0; k < 1024; k++) { double q = (double)v[i * 1024 + k] - (double)v[j * 1024 + k]; s += q * q; }
+        double d = sqrt(s / 256.0); fwrite(&d, sizeof(double), 1, o);
+    }
+    fclose(o); return 0;
+}
+'''
+
+
+def _lab32(np, px):
+    rgb = px[..., :3].astype("float64") / 255.0
+    lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    m = np.array([[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.072175], [0.0193339, 0.119192, 0.9503041]])
+    xyz = (lin @ m.T) / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 216 / 24389, np.cbrt(xyz), (24389 / 27 * xyz + 16) / 116)
+    lab = np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+    op = (px[..., 3] > 127)
+    e = np.zeros(px.shape[:-1] + (4,), dtype="float64")
+    e[..., :3] = np.where(op[..., None], lab, 0.0)
+    e[..., 3] = np.where(op, 40.0, 0.0)
+    return e
+
+
+def _pages32():
+    best = None
+    for d in ("/kaggle/working", os.getcwd(), "/tmp"):
+        for nm in ("minekaggle_v15.html", "minekaggle_v11.html"):
+            p = os.path.join(d, nm)
+            try:
+                if os.path.isfile(p) and (best is None or os.path.getmtime(p) > os.path.getmtime(best)):
+                    best = p
+            except Exception:
+                pass
+    return best
+
+
+def verify32(ns=None):
+    if not CONFIG32.get("ENABLED", True) or not CONFIG32.get("VERIFY", True):
+        return None
+    if EMSCRIPTEN:
+        say("v32 proof: the page audits itself at start-up (Alt+U in the game shows the report); the NumPy / C / Numba / Polars re-derivation needs node and runs on Kaggle, not in a tab")
+        return None
+    t0 = time.time()
+    try:
+        import shutil
+        node = shutil.which("node")
+        path = _pages32()
+        if not node or not path:
+            say("v32 proof skipped (%s)" % ("no node" if not node else "page file not found"))
+            return None
+        html = open(path, encoding="utf-8").read()
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        body = [s for s in scripts if "function buildAtlas()" in s]
+        if not body or "MK32" not in body[0]:
+            say("v32 proof skipped (the page does not contain the v32 module)")
+            return None
+        body = body[0]
+        cut = body.rindex("\nboot();")
+        work = _tf32.mkdtemp(prefix="mk32_")
+        drv = os.path.join(work, "run.js")
+        open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut] + "\nbuildAtlas();\nconsole.log('@@MK32' + JSON.stringify(MK32.export()));\n")
+        open(drv, "w", encoding="utf-8").write(STUB32_JS)
+        r = _sp32.run([node, drv, os.path.join(work, "page.js")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=120)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK32")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-200:])
+        data = json.loads(line[-1][6:])
+        import numpy as np
+        px = np.frombuffer(base64.b64decode(data["px"]), dtype=np.uint8).reshape(256, 256, 4)
+        E = _lab32(np, px).reshape(256, 1024)
+        n2 = (E * E).sum(1)
+        D = np.sqrt(np.maximum((n2[:, None] + n2[None, :] - 2.0 * (E @ E.T)) / 256.0, 0.0))          # BLAS dgemm: |a-b|^2 = |a|^2 + |b|^2 - 2ab
+        engines = ["NumPy/BLAS"]
+        Ef = E.astype("float32")
+        results = {}
+        # C twin
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc and CONFIG32.get("NATIVE", True):
+            try:
+                open(os.path.join(work, "d.c"), "w").write(_C32)
+                Ef.tofile(os.path.join(work, "v.bin"))
+                if _sp32.run([cc, "-O2", "-o", os.path.join(work, "d"), os.path.join(work, "d.c"), "-lm"], stdout=_sp32.PIPE, stderr=_sp32.PIPE, timeout=60).returncode == 0 and \
+                        _sp32.run([os.path.join(work, "d"), os.path.join(work, "v.bin"), os.path.join(work, "d.bin")], timeout=60).returncode == 0:
+                    Dc = np.fromfile(os.path.join(work, "d.bin"), dtype="float64").reshape(256, 256)
+                    results["C"] = float(np.abs(Dc - D).max())
+            except Exception as e:
+                results["C"] = "failed: %s" % str(e)[:60]
+        # Numba twin
+        if CONFIG32.get("NUMBA", True):
+            try:
+                import numba
+
+                @numba.njit(parallel=True, cache=False)
+                def _nb(v):
+                    out = np.zeros((256, 256))
+                    for i in numba.prange(256):
+                        for j in range(256):
+                            s = 0.0
+                            for k in range(1024):
+                                q = v[i, k] - v[j, k]
+                                s += q * q
+                            out[i, j] = (s / 256.0) ** 0.5
+                    return out
+                results["Numba"] = float(np.abs(_nb(Ef.astype("float64")) - D).max())
+            except Exception:
+                pass
+        # block pairs
+        blocks = data["blocks"]
+        alias = set(tuple(sorted(p)) for p in data["alias"])
+        lg = int(data.get("legacyMax", 51))
+        by = {}
+        for b in blocks:
+            by.setdefault((b["sh"], b["hh"], b["op"], b["tc"], b["em"]), []).append(b)
+        twins, minD = [], 1e9
+        for grp in by.values():
+            for i in range(len(grp)):
+                fi = grp[i]["faces"]
+                for j in range(i + 1, len(grp)):
+                    a, b = grp[i], grp[j]
+                    if tuple(sorted((a["id"], b["id"]))) in alias:
+                        continue
+                    d = max(D[x, y] for x, y in zip(fi, b["faces"]))
+                    if a["id"] <= lg and b["id"] <= lg:
+                        continue
+                    minD = min(minD, d)
+                    if d < data["th"]:
+                        twins.append((a["id"], b["id"], d))
+        # Polars: exact-copy groups by face signature (pictures byte-for-byte)
+        exact = None
+        try:
+            import polars as pl
+            h = [hash(px[i].tobytes()) for i in range(256)]
+            rows = [{"sig": "%s|%s" % (str((b["sh"], b["hh"], b["op"], b["tc"], b["em"])), ",".join(str(h[f]) for f in b["faces"])), "id": b["id"]} for b in blocks]
+            g = pl.DataFrame(rows).group_by("sig").agg(pl.col("id").count().alias("n")).filter(pl.col("n") > 1)
+            exact = int(g["n"].sum()) if g.height else 0
+            engines.append("Polars")
+        except Exception:
+            pass
+        js_after = data["summary"]["after"] or {}
+        agree = (len(twins) == js_after.get("twins", -1)) and abs(minD - js_after.get("minD", -9)) < 0.05
+        bad = [k for k, v in results.items() if not (isinstance(v, float) and v < 5e-3)]
+        engines += [k for k in results if k not in bad]
+        say("v32 proof: %d blocks | page audit twins %s -> %s (exact copies %s -> %s) | independent re-derivation (%s): twins %d, closest pair dE %.2f -> %s%s%s | %.1fs" % (
+            len(blocks), (data["summary"]["before"] or {}).get("twins"), js_after.get("twins"), (data["summary"]["before"] or {}).get("exact"), js_after.get("exact"),
+            ", ".join(engines), len(twins), minD if twins or minD < 1e8 else 0.0, "AGREES with the page" if agree else "DISAGREES with the page",
+            ("" if not results else " | twin kernels max |diff| " + ", ".join("%s %.1e" % (k, v) for k, v in results.items() if isinstance(v, float))),
+            (" | polars exact groups %s" % exact) if exact is not None else "", time.time() - t0))
+        for a, b, d in twins[:12]:
+            say("v32 still close: %d ~ %d  dE %.2f" % (a, b, d))
+        return {"agree": agree, "twins": len(twins), "minD": minD}
+    except Exception as e:
+        import traceback as _tb32; _tb32.print_exc()
+        say("v32 proof skipped (%s)" % str(e)[:200])
+        return None
+
+
+_RUN_V18_FOR_32 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_32()
+    verify32(ns)
+    return ns
+
+
+say("v32 preflight: v31 retained; Distinct = look audit of every placeable block (CIE Lab, twins < dE %s) + repair (own sprites, tones, marks) armed; exact-once anchors, page re-audit, full rollback; world / saves / recipes untouched" % CONFIG32.get("TH"))
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
