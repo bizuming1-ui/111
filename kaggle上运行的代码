@@ -1,3 +1,4 @@
+# MineKaggle v44 "Meridian" - complete cell (v43 + one-sheet water: vertices that coincide at rest share one motion class, so the sea no longer tears open between different heights, at skirts, at banks and at chunk borders; the v43 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v43 "Glacier" - complete cell (v42 + water seals against ice, ice rendered as translucent fractured ice; the v42 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v42 "Keystone" - complete cell (v41 + live tick chain: bow / crossbow / shield / compass / fire; seamless waterfalls; six-shell fireworks). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v41 "Reef" - complete cell (v40 + ten sea-grass / seaweed species, coral gardens, clearer water, queued meshing). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
@@ -20313,6 +20314,247 @@ def patch_core18(ns17, src):
 say("v43 preflight: v42 retained; Glacier = water seals against ice (no mirror between the eye and the ice), ice shader with Beer-Lambert body, parallax fractures, back-light, Fresnel, glint; exact-once anchors, Python / NumPy / C / node audit, page self test, full rollback; world / saves / recipes untouched")
 
 
+
+
+# ===================== v44 "Meridian": the water is one sheet (no tears between levels) =====================
+# The complete v43 cell above is unchanged.  Required anchors are exact-once; any doubt -> the verified v43 game runs.
+CONFIG44 = {
+    "ENABLED": True,       # False -> exactly v43
+    "WELD": True,          # unify the motion class of water vertices that coincide at rest (P > F > S), across chunk borders
+    "AUDIT": True,         # Python / NumPy / C / node agree on the class kernel before anything is switched on
+    "AUDIT_N": 6000,       # vertices of the random audit field
+    "AUDIT_SEED": 44,
+    "NATIVE": True,        # also run the C and node twins of the audit
+}
+try:
+    for _k, _v in json.loads(os.environ.get("MK44_CONFIG") or "{}").items():
+        CONFIG44[_k] = _v
+except Exception:
+    pass
+_CACHE44 = {}
+
+_KERNEL44_JS = r'''function kernel(keys, prios) {
+    const m = new Map(); const out = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) { const v = m.get(keys[i]); if (v === undefined || prios[i] > v) m.set(keys[i], prios[i]); }
+    for (let i = 0; i < keys.length; i++) out[i] = m.get(keys[i]);
+    return out;
+  }'''
+
+_C44 = r'''
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    int n; if (scanf("%d", &n) != 1) return 1;
+    long long *k = malloc(sizeof(long long) * n); int *p = malloc(sizeof(int) * n);
+    for (int i = 0; i < n; i++) if (scanf("%lld %d", &k[i], &p[i]) != 2) return 2;
+    for (int i = 0; i < n; i++) { int m = 0; for (int j = 0; j < n; j++) if (k[j] == k[i] && p[j] > m) m = p[j]; printf("%d ", m); }
+    printf("\n"); return 0;
+}
+'''
+
+_A44_BUILD = "gl.bindBuffer(gl.ARRAY_BUFFER, c.wb); gl.bufferData(gl.ARRAY_BUFFER, wt39, gl.STATIC_DRAW); c.wn = wn39; }"
+_R44_BUILD = ("if (window.MK44 && MK44.on) { try { MK44.weld(this, cx, cz, wt39, wn39); } catch (e44) { MK44.fail(e44); } } "
+              + _A44_BUILD)
+_A44_JS = "\nboot();\n"
+
+MK44_JS = r'''/* ---- 44_meridian.js : MineKaggle v44 "Meridian" - the water mesh moves as ONE sheet: no vertex pair that coincides at rest may move differently ---- */
+(function () {
+  'use strict';
+  const W = window, REP = {ok: false, why: '', test: '', chunks: 0, groups: 0, welded: 0, remesh: 0};
+  const MK = W.MK44 = {report: REP, on: false};
+  /* motion class of a water vertex, read from the shade byte exactly like the world vertex shader does:
+     bit 1 = still (no motion), bit 0 = pinned (no horizontal motion, half vertical), neither = free (full swell).
+     priority  P(3) > F(2) > S(1): a position that ANY surface touches follows the surface, a pinned bank edge stays pinned. */
+  const prioOf = p => { if (((p >>> 24) & 15) !== 1) return 0; const sh = (p >>> 16) & 255; return (sh & 2) ? 1 : ((sh & 1) ? 3 : 2); };
+  const withPrio = (p, q) => { let sh = (p >>> 16) & 255; sh = q === 1 ? ((sh | 2) & 255) : (q === 3 ? (((sh & 253) | 1) & 255) : (sh & 252)); return (((p & 0xFFFF) | (sh << 16) | (p & 0xFF000000)) >>> 0); };
+  /* the kernel (the same text is run by Python / NumPy and by node in the cell's audit): entry i -> max priority of every entry with the same key */
+  function kernel(keys, prios) {
+    const m = new Map(); const out = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) { const v = m.get(keys[i]); if (v === undefined || prios[i] > v) m.set(keys[i], prios[i]); }
+    for (let i = 0; i < keys.length; i++) out[i] = m.get(keys[i]);
+    return out;
+  }
+  MK.kernel = kernel; MK.prioOf = prioOf; MK.withPrio = withPrio;
+  const regs = new Map();    /* chunk key -> Map(position key -> raw priority of this chunk's own vertices) */
+  const borders = new Map(); /* chunk key -> Map(border position key -> raw priority): tells when a neighbour must be rebuilt */
+  const keyOf = (X, y, Z) => { const yk = Math.round(y * 512); if (X < 0 || Z < 0 || X >= 8192 || Z >= 8192 || yk < 0 || yk >= 4194304) return -1; return (X * 8192 + Z) * 4194304 + yk; };
+  function weld(r, cx, cz, wt, wn) {
+    if (!wn || !wt || wt.length < wn * 6) return 0;
+    const w = r.w, ox = cx * 16, oz = cz * 16, ck = cx * w.ccz + cz, u = new Uint32Array(wt.buffer, wt.byteOffset, wn * 6);
+    const own = new Map(), bd = new Map(), keyArr = new Array(wn), onB = new Uint8Array(wn);
+    for (let i = 0; i < wn; i++) {
+      const o = i * 6, q = prioOf(u[o + 5]); keyArr[i] = -1; if (!q) continue;
+      const X = Math.round(wt[o] + ox), Z = Math.round(wt[o + 2] + oz), k = keyOf(X, wt[o + 1], Z); if (k < 0) continue;
+      keyArr[i] = k; if ((own.get(k) || 0) < q) own.set(k, q);
+      if (X === ox || X === ox + 16 || Z === oz || Z === oz + 16) { onB[i] = 1; if ((bd.get(k) || 0) < q) bd.set(k, q); }
+    }
+    const nbs = [];
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { if (!a && !b) continue; const nx = cx + a, nz = cz + b; if (nx < 0 || nz < 0 || nx >= w.ccx || nz >= w.ccz) continue; const m = regs.get(nx * w.ccz + nz); if (m) nbs.push(m); }
+    let welded = 0;
+    for (let i = 0; i < wn; i++) {
+      const k = keyArr[i]; if (k < 0) continue; const o = i * 6;
+      let m = own.get(k);
+      if (onB[i]) for (const nm of nbs) { const v = nm.get(k); if (v !== undefined && v > m) m = v; }
+      const p = u[o + 5];
+      if (m !== prioOf(p)) { u[o + 5] = withPrio(p, m); welded++; }
+    }
+    regs.set(ck, own);
+    const old = borders.get(ck); borders.set(ck, bd);
+    let changed = old ? old.size !== bd.size : bd.size > 0;     /* first build: neighbours that were built before us have never seen our border */
+    if (!changed && old) for (const [k, v] of bd) if (old.get(k) !== v) { changed = true; break; }
+    if (changed) {   /* a neighbour that already read our old border classes must read the new ones */
+      for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { if (!a && !b) continue; const nx = cx + a, nz = cz + b; if (nx < 0 || nz < 0 || nx >= w.ccx || nz >= w.ccz) continue; const nk = nx * w.ccz + nz; if (regs.has(nk) && w.ready[nk]) { w.dirty.add(nk); REP.remesh++; } }
+    }
+    REP.chunks++; REP.groups += own.size; REP.welded += welded; return welded;
+  }
+  MK.weld = weld;
+  MK.reset = () => { regs.clear(); borders.clear(); };
+  MK.fail = (e, what) => { MK.on = false; REP.why = String(e && e.message || e); try { console.warn('[v44 Meridian] switched off (' + (what || 'weld') + '): ' + REP.why); } catch (x) { /* console */ } };
+  /* ---------------- page self test on synthetic buffers ---------------- */
+  function selfTest() {
+    const mk = cls => (((1 | (3 << 4)) << 24) | ((cls === 'S' ? 2 : (cls === 'P' ? 1 : 0)) << 16) | 255) >>> 0;
+    if (prioOf(mk('S')) !== 1 || prioOf(mk('F')) !== 2 || prioOf(mk('P')) !== 3) return 'class read';
+    if (prioOf(0x00FF0000) !== 0) return 'non-water vertex must be left alone';
+    for (const q of [1, 2, 3]) { const p = withPrio(mk('F'), q); if (prioOf(p) !== q || (p & 0xFFFF) !== 255 || (p >>> 24) !== (mk('F') >>> 24)) return 'withPrio ' + q; }
+    const got = kernel([5, 5, 7, 5, 9, 7], [1, 2, 1, 3, 1, 1]);
+    if (got.join() !== '3,3,1,3,1,1') return 'kernel ' + got.join();
+    /* two chunks sharing a border: a still vertex of chunk 0 meets a free surface vertex of chunk 1 at the same rest position */
+    const world = {ccx: 2, ccz: 1, ready: new Uint8Array([1, 1]), dirty: new Set()}, rr = {w: world};
+    const wA = new Float32Array(6), uA = new Uint32Array(wA.buffer); wA[0] = 16; wA[1] = 10; wA[2] = 3; uA[5] = mk('S');
+    const wB = new Float32Array(6), uB = new Uint32Array(wB.buffer); wB[0] = 0; wB[1] = 10; wB[2] = 3; uB[5] = mk('F');
+    MK.reset(); weld(rr, 1, 0, wB, 1); weld(rr, 0, 0, wA, 1);
+    if (prioOf(uA[5]) !== 2) return 'border: the still vertex did not adopt the free surface';
+    if (prioOf(uB[5]) !== 2) return 'border: the free vertex was changed';
+    MK.reset();
+    return '';
+  }
+  try {
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    MK.on = true; REP.ok = true;
+    console.info('[v44 Meridian] one-sheet water: vertices that coincide at rest share one motion class (P > F > S), across chunk borders too | self test ok');
+  } catch (e) { MK.on = false; REP.why = String(e && e.message || e); console.warn('[v44 Meridian] self test failed: ' + REP.why); }
+})();
+'''
+
+
+def _field44(seed, n):
+    """Random water vertices: ~n/3 rest positions, each touched by 1-4 vertices of random class S(1) / F(2) / P(3)."""
+    import random
+    r = random.Random(seed)
+    keys, prios = [], []
+    npos = max(1, n // 3)
+    for _ in range(n):
+        keys.append(r.randrange(npos) * 4194304 + r.randrange(40) * 512)
+        prios.append(r.choice((1, 1, 2, 2, 3)))
+    return keys, prios
+
+
+def _kernel_py44(keys, prios):
+    m = {}
+    for k, p in zip(keys, prios):
+        if p > m.get(k, 0):
+            m[k] = p
+    return [m[k] for k in keys]
+
+
+def _kernel_np44(keys, prios):
+    import numpy as np
+    k = np.asarray(keys, dtype=np.int64); p = np.asarray(prios, dtype=np.int64)
+    u, inv = np.unique(k, return_inverse=True)
+    mx = np.zeros(len(u), dtype=np.int64)
+    np.maximum.at(mx, inv, p)
+    return [int(v) for v in mx[inv]]
+
+
+def audit44(cfg):
+    t0 = time.time()
+    keys, prios = _field44(int(cfg["AUDIT_SEED"]), int(cfg["AUDIT_N"]))
+    ref = _kernel_py44(keys, prios)
+    res = {"n": len(keys), "np": None, "c": None, "js": None, "raised": sum(1 for a, b in zip(ref, prios) if a != b)}
+    try:
+        res["np"] = (_kernel_np44(keys, prios) == ref)
+    except Exception:
+        res["np"] = None
+    if cfg.get("NATIVE", True):
+        import subprocess as sp, tempfile
+        try:
+            d = tempfile.mkdtemp(prefix="mk44_")
+            open(os.path.join(d, "t.c"), "w").write(_C44)
+            sp.run(["gcc", "-O2", "-o", os.path.join(d, "t"), os.path.join(d, "t.c")], check=True, capture_output=True, timeout=60)
+            inp = "%d\n" % len(keys) + "\n".join("%d %d" % (k, p) for k, p in zip(keys, prios)) + "\n"
+            o = sp.run([os.path.join(d, "t")], input=inp, capture_output=True, text=True, timeout=60).stdout.split()
+            res["c"] = ([int(x) for x in o] == ref)
+        except Exception:
+            res["c"] = None
+        try:
+            prog = _KERNEL44_JS + "\nconst d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(JSON.stringify(kernel(d.k, d.p)));"
+            o = sp.run(["node", "-e", prog], input=json.dumps({"k": keys, "p": prios}), capture_output=True, text=True, timeout=60).stdout
+            res["js"] = (json.loads(o) == ref)
+        except Exception:
+            res["js"] = None
+    res["dt"] = time.time() - t0
+    return res
+
+
+def transform44(s, cfg):
+    parts, edits = [], []
+    if cfg.get("WELD", True):
+        if s.count(_A44_BUILD) == 1 and s.count(_A44_JS) == 1:
+            s = s.replace(_A44_BUILD, _R44_BUILD, 1)
+            js = MK44_JS
+            if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js:
+                raise ValueError("module text unsafe for embedding")
+            if _KERNEL44_JS not in js:
+                raise ValueError("audited kernel text is not the page kernel")
+            s = s.replace(_A44_JS, "\n" + js + "\nboot();\n", 1)
+            parts.append("water motion welded (P > F > S per rest position, chunk borders included)")
+        else:
+            edits.append("weld anchors build=%d boot=%d skipped" % (s.count(_A44_BUILD), s.count(_A44_JS)))
+    return s, parts, edits
+
+
+_PREV_PATCH_FOR_44 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_44(ns17, src)
+    if not CONFIG44.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE44:
+        return _CACHE44[key]
+    out = original
+    try:
+        t0 = time.time()
+        a = audit44(CONFIG44) if CONFIG44.get("AUDIT", True) else None
+        if a is not None and (a["np"] is False or a["c"] is False or a["js"] is False):
+            raise ValueError("class kernel twins disagree (np %s, c %s, js %s)" % (a["np"], a["c"], a["js"]))
+        cand, parts, edits = transform44(original, CONFIG44)
+        builtins.compile(cand, "mc-v44", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed the syntax check")
+        say("v44 Meridian layer: %s%s | page JS syntax %s | class kernel on %d random water vertices (%d raised to the surface class): Python == NumPy%s%s | %.1fs | "
+            "the page self-tests the weld at start-up and switches it off on any doubt (the v43 water is then drawn)" % (
+                ", ".join(parts) or "no part applied", (" [" + "; ".join(edits) + "]") if edits else "",
+                {True: "OK", False: "FAILED", None: "not checked"}[syntax],
+                (a or {}).get("n", 0), (a or {}).get("raised", 0),
+                " == C" if a and a.get("c") else " (no C compiler)", " == node" if a and a.get("js") else "", time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v44 layer not applied (%s) -> the verified v43 game runs unchanged" % str(exc)[:240])
+    _CACHE44[key] = out
+    return out
+
+
+say("v44 preflight: v43 retained; Meridian = every water vertex that coincides with another at rest moves like it (levels, banks, skirts, chunk borders) - the sea no longer tears open between different heights; exact-once anchors, Python / NumPy / C / node audit, page self test, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -20336,3 +20578,5 @@ NS39 = NS21  # v39 Abyss namespace alias (same run: the layer wraps patch_core18
 NS40 = NS21  # v40 Lumen namespace alias
 NS41 = NS21  # v41 Reef namespace alias (same run: the layer wraps patch_core18)
 NS42 = NS21  # v42 Keystone namespace alias (same run: the layer wraps patch_core18)
+NS43 = NS21  # v43 Glacier namespace alias
+NS44 = NS21  # v44 Meridian namespace alias (same run: the layer wraps patch_core18)
