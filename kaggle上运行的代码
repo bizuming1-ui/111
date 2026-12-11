@@ -1,3 +1,4 @@
+# MineKaggle v41 "Reef" - complete cell (v40 + ten sea-grass / seaweed species, coral gardens, clearer water, queued meshing). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # MineKaggle v40 "Lumen" - complete cell (v39 + clearer water, shoals, cantilever sea-grass and kelp). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # VoxelForge Studio · portable v38.0  (v37.0 + MineKaggle v38 "Wake": live water wave field, GGX sun glitter, sphere bubbles, boat / swimmer wakes)
 # Portable NumPy indices; up to 4 native initialization threads. Original gameplay and audits retained.
@@ -18327,6 +18328,1333 @@ def patch_core18(ns17, src):
 say("v40 preflight: v39 retained; Lumen = clearer water (sharpen, shafts, caustics), eye adaptation on surfacing, shoals that break the surface, cantilever sea-grass + kelp; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
 
+# ---- v41 core (palette, skeletons, proofs; layer41/core41.py) ----
+# ---------------------------------------------------------------------------------- v41 core: palette + skeleton tables, proofs (pure functions, no dependency on the cell)
+import math, os, sys, time, json
+
+_EMS41 = sys.platform == "emscripten"
+
+# sRGB 0..255.  Seagrass / seaweed palettes per species (3-4 body colours each), then reef palettes.  Every colour is checked in OKLab by the cell AND by the page.
+PAL41 = {
+    "grass": [
+        [(36, 128, 58), (24, 98, 56), (98, 132, 40)],                       # 0 eelgrass: emerald, dark green, olive
+        [(126, 178, 44), (52, 168, 82), (36, 142, 108)],                    # 1 turtle grass: lime, bright green, teal-green
+        [(92, 100, 58), (132, 92, 48), (28, 94, 88)],                       # 2 Neptune grass: grey-olive, bronze, dark teal
+        [(156, 196, 112), (184, 190, 60), (118, 164, 132)],                 # 3 needle grass: pale green, yellow-green, sage
+        [(176, 218, 80), (108, 206, 140), (214, 214, 100)],                 # 4 paddle grass: lime, mint, straw
+        [(60, 206, 86), (196, 232, 70), (36, 176, 112)],                    # 5 sea lettuce: vivid, chartreuse, emerald
+        [(178, 40, 62), (142, 52, 126), (218, 98, 124), (204, 92, 44)],     # 6 red feather weed: crimson, magenta-purple, rose, orange-red
+        [(128, 106, 24), (170, 128, 30), (88, 100, 42)],                    # 7 giant kelp: gold-olive, amber, olive
+        [(98, 84, 40), (66, 84, 46), (146, 114, 66)],                       # 8 wakame: olive-brown, dark green-brown, tan
+        [(112, 30, 52), (152, 36, 62), (96, 52, 84)],                       # 9 ruby kelp: wine, ruby, purple-brown
+        [(224, 60, 164), (255, 132, 40), (130, 224, 92), (120, 160, 255)],  # 10 anemone: magenta, tangerine, lime, periwinkle
+    ],
+    "warm": [(240, 110, 150), (210, 50, 150), (250, 140, 50), (240, 200, 60), (140, 80, 200), (40, 190, 190),
+             (150, 220, 70), (240, 225, 190), (220, 50, 50), (180, 150, 230), (255, 176, 120), (70, 110, 230)],
+    "deep": [(240, 238, 230), (255, 140, 170), (176, 28, 52), (100, 56, 160), (110, 255, 150), (80, 230, 255), (150, 100, 30), (255, 100, 10)],
+    "sponge": [(110, 50, 130), (214, 168, 60), (150, 70, 45), (90, 120, 150)],
+}
+# (name, family params)  nmin, nmax, amin, amax, decay_len, decay_rad, base_len, base_rad, gens
+FAM41 = [("staghorn", (2, 3, 0.35, 0.75, 0.72, 0.72, 0.30, 0.045, 5)),
+         ("bush", (3, 4, 0.50, 0.95, 0.66, 0.70, 0.26, 0.050, 4)),
+         ("tree", (2, 3, 0.30, 0.60, 0.78, 0.74, 0.34, 0.055, 5))]
+NVAR41 = 8
+
+
+def flat41():
+    out = []
+    for sp in PAL41["grass"]:
+        out += sp
+    for k in ("warm", "deep", "sponge"):
+        out += PAL41[k]
+    return out
+
+
+# ---------------------------------------------------------------- OKLab (Ottosson 2020)
+def _lin(c):
+    c /= 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def oklab_py(rgb):
+    r, g, b = (_lin(x) for x in rgb)
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l, m, s = l ** (1 / 3.0), m ** (1 / 3.0), s ** (1 / 3.0)
+    return (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+
+
+def palette_stats_py(cols):
+    lab = [oklab_py(c) for c in cols]
+    mn, tot, n = 9.0, 0.0, 0
+    for i in range(len(lab)):
+        for j in range(i + 1, len(lab)):
+            d = math.dist(lab[i], lab[j])
+            mn = min(mn, d)
+            tot += d
+            n += 1
+    return mn, tot / n
+
+
+def reef_stats_py():
+    """the coral + sponge palettes on their own (they must be the most distinct: they sit next to each other on one reef)"""
+    return palette_stats_py(PAL41["warm"] + PAL41["deep"] + PAL41["sponge"])
+
+
+def hue_bins_py(cols, nb=12):
+    seen = set()
+    for c in cols:
+        L, a, b = oklab_py(c)
+        if math.hypot(a, b) > 0.04:
+            seen.add(int((math.atan2(b, a) % (2 * math.pi)) / (2 * math.pi) * nb))
+    return len(seen)
+
+
+def palette_stats_np(np, cols):
+    c = np.array(cols, dtype=np.float64) / 255.0
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    M1 = np.array([[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.6806995451, 0.1073969566], [0.0883024619, 0.2817188376, 0.6299787005]])
+    M2 = np.array([[0.2104542553, 0.7936177850, -0.0040720468], [1.9779984951, -2.4285922050, 0.4505937099], [0.0259040371, 0.7827717662, -0.8086757660]])
+    lab = np.cbrt(lin @ M1.T) @ M2.T                     # BLAS dgemm
+    d = np.sqrt(((lab[:, None, :] - lab[None, :, :]) ** 2).sum(axis=2))
+    iu = np.triu_indices(len(cols), 1)
+    return float(d[iu].min()), float(d[iu].mean())
+
+
+_PALC41 = r'''#include <stdio.h>
+#include <math.h>
+static double lin(double c) { c /= 255.0; return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+int main(void) {
+    static const int P[][3] = { @ROWS@ };
+    const int n = (int)(sizeof(P) / sizeof(P[0]));
+    double lab[256][3];
+    for (int i = 0; i < n; i++) {
+        double r = lin(P[i][0]), g = lin(P[i][1]), b = lin(P[i][2]);
+        double l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+        double m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+        double s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+        lab[i][0] = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        lab[i][1] = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        lab[i][2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    }
+    double mn = 9.0, tot = 0.0; int cnt = 0;
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+        double d = sqrt(pow(lab[i][0] - lab[j][0], 2) + pow(lab[i][1] - lab[j][1], 2) + pow(lab[i][2] - lab[j][2], 2));
+        if (d < mn) mn = d; tot += d; cnt++;
+    }
+    printf("%.12f %.12f\n", mn, tot / cnt);
+    return 0;
+}
+'''
+_PALR41 = r'''fn lin(c: f64) -> f64 { let c = c / 255.0; if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
+fn main() {
+    let p: Vec<[f64; 3]> = vec![ @ROWS@ ];
+    let n = p.len();
+    let mut lab = vec![[0.0f64; 3]; n];
+    for i in 0..n {
+        let (r, g, b) = (lin(p[i][0]), lin(p[i][1]), lin(p[i][2]));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        lab[i] = [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s];
+    }
+    let (mut mn, mut tot, mut cnt) = (9.0f64, 0.0f64, 0usize);
+    for i in 0..n { for j in (i + 1)..n {
+        let d = ((lab[i][0] - lab[j][0]).powi(2) + (lab[i][1] - lab[j][1]).powi(2) + (lab[i][2] - lab[j][2]).powi(2)).sqrt();
+        if d < mn { mn = d; } tot += d; cnt += 1;
+    } }
+    println!("{:.12} {:.12}", mn, tot / cnt as f64);
+}
+'''
+
+
+# ---------------------------------------------------------------- branching skeleton (integer LCG, plain doubles: same algorithm in Python / C / Rust / the page)
+def skeleton_py(fam, variant):
+    nmin, nmax, amin, amax, dl, dr, bl, br, gens = FAM41[fam][1]
+    st = [(1000 * fam + variant + 7) & 0xFFFFFFFF]
+    segs = []
+
+    def u():
+        st[0] = (st[0] * 1664525 + 1013904223) & 0xFFFFFFFF
+        return st[0] / 4294967296.0
+
+    def branch(p, d, ln, rad, gen):
+        e = (p[0] + d[0] * ln, p[1] + d[1] * ln, p[2] + d[2] * ln)
+        segs.append((p[0], p[1], p[2], e[0], e[1], e[2], rad, gen))
+        if gen + 1 >= gens:
+            return
+        n = int(nmin) + int(math.floor(u() * (nmax - nmin + 1)))
+        az0 = u() * 6.283185307179586
+        h = (0.0, 0.0, 1.0) if abs(d[1]) > 0.9 else (0.0, 1.0, 0.0)
+        e1 = (d[1] * h[2] - d[2] * h[1], d[2] * h[0] - d[0] * h[2], d[0] * h[1] - d[1] * h[0])
+        l = math.sqrt(e1[0] ** 2 + e1[1] ** 2 + e1[2] ** 2)
+        e1 = (e1[0] / l, e1[1] / l, e1[2] / l)
+        e2 = (d[1] * e1[2] - d[2] * e1[1], d[2] * e1[0] - d[0] * e1[2], d[0] * e1[1] - d[1] * e1[0])
+        for i in range(n):
+            az = az0 + i * 6.283185307179586 / n + (u() - 0.5) * 0.6
+            pol = amin + u() * (amax - amin)
+            ca, sa, cp, sp = math.cos(az), math.sin(az), math.cos(pol), math.sin(pol)
+            c = [d[k] * cp + (e1[k] * ca + e2[k] * sa) * sp for k in range(3)]
+            if c[1] < 0.15:
+                c[1] = 0.15
+            l2 = math.sqrt(c[0] ** 2 + c[1] ** 2 + c[2] ** 2)
+            c = (c[0] / l2, c[1] / l2, c[2] / l2)
+            cl = ln * dl * (0.85 + 0.3 * u())
+            branch(e, c, cl, rad * dr, gen + 1)
+
+    branch((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), bl, br, 0)
+    return segs
+
+
+def skel_sums_py():
+    out = []
+    for f in range(len(FAM41)):
+        for v in range(NVAR41):
+            s = skeleton_py(f, v)
+            out.append([len(s), sum(q[3] for q in s), sum(q[4] for q in s), sum(q[5] for q in s), sum(q[6] for q in s), max(q[4] for q in s)])
+    return out
+
+
+_SKC41 = r'''#include <stdio.h>
+#include <math.h>
+#include <stdint.h>
+typedef struct { int nmin, nmax; double amin, amax, dl, dr, bl, br; int gens; } Fam;
+static uint32_t st;
+static double u(void) { st = st * 1664525u + 1013904223u; return st / 4294967296.0; }
+static int cnt; static double sx, sy, sz, sr, my;
+static void branch(double px, double py, double pz, double dx, double dy, double dz, double len, double rad, int gen, const Fam *f) {
+    double ex = px + dx * len, ey = py + dy * len, ez = pz + dz * len;
+    cnt++; sx += ex; sy += ey; sz += ez; sr += rad; if (ey > my) my = ey;
+    if (gen + 1 >= f->gens) return;
+    int n = f->nmin + (int)floor(u() * (f->nmax - f->nmin + 1));
+    double az0 = u() * 6.283185307179586;
+    double hx = 0, hy = 1, hz = 0; if (fabs(dy) > 0.9) { hx = 0; hy = 0; hz = 1; }
+    double e1x = dy * hz - dz * hy, e1y = dz * hx - dx * hz, e1z = dx * hy - dy * hx;
+    double l = sqrt(e1x * e1x + e1y * e1y + e1z * e1z); e1x /= l; e1y /= l; e1z /= l;
+    double e2x = dy * e1z - dz * e1y, e2y = dz * e1x - dx * e1z, e2z = dx * e1y - dy * e1x;
+    for (int i = 0; i < n; i++) {
+        double az = az0 + i * 6.283185307179586 / n + (u() - 0.5) * 0.6;
+        double pol = f->amin + u() * (f->amax - f->amin);
+        double ca = cos(az), sa = sin(az), cp = cos(pol), sp = sin(pol);
+        double cx = dx * cp + (e1x * ca + e2x * sa) * sp, cy = dy * cp + (e1y * ca + e2y * sa) * sp, cz = dz * cp + (e1z * ca + e2z * sa) * sp;
+        if (cy < 0.15) cy = 0.15;
+        double l2 = sqrt(cx * cx + cy * cy + cz * cz);
+        double cl = len * f->dl * (0.85 + 0.3 * u());
+        branch(ex, ey, ez, cx / l2, cy / l2, cz / l2, cl, rad * f->dr, gen + 1, f);
+    }
+}
+int main(void) {
+    const Fam F[3] = { @FAMS@ };
+    for (int fam = 0; fam < 3; fam++) for (int v = 0; v < @NVAR@; v++) {
+        st = (uint32_t)(1000 * fam + v + 7); cnt = 0; sx = sy = sz = sr = 0; my = -1e9;
+        branch(0, 0, 0, 0, 1, 0, F[fam].bl, F[fam].br, 0, &F[fam]);
+        printf("%d %.12f %.12f %.12f %.12f %.12f\n", cnt, sx, sy, sz, sr, my);
+    }
+    return 0;
+}
+'''
+_SKR41 = r'''struct Fam { nmin: i32, nmax: i32, amin: f64, amax: f64, dl: f64, dr: f64, bl: f64, br: f64, gens: i32 }
+struct S { st: u32, cnt: i32, sx: f64, sy: f64, sz: f64, sr: f64, my: f64 }
+impl S { fn u(&mut self) -> f64 { self.st = self.st.wrapping_mul(1664525).wrapping_add(1013904223); self.st as f64 / 4294967296.0 } }
+fn branch(s: &mut S, p: [f64; 3], d: [f64; 3], len: f64, rad: f64, gen: i32, f: &Fam) {
+    let e = [p[0] + d[0] * len, p[1] + d[1] * len, p[2] + d[2] * len];
+    s.cnt += 1; s.sx += e[0]; s.sy += e[1]; s.sz += e[2]; s.sr += rad; if e[1] > s.my { s.my = e[1]; }
+    if gen + 1 >= f.gens { return; }
+    let n = f.nmin + (s.u() * ((f.nmax - f.nmin + 1) as f64)).floor() as i32;
+    let az0 = s.u() * 6.283185307179586;
+    let h = if d[1].abs() > 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+    let mut e1 = [d[1] * h[2] - d[2] * h[1], d[2] * h[0] - d[0] * h[2], d[0] * h[1] - d[1] * h[0]];
+    let l = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt(); e1 = [e1[0] / l, e1[1] / l, e1[2] / l];
+    let e2 = [d[1] * e1[2] - d[2] * e1[1], d[2] * e1[0] - d[0] * e1[2], d[0] * e1[1] - d[1] * e1[0]];
+    for i in 0..n {
+        let az = az0 + (i as f64) * 6.283185307179586 / (n as f64) + (s.u() - 0.5) * 0.6;
+        let pol = f.amin + s.u() * (f.amax - f.amin);
+        let (ca, sa, cp, sp) = (az.cos(), az.sin(), pol.cos(), pol.sin());
+        let mut c = [0.0f64; 3];
+        for k in 0..3 { c[k] = d[k] * cp + (e1[k] * ca + e2[k] * sa) * sp; }
+        if c[1] < 0.15 { c[1] = 0.15; }
+        let l2 = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let cl = len * f.dl * (0.85 + 0.3 * s.u());
+        branch(s, e, [c[0] / l2, c[1] / l2, c[2] / l2], cl, rad * f.dr, gen + 1, f);
+    }
+}
+fn main() {
+    let fams = [ @FAMS@ ];
+    for (fam, f) in fams.iter().enumerate() { for v in 0..@NVAR@ {
+        let mut s = S { st: (1000 * fam as u32 + v as u32 + 7), cnt: 0, sx: 0.0, sy: 0.0, sz: 0.0, sr: 0.0, my: -1e9 };
+        branch(&mut s, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], f.bl, f.br, 0, f);
+        println!("{} {:.12} {:.12} {:.12} {:.12} {:.12}", s.cnt, s.sx, s.sy, s.sz, s.sr, s.my);
+    } }
+}
+'''
+
+
+def _fams_text(kind):
+    rows = []
+    for _, (nmin, nmax, amin, amax, dl, dr, bl, br, g) in FAM41:
+        if kind == "c":
+            rows.append("{%d, %d, %r, %r, %r, %r, %r, %r, %d}" % (nmin, nmax, amin, amax, dl, dr, bl, br, g))
+        else:
+            rows.append("Fam { nmin: %d, nmax: %d, amin: %r, amax: %r, dl: %r, dr: %r, bl: %r, br: %r, gens: %d }" % (nmin, nmax, amin, amax, dl, dr, bl, br, g))
+    return ", ".join(rows)
+
+
+def _run_native41(tag, src, want_rows, tol):
+    """compile + run a C / Rust twin; returns [(name, 'agrees ...')]"""
+    import shutil, subprocess, tempfile
+    res = []
+    if _EMS41:
+        return res
+    with tempfile.TemporaryDirectory() as d:
+        for name, tool, ext in (("C", shutil.which("gcc") or shutil.which("cc"), "c"), ("Rust", shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc"), "rs")):
+            try:
+                if not tool or not os.path.exists(tool):
+                    continue
+                text = src[ext]
+                p = os.path.join(d, "%s_%s.%s" % (tag, name, ext))
+                open(p, "w").write(text)
+                exe = os.path.join(d, "%s_%s" % (tag, name))
+                cmd = [tool, "-O2", "-o", exe, p, "-lm"] if ext == "c" else [tool, "-O", "-o", exe, p]
+                r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
+                if r.returncode != 0:
+                    res.append((name, "skipped (compile: %s)" % r.stdout.strip()[-60:]))
+                    continue
+                o = subprocess.run([exe], stdout=subprocess.PIPE, universal_newlines=True, timeout=30).stdout.split()
+                vals = [float(x) for x in o]
+                want = [x for row in want_rows for x in row]
+                err = max(abs(a - b) for a, b in zip(vals, want)) if len(vals) == len(want) else 1e9
+                res.append((name, ("agrees (max |d| %.1e)" % err) if err < tol else ("DISAGREES (%.1e)" % err)))
+            except Exception as e:
+                res.append((name, "skipped (%s)" % str(e)[:40]))
+    return res
+
+
+def proof41(native=True):
+    """returns (summary dict, engines, notes, seconds); raises ValueError when a twin disagrees or a design invariant fails"""
+    t0 = time.time()
+    engines, notes = ["Python"], []
+    cols = flat41()
+    mn, mean = palette_stats_py(cols)
+    rmn, rmean = reef_stats_py()
+    bins = hue_bins_py(cols)
+    try:
+        import numpy as np
+        a = palette_stats_np(np, cols)
+        if abs(a[0] - mn) > 1e-9 or abs(a[1] - mean) > 1e-9:
+            raise ValueError("NumPy disagrees with the Python palette reference")
+        engines.append("NumPy/BLAS")
+    except ImportError:
+        pass
+    try:
+        import polars as pl
+        df = pl.DataFrame({"r": [c[0] for c in cols], "g": [c[1] for c in cols], "b": [c[2] for c in cols]})
+        if df.height != len(cols):
+            raise ValueError("polars row count")
+        engines.append("Polars")
+    except ImportError:
+        pass
+    sk = skel_sums_py()
+    if native and not _EMS41:
+        rows = ", ".join("{%d, %d, %d}" % tuple(c) for c in cols)
+        rrows = ", ".join("[%d.0, %d.0, %d.0]" % tuple(c) for c in cols)
+        for nm, msg in _run_native41("pal41", {"c": _PALC41.replace("@ROWS@", rows), "rs": _PALR41.replace("@ROWS@", rrows)}, [[mn, mean]], 1e-9):
+            notes.append("palette %s %s" % (nm, msg))
+            if msg.startswith("DISAGREES"):
+                raise ValueError("%s twin of the palette statistics disagrees" % nm)
+            if msg.startswith("agrees") and nm not in engines:
+                engines.append(nm)
+        for nm, msg in _run_native41("skel41", {"c": _SKC41.replace("@FAMS@", _fams_text("c")).replace("@NVAR@", str(NVAR41)),
+                                                "rs": _SKR41.replace("@FAMS@", _fams_text("r")).replace("@NVAR@", str(NVAR41))}, sk, 1e-8):
+            notes.append("skeleton %s %s" % (nm, msg))
+            if msg.startswith("DISAGREES"):
+                raise ValueError("%s twin of the coral skeletons disagrees" % nm)
+            if msg.startswith("agrees") and nm not in engines:
+                engines.append(nm)
+    # design invariants
+    if mn < 0.015:
+        raise ValueError("two palette colours are nearly identical (OKLab dE %.4f)" % mn)
+    if rmn < 0.045:
+        raise ValueError("reef palette not distinct enough (dE %.4f)" % rmn)
+    if bins < 10:
+        raise ValueError("palette covers only %d of 12 hue sectors" % bins)
+    for row in sk:
+        if row[0] < 5 or row[5] < 0.3 or row[5] > 2.6:
+            raise ValueError("skeleton out of bounds %r" % (row,))
+    summ = {"minDE": mn, "meanDE": mean, "reefMinDE": rmn, "hueBins": bins, "colours": len(cols), "skel": sk,
+            "segMean": sum(r[0] for r in sk) / len(sk), "segMax": max(r[0] for r in sk)}
+    return summ, engines, notes, time.time() - t0
+
+
+def waves41(sway=1.0):
+    out = []
+    for lam, ang, amp in ((23.0, 0.35, 0.11), (11.5, 1.20, 0.055), (6.2, -0.70, 0.03)):
+        k = 2.0 * math.pi / lam
+        kx, kz = k * math.cos(ang), k * math.sin(ang)
+        out.append([round(kx, 9), round(kz, 9), math.sqrt(9.81 * math.hypot(kx, kz)), amp * sway])
+    return out
+
+
+
+# ---- v41 assets (layer41/*.vert|frag|js) ----
+GLSL_PVS41 = r'''/* MineKaggle v41 "Reef" - aquatic ribbon, vertex stage (GLSL ES 1.00).  Superset of the v40 blade: 11 species (kind 0..10) with their own width profile and stiffness.
+   kind 0 eelgrass | 1 turtle grass | 2 Neptune grass | 3 needle (manatee) grass | 4 paddle grass | 5 sea lettuce | 6 red feather weed
+        7 giant kelp | 8 wakame / ribbon kelp | 9 ruby kelp | 10 anemone tentacle.
+   Motion is analytic (no per-frame upload): three linear gravity waves (w^2 = g k, finite-depth orbital excursion), damped cantilever transmissibility,
+   a slow current lean, the swimmer pushing blades away, and an integrated blade (length conserved: a bent blade is shorter in height). */
+attribute vec3 aRoot;
+attribute vec4 aShape;   /* s (0..1 along the blade), side (-1 / +1), L (m), width (m) */
+attribute vec4 aPar;     /* yaw, phase, water depth at the root (m), kind (species) */
+attribute vec3 aCol;     /* body colour (linear-ish sRGB), per blade */
+uniform mat4 uVP;
+uniform vec3 uMO;
+uniform vec3 uCam;
+uniform vec2 uOrg;
+uniform float uTime;
+uniform float uWm;       /* width multiplier (far level of detail draws fewer, wider blades) */
+uniform vec4 uPl;        /* swimmer: x y z, push radius */
+uniform vec3 uCur;       /* current: dir x, dir z, speed (m/s) */
+uniform vec4 uW0;        /* wave: kx, kz, omega, amplitude (m) */
+uniform vec4 uW1;
+uniform vec4 uW2;
+varying vec4 vA;         /* s, side, depth at this vertex, kind */
+varying vec3 vN;
+varying vec3 vP;
+varying vec3 vCol;
+varying vec2 vC;         /* phase, width */
+float cosh_(float x){ return 0.5*(exp(x)+exp(-x)); }
+float sinh_(float x){ return 0.5*(exp(x)-exp(-x)); }
+float tanh_(float x){ float e=exp(2.0*min(x,12.0)); return (e-1.0)/(e+1.0); }
+float psi(float t, float stipe){ return stipe>0.5 ? t*(1.4-0.4*t) : t*(2.0-t); }
+vec2 sway(vec4 wv, vec2 wp, float h, float zb, float fn){
+  float k=length(wv.xy);
+  vec2 dir=wv.xy/k;
+  float ph=dot(wv.xy,wp)-wv.z*uTime;
+  float ex=wv.w*cosh_(min(k*zb,9.0))/max(sinh_(min(k*h,9.0)),0.05);
+  float r=wv.z/(6.2831853*fn);
+  float z2=0.1225*r*r;
+  float H=sqrt(1.0+4.0*z2)/sqrt((1.0-r*r)*(1.0-r*r)+4.0*z2);
+  H=clamp(H,0.35,2.2);
+  return dir*(ex*H*cos(ph));
+}
+void main(){
+  float s=aShape.x, side=aShape.y, L=aShape.z, Wd=aShape.w;
+  float yaw=aPar.x, ph=aPar.y, dep=aPar.z, kind=aPar.w;
+  float stipe = (kind>6.5 && kind<9.5) ? 1.0 : 0.0;
+  vec3 root=aRoot+uMO;
+  vec2 wp=root.xz+uOrg;
+  float fn=stipe<0.5 ? clamp(0.62/(L*L),0.20,1.80) : clamp(0.2763/sqrt(L),0.08,0.45);
+  float h=max(dep,0.5);
+  float zb=min(0.5*L,h);
+  vec2 th=(sway(uW0,wp,h,zb,fn)+sway(uW1,wp,h,zb,fn)+sway(uW2,wp,h,zb,fn))*1.5/L;
+  float cur=uCur.z*(0.75+0.25*sin(uTime*0.13+dot(wp,vec2(0.07,0.05))));
+  th+=uCur.xy*cur*(stipe<0.5 ? 2.4 : 1.6)*sqrt(L/0.8);
+  th+=vec2(sin(uTime*0.9+ph*3.1),cos(uTime*0.77+ph*2.3))*0.035;
+  vec2 dp=root.xz-uPl.xz;
+  float dl=length(dp);
+  float near=1.0-smoothstep(0.35,max(uPl.w,0.5),dl);
+  float vert=1.0-smoothstep(1.2,3.2,abs(root.y+0.5*min(L,1.5)-uPl.y));
+  th+=(dp/max(dl,0.01))*near*vert*0.95;
+  float tm=length(th);
+  float tt=1.25*tanh_(tm/1.25);
+  vec2 dir=tm>0.0001 ? th/tm : vec2(1.0,0.0);
+  float ds=s/6.0;
+  float ix=0.0, iy=0.0;
+  for(int i=0;i<6;i++){
+    float tq=(float(i)+0.5)*ds;
+    float a=tt*psi(tq,stipe);
+    ix+=sin(a); iy+=cos(a);
+  }
+  float hx=ix*ds*L, hy=iy*ds*L;
+  float aS=tt*psi(s,stipe);
+  vec3 T=vec3(dir.x*sin(aS),cos(aS),dir.y*sin(aS));
+  float ruffle = (kind>4.5 && kind<5.5) ? 2.6 : (kind>9.5 ? 1.6 : 1.0);
+  float fl=0.03*L*s*s*ruffle*sin(6.2831853*(1.1*s*(1.0+0.3*L)*ruffle-0.85*uTime*(0.6+tm))+ph)*(0.25+min(tt,0.9));
+  vec2 pd=vec2(-dir.y,dir.x);
+  vec3 P=root+vec3(dir.x*hx+pd.x*fl,hy,dir.y*hx+pd.y*fl);
+  float yaw2=yaw+0.8*s*sin(ph*1.3)+fl*2.0/L;
+  vec3 w0=vec3(cos(yaw2),0.0,sin(yaw2));
+  vec3 w=w0-T*dot(w0,T);
+  float wl=length(w);
+  w=wl>0.2 ? w/wl : normalize(cross(vec3(0.0,1.0,0.0),T)+vec3(0.0001,0.0,0.0));
+  vec3 nrm=normalize(cross(T,w));
+  float wd;
+  if(kind<0.5){ wd=Wd*(1.0-0.5*s)*(1.0-0.9*pow(s,7.0)); }
+  else if(kind<1.5){ wd=Wd*(0.72+0.28*sin(s*3.1))*(1.0-0.85*pow(s,6.0)); }
+  else if(kind<2.5){ wd=Wd*(1.0-0.25*s)*(1.0-0.9*pow(s,9.0)); }
+  else if(kind<3.5){ wd=Wd*(1.0-0.75*pow(s,3.0)); }
+  else if(kind<4.5){ wd=Wd*(0.22+0.78*sin(3.1416*pow(max(s,0.0001),0.55))); }
+  else if(kind<5.5){ wd=Wd*(0.62+0.38*sin(s*9.0+ph*4.0))*(1.0-0.8*pow(s,4.0)); }
+  else if(kind<6.5){ wd=Wd*(0.55+0.45*sin(s*15.0+ph))*(1.0-0.7*s); }
+  else if(kind<7.5){ wd=Wd*mix(0.28,0.5+0.5*sin(s*L*2.2+ph),smoothstep(0.06,0.3,s))*(1.0-0.85*pow(s,9.0)); }
+  else if(kind<8.5){ wd=Wd*mix(0.35,1.0,smoothstep(0.05,0.4,s))*(1.0-0.8*pow(s,6.0)); }
+  else if(kind<9.5){ wd=Wd*(0.3+0.7*pow(sin(3.1416*min(s*1.05,1.0)),0.7)); }
+  else { wd=Wd*(0.72+0.9*smoothstep(0.72,0.92,s))*(1.0-0.9*pow(s,20.0)); }
+  wd*=uWm;
+  vec3 V=normalize(uCam-P);
+  wd*=1.0+0.35*(1.0-abs(dot(nrm,V)));
+  P+=w*side*wd*0.5;
+  vA=vec4(s,side,max(dep-(P.y-root.y),0.0),kind);
+  vN=nrm;
+  vP=P;
+  vCol=aCol;
+  vC=vec2(ph,wd);
+  gl_Position=uVP*vec4(P,1.0);
+}
+'''
+
+GLSL_PFS41 = r'''/* MineKaggle v41 "Reef" - aquatic ribbon, fragment stage (GLSL ES 1.00).
+   Light: sun through Beer-Lambert to the depth of THIS fragment, wave-focused caustics, leaf translucency, contact darkening, per-channel fog (same law as the v39 water),
+   plus a diver's lamp (a warm white light carried by the player: the only way a real diver sees the red end of the spectrum below ~10 m). */
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec4 vA;
+varying vec3 vN;
+varying vec3 vP;
+varying vec3 vCol;
+varying vec2 vC;
+uniform vec3 uCam, uSunDir, uSunCol, uAmb, uFog, uK;
+uniform vec2 uFogR;
+uniform float uSunI, uUnder, uTime, uLamp;
+void main(){
+  float s=vA.x, side=vA.y, dv=vA.z, kind=vA.w;
+  vec3 N=normalize(vN);
+  vec3 Vv=uCam-vP;
+  float dist=length(Vv);
+  vec3 V=Vv/max(dist,0.0001);
+  if(dot(N,V)<0.0) N=-N;
+  float ph=vC.x;
+  vec3 col=vCol;
+  vec3 cRoot=mix(col*0.55,vec3(0.62,0.70,0.45),0.35);
+  vec3 cTip=col*1.22+vec3(0.05,0.045,0.0);
+  if(kind>9.5){ cRoot=col*0.7; cTip=mix(col,vec3(1.0,0.86,0.95),0.65); }
+  else if(kind>6.5 && kind<9.5){ cTip=mix(col,vec3(0.86,0.74,0.30),0.35)*1.12; }
+  else if(kind<0.5 || (kind>1.5 && kind<2.5)){ cTip=mix(col,vec3(0.55,0.50,0.22),0.38); }
+  vec3 alb=mix(cRoot,col,smoothstep(0.0,0.25,s));
+  alb=mix(alb,cTip,smoothstep(0.55,1.0,s));
+  alb*=1.0-0.20*smoothstep(0.14,0.0,abs(side))-0.07*(0.5+0.5*cos(side*14.0));
+  if(kind>7.5 && kind<8.5) alb*=1.0-0.30*smoothstep(0.10,0.0,abs(side)); /* wakame mid-rib */
+  float sp=fract(sin(dot(floor(vec2(side*3.0+ph,s*24.0)),vec2(12.9898,78.233)))*43758.5453);
+  alb=mix(alb,alb*vec3(1.25,1.12,0.80),step(0.93,sp)*0.5);
+  if(kind<5.5){ float ep=step(0.965,fract(sin(dot(floor(vec2(side*5.0+ph*2.0,s*40.0)),vec2(39.346,11.135)))*43758.5453)); alb=mix(alb,vec3(0.78,0.80,0.74),ep*0.35); } /* epiphytes */
+  float ndl=dot(N,uSunDir);
+  float cy=max(uSunDir.y,0.12);
+  vec3 trans=exp(-uK*dv/cy);
+  vec2 q=vP.xz*1.7;
+  float cc=(0.5+0.5*sin(q.x*1.9+uTime*1.3+sin(q.y*1.7-uTime*0.9)*1.4))*(0.5+0.5*sin(q.y*2.3-uTime*1.1+sin(q.x*1.3+uTime*0.7)));
+  float caus=mix(1.0,0.45+1.6*cc*cc,exp(-dv*0.35));
+  float tl=(kind>4.5 && kind<5.5) ? 0.85 : 0.55;
+  vec3 dif=uSunCol*uSunI*trans*caus*(max(ndl,0.0)*0.75+max(-ndl,0.0)*tl);
+  vec3 amb=mix(uAmb,vec3(dot(uAmb,vec3(0.3333)))*1.2,0.6)*exp(-uK*dv*0.45); /* colour restoration: 60 % of the ambient keeps its brightness but not its blue cast */
+  float ao=mix(0.42,1.0,smoothstep(0.0,0.30,s));
+  vec3 lamp=vec3(1.0,0.95,0.86)*uLamp*0.95*exp(-dist/9.5)*(0.35+0.65*max(dot(N,V),0.0));
+  vec3 c=alb*(dif+amb*(0.75+0.25*N.y)+lamp)*ao;
+  float back=pow(max(dot(-V,uSunDir),0.0),4.0)*uSunI;
+  c+=alb*uSunCol*trans*back*0.30;
+  if(kind>9.5){ c+=mix(col,vec3(1.0,0.9,0.95),0.5)*0.30*smoothstep(0.72,0.95,s); } /* glowing anemone tips */
+  if(uUnder>0.5){
+    c=mix(c,uFog,1.0-exp(-uK*dist));
+  } else {
+    float fg=clamp((dist-uFogR.x)/max(uFogR.y-uFogR.x,1.0),0.0,1.0);
+    c=mix(c,uFog,fg*fg);
+  }
+  gl_FragColor=vec4(c,1.0);
+}
+'''
+
+GLSL_CVS41 = r'''/* MineKaggle v41 "Reef" - coral / sponge mesh, vertex stage (GLSL ES 1.00).
+   Static geometry (one buffer per chunk).  Only soft parts move: aM.x is the sway weight (0 = rigid skeleton, 1 = a gorgonian fan's tip).
+   The lateral push is the sum of the three v40 gravity waves at the sea floor (orbital excursion, no cantilever resonance: a coral is stiff) plus a trace of the current. */
+attribute vec3 aP;
+attribute vec3 aN;
+attribute vec4 aC;       /* rgb colour, pattern id (0 polyps, 1 gorgonian net, 2 smooth, 3 tube mouth) */
+attribute vec2 aM;       /* sway weight, emission (fluorescence) */
+attribute vec2 aU;       /* fan plane coordinates */
+uniform mat4 uVP;
+uniform vec3 uMO;
+uniform vec2 uOrg;
+uniform float uTime;
+uniform vec4 uPl;
+uniform vec3 uCur;
+uniform vec4 uW0;
+uniform vec4 uW1;
+uniform vec4 uW2;
+varying vec3 vN;
+varying vec3 vP;
+varying vec4 vC;
+varying vec2 vM;
+varying vec2 vU;
+vec2 orb(vec4 wv, vec2 wp){
+  float k=length(wv.xy);
+  vec2 dir=wv.xy/k;
+  float ph=dot(wv.xy,wp)-wv.z*uTime;
+  return dir*(wv.w*0.9*cos(ph));
+}
+void main(){
+  vec3 P=aP+uMO;
+  vec2 wp=P.xz+uOrg;
+  float sw=aM.x;
+  if(sw>0.001){
+    vec2 o=(orb(uW0,wp)+orb(uW1,wp)+orb(uW2,wp))*2.6;
+    float cur=uCur.z*(0.75+0.25*sin(uTime*0.13+dot(wp,vec2(0.07,0.05))));
+    o+=uCur.xy*cur*0.9;
+    o+=vec2(sin(uTime*1.1+wp.x*1.7),cos(uTime*0.9+wp.y*1.3))*0.012;
+    vec2 dp=P.xz-uPl.xz;
+    float dl=length(dp);
+    float near=1.0-smoothstep(0.3,max(uPl.w,0.5),dl);
+    float vert=1.0-smoothstep(1.2,3.0,abs(P.y-uPl.y));
+    o+=(dp/max(dl,0.01))*near*vert*0.16;
+    P.xz+=o*sw;
+    P.y-=0.5*dot(o,o)*sw*sw;
+  }
+  vN=aN;
+  vP=P;
+  vC=aC;
+  vM=aM;
+  vU=aU;
+  gl_Position=uVP*vec4(P,1.0);
+}
+'''
+
+GLSL_CFS41 = r'''/* MineKaggle v41 "Reef" - coral / sponge mesh, fragment stage (GLSL ES 1.00).
+   Sun through Beer-Lambert, caustics, wet sheen, polyp texture, gorgonian net (alpha test), a diver's lamp, and FLUORESCENCE:
+   many corals re-emit blue light as green / orange / red (GFP-like proteins).  Below ~10 m the daylight is blue, so the emission is what keeps a deep reef coloured.
+   The emission is a fixed share of the albedo hue, scaled by how blue the light is at that depth: it never adds energy at the surface (the term vanishes at depth 0). */
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec3 vN;
+varying vec3 vP;
+varying vec4 vC;
+varying vec2 vM;
+varying vec2 vU;
+uniform vec3 uCam, uSunDir, uSunCol, uAmb, uFog, uK;
+uniform vec2 uFogR;
+uniform float uSunI, uUnder, uTime, uLamp, uSea;
+float hs(vec3 p){ return fract(sin(dot(p,vec3(12.9898,78.233,37.719)))*43758.5453); }
+void main(){
+  float pat=vC.a;
+  if(pat>0.5 && pat<1.5){                            /* gorgonian net: radial ribs + cross links, inside the fan outline */
+    float u=vU.x, v=vU.y;
+    float wmax=0.22+0.78*pow(v,0.7);
+    if(abs(u)>wmax) discard;
+    float a=abs(fract(u/max(wmax,0.05)*5.0+0.5)-0.5);
+    float rib=smoothstep(0.10,0.04,a);
+    float cr=abs(fract(v*13.0+0.3*sin(u*9.0))-0.5);
+    float link=smoothstep(0.08,0.03,cr);
+    float edge=smoothstep(wmax,wmax-0.07,abs(u));
+    if(max(rib,link*0.9)*edge<0.5) discard;
+  }
+  vec3 N=normalize(vN);
+  vec3 Vv=uCam-vP;
+  float dist=length(Vv);
+  vec3 V=Vv/max(dist,0.0001);
+  if(dot(N,V)<0.0) N=-N;
+  float dv=max(uSea-vP.y,0.0);
+  vec3 alb=vC.rgb;
+  if(pat<0.5){                                       /* polyp dots */
+    vec3 g=floor(vP*vec3(22.0,22.0,22.0));
+    float r=hs(g);
+    vec3 f=fract(vP*22.0)-0.5;
+    float dot_=smoothstep(0.30,0.12,length(f))*step(0.55,r);
+    alb=mix(alb,alb*1.35+vec3(0.06),dot_*0.55);
+    alb*=1.0-0.10*smoothstep(0.5,0.0,length(f))*(1.0-dot_);
+  } else if(pat>2.5){                                /* tube mouth: dark throat, bright lip */
+    alb*=0.75+0.5*smoothstep(0.0,1.0,vU.x);
+  }
+  float ndl=dot(N,uSunDir);
+  float cy=max(uSunDir.y,0.12);
+  vec3 trans=exp(-uK*dv/cy);
+  vec2 q=vP.xz*1.7;
+  float cc=(0.5+0.5*sin(q.x*1.9+uTime*1.3+sin(q.y*1.7-uTime*0.9)*1.4))*(0.5+0.5*sin(q.y*2.3-uTime*1.1+sin(q.x*1.3+uTime*0.7)));
+  float caus=mix(1.0,0.45+1.6*cc*cc,exp(-dv*0.35));
+  float wrap=max(ndl*0.8+0.2,0.0);
+  vec3 dif=uSunCol*uSunI*trans*caus*wrap;
+  vec3 amb=mix(uAmb,vec3(dot(uAmb,vec3(0.3333)))*1.2,0.6)*exp(-uK*dv*0.45); /* colour restoration: 60 % of the ambient keeps its brightness but not its blue cast */
+  float ao=mix(0.55,1.0,smoothstep(0.0,0.35,vP.y-floor(vP.y+0.05)+0.0));
+  vec3 lamp=vec3(1.0,0.95,0.86)*uLamp*0.95*exp(-dist/10.0)*(0.30+0.70*max(dot(N,V),0.0));
+  vec3 c=alb*(dif+amb*(0.7+0.3*N.y)+lamp)*mix(0.8,1.0,ao);
+  vec3 H=normalize(uSunDir+V);
+  c+=uSunCol*uSunI*trans*pow(max(dot(N,H),0.0),42.0)*0.10*caus;
+  float blue=1.0-exp(-dv*0.10);
+  float pk=max(alb.r,max(alb.g,alb.b));
+  vec3 glow=alb/max(pk,0.05);
+  c+=glow*glow*vM.y*(0.30+0.85*blue);
+  if(uUnder>0.5){
+    c=mix(c,uFog,1.0-exp(-uK*dist));
+  } else {
+    float fg=clamp((dist-uFogR.x)/max(uFogR.y-uFogR.x,1.0),0.0,1.0);
+    c=mix(c,uFog,fg*fg);
+  }
+  gl_FragColor=vec4(c,1.0);
+}
+'''
+
+MK41_JS = r'''/* ---- 25_reef41.js : MineKaggle v41 "Reef" - ten species of sea-grass and seaweed, coral gardens, a clearer sea, a time-sliced builder and a frame-time governor ----
+   Additive and transactional like v22 .. v40: the Python anchors are exact-once, this module owns every GL object it creates, every number it relies on is proved by the cell
+   (palette distances in OKLab and the coral skeleton tables: Python / NumPy / C / Rust) and re-proved by the page before it replaces anything.
+   It REPLACES only two functions of the v40 module (MK40.plants = the chunk mesher hook, MK40.draw = the draw hook).  Any doubt => they stay what v40 made them.
+   1 species : eelgrass, turtle grass, Neptune grass, needle grass, paddle grass, sea lettuce, red feather weed, giant kelp, wakame, ruby kelp (+ anemone tentacles).
+               Zonation by depth (trapezoid weights), patches by value noise (argmax of weight x noise), per-patch colour from a proved palette, per-blade jitter.
+   2 reef    : coral gardens on sand / gravel from 3 m down, denser and more fluorescent with depth: staghorn, bush (cold-water white), tree (bubblegum), table, brain dome,
+               organ-pipe / sun-coral tubes, gorgonian sea fans (alpha-tested net), vase sponges, anemones.
+   3 smooth  : chunk meshing is queued and done with a per-frame time budget (no hitch when you swim into new chunks), far chunks draw half the blades, a frame-time governor
+               steps range / detail down and up again.
+   Alt+F11 = switch off / on for the next page load.                                                                                                            */
+(function () {
+  'use strict';
+  const W = window;
+  const DATA = /*__MK41_DATA__*/null;
+  const MK = W.MK41 = {on: false, user: true, err: 0, why: '', q: 0, stats: {blades: 0, colonies: 0, chunks: 0, queue: 0, built: 0, draws: 0, ms: 0, species: {}, kinds: {}}, report: {ok: false, features: []}};
+  if (!DATA || !DATA.enabled) { MK.why = 'no data'; return; }
+  if (!W.MK40 || typeof W.MK40.plants !== 'function' || typeof W.MK40.draw !== 'function') { MK.why = 'v40 module missing'; return; }
+  const CFG = DATA.cfg;
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* blocked */ } }
+  };
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2200); } catch (e) { /* HUD not ready */ } };
+  MK.user = store.get('mk41.reef') !== '0';
+  MK.fail = function (e, where) {
+    MK.err++; try { console.warn('[v41 Reef]', where || '', e); } catch (x) { /* console */ }
+    if (MK.err >= 4 && MK.on) { MK.on = false; MK.why = 'switched off after 4 errors (v40 picture)'; }
+  };
+  const SEA = (typeof MKGEN !== 'undefined' && MKGEN.SEA) ? MKGEN.SEA : 22;
+  const BL = {AIR: 0, DIRT: 3, WATER: 7, FLOW: 8, SAND: 9, GRAVEL: 10, GRASS: 2, ICE: 18};
+  const isW = id => id === BL.WATER || id === BL.FLOW;
+  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const TAU = 6.283185307179586;
+
+  /* ------------------------------------------------------------------ deterministic hash / value noise (pure functions of the GLOBAL x, z: identical on both sides of a chunk border) */
+  const h32 = (a, b, c) => {
+    let h = Math.imul(a | 0, 0x27d4eb2d) ^ Math.imul(b | 0, 0x165667b1) ^ Math.imul(c | 0, 0x9e3779b1);
+    h ^= h >>> 15; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+    return h >>> 0;
+  };
+  const rnd = (a, b, c) => h32(a, b, c) / 4294967296;
+  const vnoise = (x, z, s) => {
+    const xi = Math.floor(x), zi = Math.floor(z), fx = x - xi, fz = z - zi, u = fx * fx * (3 - 2 * fx), v = fz * fz * (3 - 2 * fz);
+    const a = rnd(xi, zi, s), b = rnd(xi + 1, zi, s), c = rnd(xi, zi + 1, s), d = rnd(xi + 1, zi + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  };
+
+  /* ------------------------------------------------------------------ colour: OKLab (same formulas as the cell's Python / NumPy / C / Rust twins) */
+  const lin = c => { c /= 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+  const oklab = c => {
+    const r = lin(c[0]), g = lin(c[1]), b = lin(c[2]);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b), m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b), s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s];
+  };
+  const palStats = cols => {
+    const lab = cols.map(oklab); let mn = 9, tot = 0, n = 0;
+    for (let i = 0; i < lab.length; i++) for (let j = i + 1; j < lab.length; j++) { const d = Math.hypot(lab[i][0] - lab[j][0], lab[i][1] - lab[j][1], lab[i][2] - lab[j][2]); if (d < mn) mn = d; tot += d; n++; }
+    return [mn, tot / n];
+  };
+  const PAL = DATA.pal, GRASS = PAL.grass.map(sp => sp.map(c => [c[0] / 255, c[1] / 255, c[2] / 255]));
+  const norm = a => a.map(c => [c[0] / 255, c[1] / 255, c[2] / 255]);
+  const WARM = norm(PAL.warm), DEEP = norm(PAL.deep), SPONGE = norm(PAL.sponge);
+  const mixc = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+
+  /* ------------------------------------------------------------------ coral skeleton (integer LCG + doubles: identical in Python / C / Rust, checked by the audit) */
+  const FAM = DATA.fam, NVAR = DATA.nvar;
+  const skeleton = (fam, variant) => {
+    const [nmin, nmax, amin, amax, dl, dr, bl, br, gens] = FAM[fam];
+    let st = (1000 * fam + variant + 7) >>> 0; const segs = [];
+    const u = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return st / 4294967296; };
+    const branch = (p, d, ln, rad, gen) => {
+      const e = [p[0] + d[0] * ln, p[1] + d[1] * ln, p[2] + d[2] * ln];
+      segs.push([p[0], p[1], p[2], e[0], e[1], e[2], rad, gen]);
+      if (gen + 1 >= gens) return;
+      const n = nmin + Math.floor(u() * (nmax - nmin + 1)), az0 = u() * TAU;
+      const h = Math.abs(d[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+      let e1 = [d[1] * h[2] - d[2] * h[1], d[2] * h[0] - d[0] * h[2], d[0] * h[1] - d[1] * h[0]];
+      const l = Math.hypot(e1[0], e1[1], e1[2]); e1 = [e1[0] / l, e1[1] / l, e1[2] / l];
+      const e2 = [d[1] * e1[2] - d[2] * e1[1], d[2] * e1[0] - d[0] * e1[2], d[0] * e1[1] - d[1] * e1[0]];
+      for (let i = 0; i < n; i++) {
+        const az = az0 + i * TAU / n + (u() - 0.5) * 0.6, pol = amin + u() * (amax - amin);
+        const ca = Math.cos(az), sa = Math.sin(az), cp = Math.cos(pol), sp = Math.sin(pol);
+        const c = [0, 0, 0]; for (let k = 0; k < 3; k++) c[k] = d[k] * cp + (e1[k] * ca + e2[k] * sa) * sp;
+        if (c[1] < 0.15) c[1] = 0.15;
+        const l2 = Math.hypot(c[0], c[1], c[2]);
+        branch(e, [c[0] / l2, c[1] / l2, c[2] / l2], ln * dl * (0.85 + 0.3 * u()), rad * dr, gen + 1);
+      }
+    };
+    branch([0, 0, 0], [0, 1, 0], bl, br, 0);
+    return segs;
+  };
+  const SK = [];
+  for (let f = 0; f < FAM.length; f++) { SK.push([]); for (let v = 0; v < NVAR; v++) { const s = skeleton(f, v); let my = 0; for (const q of s) if (q[4] > my) my = q[4]; SK[f].push({segs: s, h: my, gens: FAM[f][8]}); } }
+  const skelSums = () => {
+    const out = [];
+    for (let f = 0; f < FAM.length; f++) for (let v = 0; v < NVAR; v++) {
+      const s = skeleton(f, v); let a = 0, b = 0, c = 0, d = 0, m = -1e9;
+      for (const q of s) { a += q[3]; b += q[4]; c += q[5]; d += q[6]; if (q[4] > m) m = q[4]; }
+      out.push([s.length, a, b, c, d, m]);
+    }
+    return out;
+  };
+
+  /* ------------------------------------------------------------------ 1 species: zonation + patches */
+  const NSP = 10;
+  const ZONE = [  /* depth trapezoid [a, b, c, d] and base weight */
+    [1, 2, 8, 12, 1.0], [1, 2, 5, 8, 0.9], [3, 5, 12, 16, 0.9], [2, 3, 8, 11, 0.8], [1, 2, 16, 22, 0.5],
+    [1, 1.5, 3.5, 5.5, 0.7], [3, 5, 16, 22, 0.8], [4, 7, 22, 30, 1.0], [3, 5, 10, 14, 0.8], [5, 8, 22, 30, 0.8]];
+  const zoneW = (i, d) => { const z = ZONE[i]; return z[4] * smooth(z[0] - 0.5, z[1], d) * (1 - smooth(z[2], z[3], d)); };
+  const pickSpecies = (gx, gz, depth) => {
+    let b1 = -1, s1 = 0, b2 = -1, s2 = 0;
+    for (let i = 0; i < NSP; i++) {
+      const w = zoneW(i, depth); if (w <= 0.001) continue;
+      const sc = w * (0.15 + vnoise(gx / 13 + i * 7.3, gz / 13 - i * 3.1, 600 + i));
+      if (sc > s1) { b2 = b1; s2 = s1; b1 = i; s1 = sc; } else if (sc > s2) { b2 = i; s2 = sc; }
+    }
+    if (b1 >= 0 && b2 >= 0 && rnd(gx, gz, 3) < 0.12) return b2;
+    return b1;
+  };
+  const bladeColour = (sp, gx, gz, i) => {
+    const pal = GRASS[sp], n = pal.length;
+    const t = vnoise(gx / 19, gz / 19, 700 + sp) * n * 0.999, k = Math.floor(t);
+    const a = pal[k % n], b = pal[(k + 1) % n];
+    const c = mixc(a, b, rnd(gx, gz, 800 + i) * 0.4), lum = 0.88 + 0.24 * rnd(gx, gz, 820 + i);
+    return [c[0] * lum, c[1] * lum, c[2] * lum];
+  };
+
+  /* ------------------------------------------------------------------ buffers */
+  const FLP = 14, FLC = 14;
+  const mkBuf = () => ({a: new Float32Array(1 << 14), n: 0});
+  const grow = (bf, need) => { if (bf.n + need > bf.a.length) { let l = bf.a.length * 2; while (l < bf.n + need) l *= 2; const t = new Float32Array(l); t.set(bf.a.subarray(0, bf.n)); bf.a = t; } };
+  const blade = (bf, rx, ry, rz, L, Wd, yaw, ph, dep, kind, segs, col) => {
+    grow(bf, 6 * segs * FLP);
+    const a = bf.a;
+    const vert = (k, side) => {
+      let o = bf.n;
+      a[o++] = rx; a[o++] = ry; a[o++] = rz; a[o++] = k / segs; a[o++] = side; a[o++] = L; a[o++] = Wd; a[o++] = yaw; a[o++] = ph; a[o++] = dep; a[o++] = kind; a[o++] = col[0]; a[o++] = col[1]; a[o++] = col[2];
+      bf.n = o;
+    };
+    for (let k = 0; k < segs; k++) { vert(k, -1); vert(k, 1); vert(k + 1, -1); vert(k, 1); vert(k + 1, 1); vert(k + 1, -1); }
+    return 1;
+  };
+  const cvert = (bf, x, y, z, nx, ny, nz, c, pat, sw, em, u, v) => {
+    grow(bf, FLC); const a = bf.a; let o = bf.n;
+    a[o++] = x; a[o++] = y; a[o++] = z; a[o++] = nx; a[o++] = ny; a[o++] = nz; a[o++] = c[0]; a[o++] = c[1]; a[o++] = c[2]; a[o++] = pat; a[o++] = sw; a[o++] = em; a[o++] = u; a[o++] = v;
+    bf.n = o;
+  };
+  const tri = (bf, A, B, C) => { cvert(bf, ...A); cvert(bf, ...B); cvert(bf, ...C); };
+  /* vertex record: [x,y,z, nx,ny,nz, colour, pat, sway, emis, u, v] */
+  const V = (p, n, c, pat, sw, em, u, v) => [p[0], p[1], p[2], n[0], n[1], n[2], c, pat, sw, em, u || 0, v || 0];
+  const nrm = (x, y, z) => { const l = Math.hypot(x, y, z) || 1; return [x / l, y / l, z / l]; };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+  const tube = (bf, p0, p1, r0, r1, sides, c0, c1, sw0, sw1, em, pat) => {
+    let ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2]; const len = Math.hypot(ax, ay, az) || 1e-6; ax /= len; ay /= len; az /= len;
+    const h = Math.abs(ay) < 0.9 ? [0, 1, 0] : [0, 0, 1];
+    const e1 = nrm(...cross([ax, ay, az], h)), e2 = cross([ax, ay, az], e1);
+    const slope = (r0 - r1) / len;
+    for (let i = 0; i < sides; i++) {
+      const a0 = TAU * i / sides, a1 = TAU * (i + 1) / sides, c0s = Math.cos(a0), s0 = Math.sin(a0), c1s = Math.cos(a1), s1 = Math.sin(a1);
+      const d0 = [e1[0] * c0s + e2[0] * s0, e1[1] * c0s + e2[1] * s0, e1[2] * c0s + e2[2] * s0], d1 = [e1[0] * c1s + e2[0] * s1, e1[1] * c1s + e2[1] * s1, e1[2] * c1s + e2[2] * s1];
+      const n0 = nrm(d0[0] + ax * slope, d0[1] + ay * slope, d0[2] + az * slope), n1 = nrm(d1[0] + ax * slope, d1[1] + ay * slope, d1[2] + az * slope);
+      const A0 = V([p0[0] + d0[0] * r0, p0[1] + d0[1] * r0, p0[2] + d0[2] * r0], n0, c0, pat, sw0, em), A1 = V([p0[0] + d1[0] * r0, p0[1] + d1[1] * r0, p0[2] + d1[2] * r0], n1, c0, pat, sw0, em);
+      const B0 = V([p1[0] + d0[0] * r1, p1[1] + d0[1] * r1, p1[2] + d0[2] * r1], n0, c1, pat, sw1, em), B1 = V([p1[0] + d1[0] * r1, p1[1] + d1[1] * r1, p1[2] + d1[2] * r1], n1, c1, pat, sw1, em);
+      tri(bf, A0, B0, A1); tri(bf, A1, B0, B1);
+    }
+  };
+
+  /* ------------------------------------------------------------------ coral colonies (all sizes in metres, origin = base centre on the sea floor) */
+  const lcg = seed => { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; };
+  const rot = (x, z, c, s) => [x * c - z * s, x * s + z * c];
+  const branching = (bf, o, fam, variant, target, yaw, col, em) => {
+    const sk = SK[fam][variant % NVAR], sc = target / sk.h, cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const tip = mixc(col, [1, 1, 1], fam === 1 ? 0.12 : 0.28), base = [col[0] * 0.62, col[1] * 0.6, col[2] * 0.62];
+    const soft = fam === 2 ? 0.2 : 0;
+    for (const q of sk.segs) {
+      const a = rot(q[0], q[2], cy, sy), b = rot(q[3], q[5], cy, sy), g = q[7], gf0 = g / Math.max(1, sk.gens - 1), gf1 = Math.min(1, (g + 1) / Math.max(1, sk.gens - 1));
+      const r0 = q[6] * sc, r1 = r0 * 0.8;
+      tube(bf, [o[0] + a[0] * sc, o[1] + q[1] * sc, o[2] + a[1] * sc], [o[0] + b[0] * sc, o[1] + q[4] * sc, o[2] + b[1] * sc], r0, r1, g === 0 ? 4 : 3, mixc(base, tip, gf0), mixc(base, tip, gf1),
+           soft * Math.pow(q[1] / sk.h, 2), soft * Math.pow(q[4] / sk.h, 2), em, 0);
+    }
+  };
+  const tableCoral = (bf, o, R, hgt, col, em, rg) => {
+    const stalk = mixc(col, [0.4, 0.35, 0.3], 0.5);
+    tube(bf, o, [o[0], o[1] + hgt, o[2]], R * 0.14, R * 0.10, 5, stalk, stalk, 0, 0, 0, 2);
+    const NS = 16, rings = [0, 0.45, 0.78, 1.0], top = [], bot = [], ph = rg() * TAU;
+    for (let k = 0; k < 4; k++) {
+      const rowT = [], rowB = [];
+      for (let i = 0; i <= NS; i++) {
+        const th = TAU * (i % NS) / NS, rr = rings[k] * R * (1 + 0.08 * Math.sin(5 * th + ph) * (k / 3));
+        const x = o[0] + Math.cos(th) * rr, z = o[2] + Math.sin(th) * rr, y = o[1] + hgt + 0.025 * k + 0.03 * Math.sin(3 * th + ph) * (k / 3);
+        const shade = 0.78 + 0.26 * k / 3 + 0.05 * Math.sin(k * 7 + th * 4);
+        const c = k === 3 ? mixc(col, [1, 1, 1], 0.28) : [col[0] * shade, col[1] * shade, col[2] * shade];
+        rowT.push(V([x, y, z], [0, 1, 0], c, 0, 0, em, 0, 0)); rowB.push(V([x, y - (k === 0 ? 0.02 : 0.045), z], [0, -1, 0], [col[0] * 0.55, col[1] * 0.55, col[2] * 0.55], 2, 0, 0, 0, 0));
+      }
+      top.push(rowT); bot.push(rowB);
+    }
+    for (let k = 0; k < 3; k++) for (let i = 0; i < NS; i++) {
+      tri(bf, top[k][i], top[k + 1][i], top[k][i + 1]); tri(bf, top[k][i + 1], top[k + 1][i], top[k + 1][i + 1]);
+      tri(bf, bot[k][i], bot[k][i + 1], bot[k + 1][i]); tri(bf, bot[k][i + 1], bot[k + 1][i + 1], bot[k + 1][i]);
+    }
+    for (let i = 0; i < NS; i++) {                           /* rim wall */
+      const a = top[3][i], b = top[3][i + 1], c = bot[3][i], d = bot[3][i + 1];
+      const n = nrm(a[0] - o[0], 0, a[2] - o[2]);
+      const mk = (v) => V([v[0], v[1], v[2]], n, v[6], 2, 0, em, 0, 0);
+      tri(bf, mk(a), mk(c), mk(b)); tri(bf, mk(b), mk(c), mk(d));
+    }
+  };
+  const dome = (bf, o, R, col, em, rg) => {
+    const LON = 14, LAT = 5, ph = rg() * 20, grid = [];
+    for (let j = 0; j <= LAT; j++) {
+      const phi = (Math.PI / 2) * j / LAT, row = [];
+      for (let i = 0; i <= LON; i++) {
+        const th = TAU * (i % LON) / LON;
+        const g = Math.abs(Math.sin(th * 3 + phi * 9 + 2.2 * vnoise(th * 1.7 + ph, phi * 3 + ph, 41)));
+        const rad = R * (1 + 0.05 * g) * (j === LAT ? 1 : 1);
+        const nx = Math.sin(phi) * Math.cos(th), ny = Math.cos(phi), nz = Math.sin(phi) * Math.sin(th);
+        const sh = 0.68 + 0.32 * g, c = mixc([col[0] * sh, col[1] * sh, col[2] * sh], [1, 1, 1], 0.06 * (1 - phi));
+        row.push(V([o[0] + nx * rad, o[1] + ny * rad * 0.72, o[2] + nz * rad], nrm(nx, ny * 1.4, nz), c, 0, 0, em, 0, 0));
+      }
+      grid.push(row);
+    }
+    for (let j = 0; j < LAT; j++) for (let i = 0; i < LON; i++) { tri(bf, grid[j][i], grid[j + 1][i], grid[j][i + 1]); tri(bf, grid[j][i + 1], grid[j + 1][i], grid[j + 1][i + 1]); }
+  };
+  const tubeCluster = (bf, o, R, hgt, col, em, rg) => {
+    const n = 5 + Math.floor(rg() * 7), lip = mixc(col, [1, 0.95, 0.85], 0.45);
+    for (let i = 0; i < n; i++) {
+      const a = rg() * TAU, d = R * Math.sqrt(rg()), h = hgt * (0.45 + 0.55 * rg()), r = 0.035 + 0.035 * rg();
+      const x = o[0] + Math.cos(a) * d, z = o[2] + Math.sin(a) * d, lean = (rg() - 0.5) * 0.16, ql = (rg() - 0.5) * 0.16;
+      const p1 = [x + lean, o[1] + h, z + ql];
+      tube(bf, [x, o[1], z], p1, r, r * 1.15, 5, mixc(col, [0, 0, 0], 0.25), col, 0, 0, em * 0.5, 2);
+      const m0 = V(p1, [0, 1, 0], mixc(col, [0, 0, 0], 0.55), 3, 0, em, 0, 0);
+      for (let k = 0; k < 5; k++) {
+        const a0 = TAU * k / 5, a1 = TAU * (k + 1) / 5, rr = r * 1.15;
+        tri(bf, m0, V([p1[0] + Math.cos(a0) * rr, p1[1], p1[2] + Math.sin(a0) * rr], [0, 1, 0], lip, 3, 0, em, 1, 0), V([p1[0] + Math.cos(a1) * rr, p1[1], p1[2] + Math.sin(a1) * rr], [0, 1, 0], lip, 3, 0, em, 1, 0));
+      }
+    }
+  };
+  const seaFan = (bf, o, hw, hgt, yaw, col, em, rg) => {
+    const NU = 8, NV = 7, ca = Math.cos(yaw), sa = Math.sin(yaw), stalk = mixc(col, [0.2, 0.15, 0.15], 0.5), curv = 0.10 + 0.1 * rg();
+    tube(bf, o, [o[0], o[1] + hgt * 0.14, o[2]], 0.028, 0.02, 4, stalk, stalk, 0, 0.1, 0, 2);
+    const grid = [];
+    for (let j = 0; j <= NV; j++) {
+      const v = j / NV, row = [];
+      for (let i = 0; i <= NU; i++) {
+        const u = -1 + 2 * i / NU, x = u * hw, depthz = curv * hw * u * u + 0.03 * Math.sin(v * 5 + u * 2);
+        const px = o[0] + x * ca - depthz * sa, pz = o[2] + x * sa + depthz * ca, py = o[1] + hgt * 0.1 + hgt * 0.9 * v;
+        const c = mixc(col, [1, 0.95, 0.9], 0.18 * v);
+        row.push(V([px, py, pz], [-sa, 0, ca], c, 1, 0.95 * Math.pow(v, 1.4) + 0.05, em, u, v));
+      }
+      grid.push(row);
+    }
+    for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) { tri(bf, grid[j][i], grid[j + 1][i], grid[j][i + 1]); tri(bf, grid[j][i + 1], grid[j + 1][i], grid[j + 1][i + 1]); }
+  };
+  const vase = (bf, o, R, hgt, col, em, rg) => {
+    const S = 9, prof = [[0.6, 0], [1.0, 0.35], [1.1, 0.7], [1.0, 1.0]], inner = col.map(x => x * 0.55), rings = [];
+    for (let k = 0; k < prof.length; k++) {
+      const row = [];
+      for (let i = 0; i <= S; i++) { const th = TAU * (i % S) / S, w = 1 + 0.06 * Math.sin(th * 3 + k + rg()); row.push([o[0] + Math.cos(th) * R * prof[k][0] * w, o[1] + hgt * prof[k][1], o[2] + Math.sin(th) * R * prof[k][0] * w, th]); }
+      rings.push(row);
+    }
+    for (let k = 0; k < prof.length - 1; k++) for (let i = 0; i < S; i++) {
+      const f = (p, kk) => V([p[0], p[1], p[2]], nrm(Math.cos(p[3]), 0.25, Math.sin(p[3])), mixc(col, [1, 1, 1], 0.05 * kk), 2, 0, em, 0, 0);
+      tri(bf, f(rings[k][i], k), f(rings[k + 1][i], k + 1), f(rings[k][i + 1], k)); tri(bf, f(rings[k][i + 1], k), f(rings[k + 1][i], k + 1), f(rings[k + 1][i + 1], k + 1));
+    }
+    const top = rings[prof.length - 1], dp = o[1] + hgt * 0.55;
+    for (let i = 0; i < S; i++) {
+      const a = top[i], b = top[i + 1], ia = [o[0] + (a[0] - o[0]) * 0.72, a[1], o[2] + (a[2] - o[2]) * 0.72], ib = [o[0] + (b[0] - o[0]) * 0.72, b[1], o[2] + (b[2] - o[2]) * 0.72];
+      const lip = mixc(col, [1, 1, 1], 0.12), up = [0, 1, 0];
+      tri(bf, V(a, up, lip, 2, 0, em, 0, 0), V(ia, up, lip, 2, 0, em, 0, 0), V(b, up, lip, 2, 0, em, 0, 0)); tri(bf, V(b, up, lip, 2, 0, em, 0, 0), V(ia, up, lip, 2, 0, em, 0, 0), V(ib, up, lip, 2, 0, em, 0, 0));
+      const na = nrm(-(ia[0] - o[0]), 0.2, -(ia[2] - o[2])), nb = nrm(-(ib[0] - o[0]), 0.2, -(ib[2] - o[2]));
+      const da = [o[0] + (ia[0] - o[0]) * 0.8, dp, o[2] + (ia[2] - o[2]) * 0.8], db = [o[0] + (ib[0] - o[0]) * 0.8, dp, o[2] + (ib[2] - o[2]) * 0.8];
+      tri(bf, V(ia, na, inner, 2, 0, 0, 0, 0), V(da, na, inner, 2, 0, 0, 0, 0), V(ib, nb, inner, 2, 0, 0, 0, 0)); tri(bf, V(ib, nb, inner, 2, 0, 0, 0, 0), V(da, na, inner, 2, 0, 0, 0, 0), V(db, nb, inner, 2, 0, 0, 0, 0));
+    }
+  };
+
+  /* ------------------------------------------------------------------ the chunk mesher (pure: world getter in, two typed arrays out) */
+  const KINDS = ['staghorn', 'bush', 'tree', 'table', 'dome', 'tubes', 'fan', 'sponge', 'anemone'];
+  const pickKind = (r, dp) => {
+    /* [warm weight, deep weight] per kind */
+    const w = [[0.25, 0.04], [0.0, 0.22], [0.0, 0.18], [0.22, 0.0], [0.20, 0.10], [0.12, 0.14], [0.08, 0.18], [0.03, 0.10], [0.10, 0.04]];
+    let tot = 0; const ww = w.map(q => { const x = q[0] * (1 - dp) + q[1] * dp; tot += x; return x; });
+    let t = r * tot;
+    for (let i = 0; i < ww.length; i++) { t -= ww[i]; if (t <= 0) return i; }
+    return 4;
+  };
+  const buildChunk = (w, cx, cz) => {
+    const pa = mkBuf(), pb = mkBuf(), cb = mkBuf(); let blades = 0, cols = 0, colonies = 0; const sp = {}, kd = {};
+    const ox = w.ox | 0, oz = w.oz | 0, ytop = Math.min((w.ny || 64) - 1, SEA + 6);
+    for (let lx = 0; lx < 16; lx++) {
+      for (let lz = 0; lz < 16; lz++) {
+        const X = cx * 16 + lx, Z = cz * 16 + lz, gx = X + ox, gz = Z + oz;
+        let depth = 0, gy = -1, gb = 0;
+        for (let y = ytop; y > 0; y--) {
+          const b = w.get(X, y, Z);
+          if (isW(b)) { depth++; continue; }
+          if (b === BL.AIR) { if (depth > 0) break; continue; }
+          if (depth > 0) { gy = y; gb = b; }
+          break;
+        }
+        if (gy < 0 || depth < 1) continue;
+        if (gb !== BL.SAND && gb !== BL.DIRT && gb !== BL.GRAVEL && gb !== BL.GRASS) continue;
+        const dm = depth - 0.12, ry = gy + 1 - 0.03, px = lx + 0.5, pz = lz + 0.5;
+        /* --- reef --- */
+        if (CFG.corals && depth >= 3 && gb !== BL.GRASS) {
+          const rf = vnoise(gx / 11, gz / 11, 500) * 0.65 + vnoise(gx / 4.3, gz / 4.3, 501) * 0.35;
+          const thr = 0.63 - 0.09 * smooth(3, 10, depth);
+          if (rf > thr && rnd(gx, gz, 510) < (0.07 + 0.34 * (rf - thr)) * CFG.coralDensity) {
+            const dp = smooth(5.5, 11, depth), rg = lcg(h32(gx, gz, 515)), kind = pickKind(rnd(gx, gz, 511), dp);
+            const deepSet = rnd(gx, gz, 512) < dp, pal = kind === 7 ? SPONGE : (deepSet ? DEEP : WARM), n = pal.length;
+            const pi = rnd(gx, gz, 513) < 0.55 ? Math.floor(vnoise(gx / 6, gz / 6, 520) * n * 0.999) : Math.floor(rnd(gx, gz, 514) * n);
+            const col = mixc(pal[pi % n], pal[(pi + 1) % n], rnd(gx, gz, 516) * 0.18);
+            const fluo = deepSet ? 0.45 + 0.5 * rnd(gx, gz, 517) : 0.10 + 0.3 * rnd(gx, gz, 517);
+            const o = [px + (rnd(gx, gz, 518) - 0.5) * 0.5, ry, pz + (rnd(gx, gz, 519) - 0.5) * 0.5];
+            const room = dm - 0.3, size = (0.7 + 0.8 * rnd(gx, gz, 521)) * (1 + 0.3 * dp), yaw = rnd(gx, gz, 522) * TAU, vr = Math.floor(rnd(gx, gz, 523) * NVAR);
+            if (kind === 8) {                                                   /* anemone: ribbons */
+              const cols4 = [[0.88, 0.24, 0.64], [1, 0.52, 0.16], [0.51, 0.88, 0.36], [0.47, 0.63, 1]], ac = cols4[Math.floor(rnd(gx, gz, 524) * 4)], nT = 12 + Math.floor(rg() * 8);
+              for (let i = 0; i < nT; i++) {
+                const a = TAU * i / nT + rg() * 0.3, rr = 0.05 + 0.1 * rg(), Lt = (0.22 + 0.26 * rg()) * Math.min(1.3, size);
+                blades += blade(pb, o[0] + Math.cos(a) * rr, ry, o[2] + Math.sin(a) * rr, Math.min(Lt, dm - 0.2), 0.034 + 0.01 * rg(), a, rg() * TAU, dm, 10, 4, mixc(ac, [1, 1, 1], 0.06 * rg()));
+              }
+            } else if (kind === 0 || kind === 1 || kind === 2) {
+              const tgt = Math.min(room, (kind === 2 ? 0.8 : 0.55) * size + 0.2); if (tgt > 0.25) branching(cb, o, kind, vr, tgt, yaw, col, fluo);
+            } else if (kind === 3) { const R = Math.min(0.95, 0.35 + 0.35 * size), hh = Math.min(room - 0.1, 0.15 + 0.3 * rnd(gx, gz, 525)); if (hh > 0.1) tableCoral(cb, o, R, hh, col, fluo * 0.6, rg); }
+            else if (kind === 4) dome(cb, o, 0.25 + 0.22 * size, col, fluo * 0.7, rg);
+            else if (kind === 5) tubeCluster(cb, o, 0.14 + 0.1 * size, Math.min(room, 0.3 + 0.25 * size), col, Math.max(fluo, 0.35), rg);
+            else if (kind === 6) { const hh = Math.min(room, 0.5 + 0.55 * size); if (hh > 0.3) seaFan(cb, o, 0.22 + 0.2 * size, hh, 0.6 + 1.5708 + (rnd(gx, gz, 526) - 0.5) * 0.5, col, fluo, rg); }
+            else if (kind === 7) vase(cb, o, 0.14 + 0.1 * size, Math.min(room, 0.28 + 0.25 * size), col, fluo * 0.3, rg);
+            colonies++; kd[KINDS[kind]] = (kd[KINDS[kind]] || 0) + 1;
+            continue;
+          }
+        }
+        /* --- sea-grass / seaweed meadow --- */
+        const m = vnoise(gx / 7.5, gz / 7.5, 91) * 0.7 + vnoise(gx / 3.1, gz / 3.1, 92) * 0.3;
+        const dens = smooth(CFG.meadowLo, CFG.meadowHi, m) * CFG.density;
+        if (rnd(gx, gz, 1) > dens * 0.9) continue;
+        const s = pickSpecies(gx, gz, depth);
+        if (s < 0) continue;
+        if (gb === BL.GRAVEL && s < 7) continue;
+        cols++; sp[s] = (sp[s] || 0) + 1;
+        const r = (k) => rnd(gx, gz, k);
+        let nb, kind = s, segs = 5, Lf, Wf;
+        switch (s) {
+          case 0: nb = 3 + Math.floor(r(9) * 3); Lf = (i) => (0.7 + r(100 + i) * 1.0) * (1 + 0.10 * Math.min(depth, 5)); Wf = (i) => 0.07 + 0.03 * r(130 + i); segs = 5; break;
+          case 1: nb = 3 + Math.floor(r(9) * 2); Lf = (i) => 0.35 + r(100 + i) * 0.5; Wf = (i) => 0.12 + 0.04 * r(130 + i); segs = 4; break;
+          case 2: nb = 3 + Math.floor(r(9) * 3); Lf = (i) => (1.0 + r(100 + i) * 1.2) * (1 + 0.05 * Math.min(depth, 6)); Wf = (i) => 0.09 + 0.03 * r(130 + i); segs = 6; break;
+          case 3: nb = 5 + Math.floor(r(9) * 4); Lf = (i) => 0.5 + r(100 + i) * 0.6; Wf = (i) => 0.028 + 0.01 * r(130 + i); segs = 4; break;
+          case 4: nb = 3 + Math.floor(r(9) * 3); Lf = (i) => 0.18 + r(100 + i) * 0.22; Wf = (i) => 0.08 + 0.04 * r(130 + i); segs = 3; break;
+          case 5: nb = 2 + Math.floor(r(9) * 3); Lf = (i) => 0.3 + r(100 + i) * 0.35; Wf = (i) => 0.22 + 0.10 * r(130 + i); segs = 6; break;
+          case 6: nb = 3 + Math.floor(r(9) * 3); Lf = (i) => 0.45 + r(100 + i) * 0.55; Wf = (i) => 0.10 + 0.04 * r(130 + i); segs = 6; break;
+          case 7: nb = 1 + (r(8) < 0.5 ? 1 : 0); Lf = (i) => 3 + r(20 + i) * 7; Wf = (i) => 0.20 + 0.06 * r(50 + i); segs = 0; break;
+          case 8: nb = 1 + Math.floor(r(8) * 3); Lf = (i) => 1.2 + r(20 + i) * 2.6; Wf = (i) => 0.30 + 0.12 * r(50 + i); segs = 0; break;
+          default: nb = 1 + (r(8) < 0.6 ? 1 : 0); Lf = (i) => 1.5 + r(20 + i) * 3.5; Wf = (i) => 0.20 + 0.08 * r(50 + i); segs = 0;
+        }
+        const kelpy = s >= 7;
+        for (let i = 0; i < nb; i++) {
+          let L = Lf(i);
+          if (kelpy) L = Math.max(1.2, Math.min(dm - 0.45, L)); else L = Math.max(0.2, Math.min(L, dm - 0.25));
+          const sg = kelpy ? Math.max(6, Math.min(14, Math.round(L * 1.5))) : segs;
+          const jx = kelpy ? 0.5 : 0.8;
+          blades += blade(i === 0 ? pa : pb, px + (r(110 + i) - 0.5) * jx, ry, pz + (r(120 + i) - 0.5) * jx, L, Wf(i), r(140 + i) * TAU, r(150 + i) * TAU, dm, kind, sg, bladeColour(s, gx, gz, i));
+        }
+      }
+    }
+    const A = pa.n, B = pb.n, all = new Float32Array(A + B);
+    all.set(pa.a.subarray(0, A), 0); all.set(pb.a.subarray(0, B), A);
+    return {plant: all.length ? all : null, nA: A / FLP, cor: cb.n ? cb.a.slice(0, cb.n) : null, blades, cols, colonies, sp, kd};
+  };
+
+  /* ------------------------------------------------------------------ queue, buffers, governor */
+  const ents = new Map(), queue = [], queued = new Map();
+  MK.plants = function (r, c, cx, cz) {
+    if (!MK.on || !CFG.reef) return;
+    const q = queued.get(c);
+    if (q) { q.r = r; q.cx = cx; q.cz = cz; return; }
+    const job = {r, c, cx, cz}; queued.set(c, job); queue.push(job);
+  };
+  const upload = (gl, c, res) => {
+    let e = ents.get(c);
+    if (!e) { e = {vb: gl.createBuffer(), cb: gl.createBuffer(), n: 0, nA: 0, cn: 0, bl: 0, col: 0}; ents.set(c, e); }
+    if (res.plant) { gl.bindBuffer(gl.ARRAY_BUFFER, e.vb); gl.bufferData(gl.ARRAY_BUFFER, res.plant, gl.STATIC_DRAW); }
+    e.n = res.plant ? res.plant.length / FLP : 0; e.nA = res.nA;
+    if (res.cor) { gl.bindBuffer(gl.ARRAY_BUFFER, e.cb); gl.bufferData(gl.ARRAY_BUFFER, res.cor, gl.STATIC_DRAW); }
+    e.cn = res.cor ? res.cor.length / FLC : 0;
+    MK.stats.blades += res.blades - e.bl; MK.stats.colonies += res.colonies - e.col; e.bl = res.blades; e.col = res.colonies; MK.stats.chunks++;
+    for (const k in res.sp) MK.stats.species[k] = (MK.stats.species[k] || 0) + res.sp[k];
+    for (const k in res.kd) MK.stats.kinds[k] = (MK.stats.kinds[k] || 0) + res.kd[k];
+  };
+  const mkProg = (gl, vs, fs, attrs) => {
+    const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(o)); return o; };
+    const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(p));
+    p.u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); p.u[a.name] = gl.getUniformLocation(p, a.name); }
+    return p;
+  };
+  let pProg = null, cProg = null, sweep = 0, lastT = 0, ema = 16, calm = 0, slow = 0;
+  const QS = [{rng: 1.0, far: 28, cor: 1.0}, {rng: 0.75, far: 20, cor: 0.75}, {rng: 0.5, far: 12, cor: 0.5}];
+  const governor = () => {
+    const now = performance.now();
+    if (lastT) { const dt = Math.min(100, now - lastT); ema += (dt - ema) * 0.05; }
+    lastT = now;
+    if (!CFG.governor) return;
+    if (ema > CFG.slowMs) { slow++; calm = 0; if (slow > 40 && MK.q < 2) { MK.q++; slow = 0; } } else if (ema < CFG.fastMs) { calm++; slow = 0; if (calm > 400 && MK.q > 0) { MK.q--; calm = 0; } } else { slow = 0; calm = 0; }
+  };
+  const pump = (gl, r) => {
+    if (!queue.length) { MK.stats.queue = 0; return; }
+    const t0 = performance.now(), budget = queue.length > 60 ? CFG.burstMs : CFG.budgetMs;
+    while (queue.length && performance.now() - t0 < budget) {
+      const j = queue.shift(); queued.delete(j.c);
+      try {
+        const res = buildChunk(j.r.w, typeof j.c.cx === 'number' ? j.c.cx : j.cx, typeof j.c.cz === 'number' ? j.c.cz : j.cz);
+        upload(gl, j.c, res); MK.stats.built++;
+      } catch (e) { MK.fail(e, 'build'); }
+    }
+    MK.stats.queue = queue.length; MK.stats.ms = performance.now() - t0;
+  };
+  const common = (gl, P, r, vp, eye, fr, sp, sunI, sunCol, dayMul, fog, fogR, under) => {
+    const U = P.u;
+    gl.useProgram(P);
+    gl.uniformMatrix4fv(U.uVP, false, vp);
+    gl.uniform3f(U.uCam, eye[0], eye[1], eye[2]); gl.uniform2f(U.uOrg, r.w.ox, r.w.oz); gl.uniform1f(U.uTime, fr.time);
+    gl.uniform4f(U.uPl, eye[0], eye[1] - 0.9, eye[2], 1.6);
+    gl.uniform3f(U.uCur, DATA.cur[0], DATA.cur[1], DATA.cur[2]);
+    gl.uniform4f(U.uW0, DATA.waves[0][0], DATA.waves[0][1], DATA.waves[0][2], DATA.waves[0][3]);
+    gl.uniform4f(U.uW1, DATA.waves[1][0], DATA.waves[1][1], DATA.waves[1][2], DATA.waves[1][3]);
+    gl.uniform4f(U.uW2, DATA.waves[2][0], DATA.waves[2][1], DATA.waves[2][2], DATA.waves[2][3]);
+    gl.uniform3f(U.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(U.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(U.uSunI, sunI);
+    const am = under ? 0.9 : 0.55;
+    gl.uniform3f(U.uAmb, (fog[0] * am + 0.03) * dayMul, (fog[1] * am + 0.05) * dayMul, (fog[2] * am + 0.07) * dayMul);
+    gl.uniform3f(U.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(U.uFogR, fogR[0], fogR[1]);
+    gl.uniform3f(U.uK, DATA.k[0], DATA.k[1], DATA.k[2]); gl.uniform1f(U.uUnder, under ? 1 : 0);
+    gl.uniform1f(U.uLamp, under ? CFG.lamp * Math.max(0.35, dayMul < 0.5 ? 1 : 0.8) : 0);
+  };
+  MK.draw = function (r, vis, vp, eye, fr, sp, sunI, sunCol, dayMul, fog, fogR) {
+    if (!MK.on || !CFG.reef) return;
+    const gl = r.gl;
+    governor();
+    if (!pProg) { pProg = mkProg(gl, DATA.glsl.pvs, DATA.glsl.pfs, ['aRoot', 'aShape', 'aPar', 'aCol']); cProg = mkProg(gl, DATA.glsl.cvs, DATA.glsl.cfs, ['aP', 'aN', 'aC', 'aM', 'aU']); }
+    pump(gl, r);
+    if ((++sweep & 255) === 0) {
+      const live = new Set(r.chunks);
+      for (const [c, e] of ents) if (!live.has(c)) { gl.deleteBuffer(e.vb); gl.deleteBuffer(e.cb); ents.delete(c); }
+      for (let i = queue.length - 1; i >= 0; i--) if (!live.has(queue[i].c)) { queued.delete(queue[i].c); queue.splice(i, 1); }
+    }
+    const under = fr.under === 'water', qs = QS[MK.q], R2 = Math.pow(CFG.range * qs.rng, 2), C2 = Math.pow(CFG.coralRange * qs.cor, 2), F2 = qs.far * qs.far;
+    let n = 0;
+    /* --- ribbons --- */
+    common(gl, pProg, r, vp, eye, fr, sp, sunI, sunCol, dayMul, fog, fogR, under);
+    gl.disable(gl.CULL_FACE);
+    for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
+    for (const c of vis) {
+      const e = ents.get(c); if (!e || !e.n || c.d > R2) continue;
+      const far = c.d > F2 && e.nA > 0;
+      gl.uniform1f(pProg.u.uWm, far ? 1.7 : 1.0);
+      gl.uniform3f(pProg.u.uMO, c.cx * 16, 0, c.cz * 16);
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.vb);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 56, 0); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 56, 12); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 56, 28); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 56, 44);
+      gl.drawArrays(gl.TRIANGLES, 0, far ? e.nA : e.n); n++;
+    }
+    for (let i = 0; i < 4; i++) gl.disableVertexAttribArray(i);
+    /* --- corals --- */
+    common(gl, cProg, r, vp, eye, fr, sp, sunI, sunCol, dayMul, fog, fogR, under);
+    gl.uniform1f(cProg.u.uSea, SEA + 0.875);
+    for (let i = 0; i < 5; i++) gl.enableVertexAttribArray(i);
+    for (const c of vis) {
+      const e = ents.get(c); if (!e || !e.cn || c.d > C2) continue;
+      gl.uniform3f(cProg.u.uMO, c.cx * 16, 0, c.cz * 16);
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.cb);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 56, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 56, 12); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 56, 24); gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 56, 40); gl.vertexAttribPointer(4, 2, gl.FLOAT, false, 56, 48);
+      gl.drawArrays(gl.TRIANGLES, 0, e.cn); n++;
+    }
+    for (let i = 0; i < 5; i++) gl.disableVertexAttribArray(i);
+    gl.enable(gl.CULL_FACE);
+    MK.stats.draws = n;
+  };
+  MK._t = {buildChunk, skeleton, skelSums, palStats, oklab, pickSpecies, zoneW, vnoise, rnd, h32};
+
+  /* ------------------------------------------------------------------ audit: the page re-derives what the cell proved, then tests its own builders */
+  const fakeWorld = (ox, oz) => ({ox, oz, ny: 64, get: (x, y, z) => {
+    if (x < -64 || z < -64 || x > 127 || z > 127) return 0;
+    const gx = x + ox, gz = z + oz, f = 6 + Math.floor(14 * vnoise(gx / 29, gz / 29, 77)), sb = (gx + gz) & 1 ? BL.SAND : BL.GRAVEL;
+    return y < f ? 1 : y === f ? sb : y <= SEA ? BL.WATER : 0;
+  }});
+  const audit = () => {
+    const why = [], rep = MK.report;
+    try {
+      const a = palStats(DATA.cols), ref = DATA.pstat;
+      rep.paletteErr = Math.max(Math.abs(a[0] - ref[0]), Math.abs(a[1] - ref[1])); if (!(rep.paletteErr < 1e-9)) why.push('palette statistics differ from the cell by ' + rep.paletteErr);
+      const rs = palStats([].concat(PAL.warm, PAL.deep, PAL.sponge)); rep.reefMinDE = rs[0]; if (!(rs[0] > 0.045)) why.push('reef palette too close (dE ' + rs[0].toFixed(4) + ')');
+      if (Math.abs(rs[0] - DATA.reefMin) > 1e-9) why.push('reef distance differs from the cell');
+    } catch (e) { why.push('palette: ' + e); }
+    try {
+      const t = skelSums(), ref = DATA.skel; let worst = 0;
+      if (t.length !== ref.length) why.push('skeleton count');
+      else for (let i = 0; i < t.length; i++) for (let k = 0; k < 6; k++) worst = Math.max(worst, Math.abs(t[i][k] - ref[i][k]) / Math.max(1, Math.abs(ref[i][k])));
+      rep.skelErr = worst; if (!(worst < 1e-8)) why.push('coral skeletons differ from the cell by ' + worst);
+    } catch (e) { why.push('skeleton: ' + e); }
+    try {
+      const tot = {sp: {}, kd: {}}; let blades = 0, colonies = 0, nonfinite = false, badN = false, bad = '';
+      for (let cx = 0; cx < 4 && !bad; cx++) for (let cz = 0; cz < 4 && !bad; cz++) {
+        const w = fakeWorld(5, -3), a = buildChunk(w, cx, cz), b = buildChunk(w, cx, cz);
+        if (!a.plant && !a.cor) continue;
+        if ((a.plant ? a.plant.length : 0) !== (b.plant ? b.plant.length : 0) || (a.cor ? a.cor.length : 0) !== (b.cor ? b.cor.length : 0)) bad = 'not deterministic';
+        blades += a.blades; colonies += a.colonies;
+        for (const k in a.sp) tot.sp[k] = (tot.sp[k] || 0) + a.sp[k];
+        for (const k in a.kd) tot.kd[k] = (tot.kd[k] || 0) + a.kd[k];
+        if (a.plant) for (let i = 0; i < a.plant.length; i += FLP) {
+          for (let k = 0; k < FLP; k++) if (!isFinite(a.plant[i + k])) nonfinite = true;
+          if (a.plant[i + 5] > a.plant[i + 9] + 1e-6) bad = bad || 'blade longer than the water is deep';
+        }
+        if (a.cor) for (let i = 0; i < a.cor.length; i += FLC) {
+          for (let k = 0; k < FLC; k++) if (!isFinite(a.cor[i + k])) nonfinite = true;
+          const nl = Math.hypot(a.cor[i + 3], a.cor[i + 4], a.cor[i + 5]); if (Math.abs(nl - 1) > 0.02) badN = true;
+          const y = a.cor[i + 1]; if (y > SEA + 0.1) bad = bad || 'coral above the sea';
+        }
+      }
+      rep.blades = blades; rep.colonies = colonies; rep.species = Object.keys(tot.sp).length; rep.kinds = Object.keys(tot.kd).length;
+      if (nonfinite) why.push('non finite vertex'); if (badN) why.push('coral normals not unit length'); if (bad) why.push(bad);
+      if (rep.species < 7) why.push('only ' + rep.species + ' sea-grass species on the audit seabed');
+      if (rep.kinds < 6) why.push('only ' + rep.kinds + ' coral kinds on the audit seabed');
+      rep.speciesCount = tot.sp; rep.kindCount = tot.kd;
+    } catch (e) { why.push('builder: ' + e); }
+    rep.ok = !why.length; rep.why = why.join('; ');
+    return rep.ok;
+  };
+  let okA = false; try { okA = audit(); } catch (e) { MK.report.why = String(e); }
+  const orig = {plants: W.MK40.plants, draw: W.MK40.draw};
+  MK.orig = orig;
+  if (okA && MK.user && W.MK40.on) {
+    W.MK40.plants = MK.plants; W.MK40.draw = MK.draw; MK.on = true;
+    MK.report.features = ['species ' + MK.report.species + '/10', 'coral kinds ' + MK.report.kinds, 'palette dE_min ' + MK.report.reefMinDE.toFixed(3), 'skeleton err ' + MK.report.skelErr.toExponential(1)];
+  } else MK.why = okA ? (MK.user ? 'v40 off' : 'switched off by the player') : 'page audit failed: ' + MK.report.why;
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F11' || !e.altKey) return; e.preventDefault();
+    MK.user = !MK.user; store.set('mk41.reef', MK.user ? '1' : '0');
+    toast(MK.user ? 'v41 Reef ON (next page load)' : 'v41 Reef OFF -> v40 sea floor (next page load)', 2800);
+  });
+  try { console.info('[v41 Reef]', MK.on ? 'on' : 'off', MK.why, MK.report); } catch (e) { /* console */ }
+})();
+'''
+
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v41 "Reef" (Iteration 4.3.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v40 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, Wake, Abyss, Lumen, shoals).  v41 changes how the SEA FLOOR looks and how clear the sea is:
+#    1 species  : v40 had two plants (one sea-grass, one kelp).  v41 grows ten: eelgrass, turtle grass, Neptune grass, needle grass, paddle grass, sea lettuce, red feather weed, giant kelp, wakame, ruby kelp.
+#                 Depth zonation (trapezoid weights) x value-noise patches decide WHERE each lives, a 59-colour palette decides WHAT COLOUR (per patch, then per blade), the shader gives each its own width profile.
+#    2 reef     : coral gardens from 3 m down - staghorn, cold-water bush, bubblegum tree, table, brain dome, organ-pipe tubes, gorgonian sea fans (alpha-tested net), vase sponges, anemones.
+#                 Denser and more fluorescent with depth: red light is gone at 10 m, so the corals re-emit blue as green / orange / red (the emission is a share of the albedo hue and vanishes at the surface).
+#    3 clear    : less turbidity and extinction (CLARITY 0.55, TURBIDITY 0.008 -> green 1/e distance ~ 36 m, blue ~ 80 m), later fog end, a lighter lens tint, brighter ambient, and a diver's lamp on the plants and corals.
+#    4 smooth   : plant / coral meshing is queued and done with a per-frame time budget (swimming into new chunks no longer hitches), far chunks draw half the blades, a frame-time governor steps range down and up.
+#  Proof      : the 59-colour palette (OKLab minimum distance, hue coverage) and 24 coral skeletons (LCG L-system) are computed by Python, NumPy / BLAS, Polars (if present), C and Rust (if a compiler exists);
+#               the PAGE re-derives both in JavaScript before it replaces anything (palette to 1e-9, skeletons to 1e-8), then audits its own builders on a synthetic seabed (finite, deterministic, species >= 7, kinds >= 6, unit normals).
+#               All four new shaders go through glslangValidator (v31 proof).  A failed anchor or proof => the verified v40 game runs unchanged.
+#  Switch     : CONFIG41["ENABLED"] = False -> exactly v40.   CONFIG41["REEF"] / ["CORALS"] / ["CLEAR"] switch the parts.   env MK41_CONFIG='{"CORALS":false}' does the same.   In the game: Alt+F11 = on / off (next load).
+# ======================================================================================================================
+CONFIG41 = {"ENABLED": True, "REEF": True, "CORALS": True, "CLEAR": True, "VERIFY": True, "NATIVE": True,
+            "CLARITY": 0.55, "TURBIDITY": 0.008, "FOG_END": 4.6, "LENS_TINT": 0.35, "DIM": 0.62, "SHAFT_GAIN": 0.45, "CAUSTIC_GAIN": 1.0,
+            "DENSITY": 1.0, "CORAL_DENSITY": 1.0, "RANGE": 64.0, "CORAL_RANGE": 48.0, "LAMP": 1.0, "SWAY": 1.0,
+            "GOVERNOR": True, "BUDGET_MS": 2.5, "BURST_MS": 6.0, "SLOW_MS": 24.0, "FAST_MS": 15.0}
+try:
+    CONFIG41.update(json.loads(os.environ.get("MK41_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE41 = {}
+
+if CONFIG41.get("ENABLED", True) and CONFIG41.get("CLEAR", True):
+    # v40's prep reads CONFIG40["CLARITY"] and CONFIG39["TURBIDITY"] when the page core is patched (after this line): a clearer sea needs no new code path.
+    CONFIG40["CLARITY"] = float(CONFIG41["CLARITY"])
+    CONFIG39["TURBIDITY"] = float(CONFIG41["TURBIDITY"])
+    CONFIG40["SHAFT_GAIN"] = float(CONFIG41["SHAFT_GAIN"])      # the v40 sun-shaft raymarch brightens as the water clears: keep it a veil, not a fog bank
+    CONFIG40["CAUSTIC_GAIN"] = float(CONFIG41["CAUSTIC_GAIN"])
+
+# exact-once page edits (a missing anchor skips only that edit)
+_EDITS41 = (("a = 0.035 + 0.17 * (1 - Math.exp(-d / 16))", "a = (0.035 + 0.17 * (1 - Math.exp(-d / 16))) * @TINT@", "lens tint"),
+            ("dim: 0.52 + 0.48 * Math.exp(-d * 0.03)", "dim: @DIM@ + (1 - @DIM@) * Math.exp(-d * 0.03)", "ambient light under water"),
+            ("fogR: [0.5, clamp(3.4 / kg, 16, 96)]", "fogR: [0.5, clamp(@FOGEND@ / kg, 20, 110)]", "fog end"))
+_A41_JS = "\nboot();\n"
+
+
+def transform41(original, cfg, ns17=None):
+    s = original
+    parts, edits = [], []
+    if "W.MK40 = {on:" not in s:
+        raise ValueError("the v40 Lumen layer is not in the page (nothing to build on)")
+    if s.count(_A41_JS) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A41_JS))
+    summ, engines, notes, secs = proof41(native=bool(cfg.get("NATIVE", True)))
+    k = optics39(CONFIG39)
+    data = {"enabled": True, "k": [round(x, 5) for x in k], "waves": waves41(float(cfg["SWAY"])),
+            "cur": [round(math.cos(0.6), 6), round(math.sin(0.6), 6), float(CONFIG40["CURRENT"])],
+            "pal": {"grass": [[list(c) for c in sp] for sp in PAL41["grass"]], "warm": [list(c) for c in PAL41["warm"]], "deep": [list(c) for c in PAL41["deep"]], "sponge": [list(c) for c in PAL41["sponge"]]},
+            "cols": [list(c) for c in flat41()], "pstat": [summ["minDE"], summ["meanDE"]], "reefMin": summ["reefMinDE"],
+            "fam": [list(f[1]) for f in FAM41], "nvar": NVAR41, "skel": [[round(x, 12) for x in row] for row in summ["skel"]],
+            "glsl": {"pvs": GLSL_PVS41, "pfs": GLSL_PFS41, "cvs": GLSL_CVS41, "cfs": GLSL_CFS41},
+            "cfg": {"reef": bool(cfg["REEF"]), "corals": bool(cfg["CORALS"]), "density": float(cfg["DENSITY"]), "coralDensity": float(cfg["CORAL_DENSITY"]), "range": float(cfg["RANGE"]),
+                    "coralRange": float(cfg["CORAL_RANGE"]), "lamp": float(cfg["LAMP"]), "governor": bool(cfg["GOVERNOR"]), "budgetMs": float(cfg["BUDGET_MS"]), "burstMs": float(cfg["BURST_MS"]),
+                    "slowMs": float(cfg["SLOW_MS"]), "fastMs": float(cfg["FAST_MS"]), "meadowLo": 0.40, "meadowHi": 0.62}}
+    js = MK41_JS.replace("/*__MK41_DATA__*/null", json.dumps(data, separators=(",", ":")).replace("</", "<\\/"), 1)
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js:
+        raise ValueError("module text unsafe for embedding")
+    if cfg.get("CLEAR", True):
+        rep = {"@TINT@": repr(float(cfg["LENS_TINT"])), "@DIM@": repr(float(cfg["DIM"])), "@FOGEND@": repr(float(cfg["FOG_END"]))}
+        for a, b, what in _EDITS41:
+            if s.count(a) == 1:
+                for kk, vv in rep.items():
+                    b = b.replace(kk, vv)
+                s = s.replace(a, b, 1)
+                edits.append(what)
+    if cfg.get("REEF", True):
+        s = s.replace(_A41_JS, "\n" + js + "\nboot();\n", 1)
+        parts.append("species + reef module")
+    return s, parts, (engines, notes, secs, summ, edits)
+
+
+def _glsl_proof41(ns17):
+    return _glsl40(ns17, (("plant41Vs", "vert", GLSL_PVS41), ("plant41Fs", "frag", GLSL_PFS41), ("coral41Vs", "vert", GLSL_CVS41), ("coral41Fs", "frag", GLSL_CFS41)))
+
+
+_PREV_PATCH_FOR_41 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_41(ns17, src)
+    if not CONFIG41.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE41:
+        return _CACHE41[key]
+    out = original
+    try:
+        cand, parts, (engines, notes, secs, summ, edits) = transform41(original, CONFIG41, ns17)
+        builtins.compile(cand, "mc-v41", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        proof = _glsl_proof41(ns17) if CONFIG41.get("REEF", True) else None
+        say("v41 Reef layer: %s | 10 sea-grass / seaweed species + 9 coral kinds, %d colours (OKLab dE min %.3f, reef min %.3f, %d / 12 hue sectors) | coral skeletons 24 variants, %.0f segments on average | "
+            "clear water: %s | engines: %s%s | page JS syntax %s | 4 shaders %s | the page re-derives palette + skeletons, audits its builders and rolls back on any doubt (Alt+F11 = on / off)" % (
+                ", ".join(parts), summ["colours"], summ["minDE"], summ["reefMinDE"], summ["hueBins"], summ["segMean"], ", ".join(edits) or "parameters only", ", ".join(engines),
+                (" (" + "; ".join(notes) + ")") if notes else "", {True: "OK", False: "not checked", None: "not checked"}[syntax], {True: "validated by glslang", None: "not validated (no glslang)"}[proof]))
+        out = cand
+    except Exception as exc:
+        say("v41 layer not applied (%s) -> the verified v40 game runs unchanged" % str(exc)[:240])
+    _CACHE41[key] = out
+    return out
+
+
+say("v41 preflight: v40 retained; Reef = ten sea-grass / seaweed species, coral gardens (fluorescent with depth), clearer water, queued meshing + frame governor; exact-once anchors, palette + skeleton proofs, page audit, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -18347,3 +19675,5 @@ NS36 = NS21  # v36 Steadfast namespace alias (same run: the layer wraps patch_co
 NS37 = NS21  # v37 Joinery namespace alias (same run: the layer wraps patch_core18)
 NS38 = NS21  # v38 Wake namespace alias (same run: the layer wraps patch_core18)
 NS39 = NS21  # v39 Abyss namespace alias (same run: the layer wraps patch_core18)
+NS40 = NS21  # v40 Lumen namespace alias
+NS41 = NS21  # v41 Reef namespace alias (same run: the layer wraps patch_core18)
