@@ -1,3 +1,5 @@
+# VoxelForge Studio · portable v36.1
+# Portable NumPy indices; up to 4 native initialization threads. Original gameplay and audits retained.
 # MineKaggle v36 "Steadfast" - complete cell (v35 + water that stays poured, wheat that grows day and night, wheat food = barley bread, steady cross-faded shadows, material sheen). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # MineKaggle v35 "Atelier" - complete cell (v34 + Blender / Cycles as the referee of the world's light + the world itself modelled and path-traced in Blender). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # -*- coding: utf-8 -*-
@@ -3608,6 +3610,7 @@ def _cpus():
 
 
 def _tune_threads(n):
+    n = min(n, 4)
     if EMSCRIPTEN:
         return
     for k in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS", "NUMBA_NUM_THREADS"):
@@ -8645,7 +8648,7 @@ def _sizes27_np(np, vol, n, diag):
         lab = new
     flat = lab.reshape(-1)
     mask = v.reshape(-1) > 0
-    cnt = np.bincount(flat[mask], minlength=big + 1)
+    cnt = np.bincount(flat[mask].astype(np.intp, copy=False), minlength=big + 1)
     out = np.zeros(big, dtype=np.int64)
     out[mask] = cnt[flat[mask]]
     return [int(x) for x in out]
@@ -14606,6 +14609,41 @@ def run_v18():
 
 say("v36 preflight: v35 retained; Steadfast = buckets act once per click + infinite water source, wheat grows day and night (raw light, spared soil, 4 pictures), "
     "wheat food = barley bread only, steady cross-faded shadows + material sheen; exact-once anchors, glslang + node proofs, page self test, full rollback; world / saves untouched")
+
+
+# VoxelForge: one allocation at startup; bounded fill-rate on a software GPU.
+# Applied only to the generated renderer. Set MK_STUDIO_SAFE_STARTUP=0 to opt out.
+_VF_PREVIOUS_CORE = patch_core18
+
+def patch_core18(ns17, src):
+    original = _VF_PREVIOUS_CORE(ns17, src)
+    if os.environ.get('MK_STUDIO_SAFE_STARTUP') == '0':
+        return original
+    try:
+        anchors = [
+            ('this.setQuality(2);', '''this.vfSoftware = false;
+    try { const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      this.vfSoftware = !!ext && /swiftshader|llvmpipe|softpipe|software rasterizer/i.test(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
+    } catch (_) {}
+    if (this.vfSoftware) { G.settings.quality = 0; G.settings.rd = Math.min(3, G.settings.rd); }
+    this.setQuality(Number.isInteger(G.settings.quality) ? G.settings.quality : 2);
+    window.__VF_RENDER = () => ({software:this.vfSoftware, scale:this.scale, width:gl.drawingBufferWidth, height:gl.drawingBufferHeight, booted:!!G.booted});'''),
+            ('const cw = Math.max(2, Math.floor(this.canvas.clientWidth * dpr)), ch = Math.max(2, Math.floor(this.canvas.clientHeight * dpr));', '''const vfDpr = this.vfSoftware ? Math.min(dpr, Math.sqrt(115200 / Math.max(1, this.canvas.clientWidth * this.canvas.clientHeight))) : dpr;
+    const cw = Math.max(2, Math.floor(this.canvas.clientWidth * vfDpr)), ch = Math.max(2, Math.floor(this.canvas.clientHeight * vfDpr));
+    if (this.vfSoftware) { this.scaleMax = Math.min(this.scaleMax, 1); this.scale = Math.min(this.scale, 1); }'''),
+            ('if (want < 0) want = 2;', 'if (want < 0) want = 2; if (G.renderer && G.renderer.vfSoftware) want = 0;'),
+        ]
+        if not all(original.count(a) == 1 for a, _ in anchors):
+            raise ValueError('renderer anchor mismatch')
+        candidate = original
+        for a, b in anchors:
+            candidate = candidate.replace(a, b, 1)
+        builtins.compile(candidate, 'studio-renderer', 'exec')
+        say('VoxelForge startup: exact-once renderer anchors verified; one initial quality allocation, software GPU safe-start, original gameplay retained')
+        return candidate
+    except Exception as exc:
+        say('VoxelForge startup guard skipped: %s; upstream renderer retained' % exc)
+        return original
 
 
 NS21 = run_v18()
