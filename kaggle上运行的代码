@@ -1,4 +1,4 @@
-# VoxelForge Studio · portable v37.0  (v36.1 + MineKaggle v37 "Joinery": vanilla stair corners, joining fences / walls / panes, dust, water ripples)
+# VoxelForge Studio · portable v38.0  (v37.0 + MineKaggle v38 "Wake": live water wave field, GGX sun glitter, sphere bubbles, boat / swimmer wakes)
 # Portable NumPy indices; up to 4 native initialization threads. Original gameplay and audits retained.
 # MineKaggle v36 "Steadfast" - complete cell (v35 + water that stays poured, wheat that grows day and night, wheat food = barley bread, steady cross-faded shadows, material sheen). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # MineKaggle v35 "Atelier" - complete cell (v34 + Blender / Cycles as the referee of the world's light + the world itself modelled and path-traced in Blender). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
@@ -15731,6 +15731,774 @@ def run_v18():
 say("v37 preflight: v36 retained; Joinery = vanilla stair shapes (facing x half x inner / outer corners from the neighbours, sub-voxel mesher + AO), fence / wall / pane joins, dust behind walkers, ripples + wake on water; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v38 "Wake" (Iteration 4.0.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v37 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, joins, dust, Aqua water ...).
+#  v38 changes how WATER ANSWERS A BODY and how its sun-glitter is drawn, each behind exact-once anchors, a page self test and a full rollback (CONFIG38["ENABLED"] = False -> exactly v37):
+#    1 wave field : a live 256 x 256 periodic height field (0.2 m cells, c = 1.9 m/s, weak capillary dispersion, damping, edge sponge).  Swimmers, strokes, splashes, boats (bow / stern dipole
+#                   -> V wake that closes on itself), popping bubbles drive it; its slopes + foam go to the water shader as an RGBA8 texture: real rings, interference, fading foam.
+#    2 glitter    : the v11 sun term was  pow(R.S, 900) x cos(21x) cos(19z)  -> a visible lattice of white dots on the water (see the reference screenshot).  Replaced by a GGX lobe whose roughness is
+#                   widened by the screen-space variance of the normal, a broad Cox-Munk style glitter path, and hash-cell flickering facets that fade with the pixel footprint.  High-frequency
+#                   wave normals fade with distance (no shimmer on the horizon).
+#    3 bubbles    : camera-facing sphere impostors (fresnel rim, window highlights, tint by light) instead of cubes; boats and swimmers leave rising micro-bubble trails; a bubble that reaches
+#                   the surface pops into a ripple + a flake of foam.
+#  Proof    : the wave kernel (double precision, same operation order) is run by the page (JS), NumPy, pure Python, C (gcc, no FMA contraction), Rust (rustc) and node, and all FNV-1a hashes
+#             must agree; independent PDE checks (front speed = c t, 1/sqrt(r) spreading, damping law, long-run stability) are measured with NumPy.  The page recomputes the hash
+#             before it enables anything; the shader is compiled as a variant and a driver that refuses it falls back to the v37 water.
+#  Switch   : CONFIG38["ENABLED"] = False -> exactly v37.   ["WAKE"] / ["GLINT"] / ["BUBBLES"] switch the parts.   env MK38_CONFIG='{"BUBBLES":false}' does the same.   Alt+F9 = A/B in the game.
+# ======================================================================================================================
+CONFIG38 = {"ENABLED": True, "WAKE": True, "GLINT": True, "BUBBLES": True, "VERIFY": True, "NATIVE": True,
+            "N": 256, "CELL": 0.2, "C": 1.9, "GAMMA": 1.1, "DISP": 0.0021, "SMAX": 0.5, "AMP": 0.04, "HULL": 0.0011, "SWIM": 0.0008,
+            "FOAM_TAU": 2.8, "BRK": 0.30, "BRK_GAIN": 0.5, "HSCALE": 510.0, "SPONGE": 22, "BUBBLE_CAP": 200, "SLOPE_GAIN": 1.3}
+try:
+    CONFIG38.update(json.loads(os.environ.get("MK38_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE38 = {}
+_PROOF38 = {"n": 32, "steps": 70}
+
+MK38_KERNEL_JS = r'''/* ---- MK38 kernel: the damped, weakly dispersive wave equation on a periodic grid (double precision, shared VERBATIM by the page and by the Python / NumPy / C / Rust twins' proof) ----
+   h_tt = c^2 * lap(h) - s * lap(lap(h)) - g * h_t        (explicit Stormer-Verlet, dimensionless: c2 = (c dt / dx)^2, sg = s dt^2 / dx^4, omg = 1 - g dt)
+   A sponge (sx[i] * sy[j] <= 1) around the window rim swallows every wave that would otherwise wrap round the torus.                                  */
+const MK38K = (function () {
+  function sponge(N, c, B, out) {
+    for (let i = 0; i < N; i++) {
+      let d = ((i - c) % N + N) % N; if (d > N / 2) d = N - d;
+      let t = (d - (N / 2 - B)) / B; t = t < 0 ? 0 : (t > 1 ? 1 : t);
+      out[i] = 1 - 0.5 * t * t;
+    }
+  }
+  function step(S) {
+    const N = S.N, m = N - 1, h = S.h, ho = S.ho, lap = S.lap, c2 = S.c2, sg = S.sg, omg = S.omg, sx = S.sx, sy = S.sy;
+    for (let j = 0; j < N; j++) {
+      const r = j * N, rm = ((j - 1) & m) * N, rp = ((j + 1) & m) * N;
+      for (let i = 0; i < N; i++) {
+        const im = (i - 1) & m, ip = (i + 1) & m;
+        lap[r + i] = h[r + im] + h[r + ip] + h[rm + i] + h[rp + i] - 4 * h[r + i];
+      }
+    }
+    for (let j = 0; j < N; j++) {
+      const r = j * N, rm = ((j - 1) & m) * N, rp = ((j + 1) & m) * N, sj = sy[j];
+      for (let i = 0; i < N; i++) {
+        const im = (i - 1) & m, ip = (i + 1) & m, k = r + i;
+        const bil = lap[r + im] + lap[r + ip] + lap[rm + i] + lap[rp + i] - 4 * lap[k];
+        const hk = h[k];
+        ho[k] = (((hk + (hk - ho[k]) * omg) + c2 * lap[k]) - sg * bil) * sx[i] * sj;
+      }
+    }
+    S.h = ho; S.ho = h;
+  }
+  function make(N, c2, sg, omg) {
+    return {N: N, h: new Float64Array(N * N), ho: new Float64Array(N * N), lap: new Float64Array(N * N), c2: c2, sg: sg, omg: omg, sx: new Float64Array(N), sy: new Float64Array(N)};
+  }
+  /* the proof scenario: N x N, two Gaussian bumps, sponge centred on the middle -> FNV-1a of round(h * 1e6) as int32 little-endian */
+  function scenario(N, steps, c2, sg, omg) {
+    const S = make(N, c2, sg, omg); const B = (N / 5) | 0; sponge(N, N / 2, B, S.sx); sponge(N, N / 2, B, S.sy);
+    const bump = (ci, cj, sig, amp) => { for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const d2 = (i - ci) * (i - ci) + (j - cj) * (j - cj); S.h[j * N + i] += amp * Math.exp(-d2 / (2 * sig * sig)); } };
+    bump(N / 2, N / 2, 1.6, 1.0); bump(N / 4, N * 3 / 4, 1.2, -0.6);
+    for (let s = 0; s < steps; s++) step(S);
+    return S;
+  }
+  function fnv(a) {
+    let hh = 2166136261 >>> 0;
+    for (let i = 0; i < a.length; i++) {
+      const q = Math.round(a[i] * 1e6) | 0;
+      for (let b = 0; b < 4; b++) hh = Math.imul(hh ^ ((q >>> (8 * b)) & 255), 16777619) >>> 0;
+    }
+    return hh.toString(16).padStart(8, '0');
+  }
+  return {sponge: sponge, step: step, make: make, scenario: scenario, fnv: fnv};
+})();
+'''
+
+MK38_JS = r'''/* ---- 22_wake38.js : MineKaggle v38 "Wake" - water that answers a body: a live wave field, GGX sun glitter without a lattice, round bubbles ----
+   1. wave field : a 256 x 256 periodic height field (cell 0.2 m, c = 1.9 m/s, weak capillary dispersion, damping, edge sponge) is stepped on the CPU at 60 Hz by the
+                   kernel above; swimmers, strokes, splashes, boats and popping bubbles inject Gaussian bumps / moving dipoles.  Its slopes + foam are packed in an RGBA8
+                   texture that the water shader samples (bilinear) -> real rings, interference, a V wake that closes on itself, foam that fades.
+   2. glitter    : the old sun term was pow(R.S, 900) times a cos(x) cos(z) lattice -> a visible dot grid.  Replaced by a GGX lobe whose roughness is widened by the
+                   screen-space variance of the normal (no sub-pixel sparkle aliasing), a broad Cox-Munk style glitter path and hash-cell flickering facets that fade out with the footprint.
+   3. bubbles    : camera-facing sphere impostors (fresnel rim, window highlight, refraction tint) instead of cubes; boats and swimmers leave rising micro-bubble trails; a bubble that
+                   reaches the surface pops into a ripple.
+   Armed behind a page self test (the kernel must reproduce the Python reference hash) and rolled back completely on any doubt: the v37 game then runs unchanged.   */
+(function () {
+  'use strict';
+  const W = (typeof window !== 'undefined') ? window : globalThis;
+  const MK = W.MK38 = {on: false, user: true, err: 0, shaderOK: undefined, report: {ok: false, why: '', features: []}, stats: {drops: 0, wake: 0, bubbles: 0, pops: 0, steps: 0}, pending: []};
+  const REP = MK.report;
+  const DATA = /*__MK38_DATA__*/null;
+  /*__MK38_KERNEL__*/
+  MK.fail = function (e) { MK.err++; try { console.warn('[v38 Wake]', e); } catch (x) { /* console */ } if (MK.err >= 3 && MK.on) { MK.on = false; REP.why = 'switched off after 3 errors'; } };
+  MK.shaderFail = function (e) { MK.shaderOK = false; MK.on = false; REP.why = 'shader refused: ' + String(e && e.message || e).slice(0, 160); try { console.warn('[v38 Wake] shader variant refused -> v37 water', e); } catch (x) { /* console */ } };
+  try {
+    if (!DATA || !DATA.enabled) throw new Error('disabled');
+    /* ---------------------------------------------------------------- self test: the page kernel == the Python / NumPy / C / Rust reference */
+    const T = MK38K.scenario(DATA.proof.n, DATA.proof.steps, DATA.c2, DATA.sg, DATA.omg), got = MK38K.fnv(T.h);
+    REP.fnv = got;
+    if (got !== DATA.proof.fnv) throw new Error('kernel hash ' + got + ' != reference ' + DATA.proof.fnv);
+
+    const N = DATA.N, CELL = DATA.cell, MASK = N - 1, SPAN = N * CELL, SMAX = DATA.smax, SB = DATA.sponge;
+    const S = MK38K.make(N, DATA.c2, DATA.sg, DATA.omg);
+    const foam = new Float32Array(N * N), pix = new Uint8Array(N * N * 4);
+    const st = {ic: 1e9, jc: 1e9, awake: false, idle: 0, acc: 0, last: 0, cx: 0, cz: 0, tex: null, gl: null, q: [], t: 0};
+    const FOAM_K = Math.exp(-(1 / 60) / DATA.foamTau);
+    const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+    const rnd = Math.random;
+
+    /* ---------------------------------------------------------------- sources (absolute coordinates X = x + w.ox) */
+    const wake = () => { st.awake = true; st.idle = 0; };
+    const bump = (X, Z, sig, amp) => {
+      const cx = X / CELL, cz = Z / CELL, rad = Math.ceil(3 * sig / CELL), i0 = Math.floor(cx), j0 = Math.floor(cz), k = 1 / (2 * sig * sig);
+      for (let dj = -rad; dj <= rad; dj++) for (let di = -rad; di <= rad; di++) {
+        const dx = (i0 + di + 0.5 - cx) * CELL, dz = (j0 + dj + 0.5 - cz) * CELL;
+        const v = amp * Math.exp(-(dx * dx + dz * dz) * k), o = ((j0 + dj) & MASK) * N + ((i0 + di) & MASK);
+        S.h[o] += v; S.ho[o] += v;               /* a pure displacement (no velocity kick): the ring leaves on its own */
+      }
+      wake();
+    };
+    const dab = (X, Z, sig, lvl) => {          /* foam: raise to at least lvl inside a soft disc */
+      const cx = X / CELL, cz = Z / CELL, rad = Math.ceil(2.5 * sig / CELL), i0 = Math.floor(cx), j0 = Math.floor(cz), k = 1 / (2 * sig * sig);
+      for (let dj = -rad; dj <= rad; dj++) for (let di = -rad; di <= rad; di++) {
+        const dx = (i0 + di + 0.5 - cx) * CELL, dz = (j0 + dj + 0.5 - cz) * CELL, v = lvl * Math.exp(-(dx * dx + dz * dz) * k), o = ((j0 + dj) & MASK) * N + ((i0 + di) & MASK);
+        if (v > foam[o]) foam[o] = v;
+      }
+      wake();
+    };
+    const org = () => { const w = G.world; return w ? [w.ox || 0, w.oz || 0] : [0, 0]; };
+    MK.bump = (x, z, sig, amp) => { const o = org(); bump(x + o[0], z + o[1], sig, amp); };
+    MK.dab = (x, z, sig, lvl) => { const o = org(); dab(x + o[0], z + o[1], sig, lvl); };
+
+    /* ---------------------------------------------------------------- bubbles */
+    const bubs = [];
+    const CAP = DATA.bubbleCap | 0;
+    const surfAt = (w, x, y, z) => { const M = W.MK37; if (M && M.surfaceAt) return M.surfaceAt(w, x, y, z); return null; };
+    const addBubble = (x, y, z, r, life) => { if (!DATA.bubbles || bubs.length >= CAP) return; bubs.push({x: x, y: y, z: z, r: r, life: life || 3.5, age: 0, ph: rnd() * 6.283, w: 0.6 + rnd() * 1.4}); MK.stats.bubbles++; };
+    const burst = (x, sy, z, n, spread, depth) => { for (let i = 0; i < n; i++) { const a = rnd() * 6.283, d = rnd() * spread; addBubble(x + Math.cos(a) * d, sy - 0.08 - rnd() * depth, z + Math.sin(a) * d, 0.012 + rnd() * rnd() * 0.05, 1.6 + rnd() * 2.2); } };
+
+    /* ---------------------------------------------------------------- hooks used by the patched v37 code */
+    MK.drop = function (x, y, z, rmax, life, alpha, delay, under) {
+      if (!MK.on || !DATA.wake) return false;
+      const o = org();
+      if (under) { burst(x, y, z, 2 + ((alpha * 6) | 0), 0.35 + rmax * 0.2, 0.5); return true; }
+      MK.stats.drops++;
+      const sig = 0.2 + 0.05 * rmax, amp = DATA.amp * alpha * (0.7 + 0.22 * rmax);
+      st.q.push({t: (delay || 0), X: x + o[0], Z: z + o[1], sig: sig, amp: amp, fo: (alpha > 0.6 && rmax > 1.1) ? 0.55 : 0, y: y, n: alpha >= 0.55 ? 3 + ((alpha * 5) | 0) : 0, x: x, z: z});
+      return true;
+    };
+    MK.sprite = function (b) { if (!MK.on || !DATA.bubbles || MK.bubOff) return false; MK.pending.push({x: b.x, y: b.y, z: b.z, r: Math.max(0.012, b.s * 0.55), a: 0.9}); return true; };
+
+    /* ---------------------------------------------------------------- per-frame sources: boats, swimmers */
+    const BS = new WeakMap(); const PS = {px: NaN, pz: NaN, wet: false, vy: 0, acc: 0};
+    const sources = function (dt) {
+      const w = G.world, p = G.player; if (!w || !p || !G.playing || G.paused) return;
+      const o = org();
+      for (const m of (G.mobs || [])) {
+        if (!m || m.dead || m.type !== 'boat') continue;
+        const sy = surfAt(w, m.x, m.y + 0.1, m.z); if (sy === null) continue;
+        const sp = Math.hypot(m.vx || 0, m.vz || 0); let s = BS.get(m); if (!s) { s = {t: 0, b: 0}; BS.set(m, s); }
+        if (sp < 0.25) continue;
+        const ux = m.vx / sp, uz = m.vz / sp, px = -uz, pz = ux, k = DATA.hull * sp * dt * 60;
+        const X = m.x + o[0], Z = m.z + o[1];
+        bump(X + ux * 0.95 + px * 0.28, Z + uz * 0.95 + pz * 0.28, 0.27, k); bump(X + ux * 0.95 - px * 0.28, Z + uz * 0.95 - pz * 0.28, 0.27, k);
+        bump(X - ux * 0.95, Z - uz * 0.95, 0.34, -k * 1.15);
+        const lv = 0.30 + 0.5 * clamp(sp / 3.5, 0, 1);
+        dab(X - ux * 0.9 + px * 0.3, Z - uz * 0.9 + pz * 0.3, 0.3, lv); dab(X - ux * 0.9 - px * 0.3, Z - uz * 0.9 - pz * 0.3, 0.3, lv); dab(X + ux * 1.0, Z + uz * 1.0, 0.26, lv * 0.7);
+        MK.stats.wake++;
+        s.b += dt * (4 + sp * 9);
+        while (s.b > 1) { s.b -= 1; addBubble(m.x - ux * (0.5 + rnd() * 0.9) + px * (rnd() - 0.5) * 0.9, sy - 0.2 - rnd() * 0.35, m.z - uz * (0.5 + rnd() * 0.9) + pz * (rnd() - 0.5) * 0.9, 0.01 + rnd() * rnd() * 0.035, 1.8 + rnd() * 2.2); }
+      }
+      /* the player: wading / swimming / diving */
+      let disp = 0, ux = 0, uz = 0;
+      if (Number.isFinite(PS.px)) { const dx = p.x - PS.px, dz = p.z - PS.pz; disp = Math.hypot(dx, dz); if (disp > 3) disp = 0; if (disp > 1e-5) { ux = dx / disp; uz = dz / disp; } }
+      PS.px = p.x; PS.pz = p.z;
+      const sp = disp / Math.max(dt, 1e-3), fx = Math.floor(p.x), fz = Math.floor(p.z);
+      const feetW = isWater(w.get(fx, Math.floor(p.y + 0.1), fz)), sy = feetW ? surfAt(w, p.x, p.y + 0.1, p.z) : null;
+      const inBoat = (G.mobs || []).some(m => m && !m.dead && m.type === 'boat' && Math.hypot(p.x - m.x, p.z - m.z) < 0.9 && p.y > m.y - 0.3);
+      if (feetW && sy !== null && !inBoat) {
+        const eyeY = p.eye ? p.eye() : p.y + 1.6, head = isWater(w.get(fx, Math.floor(eyeY), fz));
+        if (!PS.wet && PS.vy < -2.2 && !(W.MK37 && W.MK37.on)) { bump(p.x + o[0], p.z + o[1], 0.3, DATA.amp * Math.min(2.2, -PS.vy / 5)); burst(p.x, sy, p.z, 10, 0.5, 0.8); }
+        if (sp > 0.4) {
+          const k = DATA.swim * sp * dt * 60; bump(p.x + o[0] + ux * 0.4, p.z + o[1] + uz * 0.4, 0.24, k); bump(p.x + o[0] - ux * 0.3, p.z + o[1] - uz * 0.3, 0.3, -k);
+          if (sp > 2.8 && !head) dab(p.x + o[0] - ux * 0.3, p.z + o[1] - uz * 0.3, 0.3, 0.4);
+          if (head || p.y + 1.0 < sy) { PS.acc += dt * (3 + sp * 4); while (PS.acc > 1) { PS.acc -= 1; addBubble(p.x - ux * (0.3 + rnd() * 0.5) + (rnd() - 0.5) * 0.4, p.y + 0.3 + rnd() * 1.2, p.z - uz * (0.3 + rnd() * 0.5) + (rnd() - 0.5) * 0.4, 0.01 + rnd() * rnd() * 0.03, 1.4 + rnd() * 2); } }
+        }
+      }
+      PS.wet = feetW && sy !== null; PS.vy = p.vy || 0;
+    };
+
+    /* ---------------------------------------------------------------- the frame step (called from the water pass, once per rendered frame) */
+    const simFrame = function (dt) {
+      const p = G.player, w = G.world; if (!p || !w) return;
+      const o = org(), cxA = p.x + o[0], czA = p.z + o[1];
+      st.cx = cxA; st.cz = czA;
+      const ic = Math.floor(cxA / CELL), jc = Math.floor(czA / CELL);
+      if (ic !== st.ic || jc !== st.jc) { st.ic = ic; st.jc = jc; MK38K.sponge(N, ic & MASK, SB, S.sx); MK38K.sponge(N, jc & MASK, SB, S.sy); }
+      /* queued impacts */
+      if (st.q.length) {
+        for (let i = st.q.length - 1; i >= 0; i--) {
+          const e = st.q[i]; e.t -= dt; if (e.t > 0) continue; st.q.splice(i, 1);
+          bump(e.X, e.Z, e.sig, e.amp); if (e.fo) dab(e.X, e.Z, e.sig * 1.6, e.fo);
+          if (e.n) { const sy = e.y; burst(e.x, sy, e.z, e.n, 0.3, 0.5); }
+        }
+      }
+      sources(dt);
+      /* bubbles rise, wobble, pop */
+      for (let i = bubs.length - 1; i >= 0; i--) {
+        const b = bubs[i]; b.age += dt; b.ph += dt * b.w * 3;
+        b.y += (0.16 + b.r * 7.5) * dt; b.x += Math.sin(b.ph) * 0.10 * dt; b.z += Math.cos(b.ph * 0.83) * 0.10 * dt;
+        const ix = Math.floor(b.x), iz = Math.floor(b.z), here = w.get(ix, Math.floor(b.y), iz);
+        let dead = b.age >= b.life;
+        if (!isWater(here)) {
+          dead = true;
+          if (b.age < b.life) { const sy = surfAt(w, b.x, b.y - 0.05, b.z); if (sy !== null && Math.abs(sy - b.y) < 0.4) { MK.stats.pops++; if (DATA.wake) { bump(b.x + o[0], b.z + o[1], 0.16, DATA.amp * 0.12 * (0.4 + b.r * 14)); dab(b.x + o[0], b.z + o[1], 0.12, 0.25); } } }
+        }
+        if (dead) bubs.splice(i, 1);
+      }
+      if (!DATA.wake) return;
+      /* the wave field: fixed 60 Hz steps */
+      st.acc = Math.min(st.acc + dt, 3 / 60);
+      if (!st.awake) { st.acc = 0; return; }
+      let n = 0; while (st.acc >= 1 / 60 && n < 3) { st.acc -= 1 / 60; MK38K.step(S); n++; }
+      MK.stats.steps += n;
+      if (n === 0) return;
+      /* pack slopes + height + foam into RGBA8 and measure the energy (to let the field fall asleep) */
+      const hh = S.h, inv = 1 / (2 * CELL), ks = 127.5 / SMAX; let e = 0;
+      for (let j = 0; j < N; j++) {
+        const r = j * N, rm = ((j - 1) & MASK) * N, rp = ((j + 1) & MASK) * N;
+        for (let i = 0; i < N; i++) {
+          const k = r + i, im = (i - 1) & MASK, ip = (i + 1) & MASK;
+          const sx = (hh[r + ip] - hh[r + im]) * inv, sz = (hh[rp + i] - hh[rm + i]) * inv, m = Math.abs(sx) + Math.abs(sz);
+          let f = foam[k] * FOAM_K; if (m > DATA.brk) f += (m - DATA.brk) * DATA.brkGain; if (f > 1) f = 1; if (f < 0.002) f = 0; foam[k] = f;
+          const o4 = k * 4, a = 127.5 + sx * ks, b = 127.5 + sz * ks, hv = 127.5 + hh[k] * DATA.hscale;
+          pix[o4] = a < 0 ? 0 : (a > 255 ? 255 : a); pix[o4 + 1] = b < 0 ? 0 : (b > 255 ? 255 : b); pix[o4 + 2] = hv < 0 ? 0 : (hv > 255 ? 255 : hv); pix[o4 + 3] = f * 255;
+          e += m + f;
+        }
+      }
+      st.dirty = true; st.energy = e;
+      if (e < 0.6 && !st.q.length) { if (++st.idle > 45) { st.awake = false; S.h.fill(0); S.ho.fill(0); foam.fill(0); pix.fill(0); pix[0] = 0; st.dirty = true; st.zero = true; } } else st.idle = 0;
+    };
+
+    /* ---------------------------------------------------------------- GL: the texture, the uniforms, the bubble sprites */
+    const BVS = 'attribute vec2 aQ; uniform mat4 uVP; uniform vec3 uC, uR, uU; uniform float uS; varying vec2 vQ; void main(){ vQ=aQ; vec3 p=uC+(uR*aQ.x+uU*aQ.y)*uS; gl_Position=uVP*vec4(p,1.0); }';
+    const BFS = 'precision mediump float; varying vec2 vQ; uniform vec3 uT; uniform float uA; uniform vec3 uSun; ' +
+      'void main(){ float r2=dot(vQ,vQ); if(r2>1.0) discard; float z=sqrt(1.0-r2); vec3 n=vec3(vQ,z); ' +
+      ' float rim=pow(1.0-z,2.6); float e=smoothstep(0.86,1.0,sqrt(r2)); ' +
+      ' vec3 L1=normalize(vec3(-0.45,0.62,0.64)); float s1=pow(max(dot(reflect(-L1,n),vec3(0.0,0.0,1.0)),0.0),46.0); ' +
+      ' vec3 L2=normalize(vec3(0.55,-0.5,0.67)); float s2=pow(max(dot(reflect(-L2,n),vec3(0.0,0.0,1.0)),0.0),20.0); ' +
+      ' float body=0.07+0.62*rim+0.20*e; vec3 col=uT*(0.55+0.45*rim)+vec3(1.0)*(s1*1.25+s2*0.32); ' +
+      ' float al=clamp(body+s1*0.95+s2*0.22,0.0,0.92)*uA; gl_FragColor=vec4(col,al); }';
+    const mkProg = (gl, vs, fs) => {
+      const mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh)); return sh; };
+      const pr = gl.createProgram(); gl.attachShader(pr, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, mk(gl.FRAGMENT_SHADER, fs)); gl.bindAttribLocation(pr, 0, 'aQ'); gl.linkProgram(pr);
+      if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+      pr.u = {}; const n = gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS); for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(pr, i); pr.u[a.name] = gl.getUniformLocation(pr, a.name); } return pr;
+    };
+    const drawBubbles = function (r, wp) {
+      const list = MK.pending, own = bubs; if (!list.length && !own.length) return; if (MK.bubOff || !DATA.bubbles) { list.length = 0; return; }
+      const gl = r.gl, vp = r.vpNow || r.vp; if (!vp) { list.length = 0; return; }
+      try {
+        if (!st.bp) { st.bp = mkProg(gl, BVS, BFS); st.bq = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, st.bq); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW); }
+        const bp = st.bp, U = bp.u;
+        let rx = vp[0], ry = vp[4], rz = vp[8], ux = vp[1], uy = vp[5], uz = vp[9]; const rl = Math.hypot(rx, ry, rz) || 1, ul = Math.hypot(ux, uy, uz) || 1;
+        gl.useProgram(bp); gl.disable(gl.CULL_FACE);
+        gl.bindBuffer(gl.ARRAY_BUFFER, st.bq); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.uniformMatrix4fv(U.uVP, false, vp); gl.uniform3f(U.uR, rx / rl, ry / rl, rz / rl); gl.uniform3f(U.uU, ux / ul, uy / ul, uz / ul);
+        const eye = r.eyeNow || null, p = G.player, ex = p ? p.x : 0, ey = p ? (p.eye ? p.eye() : p.y + 1.6) : 0, ez = p ? p.z : 0;
+        const one = b => {
+          const d = Math.hypot(b.x - ex, b.y - ey, b.z - ez), fade = 1 - clamp((d - 12) / 20, 0, 1); if (fade <= 0.01) return;
+          let lt = [0.8, 0.9, 1]; try { lt = r.lightAt(b.x, b.y, b.z); } catch (e) { /* default light */ }
+          const l = clamp((lt[0] + lt[1] + lt[2]) / 3, 0.15, 1);
+          gl.uniform3f(U.uC, b.x, b.y, b.z); gl.uniform1f(U.uS, b.r * 1.35); gl.uniform3f(U.uT, 0.62 * l, 0.80 * l, 0.95 * l); gl.uniform1f(U.uA, (b.a === undefined ? 0.9 : b.a) * fade * (0.45 + 0.55 * l));
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        };
+        for (const b of list) one(b); for (const b of own) one(b);
+        gl.disableVertexAttribArray(0); gl.enable(gl.CULL_FACE); gl.useProgram(wp);
+      } catch (e) { MK.bubOff = true; try { console.warn('[v38 Wake] bubble sprites off', e); } catch (x) { /* console */ } try { gl.enable(gl.CULL_FACE); gl.useProgram(wp); } catch (x) { /* state */ } }
+      list.length = 0;
+    };
+
+    MK.bind = function (r, p) {
+      if (!MK.on || !MK.user) return;
+      const gl = r.gl, U = p.u, now = (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000;
+      let dt = st.last ? now - st.last : 1 / 60; st.last = now; dt = clamp(dt, 0, 0.05);
+      if (G.paused) dt = 0;
+      if (dt > 0) simFrame(dt);
+      if (U.uWkB) gl.uniform4f(U.uWkB, SMAX, DATA.hscale, 0, 1);
+      if (U.uWkA) {
+        if (DATA.wake && (st.awake || st.zero)) {
+          if (!st.tex) {
+            st.tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, st.tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, pix); st.dirty = false;
+          }
+          gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, st.tex);
+          if (st.dirty) { gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, pix); st.dirty = false; if (st.zero) st.zero = false; }
+          gl.activeTexture(gl.TEXTURE0);
+          if (U.uWk) gl.uniform1i(U.uWk, 5);
+          gl.uniform4f(U.uWkA, st.cx, st.cz, 1 / SPAN, st.awake ? 1 : 0);
+        } else gl.uniform4f(U.uWkA, 0, 0, 1 / SPAN, 0);
+      }
+      drawBubbles(r, p);
+    };
+
+    /* ---------------------------------------------------------------- user switch (A/B): Alt+F9 */
+    const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* blocked */ } } };
+    MK.user = store.get('mk38.wake') !== '0';
+    W.addEventListener('keydown', e => {
+      if (e.code !== 'F9' || !e.altKey) return; e.preventDefault();
+      MK.user = !MK.user; store.set('mk38.wake', MK.user ? '1' : '0');
+      try { HUD.toast(MK.user ? 'v38 Wake: live wave field + GGX glitter + round bubbles' : 'v37 water (A/B)', 2200); } catch (x) { /* HUD */ }
+    });
+    MK.test = {bump: MK.bump, dab: MK.dab, addBubble: addBubble, state: st, S: S, foam: foam, bubs: bubs};
+    MK.on = true; REP.ok = true;
+    REP.features = ['wave field ' + N + 'x' + N + ' @' + CELL + ' m', 'GGX glitter (filtered)', DATA.bubbles ? 'sphere bubbles' : '', 'kernel hash ' + got].filter(Boolean);
+    console.info('[v38 Wake] ' + REP.features.join(' | '));
+  } catch (e) {
+    MK.on = false; MK.shaderOK = false; REP.why = String(e && e.message || e);
+    try { console.warn('[v38 Wake] not armed -> the v37 game runs unchanged:', REP.why); } catch (x) { /* console */ }
+  }
+})();
+'''
+
+
+def _params38(cfg):
+    dt = 1.0 / 60.0
+    return (cfg["C"] * dt / cfg["CELL"]) ** 2, float(cfg["DISP"]), 1.0 - cfg["GAMMA"] * dt
+
+
+# ---------------------------------------------------------------------------------- the reference kernel: pure Python (always available) and NumPy
+def _fnv38(q_list):
+    h = 2166136261
+    for q in q_list:
+        q &= 0xFFFFFFFF
+        for b in range(4):
+            h = ((h ^ ((q >> (8 * b)) & 255)) * 16777619) & 0xFFFFFFFF
+    return "%08x" % h
+
+
+def _sponge38(n, c, b):
+    out = []
+    for i in range(n):
+        d = ((i - c) % n + n) % n
+        if d > n / 2:
+            d = n - d
+        t = (d - (n / 2 - b)) / b
+        t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+        out.append(1 - 0.5 * t * t)
+    return out
+
+
+def _bumps38(n):
+    b = int(n / 5)
+    return b, [(n / 2, n / 2, 1.6, 1.0), (n / 4, n * 3 / 4, 1.2, -0.6)]
+
+
+def ref_py38(n, steps, c2, sg, omg):
+    import math
+    b, bumps = _bumps38(n)
+    sx = _sponge38(n, n // 2, b)
+    h = [0.0] * (n * n)
+    ho = [0.0] * (n * n)
+    for (ci, cj, sig, amp) in bumps:
+        for j in range(n):
+            for i in range(n):
+                d2 = (i - ci) * (i - ci) + (j - cj) * (j - cj)
+                h[j * n + i] += amp * math.exp(-d2 / (2 * sig * sig))
+    m = n - 1
+    lap = [0.0] * (n * n)
+    for _ in range(steps):
+        for j in range(n):
+            r, rm, rp = j * n, ((j - 1) & m) * n, ((j + 1) & m) * n
+            for i in range(n):
+                lap[r + i] = h[r + ((i - 1) & m)] + h[r + ((i + 1) & m)] + h[rm + i] + h[rp + i] - 4 * h[r + i]
+        for j in range(n):
+            r, rm, rp, sj = j * n, ((j - 1) & m) * n, ((j + 1) & m) * n, sx[j]
+            for i in range(n):
+                k = r + i
+                bil = lap[r + ((i - 1) & m)] + lap[r + ((i + 1) & m)] + lap[rm + i] + lap[rp + i] - 4 * lap[k]
+                hk = h[k]
+                ho[k] = (((hk + (hk - ho[k]) * omg) + c2 * lap[k]) - sg * bil) * sx[i] * sj
+        h, ho = ho, h
+    return _fnv38([int(math.floor(v * 1e6 + 0.5)) for v in h])
+
+
+def _np_step38(np, h, ho, c2, sg, omg, sx, sy):
+    lap = np.roll(h, 1, 1) + np.roll(h, -1, 1) + np.roll(h, 1, 0) + np.roll(h, -1, 0) - 4 * h
+    bil = np.roll(lap, 1, 1) + np.roll(lap, -1, 1) + np.roll(lap, 1, 0) + np.roll(lap, -1, 0) - 4 * lap
+    return (((h + (h - ho) * omg) + c2 * lap) - sg * bil) * sx[None, :] * sy[:, None]
+
+
+def ref_np38(np, n, steps, c2, sg, omg):
+    b, bumps = _bumps38(n)
+    sx = np.array(_sponge38(n, n // 2, b))
+    jj, ii = np.mgrid[0:n, 0:n].astype(np.float64)
+    h = np.zeros((n, n))
+    ho = np.zeros((n, n))
+    for (ci, cj, sig, amp) in bumps:
+        d2 = (ii - ci) * (ii - ci) + (jj - cj) * (jj - cj)
+        h += amp * np.exp(-d2 / (2 * sig * sig))
+    for _ in range(steps):
+        h, ho = _np_step38(np, h, ho, c2, sg, omg, sx, sx), h
+    q = np.floor(h * 1e6 + 0.5).astype("<i4")
+    return _fnv38(q.reshape(-1).tolist())
+
+
+_C38 = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <stdint.h>
+int main(int argc, char **argv) {
+  int n = atoi(argv[1]), steps = atoi(argv[2]), m = n - 1; double c2 = strtod(argv[3], 0), sg = strtod(argv[4], 0), omg = strtod(argv[5], 0);
+  double *h = calloc(n * n, 8), *ho = calloc(n * n, 8), *lap = calloc(n * n, 8), *sx = calloc(n, 8), *t;
+  double B = (double)(int)(n / 5.0);
+  for (int i = 0; i < n; i++) { int c = n / 2; int d = ((i - c) % n + n) % n; double dd = d; if (dd > n / 2.0) dd = n - dd; double q = (dd - (n / 2.0 - B)) / B; q = q < 0 ? 0 : (q > 1 ? 1 : q); sx[i] = 1 - 0.5 * q * q; }
+  double bp[2][4] = {{n / 2.0, n / 2.0, 1.6, 1.0}, {n / 4.0, n * 3.0 / 4.0, 1.2, -0.6}};
+  for (int b = 0; b < 2; b++) for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) { double d2 = (i - bp[b][0]) * (i - bp[b][0]) + (j - bp[b][1]) * (j - bp[b][1]); h[j * n + i] += bp[b][3] * exp(-d2 / (2 * bp[b][2] * bp[b][2])); }
+  for (int s = 0; s < steps; s++) {
+    for (int j = 0; j < n; j++) { int r = j * n, rm = ((j - 1) & m) * n, rp = ((j + 1) & m) * n; for (int i = 0; i < n; i++) lap[r + i] = h[r + ((i - 1) & m)] + h[r + ((i + 1) & m)] + h[rm + i] + h[rp + i] - 4 * h[r + i]; }
+    for (int j = 0; j < n; j++) { int r = j * n, rm = ((j - 1) & m) * n, rp = ((j + 1) & m) * n; double sj = sx[j];
+      for (int i = 0; i < n; i++) { int k = r + i; double bil = lap[r + ((i - 1) & m)] + lap[r + ((i + 1) & m)] + lap[rm + i] + lap[rp + i] - 4 * lap[k]; double hk = h[k];
+        ho[k] = (((hk + (hk - ho[k]) * omg) + c2 * lap[k]) - sg * bil) * sx[i] * sj; } }
+    t = h; h = ho; ho = t;
+  }
+  uint32_t f = 2166136261u;
+  for (int k = 0; k < n * n; k++) { int32_t q = (int32_t)floor(h[k] * 1e6 + 0.5); uint32_t u = (uint32_t)q; for (int b = 0; b < 4; b++) { f ^= (u >> (8 * b)) & 255u; f *= 16777619u; } }
+  printf("%08x\n", f); return 0;
+}
+'''
+
+_RS38 = r'''
+use std::env;
+fn main() {
+    let a: Vec<String> = env::args().collect();
+    let n: usize = a[1].parse().unwrap(); let steps: usize = a[2].parse().unwrap();
+    let c2: f64 = a[3].parse().unwrap(); let sg: f64 = a[4].parse().unwrap(); let omg: f64 = a[5].parse().unwrap();
+    let m = n - 1; let nf = n as f64;
+    let mut h = vec![0f64; n * n]; let mut ho = vec![0f64; n * n]; let mut lap = vec![0f64; n * n]; let mut sx = vec![0f64; n];
+    let bb = ((nf / 5.0) as i64) as f64;
+    for i in 0..n { let nn = n as i64; let c = nn / 2; let d = (((i as i64 - c) % nn) + nn) % nn; let mut dd = d as f64; if dd > nf / 2.0 { dd = nf - dd; }
+        let mut q = (dd - (nf / 2.0 - bb)) / bb; if q < 0.0 { q = 0.0; } if q > 1.0 { q = 1.0; } sx[i] = 1.0 - 0.5 * q * q; }
+    let bp = [[nf / 2.0, nf / 2.0, 1.6, 1.0], [nf / 4.0, nf * 3.0 / 4.0, 1.2, -0.6]];
+    for b in 0..2 { for j in 0..n { for i in 0..n { let di = i as f64 - bp[b][0]; let dj = j as f64 - bp[b][1]; let d2 = di * di + dj * dj; h[j * n + i] += bp[b][3] * (-d2 / (2.0 * bp[b][2] * bp[b][2])).exp(); } } }
+    for _ in 0..steps {
+        for j in 0..n { let r = j * n; let rm = ((j + n - 1) & m) * n; let rp = ((j + 1) & m) * n;
+            for i in 0..n { let im = (i + n - 1) & m; let ip = (i + 1) & m; lap[r + i] = h[r + im] + h[r + ip] + h[rm + i] + h[rp + i] - 4.0 * h[r + i]; } }
+        for j in 0..n { let r = j * n; let rm = ((j + n - 1) & m) * n; let rp = ((j + 1) & m) * n; let sj = sx[j];
+            for i in 0..n { let im = (i + n - 1) & m; let ip = (i + 1) & m; let k = r + i;
+                let bil = lap[r + im] + lap[r + ip] + lap[rm + i] + lap[rp + i] - 4.0 * lap[k]; let hk = h[k];
+                ho[k] = (((hk + (hk - ho[k]) * omg) + c2 * lap[k]) - sg * bil) * sx[i] * sj; } }
+        std::mem::swap(&mut h, &mut ho);
+    }
+    let mut f: u32 = 2166136261;
+    for k in 0..n * n { let q = (h[k] * 1e6 + 0.5).floor() as i32; let u = q as u32; for b in 0..4 { f ^= (u >> (8 * b)) & 255; f = f.wrapping_mul(16777619); } }
+    println!("{:08x}", f);
+}
+'''
+
+
+def _native38(n, steps, c2, sg, omg):
+    """{engine: hash} from gcc / rustc / node when present (never needed: the pure Python and NumPy twins always run)."""
+    import shutil
+    import subprocess
+    import tempfile
+    out = {}
+    if EMSCRIPTEN:
+        return out
+    args = [str(n), str(steps), repr(c2), repr(sg), repr(omg)]
+    try:
+        d = tempfile.mkdtemp(prefix="mk38_")
+        if shutil.which("gcc"):
+            open(os.path.join(d, "t.c"), "w").write(_C38)
+            r = subprocess.run(["gcc", "-O2", "-ffp-contract=off", "-o", os.path.join(d, "tc"), os.path.join(d, "t.c"), "-lm"], capture_output=True, timeout=90)
+            if r.returncode == 0:
+                out["C"] = subprocess.run([os.path.join(d, "tc")] + args, capture_output=True, timeout=60).stdout.decode().strip()
+        if shutil.which("rustc"):
+            open(os.path.join(d, "t.rs"), "w").write(_RS38)
+            r = subprocess.run(["rustc", "-O", "-o", os.path.join(d, "tr"), os.path.join(d, "t.rs")], capture_output=True, timeout=120)
+            if r.returncode == 0:
+                out["Rust"] = subprocess.run([os.path.join(d, "tr")] + args, capture_output=True, timeout=60).stdout.decode().strip()
+        if shutil.which("node"):
+            js = MK38_KERNEL_JS + "\nconst S = MK38K.scenario(%d, %d, %r, %r, %r); console.log(MK38K.fnv(S.h));\n" % (n, steps, c2, sg, omg)
+            open(os.path.join(d, "t.js"), "w").write(js)
+            out["JS(node)"] = subprocess.run(["node", os.path.join(d, "t.js")], capture_output=True, timeout=60).stdout.decode().strip()
+    except Exception:
+        pass
+    return out
+
+
+def physics38(np, cfg):
+    """Independent PDE checks (NumPy): front speed, 2-D spreading, damping law, stability.  Returns (lines, problems)."""
+    c2, sg, omg = _params38(cfg)
+    lines, problems = [], []
+    n = 256
+    one = np.ones(n)
+    jj, ii = np.mgrid[0:n, 0:n].astype(np.float64)
+    d2 = (ii - n / 2) ** 2 + (jj - n / 2) ** 2
+    h = np.exp(-d2 / (2 * 2.0 ** 2))
+    ho = h.copy()
+    amps = {}
+    for s in range(1, 301):
+        h, ho = _np_step38(np, h, ho, c2, 0.0, 1.0, one, one), h
+        if s in (150, 300):
+            row = h[n // 2, n // 2 + 8:n // 2 + 100]
+            k = int(np.argmax(row))
+            amps[s] = (k + 8, float(row[k]))
+    want = (c2 ** 0.5) * 300
+    got = amps[300][0]
+    ok = abs(got - want) <= 2.5
+    lines.append("front radius %.1f cells vs c*t = %.1f %s" % (got, want, "OK" if ok else "BAD"))
+    if not ok:
+        problems.append("front speed")
+    expo = np.log(amps[300][1] / amps[150][1]) / np.log(amps[300][0] / amps[150][0])
+    ok = -0.75 <= expo <= -0.30
+    lines.append("peak ~ r^%.2f (2-D wave: -0.5) %s" % (expo, "OK" if ok else "BAD"))
+    if not ok:
+        problems.append("spreading law")
+    n2 = 64
+    one2 = np.ones(n2)
+    jj, ii = np.mgrid[0:n2, 0:n2].astype(np.float64)
+    h = np.exp(-((ii - 20) ** 2 + (jj - 30) ** 2) / (2 * 2.0 ** 2))
+    ho = h.copy()
+
+    def energy(h, ho):
+        v = h - ho
+        gx = np.roll(h, -1, 1) - h
+        gz = np.roll(h, -1, 0) - h
+        return float((v * v).sum() + c2 * ((gx * gx).sum() + (gz * gz).sum()))
+    es = {}
+    for s in range(1, 401):
+        h, ho = _np_step38(np, h, ho, c2, 0.0, omg, one2, one2), h
+        if s in (100, 300):
+            es[s] = energy(h, ho)
+    ratio, theory = es[300] / es[100], omg ** 200
+    ok = abs(ratio / theory - 1) <= 0.30
+    lines.append("energy decay x%.4f vs (1-g dt)^200 = %.4f %s" % (ratio, theory, "OK" if ok else "BAD"))
+    if not ok:
+        problems.append("damping law")
+    rng = np.random.RandomState(7)
+    h = np.zeros((n2, n2))
+    ho = h.copy()
+    top = 0.0
+    for s in range(3000):
+        h[rng.randint(0, n2), rng.randint(0, n2)] += rng.uniform(-0.1, 0.1)
+        h, ho = _np_step38(np, h, ho, c2, sg, omg, one2, one2), h
+        top = max(top, float(np.abs(h).max()))
+    ok = np.isfinite(top) and top < 5.0
+    lines.append("3000 random kicks: max |h| %.3f %s" % (top, "stable" if ok else "UNSTABLE"))
+    if not ok:
+        problems.append("stability")
+    return lines, problems
+
+
+# ---------------------------------------------------------------------------------- shader / renderer / v37 anchors
+def _line38(s, frag):
+    if s.count(frag) != 1:
+        raise ValueError("anchor %r found x%d, wanted 1 (core changed) - refusing partial patch" % (frag[:60], s.count(frag)))
+    i = s.index(frag)
+    a = s.rfind("\n", 0, i) + 1
+    b = s.find("\n", i)
+    return a, b
+
+
+GLSL_UNI38 = """#ifdef MK38
+uniform mediump sampler2D uWk; uniform vec4 uWkA, uWkB;
+#endif"""
+
+GLSL_NW38 = """   vec2 wkS=vec2(0.0); float wkFoam=0.0; float wkLod=1.0;
+   if(uWkB.w>0.5){
+     wkLod=1.0-smoothstep(30.0,115.0,vDist);
+     if(uWkA.w>0.5){
+       vec2 wkd=wp-uWkA.xy; float wkE=(1.0-smoothstep(0.70,0.94,max(abs(wkd.x),abs(wkd.y))*uWkA.z*2.0))*step(0.5,vN.y);
+       if(wkE>0.001){ vec4 wkT=texture2D(uWk,wp*uWkA.z); wkS=clamp((wkT.rg*2.0-1.0)*uWkB.x*wkE*(0.3+0.7*wkLod)*@GAIN@,vec2(-0.38),vec2(0.38)); wkFoam=wkT.a*wkE; }
+     }
+   }
+   vec3 Nw=normalize(vN+vec3((g.x+g2.x+fg.x)*wkLod-vWS.x*1.7-wkS.x,0.0,(g.y+g2.y+fg.y)*wkLod-vWS.y*1.7-wkS.y));"""
+
+GLSL_SPEC38 = """   float spec=0.0;
+   if(uWkB.w>0.5){
+     vec3 Hs=normalize(uSunDir-vd); float nhs=clamp(dot(Nw,Hs),0.0,1.0), nls=max(dot(Nw,uSunDir),0.0), nvs=max(dot(Nw,-vd),0.06), vhs=clamp(dot(-vd,Hs),0.0,1.0);
+     float svr=0.0; float fpw=0.0;
+#ifdef HQ
+     vec2 dnw=fwidth(Nw.xz); svr=dot(dnw,dnw)*0.5; fpw=length(fwidth(wp))*9.0;
+#endif
+     float a1=0.050+0.090*smoothstep(8.0,150.0,vDist)+min(svr,0.20); float a12=a1*a1;
+     float dd1=nhs*nhs*(a12-1.0)+1.0; float D1=a12/(3.14159265*dd1*dd1);
+     float a22=0.1156; float dd2=nhs*nhs*(a22-1.0)+1.0; float D2=a22/(3.14159265*dd2*dd2);
+     float Fws=0.02+0.98*pow(1.0-vhs,5.0); float kk=a1*0.5+0.02; float Vis=0.25/((nls*(1.0-kk)+kk)*(nvs*(1.0-kk)+kk));
+     float lobe=(D1+0.07*D2)*Fws*Vis*nls;
+     vec2 sck=wp*9.0+vec2(5.1,2.7); vec2 cid=floor(sck); float hr1=h21(cid); float hr2=h21(cid+19.7);
+     vec2 jo=vec2(sin(tm*(1.3+hr1*2.2)+hr2*40.0),cos(tm*(1.1+hr2*2.0)+hr1*30.0))*0.11;
+     vec3 Ns=normalize(Nw+vec3(jo.x,0.0,jo.y)); float nhq=clamp(dot(Ns,Hs),0.0,1.0);
+     float spk=pow(nhq,2600.0)*smoothstep(0.50,0.85,hr1)*(1.0-smoothstep(0.30,0.85,fpw))*Fws*Vis*nls*14.0;
+     spec=min((lobe+spk)*uSunI*(0.35+0.65*sh)*step(0.5,vN.y),10.0);
+   } else {
+     @ORIG1@
+     @ORIG2@
+   }"""
+
+GLSL_FOAM38 = """     if(wkFoam>0.003){ float fn1=vn2(wp*6.5+vec2(tm*0.15,-tm*0.10))*0.55+vn2(wp*17.0-vec2(tm*0.2,0.0))*0.45; fo=max(fo,smoothstep(0.20,0.60,wkFoam*1.3+(fn1-0.5)*0.9)*smoothstep(0.02,0.18,wkFoam)); }"""
+
+_PROG38_OLD = "  prog(vs, fs, attrs, defs) {"
+_PROG38_NEW = """  prog(vs, fs, attrs, defs) {
+    if (typeof fs === 'string' && fs.indexOf('MK38') >= 0 && window.MK38 && window.MK38.shaderOK !== false) {
+      try { const p38 = this.prog0(vs, fs, attrs, '#define MK38 1' + String.fromCharCode(10) + (defs || '')); p38.mk38 = true; return p38; } catch (e38) { window.MK38.shaderFail(e38); }
+    }
+    return this.prog0(vs, fs, attrs, defs);
+  }
+  prog0(vs, fs, attrs, defs) {"""
+_BIND38_OLD = "p = this.pWorld; gl.useProgram(p); gl.uniform1f(p.u.uPass, 1);"
+_BIND38_NEW = _BIND38_OLD + " try { if (window.MK38 && MK38.on) MK38.bind(this, p); } catch (e38) { if (window.MK38) MK38.fail(e38); }"
+_RIP38 = "const ripple = (x, y, z, rmax, life, alpha, th, delay, under) => {"
+_BUB38 = "draw(r) { const lt = r.lightAt(this.x, this.y, this.z), s = this.s; blend(r, () => r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.scale(s, s, s))"
+_JS_ANCHOR38 = "\nboot();\n"
+
+
+def transform38(original, cfg):
+    if original.count(_JS_ANCHOR38) != 1:
+        raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % original.count(_JS_ANCHOR38))
+    for need in ("class Renderer", "FS_WORLD", "float aqFo=0.0;"):
+        if original.count(need) < 1:
+            raise ValueError("page core layout unexpected: %r not found" % need)
+    s = original
+    parts = []
+    if cfg.get("GLINT", True) or cfg.get("WAKE", True):
+        gain = "%.3f" % float(cfg.get("SLOPE_GAIN", 1.8))
+        # 1) uniforms
+        a, b = _line38(s, "uniform float uDay, uTime, uPass, uSh, uSunI, uUnder, uHDR, uBump, uBevel, uFade;")
+        s = s[:b] + "\n" + GLSL_UNI38 + s[b:]
+        # 2) wave normal (field + distance fade of the old high-frequency terms)
+        a, b = _line38(s, "vec3 Nw=normalize(vN+vec3(g.x+g2.x+fg.x-vWS.x*1.7,0.0,g.y+g2.y+fg.y-vWS.y*1.7));")
+        orig = s[a:b]
+        s = s[:a] + "#ifdef MK38\n" + GLSL_NW38.replace("@GAIN@", gain) + "\n#else\n" + orig + "\n#endif" + s[b:]
+        # 3) glitter: the lattice term and the old spec line become one GGX block
+        a, b = _line38(s, "float glit=pow(max(dot(R,uSunDir),0.0),60.0)")
+        o1 = s[a:b].strip()
+        s = s[:a] + "#ifdef MK38\n@@SPEC@@\n#else\n" + s[a:b] + "\n#endif" + s[b:]
+        a, b = _line38(s, "float spec=(pow(rs,160.0)*0.55+pow(rs,900.0)*2.4+glit)")
+        o2 = s[a:b].strip()
+        s = s[:a] + "#ifdef MK38\n#else\n" + s[a:b] + "\n#endif" + s[b:]
+        if "float spec=" not in o2:
+            raise ValueError("spec line changed")
+        o2a = o2.replace("float spec=", "spec=", 1)
+        s = s.replace("@@SPEC@@", GLSL_SPEC38.replace("@ORIG1@", o1).replace("@ORIG2@", o2a), 1)
+        # 4) foam from the field
+        a, b = _line38(s, "c=mix(c,vec3(0.90,0.96,1.0)*max(uDay,0.30),fo*0.70);")
+        s = s[:a] + "#ifdef MK38\n" + GLSL_FOAM38 + "\n#endif\n" + s[a:]
+        # 5) the program wrapper (variant + fall back) and the water pass hook
+        if s.count(_PROG38_OLD) != 1:
+            raise ValueError("Renderer.prog anchor x%d" % s.count(_PROG38_OLD))
+        s = s.replace(_PROG38_OLD, _PROG38_NEW, 1)
+        if s.count(_BIND38_OLD) != 1:
+            raise ValueError("water pass anchor x%d" % s.count(_BIND38_OLD))
+        s = s.replace(_BIND38_OLD, _BIND38_NEW, 1)
+        parts.append("shader+pass")
+    # 6) v37 hooks (rings -> wave field, cube bubbles -> sphere sprites); without v37 the module drives itself
+    if s.count(_RIP38) == 1:
+        s = s.replace(_RIP38, _RIP38 + " if (window.MK38 && MK38.on && MK38.drop(x, y, z, rmax, life, alpha, delay, under)) return;", 1)
+        parts.append("v37 rings")
+    if s.count(_BUB38) == 1:
+        s = s.replace(_BUB38, "draw(r) { if (window.MK38 && MK38.on && MK38.sprite(this)) return; const lt = r.lightAt(this.x, this.y, this.z), s = this.s; blend(r, () => r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.scale(s, s, s))", 1)
+        parts.append("v37 bubbles")
+    c2, sg, omg = _params38(cfg)
+    fnv = _PROOF38.get("fnv")
+    if not fnv:
+        fnv = ref_py38(_PROOF38["n"], _PROOF38["steps"], c2, sg, omg)
+        _PROOF38["fnv"] = fnv
+    data = {"enabled": True, "N": int(cfg["N"]), "cell": float(cfg["CELL"]), "c2": c2, "sg": sg, "omg": omg, "smax": float(cfg["SMAX"]), "amp": float(cfg["AMP"]),
+            "hull": float(cfg["HULL"]), "swim": float(cfg["SWIM"]), "foamTau": float(cfg["FOAM_TAU"]), "brk": float(cfg["BRK"]), "brkGain": float(cfg["BRK_GAIN"]),
+            "hscale": float(cfg["HSCALE"]), "sponge": int(cfg["SPONGE"]), "bubbleCap": int(cfg["BUBBLE_CAP"]), "bubbles": bool(cfg.get("BUBBLES", True)), "wake": bool(cfg.get("WAKE", True)),
+            "proof": {"n": _PROOF38["n"], "steps": _PROOF38["steps"], "fnv": fnv}}
+    js = MK38_JS.replace("/*__MK38_DATA__*/null", json.dumps(data, separators=(",", ":")), 1).replace("/*__MK38_KERNEL__*/", MK38_KERNEL_JS, 1)
+    if "'''" in js or '"""' in js or "</script" in js.lower():
+        raise ValueError("module text unsafe for embedding")
+    if s.count(_JS_ANCHOR38) != 1:
+        raise ValueError("boot anchor lost")
+    return s.replace(_JS_ANCHOR38, "\n" + js + "\nboot();\n", 1), parts
+
+
+_PREV_PATCH_FOR_38 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_38(ns17, src)
+    if not CONFIG38.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE38:
+        return _CACHE38[key]
+    out = original
+    try:
+        cand, parts = transform38(original, CONFIG38)
+        builtins.compile(cand, "mc-v38", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v38 Wake layer: %s | wave field %dx%d @ %.2f m | GGX glitter %s | bubbles %s | page JS syntax %s | the page self-tests at start-up and rolls back on any doubt" % (
+            ", ".join(parts), CONFIG38["N"], CONFIG38["N"], CONFIG38["CELL"], "on" if CONFIG38["GLINT"] else "off", "on" if CONFIG38["BUBBLES"] else "off", "OK" if syntax else "not checked"))
+        out = cand
+    except Exception as exc:
+        say("v38 layer not applied (%s) -> the verified v37 game runs unchanged" % str(exc)[:240])
+    _CACHE38[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- independent proof
+def verify38(ns=None):
+    if not CONFIG38.get("ENABLED", True) or not CONFIG38.get("VERIFY", True):
+        return None
+    t0 = time.time()
+    problems = []
+    try:
+        c2, sg, omg = _params38(CONFIG38)
+        n, steps = _PROOF38["n"], _PROOF38["steps"]
+        ref = _PROOF38.get("fnv") or ref_py38(n, steps, c2, sg, omg)
+        engines = {"Python": ref}
+        try:
+            import numpy as np
+            engines["NumPy"] = ref_np38(np, n, steps, c2, sg, omg)
+        except ImportError:
+            np = None
+        if CONFIG38.get("NATIVE", True):
+            engines.update(_native38(n, steps, c2, sg, omg))
+        bad = sorted(k for k, v in engines.items() if v != ref)
+        if bad:
+            problems.append("engines disagree: %s" % ", ".join("%s=%s" % (k, engines[k]) for k in bad))
+        lines = []
+        if np is not None:
+            lines, pp = physics38(np, CONFIG38)
+            problems += pp
+        else:
+            lines = ["PDE checks need NumPy (skipped)"]
+        say("v38 proof: wave kernel (%dx%d, %d steps) hash %s | %s agree%s | %s | %.1fs" % (
+            n, n, steps, ref, " / ".join(sorted(engines)), "" if not bad else " NOT", " | ".join(lines), time.time() - t0) + ((" | PROBLEMS: " + "; ".join(problems)) if problems else ""))
+        try:
+            open(os.path.join(os.getcwd(), "mk38_golden.json"), "w").write(json.dumps({"kernel_fnv": ref, "n": n, "steps": steps, "c2": c2, "sg": sg, "omg": omg, "engines": engines, "pde": lines}))
+        except Exception:
+            pass
+    except Exception as exc:
+        say("v38 proof skipped (%s)" % str(exc)[:200])
+    return {"problems": problems}
+
+
+_RUN_V18_FOR_38 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_38()
+    verify38(ns)
+    return ns
+
+
+say("v38 preflight: v37 retained; Wake = live wave field (rings, V wake, foam), GGX sun glitter without the dot lattice, sphere bubbles + trails; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
+
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -15749,3 +16517,4 @@ NS34 = NS21  # v34 Ascent namespace alias (same run: the layer wraps patch_core1
 NS35 = NS21  # v35 Atelier namespace alias (same run: the layer wraps patch_core18)
 NS36 = NS21  # v36 Steadfast namespace alias (same run: the layer wraps patch_core18)
 NS37 = NS21  # v37 Joinery namespace alias (same run: the layer wraps patch_core18)
+NS38 = NS21  # v38 Wake namespace alias (same run: the layer wraps patch_core18)
