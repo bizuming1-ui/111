@@ -1,3 +1,4 @@
+# MineKaggle v36 "Steadfast" - complete cell (v35 + water that stays poured, wheat that grows day and night, wheat food = barley bread, steady cross-faded shadows, material sheen). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # MineKaggle v35 "Atelier" - complete cell (v34 + Blender / Cycles as the referee of the world's light + the world itself modelled and path-traced in Blender). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # -*- coding: utf-8 -*-
 # ======================================================================================================================
@@ -14077,6 +14078,536 @@ say("v35 preflight: v34 retained; Atelier = Blender / Cycles as the referee of t
     "Blender %s; insertion-only patch, page audit, full rollback; world / saves / recipes untouched" % ("runs in the browser tab's place as an embedded bake" if EMSCRIPTEN else ("starts in the background now" if _ST35.get("thread") else "is switched off (embedded bake)")))
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v36 "Steadfast" (Iteration 3.8.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  v35 below is UNCHANGED; v36 fixes what play-testing the REAL page (headless, node + the cell's own DOM stub) showed, each behind
+#  exact-once anchors, a page self test and a full rollback (CONFIG36["ENABLED"] = False -> exactly v35):
+#    1 water     : the core repeats right click every 0.22 s while the button is held -> the bucket poured, the now EMPTY bucket scooped the source straight back
+#                  ("the water is sucked dry").  Buckets now act once per click (edge-triggered on every input path) + a 0.45 s grace after a pour, and the
+#                  vanilla infinite-source rule: a flowing cell between >= 2 sources over a solid floor becomes a source -> a pool can never be bucketed dry.
+#    2 wheat     : (a) v25 subtracted the time of day from the sky light, so crops froze every night (vanilla uses the RAW light: open sky = 15 day and night);
+#                  (b) every normal jump on farmland (fall 1.25) had a 61 % chance to turn it to dirt and DELETE the crop without a drop;
+#                  (c) 8 ages were drawn with 3 pictures (age 2..6 looked identical = "it does not grow").  Now: raw light, crops spare their soil on jumps < 1.5
+#                  blocks (sneaking never tramples, a trampled crop drops its loot), 4 pictures (sprout, green, heading, ripe gold) on the 4 legacy wheat ids.
+#    3 food      : the only food made from wheat is barley bread (大麦面包): 3 wheat in a row -> barley bread; bread / cookie / cake no longer consume wheat.
+#    4 shadows   : the shadow map was rebuilt in a basis that ROTATED with the sun every frame (texel snapping cannot hold a rotating grid) and the penumbra noise
+#                  was screen-locked -> crawling / boiling edges.  Now the shadow direction advances in fixed steps, two maps cross-fade between steps (no pop),
+#                  the map is static between steps (cached, fewer passes) and the penumbra rotation is anchored to the shadow texel (world-locked).
+#    5 material  : cavity term from the bumped vs geometric normal + a two-lobe sun sheen -> relief and glint on every material, no new textures.
+#  Proof   : glslang (vertex + fragment, every define ladder), node --check, and a headless play test of the FINAL page (water, crops by night, trample, recipes,
+#            shadow steps) that compares v36 with the same page while MK36 is switched off (= v35).   Browser: the page self-tests and rolls back on any doubt.
+#  Switch  : CONFIG36["ENABLED"] = False -> exactly v35.   Each part: BUCKET / INFINITE / CROPS / WHEAT_FOOD / STEADY / MATERIAL.   env MK36_CONFIG='{"STEADY":false}'.
+# ======================================================================================================================
+CONFIG36 = {"ENABLED": True, "BUCKET": True, "GRACE": 0.45, "INFINITE": True, "CROPS": True, "NIGHT_GROWTH": True, "TRAMPLE_FALL": 1.5, "WHEAT_STAGES": True,
+            "WHEAT_FOOD": True, "STEADY": True, "STEP_DIV": 2400, "FADE": 0.40, "MATERIAL": True, "MAT_K": 0.85, "VERIFY": True}
+try:
+    CONFIG36.update(json.loads(os.environ.get("MK36_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE36, _ST36 = {}, {}
+
+MK36_JS = r'''/* ---- 20_steadfast36.js : MineKaggle v36 "Steadfast" - water that stays, wheat that grows, food from wheat = barley bread, shadows that hold still ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const MK = W.MK36 = {on: false, err: 0, rawSky: false, report: {ok: false, why: '', features: [], self: null}, st: {swallowed: 0, grace: 0, refilled: 0, spared: 0, popped: 0, steps: 0},
+    uni: function () {}, spare: function () { return false; }, popCrop: function () {}};
+  const REP = MK.report;
+  const DATA = /*__MK36_DATA__*/null;
+  if (!DATA) { REP.why = 'no data'; return; }
+  const undo = [];
+  const rollback = why => {
+    while (undo.length) { try { undo.pop()(); } catch (e) { /* keep unwinding */ } }
+    MK.on = false; MK.rawSky = false; REP.ok = false; REP.why = String(why);
+    console.warn('[v36 Steadfast] rolled back: ' + REP.why);
+  };
+  const byName = (name, lo, hi) => { for (let i = lo; i < hi; i++) { let n = null; try { n = itemName(i); } catch (e) { n = null; } if (n === name) return i; } return -1; };
+  try {
+    const ID = {bucket: byName('铁桶', 256, 4096), water: byName('水桶', 256, 4096), lava: byName('熔岩桶', 256, 4096), wheat: byName('小麦', 256, 4096),
+      bread: byName('面包', 256, 4096), cookie: byName('曲奇', 256, 4096), cake: byName('蛋糕', 1, 4096), bbread: byName('大麦面包', 256, 4096)};
+    MK.ids = ID;
+    const M23 = (W.MK23 && W.MK23.on && W.MK23.ids) ? W.MK23.ids : null;
+    const WHEAT = M23 && M23.WHEAT ? M23.WHEAT : [];
+    const crop25 = () => (W.MK25 && W.MK25.on && W.MK25.api) ? W.MK25.api : null;
+    const isCropId = id => { const a = crop25(); if (a && a.CROP_OF && a.CROP_OF[id]) return true; return WHEAT.indexOf(id) >= 0; };
+
+    /* ============================================================ 1. buckets act once per click; a pour is protected for DATA.grace seconds */
+    if (DATA.bucket && ID.bucket > 0 && ID.water > 0) {
+      const isBucket = id => id === ID.bucket || id === ID.water || (ID.lava > 0 && id === ID.lava);
+      let lastCall = -1e9, lastPour = -1e9;
+      /* pure gate (the self test and the Python proof drive it with synthetic clocks): 'act' | 'repeat' | 'grace' */
+      MK.gate = (held, press, t) => {
+        if (!isBucket(held)) return 'act';
+        const gap = t - lastCall; lastCall = t;
+        if (!press && gap < 0.32) return 'repeat';                 /* auto-repeat of a held button (core: every 0.22 s) */
+        if (held === ID.bucket && t - lastPour < DATA.grace) return 'grace';
+        return 'act';
+      };
+      MK.notePour = t => { lastPour = t; };
+      MK.resetGate = () => { lastCall = -1e9; lastPour = -1e9; };
+      const u0 = useItemOrPlace;
+      useItemOrPlace = function () {
+        if (!MK.on) return u0.apply(this, arguments);
+        let held = 0; try { held = G.inv.held(); } catch (e) { held = 0; }
+        if (!isBucket(held)) return u0.apply(this, arguments);
+        const t = performance.now() / 1000, v = MK.gate(held, !!G.rightPress, t);
+        if (v === 'repeat') { MK.st.swallowed++; return; }
+        if (v === 'grace') { MK.st.grace++; return; }
+        const r = u0.apply(this, arguments);
+        let after = held; try { after = G.inv.held(); } catch (e) { after = held; }
+        if (held !== ID.bucket && (after === ID.bucket || (G.player && G.player.creative))) MK.notePour(t);
+        return r;
+      };
+      undo.push(() => { useItemOrPlace = u0; });
+      REP.features.push('bucket once per click + ' + DATA.grace + ' s pour grace');
+    }
+
+    /* ============================================================ 2. vanilla infinite water source */
+    if (DATA.infinite) {
+      const D4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      const srcRule = (w, x, y, z) => {
+        if (w.get(x, y, z) !== B.FLOW) return false;
+        let n = 0; for (const d of D4) if (w.get(x + d[0], y, z + d[1]) === B.WATER) n++;
+        if (n < 2) return false;
+        const b = w.get(x, y - 1, z);
+        if (!(b === B.WATER || (SOLID[b] && !isLiquid(b)))) return false;
+        w.set(x, y, z, B.WATER, 0); MK.st.refilled++; return true;
+      };
+      MK.srcRule = srcRule;
+      const fl0 = World.prototype.flow;
+      World.prototype.flow = function (x, y, z, id) {
+        fl0.call(this, x, y, z, id);
+        if (!MK.on) return;
+        try { srcRule(this, x, y, z); for (const d of D4) srcRule(this, x + d[0], y, z + d[1]); } catch (e) { MK.err++; }
+      };
+      undo.push(() => { World.prototype.flow = fl0; });
+      REP.features.push('infinite water source');
+    }
+
+    /* ============================================================ 3. crops: raw light (night growth), spared soil on small jumps, trampled crops drop loot */
+    if (DATA.crops) {
+      MK.rawSky = !!DATA.rawSky;
+      MK.spare = (bx, by, bz, fall) => {
+        const p = G.player, w = G.world; if (!w) return false;
+        if (p && p.sneak) { MK.st.spared++; return true; }
+        if (isCropId(w.get(bx, by + 1, bz)) && fall < DATA.trampleFall) { MK.st.spared++; return true; }
+        return false;
+      };
+      MK.popCrop = (x, y, z) => {
+        const w = G.world, id = w.get(x, y, z), a = crop25(); let out = [];
+        try {
+          if (a && a.CROP_OF[id]) { const info = a.CROP_OF[id], age = a.ageAt(x, y, z, id); out = a.yieldOf(info.crop, age >= 7, Math.random); }
+          else if (WHEAT.indexOf(id) >= 0) out = [[ID.wheat > 0 && id === WHEAT[3] ? ID.wheat : (W.MK23.idsItems ? W.MK23.idsItems.wheat_seeds : 0), 1]];
+        } catch (e) { out = []; }
+        for (const [i, n] of out) if (i > 0 && n > 0) G.dropItem(x + 0.5, y + 0.3, z + 0.5, i, n);
+        MK.st.popped++;
+      };
+      /* fallback growth when v25 is not running (it normally is): wheat ids advance by raw light, one roll per crop and second */
+      if (!crop25() && WHEAT.length === 4 && M23.FARM) {
+        let acc = 0, cur = 0;
+        const wu0 = World.prototype.update;
+        World.prototype.update = function (dt) {
+          wu0.call(this, dt);
+          if (!MK.on || this !== G.world || !G.player || G.paused) return;
+          acc += dt; if (acc < 1) return; acc = 0;
+          const p = G.player, w = this, R = 24, px = Math.floor(p.x), py = Math.floor(p.y), pz = Math.floor(p.z);
+          for (let k = 0; k < 2500; k++, cur++) {
+            const q = cur % ((2 * R + 1) * (2 * R + 1) * 25), y = py - 10 + (q % 25), r = (q / 25) | 0, z = pz - R + (r % (2 * R + 1)), x = px - R + ((r / (2 * R + 1)) | 0);
+            const id = w.get(x, y, z), s = WHEAT.indexOf(id); if (s < 0 || s > 2) continue;
+            const soil = w.get(x, y - 1, z); if (soil !== M23.FARM && soil !== W.__MK24_WET) continue;
+            if (Math.max(w.blkAt(x, y, z), w.skyAt(x, y, z)) >= 9 && Math.random() < 0.08) w.set(x, y, z, WHEAT[s + 1], 0);
+          }
+        };
+        undo.push(() => { World.prototype.update = wu0; });
+        REP.features.push('fallback wheat growth (v25 off)');
+      }
+      REP.features.push('crops: raw light ' + (MK.rawSky ? 'on' : 'off') + ', spared soil < ' + DATA.trampleFall + ' blocks, trampled crops drop loot' + (DATA.patches.stages ? ', 4 wheat pictures' : ''));
+    }
+
+    /* ============================================================ 4. the only food made from wheat is barley bread */
+    if (DATA.wheatFood && ID.wheat > 0 && ID.bbread > 0 && typeof RECIPES !== 'undefined') {
+      const keep = RECIPES.slice(), outs = RECIPES.map(r => [r.out, r.n]);
+      const isFood = id => id !== ID.bbread && (id === ID.bread || id === ID.cookie || (ID.cake > 0 && id === ID.cake) || (id >= 256 && ITEMS[id] && ITEMS[id].food > 0));
+      let redirected = 0, removed = 0;
+      for (let i = RECIPES.length - 1; i >= 0; i--) {
+        const r = RECIPES[i], ings = r.cells || r.list || [];
+        if (ings.indexOf(ID.wheat) < 0 || !isFood(r.out)) continue;
+        if (r.cells && r.w === 3 && r.h === 1 && r.cells.every(c => c === ID.wheat)) { r.out = ID.bbread; r.n = 1; redirected++; }
+        else { RECIPES.splice(i, 1); removed++; }
+      }
+      if (!RECIPES.some(r => r.cells && r.w === 3 && r.h === 1 && r.cells.every(c => c === ID.wheat) && r.out === ID.bbread)) { RECIPES.push({w: 3, h: 1, cells: [ID.wheat, ID.wheat, ID.wheat], out: ID.bbread, n: 1}); redirected++; }
+      try { if (typeof RX !== 'undefined' && RX) RX.n = -1; } catch (e) { /* matcher rebuilds on its own */ }
+      undo.push(() => { RECIPES.length = 0; for (let i = 0; i < keep.length; i++) { keep[i].out = outs[i][0]; keep[i].n = outs[i][1]; RECIPES.push(keep[i]); } try { RX.n = -1; } catch (e) { /* ignore */ } });
+      MK.food = {redirected, removed};
+      REP.features.push('wheat food = barley bread only (' + redirected + ' redirected, ' + removed + ' removed)');
+    }
+
+    /* ============================================================ 5. steady shadows: stepped sun for the shadow map, two maps cross-faded, map cached between steps */
+    if (DATA.steady && typeof Renderer !== 'undefined' && Renderer.prototype.shadowPass && Renderer.prototype.initShadow) {
+      const STEP = 2 * Math.PI / DATA.stepDiv;
+      MK.quant = sun => Math.round(Math.atan2(sun[1], sun[0]) / STEP);
+      const SP = Renderer.prototype.shadowPass;
+      Renderer.prototype.ensure36 = function () {
+        if (this.sh2 && this.sh && this.sh2.size === this.sh.size) return true;
+        if (this.no36 || !this.sh) return false;
+        const gl = this.gl, keep = this.sh, key = this.shKey;
+        if (this.sh2) { try { gl.deleteFramebuffer(this.sh2.fb); gl.deleteTexture(this.sh2.tex); } catch (e) { /* ignore */ } this.sh2 = null; }
+        try { this.sh = null; this.sh2 = this.initShadow(keep.size) ? this.sh : null; } catch (e) { this.sh2 = null; }
+        this.sh = keep; this.shKey = key;
+        if (!this.sh2) this.no36 = true;
+        return !!this.sh2;
+      };
+      Renderer.prototype.shadowPass = function (eye, sun) {
+        if (!MK.on || !this.sh) return SP.call(this, eye, sun);
+        const q = MK.quant(sun), qa = q * STEP, v = [Math.cos(qa), Math.sin(qa), sun[2] / Math.max(1e-6, Math.hypot(sun[0], sun[1]))];
+        const l = Math.hypot(v[0], v[1], v[2]); v[0] /= l; v[1] /= l; v[2] /= l;
+        const t = performance.now() / 1000;
+        if (q !== this.q36) {
+          if (this.q36 !== undefined && DATA.fade > 0 && this.lvpCur36 && this.ensure36()) { const s = this.sh; this.sh = this.sh2; this.sh2 = s; this.lvp2 = this.lvpCur36; this.t36 = t; }
+          this.q36 = q; this.shKey = ''; MK.st.steps++;
+        }
+        const lvp = SP.call(this, eye, v); this.lvpCur36 = lvp;
+        this.w36 = (this.sh2 && this.lvp2 && this.sh2.size === this.sh.size && DATA.fade > 0) ? Math.max(0, 1 - (t - (this.t36 || 0)) / DATA.fade) : 0;
+        return lvp;
+      };
+      undo.push(() => { Renderer.prototype.shadowPass = SP; delete Renderer.prototype.ensure36; });
+      REP.features.push('steady shadows (step ' + (360 / DATA.stepDiv).toFixed(2) + ' deg, cross-fade ' + DATA.fade + ' s, world-locked penumbra)');
+    }
+    let unit = -1;
+    MK.uni = (gl, Wu, eye, R) => {
+      if (!MK.on || !Wu || Wu.uSt36 === undefined || Wu.uSt36 === null) return;
+      const w36 = (DATA.steady && R && R.shadowOn && R.sh2 && R.lvp2 && R.w36 > 0.001) ? R.w36 : 0;
+      if (w36 > 0 && Wu.uShadow2 && Wu.uLVP2) {
+        if (unit < 0) unit = Math.min(16, gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) | 0) - 1;
+        gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, R.sh2.tex); gl.uniform1i(Wu.uShadow2, unit); gl.activeTexture(gl.TEXTURE0);
+        gl.uniformMatrix4fv(Wu.uLVP2, false, R.lvp2);
+        gl.uniform3f(Wu.uSt36, w36, DATA.mat ? 1 : 0, DATA.matK);
+      } else gl.uniform3f(Wu.uSt36, 0, DATA.mat ? 1 : 0, DATA.matK);
+      if (Wu.uEye36 && eye) gl.uniform3f(Wu.uEye36, eye[0], eye[1], eye[2]);
+    };
+    if (DATA.mat) REP.features.push('material cavity + sun sheen');
+
+    /* ============================================================ self test on a private world (no G state touched) */
+    MK.on = true;
+    const self = {};
+    if (DATA.infinite) {
+      const w = new World(2, 64); w.record = false;
+      for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; } w.installChunk(i, j, {blocks: bl, biomes: bi}); }
+      w.set(5, 10, 5, B.WATER, 0); w.set(7, 10, 5, B.WATER, 0); w.set(5, 10, 4, B.STONE, 0); w.set(6, 10, 4, B.STONE, 0); w.set(7, 10, 4, B.STONE, 0); w.set(5, 10, 6, B.STONE, 0); w.set(6, 10, 6, B.STONE, 0); w.set(7, 10, 6, B.STONE, 0);
+      for (let i = 0; i < 60; i++) w.update(0.05);
+      const first = w.get(6, 10, 5) === B.WATER;
+      let refills = 0; for (let k = 0; k < 3; k++) { w.set(6, 10, 5, 0, 0); for (let i = 0; i < 40; i++) w.update(0.05); if (w.get(6, 10, 5) === B.WATER) refills++; }
+      self.pool = {first, refills};
+      if (!first || refills < 3) throw new Error('infinite-source self test failed ' + JSON.stringify(self.pool));
+    }
+    if (MK.gate) {
+      MK.resetGate(); const seq = [MK.gate(ID.water, true, 100)]; MK.notePour(100);
+      for (let k = 1; k <= 9; k++) seq.push(MK.gate(ID.bucket, false, 100 + 0.22 * k));
+      seq.push(MK.gate(ID.bucket, true, 104)); MK.notePour(104.1); seq.push(MK.gate(ID.bucket, true, 104.3)); MK.resetGate();
+      self.gate = seq.join(',');
+      if (seq[0] !== 'act' || seq.slice(1, 10).some(v => v !== 'repeat') || seq[10] !== 'act' || seq[11] !== 'grace') throw new Error('bucket gate self test failed ' + self.gate);
+    }
+    if (MK.food) { const bad = RECIPES.filter(r => (r.cells || r.list || []).indexOf(ID.wheat) >= 0 && r.out !== ID.bbread && (r.out === ID.bread || r.out === ID.cookie || (ID.cake > 0 && r.out === ID.cake) || (r.out >= 256 && ITEMS[r.out] && ITEMS[r.out].food > 0))); if (bad.length) throw new Error('wheat still makes ' + bad.length + ' other foods'); }
+    REP.self = self; REP.ok = true;
+    console.info('[v36 Steadfast] ' + REP.features.join(' | '));
+  } catch (e) { MK.err++; rollback(e && e.message ? e.message : e); }
+})();'''
+
+# exact-once text patches of earlier page modules (each group all-or-nothing; a group whose anchors moved is skipped and reported)
+_HEAD36 = ("let v=[];for(let i=0;i<8;i++){const h=11+((i*5)%3),x0=1+i*2,ln=(i%3)-1;blade(put,x0,h,ln,[92,150,44],[166,180,68],57+i);const xt=Math.round(x0+ln);"
+           "for(let k=0;k<3;k++){put(xt,16-h+k,jit([200,188,96],xt,k,77+i,0.25));put(xt+1,17-h+k,jit([178,170,82],xt+1,k,91+i,0.25));}}")
+_GAME36 = {
+    "light": [("return Math.max(w.blkAt(x, y, z), Math.round(w.skyAt(x, y, z) - (1 - day) * 11)); };",
+               "return Math.max(w.blkAt(x, y, z), (typeof MK36 !== 'undefined' && MK36.on && MK36.rawSky) ? w.skyAt(x, y, z) : Math.round(w.skyAt(x, y, z) - (1 - day) * 11)); };")],
+    "trample": [("if (isSoil(id) && rnd() < Math.min(1, 0.3 + (S.airY - p.y) * 0.25)) { w.set(bx, by, bz, B.DIRT); if (isCrop(w.get(bx, by + 1, bz))) { w.set(bx, by + 1, bz, 0); }",
+                 "if (isSoil(id) && !(typeof MK36 !== 'undefined' && MK36.on && MK36.spare(bx, by, bz, S.airY - p.y)) && rnd() < Math.min(1, 0.3 + (S.airY - p.y) * 0.25)) { w.set(bx, by, bz, B.DIRT); "
+                 "if (isCrop(w.get(bx, by + 1, bz))) { if (typeof MK36 !== 'undefined' && MK36.on) MK36.popCrop(bx, by + 1, bz); w.set(bx, by + 1, bz, 0); }")],
+    "stages": [("blocks: [WHEAT[0], WHEAT[1], WHEAT[3]], seed: K.wheat_seeds", "blocks: [WHEAT[0], WHEAT[1], WHEAT[2], WHEAT[3]], vis: [0, 0, 1, 1, 2, 2, 2, 3], afv: {0: 0, 1: 2, 2: 4, 3: 7}, seed: K.wheat_seeds"),
+               ("if (m >= 0 && m <= 7 && VIS[m] === info.vis) return m;", "if (m >= 0 && m <= 7 && (CROPS[info.crop].vis || VIS)[m] === info.vis) return m;"),
+               ("return ageFromVis[info.vis];", "return (CROPS[info.crop].afv || ageFromVis)[info.vis];"),
+               ("nid = CROPS[crop].blocks[VIS[age]];", "nid = CROPS[crop].blocks[(CROPS[crop].vis || VIS)[age]];"),
+               ("CROP_OF[WHEAT[2]] = {crop: 'wheat', vis: 1};", "CROP_OF[WHEAT[2]] = {crop: 'wheat', vis: 2};   /* v36: WHEAT[2] is the heading picture (ages 4..6) */"),
+               ("retile(WHEAT[2], tileOf.wheatMid, '生长中的小麦');",
+                "retile(WHEAT[2], (() => { try { if (T.x36_wheat_head === undefined && TILE_NAMES.length < 256) { TILE_NAMES.push('x36_wheat_head'); T.x36_wheat_head = TILE_NAMES.length - 1; "
+                "PAINT.x36_wheat_head = mkSprite(put => { " + _HEAD36 + " }); } return T.x36_wheat_head !== undefined ? T.x36_wheat_head : tileOf.wheatMid; } catch (e) { return tileOf.wheatMid; } })(), '抽穗的小麦');")],
+}
+_VS_ANCHOR36 = "vec4 lp=uLVP*vec4(p+n*0.06,1.0); vSM=lp.xyz*0.5+0.5;"
+_FS_CALL36 = "float sh=1.0; if(uSh>0.5&&ndlG>0.0&&open>0.0) sh=shadowAt(vSM,ndlG);"
+_FS_MAT36 = "vec3 sun=uSunCol*(ndl*open*sh)*uSunI;"
+_UNI36 = "if (typeof MK18 !== 'undefined') MK18.uni(gl, W, fr);"
+_MAT36 = (" if(uSt36.y>0.5&&uPass<0.5){ vec3 V36=normalize(uEye36-vP); vec3 H36=normalize(uSunDir+V36); float nh36=max(dot(N,H36),0.0);"
+          " float cv36=clamp(dot(N,normalize(vN))*1.15-0.15,0.0,1.0); sun*=mix(1.0,cv36,0.35*uSt36.z);"
+          " sun+=uSunCol*(pow(nh36,64.0)*0.16+pow(nh36,12.0)*0.035)*ndl*open*sh*uSunI*uSt36.z; }   /* v36: cavity + sun sheen */")
+
+
+def _span36(text, start_pat):
+    """(start, end) of the GLSL function whose header is start_pat (brace matched), or None."""
+    i = text.find(start_pat)
+    if i < 0 or text.count(start_pat) != 1:
+        return None
+    j, depth = text.index("{", i), 0
+    for k in range(j, len(text)):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return i, k + 1
+    return None
+
+
+def _vs_span36(text):
+    i = text.find("const FS_WORLD = `")
+    j = text.rfind("`;", 0, i) if i > 0 else -1
+    k = text.rfind("= `", 0, j) if j > 0 else -1
+    return (k + 3, j) if k > 0 else None
+
+
+def _shader36(cand, cfg):
+    """GLSL + uniform-hook patches.  Raises ValueError when an anchor is not exactly once (the caller then keeps the gameplay part only)."""
+    for name, a in (("VS shadow coords", _VS_ANCHOR36), ("FS shadow call", _FS_CALL36), ("FS sun term", _FS_MAT36), ("uniform hook", _UNI36)):
+        if cand.count(a) != 1:
+            raise ValueError("shader anchor '%s' x%d" % (name, cand.count(a)))
+    sp = _span36(cand, "float shadowAt(vec3 s, float ndl){")
+    if not sp:
+        raise ValueError("shadowAt() not found exactly once")
+    fn = cand[sp[0]:sp[1]]
+    if "texture2D(uShadow," not in fn:
+        raise ValueError("shadowAt() layout changed")
+    fn36 = fn.replace("float shadowAt(vec3 s, float ndl){", "float shadowAt36(sampler2D tx, vec3 s, float ndl){", 1).replace("texture2D(uShadow,", "texture2D(tx,")
+    fn36 = fn36.replace("ign(gl_FragCoord.xy)", "ign(mod(floor(s.xy/uShTexel),64.0))")      # penumbra rotation anchored to the shadow texel (world-locked)
+    fs0 = cand.find("const FS_WORLD = `")
+    fs1 = cand.find("`;", fs0)
+    fs = cand[fs0:fs1]
+    decl = "\n/* v36 */ uniform sampler2D uShadow2; uniform vec3 uSt36; uniform vec3 uEye36; varying vec3 vSM2;" + ("" if re.search(r"varying[^;]*\bvP\b", fs) else " varying vec3 vP;") + "\n"
+    out = cand[:sp[1]] + decl + fn36 + cand[sp[1]:]
+    out = out.replace(_FS_CALL36, "float sh=1.0; if(uSh>0.5&&ndlG>0.0&&open>0.0){ sh=shadowAt36(uShadow,vSM,ndlG); if(uSt36.x>0.001) sh=mix(sh,shadowAt36(uShadow2,vSM2,ndlG),uSt36.x); }", 1)
+    if cfg.get("MATERIAL", True):
+        out = out.replace(_FS_MAT36, _FS_MAT36 + _MAT36, 1)
+    out = out.replace(_VS_ANCHOR36, _VS_ANCHOR36 + " vec4 lp36=uLVP2*vec4(p+n*0.06,1.0); vSM2=lp36.xyz*0.5+0.5;", 1)
+    vs = _vs_span36(out)
+    if not vs:
+        raise ValueError("world vertex shader not found")
+    m = out.find("void main(", vs[0], vs[1])
+    if m < 0:
+        raise ValueError("vertex main() not found")
+    out = out[:m] + "uniform mat4 uLVP2; varying vec3 vSM2;\n" + out[m:]
+    out = out.replace(_UNI36, _UNI36 + " if (typeof MK36 !== 'undefined') MK36.uni(gl, W, eye, this);", 1)
+    return out
+
+
+def transform36(original, cfg, shaders=True):
+    """(patched core source, info).  Text -> text; module inserted before boot(), earlier modules patched by exact-once anchors."""
+    cand, info = original, {"groups": {}, "shaders": False}
+    if "MK36" in cand:
+        raise ValueError("page already carries a v36 module")
+    if cand.count("\nboot();\n") != 1:
+        raise ValueError("boot() anchor not exactly once")
+    want = {"light": cfg.get("CROPS", True) and cfg.get("NIGHT_GROWTH", True), "trample": cfg.get("CROPS", True), "stages": cfg.get("CROPS", True) and cfg.get("WHEAT_STAGES", True)}
+    for g, pairs in _GAME36.items():
+        ok = bool(want.get(g)) and all(cand.count(a) == 1 for a, _b in pairs)
+        if ok:
+            for a, b in pairs:
+                cand = cand.replace(a, b, 1)
+        info["groups"][g] = ok
+    if shaders and (cfg.get("STEADY", True) or cfg.get("MATERIAL", True)):
+        cand = _shader36(cand, cfg)
+        info["shaders"] = True
+    data = {"bucket": bool(cfg.get("BUCKET", True)), "grace": float(cfg.get("GRACE", 0.45)), "infinite": bool(cfg.get("INFINITE", True)), "crops": bool(cfg.get("CROPS", True)),
+            "rawSky": bool(info["groups"].get("light")), "trampleFall": float(cfg.get("TRAMPLE_FALL", 1.5)), "wheatFood": bool(cfg.get("WHEAT_FOOD", True)),
+            "steady": bool(info["shaders"] and cfg.get("STEADY", True)), "stepDiv": int(cfg.get("STEP_DIV", 2400)), "fade": float(cfg.get("FADE", 0.4)),
+            "mat": bool(info["shaders"] and cfg.get("MATERIAL", True)), "matK": float(cfg.get("MAT_K", 0.85)), "patches": info["groups"]}
+    js = MK36_JS.replace("/*__MK36_DATA__*/null", json.dumps(data, separators=(",", ":")))
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "\\" in js:
+        raise ValueError("module text unsafe for embedding")
+    cand = cand.replace("\nboot();\n", "\n" + js + "\nboot();\n", 1)
+    info["data"] = data
+    return cand, info
+
+
+def _glsl36_vs(tool, text, defs):
+    import tempfile
+    sp = _vs_span36(text)
+    if not sp:
+        return None, "vertex shader not found"
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "w.vert")
+        open(p, "w", encoding="utf-8").write("#version 100\n" + defs + text[sp[0]:sp[1]])
+        r = _sp32.run([tool, "-S", "vert", p], stdout=_sp32.PIPE, stderr=_sp32.STDOUT, universal_newlines=True, timeout=90)
+    return r.returncode == 0, (r.stdout or "")[-300:]
+
+
+_PREV_PATCH_FOR_36 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_36(ns17, src)
+    if not CONFIG36.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE36:
+        return _CACHE36[key]
+    out, note = original, ""
+    try:
+        try:
+            cand, info = transform36(original, CONFIG36, True)
+        except ValueError as e:
+            note = " | shaders kept as v35 (%s)" % str(e)[:80]
+            cand, info = transform36(original, CONFIG36, False)
+        glsl = "not available here"
+        if info["shaders"] and not EMSCRIPTEN:
+            tool = None
+            try:
+                tool = ns17["glslang"]()
+            except Exception:
+                tool = None
+            if tool:
+                bad = []
+                for nm, defs in _DEFS35:
+                    okf, msgf = _glsl35(tool, cand, defs)
+                    okv, msgv = _glsl36_vs(tool, cand, defs)
+                    if okf is False:
+                        bad.append("FS %s: %s" % (nm, (msgf or "")[-120:]))
+                    if okv is False:
+                        bad.append("VS %s: %s" % (nm, (msgv or "")[-120:]))
+                if bad:
+                    note += " | shader proof failed (%s) -> shaders kept as v35" % "; ".join(bad)[:200]
+                    cand, info = transform36(original, CONFIG36, False)
+                    glsl = "REJECTED -> v35 shaders"
+                else:
+                    glsl = "vertex + fragment OK on %d define ladders" % len(_DEFS35)
+        builtins.compile(cand, "mc-v36", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        g = info["groups"]
+        say("v36 Steadfast layer: bucket once per click + %.2f s grace | infinite water source | crops: night growth %s, spared soil %s, 4 wheat pictures %s | wheat food = barley bread | "
+            "steady shadows + material %s | GLSL %s | page JS syntax %s%s" % (float(CONFIG36.get("GRACE", 0.45)), "on" if g.get("light") else "SKIPPED", "on" if g.get("trample") else "SKIPPED",
+                                                                              "on" if g.get("stages") else "SKIPPED", "on" if info["shaders"] else "off", glsl,
+                                                                              "OK" if syntax else "not checked", note))
+        _ST36["applied"] = info
+        out = cand
+    except Exception as exc:
+        say("v36 layer not applied (%s) -> the verified v35 game runs unchanged" % str(exc)[:240])
+    _CACHE36[key] = out
+    return out
+
+
+TEST36_JS = r'''
+(function () {
+  const R = {layers: {}, problems: []};
+  for (const k of ['MK23', 'MK24', 'MK25', 'MK26', 'MK33', 'MK34', 'MK35', 'MK36']) { const m = window[k]; R.layers[k] = m ? !!m.on : null; }
+  const M = window.MK36; R.report = M ? M.report : null;
+  if (!M || !M.on) { console.log('@@MK36' + JSON.stringify(R)); return; }
+  try {
+    try { HUD.swing = () => {}; HUD.toast = () => {}; G.sfx = () => {}; G.particle = () => {}; } catch (e) { /* headless */ }
+    const mk = () => { const w = new World(2, 64); w.record = true; for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; bl[q * 64 + 10] = B.GRASS; } w.installChunk(i, j, {blocks: bl, biomes: bi}); } return w; };
+    const run = (w, secs) => { for (let i = 0, n = Math.round(secs * 20); i < n; i++) w.update(0.05); };
+    const ID = M.ids, A25 = window.MK25 && MK25.on ? MK25.api : null, FARM = MK23.ids.FARM, WH = MK23.ids.WHEAT;
+    /* A. bucket: hold the button 2 s after a pour (core repeats every 0.22 s) */
+    M.resetGate(); const g = [M.gate(ID.water, true, 10)]; M.notePour(10); for (let k = 1; k <= 9; k++) g.push(M.gate(ID.bucket, false, 10 + 0.22 * k)); M.resetGate();
+    R.bucket = {actions: g.filter(v => v === 'act').length, swallowed: g.filter(v => v !== 'act').length};
+    /* B. pool: 3-long trench, sources at both ends; scoop the middle 20 times */
+    const pool = on => { M.on = on; const w = mk(); G.world = w; for (let x = 9; x <= 13; x++) for (let z = 9; z <= 11; z++) w.set(x, 10, z, (x >= 10 && x <= 12 && z === 10) ? 0 : B.STONE, 0);
+      w.set(10, 10, 10, B.WATER, 0); w.set(12, 10, 10, B.WATER, 0); run(w, 3); let refills = 0, scoops = 0;
+      for (let k = 0; k < 20; k++) { if (w.get(11, 10, 10) === B.WATER) { w.set(11, 10, 10, 0, 0); scoops++; } run(w, 2); if (w.get(11, 10, 10) === B.WATER) refills++; }
+      M.on = true; return {scoops, refills}; };
+    R.pool = {v36: pool(true), v35: pool(false)};
+    /* C. crops by NIGHT on dry farmland, 20 min */
+    const crops = on => { M.on = on; const w = mk(); G.world = w; const p = new Player(w); p.x = 4.5; p.y = 11; p.z = 4.5; p.food = 20; p.health = 20; G.player = p; G.paused = false; G.dayF = 0;
+      const at = [[8, 8], [8, 12], [12, 8]]; for (const [x, z] of at) { w.set(x, 10, z, FARM, 0); if (A25) A25.plant(x, 11, z, 'wheat'); else w.set(x, 11, z, WH[0], 0); }
+      run(w, 1200); const ages = at.map(([x, z]) => A25 ? A25.ageAt(x, 11, z, w.get(x, 11, z)) : WH.indexOf(w.get(x, 11, z))); M.on = true; G.dayF = 1; return ages; };
+    R.night = {v36: crops(true), v35: crops(false)};
+    /* D. pictures by age */
+    { const w = mk(); G.world = w; w.set(8, 10, 8, FARM, 0); const ids = []; if (A25) { A25.plant(8, 11, 8, 'wheat'); for (let a = 0; a < 8; a++) { A25.setAge(8, 11, 8, 'wheat', a); ids.push(w.get(8, 11, 8)); } } R.pictures = ids;
+      /* E. trample: a jump (fall 1.25) on planted farmland, a real fall (2.5), sneaking */
+      const p = new Player(w); G.player = p; p.sneak = false; R.trample = {jump: M.spare(8, 10, 8, 1.25), fall: M.spare(8, 10, 8, 2.5)}; p.sneak = true; R.trample.sneak = M.spare(8, 10, 8, 3.0);
+      const n0 = G.drops.length; A25 && A25.setAge(8, 11, 8, 'wheat', 7); M.popCrop(8, 11, 8); R.trample.drops = G.drops.slice(n0).map(d => [d.id, d.n]); }
+    /* F. recipes that use wheat and give food */
+    R.food = RECIPES.filter(r => (r.cells || r.list || []).indexOf(ID.wheat) >= 0).map(r => [r.cells ? 'S' + r.w + 'x' + r.h : 'L', r.out, itemName(r.out), r.n]);
+    R.ids = ID;
+    /* G. shadow re-orientations during one minute of sun motion at 60 fps (v35: every frame) */
+    if (M.quant) { const seen = new Set(); let dt = 6000; for (let f = 0; f < 3600; f++) { dt += 20 / 60; const a = dt / 24000 * Math.PI * 2, s = [Math.cos(a), Math.sin(a), 0.28]; seen.add(M.quant(s)); } R.shadow = {v36: seen.size, v35: 3600}; }
+  } catch (e) { R.problems.push(String(e && e.stack || e).slice(0, 300)); }
+  console.log('@@MK36' + JSON.stringify(R));
+})();
+'''
+
+
+def verify36(ns=None):
+    if not CONFIG36.get("ENABLED", True) or not CONFIG36.get("VERIFY", True):
+        return None
+    if EMSCRIPTEN:
+        say("v36 proof: the page self-tests the bucket gate, the infinite source and the wheat recipes at start-up (window.MK36.report); the headless play test needs node and runs on Kaggle")
+        return None
+    t0 = time.time()
+    try:
+        import shutil
+        node, path = shutil.which("node"), _pages33()
+        if not node or not path:
+            say("v36 proof skipped (%s)" % ("no node" if not node else "page file not found"))
+            return None
+        html = open(path, encoding="utf-8").read()
+        body = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "function buildAtlas()" in s]
+        if not body or "MK36" not in body[0]:
+            say("v36 proof skipped (the page does not contain the v36 module)")
+            return None
+        body = body[0]
+        cut = body.rindex("\nboot();")
+        work = _tf32.mkdtemp(prefix="mk36_")
+        open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut] + "\n" + TEST36_JS)
+        open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(STUB32_JS)
+        r = _sp32.run([node, os.path.join(work, "run.js"), os.path.join(work, "page.js")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=600)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK36")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        d = json.loads(line[-1][6:])
+        rep = d.get("report") or {}
+        if not rep.get("ok"):
+            say("v36 proof: the page switched the layer OFF (%s)" % rep.get("why"))
+            return d
+        probs = list(d.get("problems") or [])
+        food = d.get("food") or []
+        ids = d.get("ids") or {}
+        others = [f for f in food if f[1] != ids.get("bbread") and f[1] in (ids.get("bread"), ids.get("cookie"), ids.get("cake"))]
+        if others:
+            probs.append("wheat still makes %s" % others)
+        pool, night, tr = d.get("pool") or {}, d.get("night") or {}, d.get("trample") or {}
+        if (pool.get("v36") or {}).get("refills", 0) < 20:
+            probs.append("pool refills %s" % pool.get("v36"))
+        if min(night.get("v36") or [0]) < 7:
+            probs.append("night growth %s" % night.get("v36"))
+        pics = d.get("pictures") or []
+        say("v36 proof: bucket held 2 s after a pour -> %d action, %d repeats swallowed | pool scooped %d x -> refilled %d x (v35: %d scoops, %d refills) | wheat on dry farmland by NIGHT, 20 min: ages %s (v35: %s) | "
+            "pictures by age %s (%d distinct) | trample: jump %s, 2.5-block fall %s, sneak %s, trampled ripe wheat drops %s | wheat recipes %s | shadow re-orientations per minute %s (v35 %s) | engines: Python, JavaScript (node)%s | %.1fs" % (
+                (d.get("bucket") or {}).get("actions", -1), (d.get("bucket") or {}).get("swallowed", -1), (pool.get("v36") or {}).get("scoops", 0), (pool.get("v36") or {}).get("refills", 0),
+                (pool.get("v35") or {}).get("scoops", 0), (pool.get("v35") or {}).get("refills", 0), night.get("v36"), night.get("v35"), pics, len(set(pics)),
+                "spared" if tr.get("jump") else "tramples", "tramples" if not tr.get("fall") else "spared", "spared" if tr.get("sneak") else "tramples", tr.get("drops"),
+                ["%s %s->%s x%d" % (f[0], "wheat", f[2], f[3]) for f in food], (d.get("shadow") or {}).get("v36"), (d.get("shadow") or {}).get("v35"),
+                (" | PROBLEMS: " + "; ".join(probs)) if probs else "", time.time() - t0))
+        return d
+    except Exception as e:
+        say("v36 proof skipped (%s)" % str(e)[:200])
+    return None
+
+
+_RUN_V18_FOR_36 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_36()
+    verify36(ns)
+    return ns
+
+
+say("v36 preflight: v35 retained; Steadfast = buckets act once per click + infinite water source, wheat grows day and night (raw light, spared soil, 4 pictures), "
+    "wheat food = barley bread only, steady cross-faded shadows + material sheen; exact-once anchors, glslang + node proofs, page self test, full rollback; world / saves untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -14093,3 +14624,4 @@ NS32 = NS21  # v32 Distinct namespace alias
 NS33 = NS21  # v33 Verdant namespace alias (same run: the layer wraps patch_core18)
 NS34 = NS21  # v34 Ascent namespace alias (same run: the layer wraps patch_core18)
 NS35 = NS21  # v35 Atelier namespace alias (same run: the layer wraps patch_core18)
+NS36 = NS21  # v36 Steadfast namespace alias (same run: the layer wraps patch_core18)
