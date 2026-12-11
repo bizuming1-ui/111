@@ -1,3 +1,4 @@
+# MineKaggle v40 "Lumen" - complete cell (v39 + clearer water, shoals, cantilever sea-grass and kelp). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # VoxelForge Studio · portable v38.0  (v37.0 + MineKaggle v38 "Wake": live water wave field, GGX sun glitter, sphere bubbles, boat / swimmer wakes)
 # Portable NumPy indices; up to 4 native initialization threads. Original gameplay and audits retained.
 # MineKaggle v36 "Steadfast" - complete cell (v35 + water that stays poured, wheat that grows day and night, wheat food = barley bread, steady cross-faded shadows, material sheen). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
@@ -17522,6 +17523,808 @@ def run_v18():
 
 say("v39 preflight: v38 retained; Abyss = sealed water surface (corner kernel), dry-eye test, spectral fog, Snell window, sun shafts + caustics + marine snow, lens (motion blur, water sheet, bubble veil), bubble trails; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
+
+
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v40 "Lumen" (Iteration 4.2.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v39 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, Wake, Abyss).
+#  v40 changes how the SEA FLOOR looks and how clear the water is:
+#    1 clarity : the v39 water gets a longer visibility range (CLARITY 0.82), crisper sun shafts (power curve on the shaft modulation), sharper wave caustics (steeper focus curve),
+#                16-step shafts, and an underwater contrast-adaptive sharpen (CAS idea: the amount follows local contrast, so no halos) + a little dehaze / saturation recovery.
+#    2 surface : on the way up the eye adapts: the first moments in air are slightly over-exposed and relax (film-driven, same clock as the v39 water sheet).
+#    3 shoals  : the shallow sea floor rises into sand bars with dirt cores; crests break the surface as sand banks and tiny grass islets (a pure function of x, z and the floor height:
+#                identical across chunk borders, deterministic, saves untouched).
+#    4 plants  : sea-grass meadows and kelp forests.  Motion is physics, not a sine: three gravity waves (w^2 = g k, finite-depth orbital excursion a cosh(kz)/sinh(kh)), the plant is a
+#                damped cantilever (transmissibility H(w/w_n), w_n ~ 1/L^2 for a strap, ~ sqrt(g b / L) for a buoyant stipe), a slow current leans the meadow, the swimmer pushes blades away,
+#                and every blade is INTEGRATED along its length so its length is conserved (a bent blade is shorter in height).  Lit by Beer-Lambert sun, caustic shimmer, leaf translucency.
+#  Proof   : the cantilever table (936 numbers) is computed by Python, NumPy, C and Rust (if a compiler exists) and the PAGE re-derives it in JavaScript before it enables anything; the page also tests
+#            the shoal columns (solid from the old floor, sea untouched, deterministic, bounded slope) and the plant builder.  Every anchor is exact-once, the page JS is syntax-checked,
+#            all new / modified shaders are re-validated by glslang (v31 proof).  A failed anchor or proof => the verified v39 game runs unchanged.
+#  Switch  : CONFIG40["ENABLED"] = False -> exactly v39.   CONFIG40["PLANTS"/"SHOAL"/"LUMEN"] switch the parts.   env MK40_CONFIG='{"SHOAL":false}' does the same.
+#            In the game: Alt+F10 = A/B against v39,  Alt+Shift+F10 = shoals on / off (next world load).
+# ======================================================================================================================
+CONFIG40 = {"ENABLED": True, "PLANTS": True, "SHOAL": True, "LUMEN": True, "VERIFY": True, "NATIVE": True,
+            "CLARITY": 0.82, "SHAFT_GAIN": 1.25, "CAUSTIC_GAIN": 1.15, "STEPS": 16, "SHARP": 0.55,
+            "DENSITY": 1.0, "RANGE": 64.0, "SWAY": 1.0, "CURRENT": 0.11, "SHOAL_DEPTH": 9, "SHOAL_LO": 0.56, "SHOAL_HI": 0.86}
+try:
+    CONFIG40.update(json.loads(os.environ.get("MK40_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE40 = {}
+_PROOF40 = {}
+_PREP40 = {"done": False}
+
+# ---------------------------------------------------------------------------------- the cantilever kernel: Python reference + twins
+# A blade of length 1 whose tip angle is theta: the slope along the blade is theta * psi(t); the shape is the integral of (sin, cos) of that slope, sampled by the midpoint rule
+# (6 cells per sample) => every cell is a unit vector, the arc length is exact, the chord never exceeds it, the height shrinks when the blade bends.
+def _psi40(t, kind):
+    return t * (2.0 - t) if kind < 0.5 else t * (1.4 - 0.4 * t)
+
+
+def _blade40(theta, s, kind):
+    ds = s / 6.0
+    x = y = 0.0
+    for i in range(6):
+        a = theta * _psi40((i + 0.5) * ds, kind)
+        x += math.sin(a)
+        y += math.cos(a)
+    return x * ds, y * ds
+
+
+def table_py40():
+    out = []
+    for kind in (0, 1):
+        for k in range(26):
+            for j in range(9):
+                x, y = _blade40(k * 0.05, j / 8.0, kind)
+                out.append(x)
+                out.append(y)
+    return out
+
+
+def table_np40(np):
+    th = (np.arange(26) * 0.05)[:, None, None]
+    s = (np.arange(9) / 8.0)[None, :, None]
+    i = np.arange(6)[None, None, :]
+    ds = s / 6.0
+    t = (i + 0.5) * ds
+    res = []
+    for kind in (0, 1):
+        psi = t * (2.0 - t) if kind == 0 else t * (1.4 - 0.4 * t)
+        a = th * psi
+        x = np.sin(a).sum(axis=2) * ds[:, :, 0]
+        y = np.cos(a).sum(axis=2) * ds[:, :, 0]
+        res.append(np.stack([x, y], axis=2).reshape(-1))
+    return np.concatenate(res).tolist()
+
+
+_C40 = r'''#include <stdio.h>
+#include <math.h>
+static double psi(double t, int kind) { return kind == 0 ? t * (2.0 - t) : t * (1.4 - 0.4 * t); }
+int main(void) {
+    for (int kind = 0; kind < 2; kind++) for (int k = 0; k < 26; k++) for (int j = 0; j < 9; j++) {
+        double th = k * 0.05, s = j / 8.0, ds = s / 6.0, x = 0.0, y = 0.0;
+        for (int i = 0; i < 6; i++) { double a = th * psi((i + 0.5) * ds, kind); x += sin(a); y += cos(a); }
+        printf("%.12f %.12f\n", x * ds, y * ds);
+    }
+    return 0;
+}
+'''
+_RS40 = r'''fn psi(t: f64, kind: i32) -> f64 { if kind == 0 { t * (2.0 - t) } else { t * (1.4 - 0.4 * t) } }
+fn main() {
+    for kind in 0..2 { for k in 0..26 { for j in 0..9 {
+        let th = k as f64 * 0.05; let s = j as f64 / 8.0; let ds = s / 6.0; let (mut x, mut y) = (0.0f64, 0.0f64);
+        for i in 0..6 { let a = th * psi((i as f64 + 0.5) * ds, kind); x += a.sin(); y += a.cos(); }
+        println!("{:.12} {:.12}", x * ds, y * ds);
+    } } }
+}
+'''
+
+
+def _native40(want):
+    """C and Rust twins of the table (needs gcc / rustc: Kaggle has both, a browser tab has neither).  Returns [(name, 'agrees (max |d| ...)')]"""
+    res = []
+    if EMSCRIPTEN or not CONFIG40.get("NATIVE", True):
+        return res
+    import shutil, subprocess, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, tool, src, ext in (("C", shutil.which("gcc") or shutil.which("cc"), _C40, "c"), ("Rust", shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc"), _RS40, "rs")):
+            try:
+                if not tool or not os.path.exists(tool):
+                    continue
+                p = os.path.join(d, "t40_" + name + "." + ext)
+                open(p, "w").write(src)
+                exe = os.path.join(d, "t40_" + name)
+                cmd = [tool, "-O2", "-o", exe, p, "-lm"] if ext == "c" else [tool, "-O", "-o", exe, p]
+                r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
+                if r.returncode != 0:
+                    continue
+                o = subprocess.run([exe], stdout=subprocess.PIPE, universal_newlines=True, timeout=30).stdout.split()
+                vals = [float(x) for x in o]
+                err = max(abs(a - b) for a, b in zip(vals, want)) if len(vals) == len(want) else 1e9
+                res.append((name, "agrees (max |d| %.1e)" % err if err < 1e-9 else "DISAGREES (%.1e)" % err))
+            except Exception as e:
+                res.append((name, "skipped (%s)" % str(e)[:40]))
+    return res
+
+
+def proof40():
+    if "t" in _PROOF40:
+        return _PROOF40["t"]
+    t0 = time.time()
+    ref = table_py40()
+    engines = ["Python"]
+    notes = []
+    try:
+        import numpy as np
+        t2 = table_np40(np)
+        if len(t2) != len(ref) or max(abs(a - b) for a, b in zip(ref, t2)) > 1e-9:
+            raise ValueError("NumPy disagrees with the Python reference")
+        engines.append("NumPy")
+    except ImportError:
+        pass
+    for name, msg in _native40(ref):
+        notes.append("%s %s" % (name, msg))
+        if msg.startswith("DISAGREES"):
+            raise ValueError("%s twin of the cantilever table disagrees" % name)
+        if msg.startswith("agrees"):
+            engines.append(name)
+    # physical invariants on the reference itself
+    for kind in (0, 1):
+        for k in range(26):
+            prev = -1.0
+            for j in range(9):
+                x, y = _blade40(k * 0.05, j / 8.0, kind)
+                ch = math.hypot(x, y)
+                if ch > j / 8.0 + 1e-9 or ch + 1e-12 < prev:
+                    raise ValueError("cantilever invariant broken (%d,%d,%d)" % (kind, k, j))
+                prev = ch
+    _PROOF40["t"] = (ref, engines, notes, time.time() - t0)
+    return _PROOF40["t"]
+
+
+def waves40(cfg):
+    """three linear gravity waves: (kx, kz, omega, amplitude); omega^2 = g k exactly"""
+    out = []
+    for lam, ang, amp in ((23.0, 0.35, 0.11), (11.5, 1.20, 0.055), (6.2, -0.70, 0.03)):
+        k = 2.0 * math.pi / lam
+        out.append([round(k * math.cos(ang), 9), round(k * math.sin(ang), 9), math.sqrt(9.81 * math.hypot(k * math.cos(ang), k * math.sin(ang))), amp * float(cfg["SWAY"])])
+    return out
+
+
+# ---------------------------------------------------------------------------------- shaders and page module (kept as separate files in the repo; inlined here)
+GLSL_PLANT_VS40 = r'''/* MineKaggle v40 "Lumen" - aquatic plant blade, vertex stage (GLSL ES 1.00).
+   Every blade is a ribbon of 5..14 segments.  The CPU only stores the ROOT, the blade length L, width, yaw, phase and the water depth; ALL motion is analytic
+   (no per-frame upload, no state):
+     1. wave forcing   : three linear gravity waves, dispersion  w^2 = g k  (deep) with the finite-depth orbital excursion
+                         xi(z) = a cosh(k z) / sinh(k h)   (z = height above the bed, h = water depth)
+     2. plant response : transmissibility of a damped single-mode cantilever  H = sqrt(1+(2 zeta r)^2) / sqrt((1-r^2)^2+(2 zeta r)^2),  r = w / w_n,
+                         w_n of a clamped-free strap  ~ 1/L^2  (seagrass),  of a buoyant stipe  ~ sqrt(g b / L)  (kelp)
+     3. + a slow current lean, per-blade turbulence, the swimmer pushing the blades away
+     4. shape          : the tip angle theta is spread along the blade with the tip-loaded cantilever slope  psi(t) = t (2 - t)  and INTEGRATED
+                         (x, y) = L * Integral( sin(theta psi), cos(theta psi) ) ds  by the midpoint rule  =>  the blade length is preserved exactly, a bent blade gets SHORTER in height
+     5. flutter        : strap-like blades shed vortices -> a small travelling lateral wave                                                                  */
+attribute vec3 aRoot;
+attribute vec4 aShape;   /* s (0..1 along the blade), side (-1 / +1), L (m), width (m) */
+attribute vec4 aPar;     /* yaw, phase, water depth at the root (m), kind (0 seagrass, 1 kelp) */
+uniform mat4 uVP;
+uniform vec3 uMO;
+uniform vec3 uCam;
+uniform vec2 uOrg;
+uniform float uTime;
+uniform vec4 uPl;        /* swimmer: x y z, push radius */
+uniform vec3 uCur;       /* current: dir x, dir z, speed (m/s) */
+uniform vec4 uW0;        /* wave: kx, kz, omega, amplitude (m) */
+uniform vec4 uW1;
+uniform vec4 uW2;
+varying vec4 vA;         /* s, side, depth at this vertex, kind */
+varying vec3 vN;
+varying vec3 vP;
+varying vec2 vC;         /* phase, width */
+float cosh_(float x){ return 0.5*(exp(x)+exp(-x)); }
+float sinh_(float x){ return 0.5*(exp(x)-exp(-x)); }
+float tanh_(float x){ float e=exp(2.0*min(x,12.0)); return (e-1.0)/(e+1.0); }
+float psi(float t, float kind){ return kind<0.5 ? t*(2.0-t) : t*(1.4-0.4*t); }
+vec2 sway(vec4 wv, vec2 wp, float h, float zb, float fn){
+  float k=length(wv.xy);
+  vec2 dir=wv.xy/k;
+  float ph=dot(wv.xy,wp)-wv.z*uTime;
+  float ex=wv.w*cosh_(min(k*zb,9.0))/max(sinh_(min(k*h,9.0)),0.05);
+  float r=wv.z/(6.2831853*fn);
+  float z2=0.1225*r*r;
+  float H=sqrt(1.0+4.0*z2)/sqrt((1.0-r*r)*(1.0-r*r)+4.0*z2);
+  H=clamp(H,0.35,2.2);
+  return dir*(ex*H*cos(ph));
+}
+void main(){
+  float s=aShape.x, side=aShape.y, L=aShape.z, Wd=aShape.w;
+  float yaw=aPar.x, ph=aPar.y, dep=aPar.z, kind=aPar.w;
+  vec3 root=aRoot+uMO;
+  vec2 wp=root.xz+uOrg;
+  float fn=kind<0.5 ? clamp(0.62/(L*L),0.20,1.80) : clamp(0.2763/sqrt(L),0.08,0.45);
+  float h=max(dep,0.5);
+  float zb=min(0.5*L,h);
+  vec2 th=(sway(uW0,wp,h,zb,fn)+sway(uW1,wp,h,zb,fn)+sway(uW2,wp,h,zb,fn))*1.5/L;
+  float cur=uCur.z*(0.75+0.25*sin(uTime*0.13+dot(wp,vec2(0.07,0.05))));
+  th+=uCur.xy*cur*(kind<0.5 ? 2.4 : 1.6)*sqrt(L/0.8);
+  th+=vec2(sin(uTime*0.9+ph*3.1),cos(uTime*0.77+ph*2.3))*0.035;
+  vec2 dp=root.xz-uPl.xz;
+  float dl=length(dp);
+  float near=1.0-smoothstep(0.35,max(uPl.w,0.5),dl);
+  float vert=1.0-smoothstep(1.2,3.2,abs(root.y+0.5*min(L,1.5)-uPl.y));
+  th+=(dp/max(dl,0.01))*near*vert*0.95;
+  float tm=length(th);
+  float tt=1.25*tanh_(tm/1.25);
+  vec2 dir=tm>0.0001 ? th/tm : vec2(1.0,0.0);
+  float ds=s/6.0;
+  float ix=0.0, iy=0.0;
+  for(int i=0;i<6;i++){
+    float tq=(float(i)+0.5)*ds;
+    float a=tt*psi(tq,kind);
+    ix+=sin(a); iy+=cos(a);
+  }
+  float hx=ix*ds*L, hy=iy*ds*L;
+  float aS=tt*psi(s,kind);
+  vec3 T=vec3(dir.x*sin(aS),cos(aS),dir.y*sin(aS));
+  float fl=0.03*L*s*s*sin(6.2831853*(1.1*s*(1.0+0.3*L)-0.85*uTime*(0.6+tm))+ph)*(0.25+min(tt,0.9));
+  vec2 pd=vec2(-dir.y,dir.x);
+  vec3 P=root+vec3(dir.x*hx+pd.x*fl,hy,dir.y*hx+pd.y*fl);
+  float yaw2=yaw+0.8*s*sin(ph*1.3)+fl*2.0/L;
+  vec3 w0=vec3(cos(yaw2),0.0,sin(yaw2));
+  vec3 w=w0-T*dot(w0,T);
+  float wl=length(w);
+  w=wl>0.2 ? w/wl : normalize(cross(vec3(0.0,1.0,0.0),T)+vec3(0.0001,0.0,0.0));
+  vec3 nrm=normalize(cross(T,w));
+  float wd;
+  if(kind<0.5){ wd=Wd*(1.0-0.5*s)*(1.0-0.9*pow(s,7.0)); }
+  else { wd=Wd*mix(0.28,0.5+0.5*sin(s*L*2.2+ph),smoothstep(0.06,0.3,s))*(1.0-0.85*pow(s,9.0)); }
+  vec3 V=normalize(uCam-P);
+  wd*=1.0+0.35*(1.0-abs(dot(nrm,V)));
+  P+=w*side*wd*0.5;
+  vA=vec4(s,side,max(dep-(P.y-root.y),0.0),kind);
+  vN=nrm;
+  vP=P;
+  vC=vec2(ph,wd);
+  gl_Position=uVP*vec4(P,1.0);
+}
+'''
+
+GLSL_PLANT_FS40 = r'''/* MineKaggle v40 "Lumen" - aquatic plant blade, fragment stage (GLSL ES 1.00).
+   Light model: sun attenuated by Beer-Lambert down to the depth of THIS fragment (per channel K from the same spectral table as the v39 fog),
+   wave-focused caustic shimmer that fades with depth, leaf translucency (a thin blade passes ~55 % of the sun to its back side),
+   a back-lit glow when the sun is behind the leaf, contact darkening at the root, per-channel fog identical in form to the v39 world fog. */
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec4 vA;
+varying vec3 vN;
+varying vec3 vP;
+varying vec2 vC;
+uniform vec3 uCam, uSunDir, uSunCol, uAmb, uFog, uK;
+uniform vec2 uFogR;
+uniform float uSunI, uUnder, uTime;
+void main(){
+  float s=vA.x, side=vA.y, dv=vA.z, kind=vA.w;
+  vec3 N=normalize(vN);
+  vec3 Vv=uCam-vP;
+  float dist=length(Vv);
+  vec3 V=Vv/max(dist,0.0001);
+  if(dot(N,V)<0.0) N=-N;
+  float ph=vC.x;
+  float rv=fract(sin(ph*12.9898)*43758.5453);
+  vec3 cRoot, cMid, cTip;
+  if(kind<0.5){
+    cRoot=vec3(0.60,0.72,0.40); cMid=mix(vec3(0.10,0.46,0.13),vec3(0.05,0.40,0.22),rv); cTip=vec3(0.36,0.58,0.12);
+  } else {
+    cRoot=vec3(0.30,0.24,0.07); cMid=vec3(0.40,0.32,0.07); cTip=vec3(0.64,0.52,0.13);
+  }
+  vec3 alb=mix(cRoot,cMid,smoothstep(0.0,0.25,s));
+  alb=mix(alb,cTip,smoothstep(0.55,1.0,s));
+  alb*=1.0-0.20*smoothstep(0.14,0.0,abs(side))-0.07*(0.5+0.5*cos(side*14.0));
+  float sp=fract(sin(dot(floor(vec2(side*3.0+ph,s*24.0)),vec2(12.9898,78.233)))*43758.5453);
+  alb=mix(alb,alb*vec3(1.25,1.12,0.80),step(0.93,sp)*0.5);
+  float ndl=dot(N,uSunDir);
+  float cy=max(uSunDir.y,0.12);
+  vec3 trans=exp(-uK*dv/cy);
+  vec2 q=vP.xz*1.7;
+  float cc=(0.5+0.5*sin(q.x*1.9+uTime*1.3+sin(q.y*1.7-uTime*0.9)*1.4))*(0.5+0.5*sin(q.y*2.3-uTime*1.1+sin(q.x*1.3+uTime*0.7)));
+  float caus=mix(1.0,0.45+1.6*cc*cc,exp(-dv*0.35));
+  vec3 dif=uSunCol*uSunI*trans*caus*(max(ndl,0.0)*0.75+max(-ndl,0.0)*0.55);
+  vec3 amb=uAmb*exp(-uK*dv*0.45);
+  float ao=mix(0.42,1.0,smoothstep(0.0,0.30,s));
+  vec3 c=alb*(dif+amb*(0.75+0.25*N.y))*ao;
+  float back=pow(max(dot(-V,uSunDir),0.0),4.0)*uSunI;
+  c+=alb*uSunCol*trans*back*0.30;
+  if(uUnder>0.5){
+    c=mix(c,uFog,1.0-exp(-uK*dist));
+  } else {
+    float fg=clamp((dist-uFogR.x)/max(uFogR.y-uFogR.x,1.0),0.0,1.0);
+    c=mix(c,uFog,fg*fg);
+  }
+  gl_FragColor=vec4(c,1.0);
+}
+'''
+
+MK40_JS = r'''/* ---- 24_lumen40.js : MineKaggle v40 "Lumen" - shoals that rise out of the sea, sea-grass and kelp that move by the physics of a cantilever in waves ----
+   Additive and transactional like v22 .. v39: Python anchors are exact-once, this module owns every GL object, every number it uses is proved by the cell
+   (cantilever table: Python / NumPy / C / Rust) and re-proved by the page before it switches anything on.  Any doubt => MK40.on = false and the v39 picture is drawn.
+   1 shoal   : sand bars and dirt cores rise from the shallow sea floor; the crests break the surface as sand banks and small grass islets.  Pure function of (x, z, floor height)
+               => identical on both sides of a chunk border, deterministic, saves keep working (player edits are laid over the generated chunk exactly as before).
+   2 plants  : sea-grass meadows and kelp on sand / dirt under water.  Geometry is static (one buffer per chunk), motion is analytic in the vertex shader.
+   3 audit   : cantilever table == cell table, blades keep their length, shoal columns are solid from the old floor, the sea above is untouched, seams match.
+   Alt+F10 = A/B against v39.   Alt+Shift+F10 = shoals on / off for the next world load.                                                                 */
+(function () {
+  'use strict';
+  const W = window;
+  const DATA = /*__MK40_DATA__*/null;
+  const MK = W.MK40 = {on: false, user: true, shoalOn: false, err: 0, why: '', stats: {blades: 0, chunks: 0, cols: 0, draws: 0, shoal: 0}, report: {ok: false, features: []}};
+  if (!DATA || !DATA.enabled) { MK.why = 'no data'; return; }
+  const CFG = DATA.cfg;
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* blocked */ } }
+  };
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2200); } catch (e) { /* HUD not ready */ } };
+  MK.user = store.get('mk40.lumen') !== '0';
+  MK.fail = function (e, where) {
+    MK.err++; try { console.warn('[v40 Lumen]', where || '', e); } catch (x) { /* console */ }
+    if (MK.err >= 4 && MK.on) { MK.on = false; MK.shoalOn = false; MK.why = 'switched off after 4 errors (v39 picture)'; }
+  };
+  const SEA = (typeof MKGEN !== 'undefined' && MKGEN.SEA) ? MKGEN.SEA : 22;
+  const BL = {AIR: 0, DIRT: 3, WATER: 7, FLOW: 8, SAND: 9, GRAVEL: 10, GRASS: 2, ICE: 18};
+  const isW = id => id === BL.WATER || id === BL.FLOW;
+  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+  /* ------------------------------------------------------------------ deterministic hash / value noise */
+  const h32 = (a, b, c) => {
+    let h = Math.imul(a | 0, 0x27d4eb2d) ^ Math.imul(b | 0, 0x165667b1) ^ Math.imul(c | 0, 0x9e3779b1);
+    h ^= h >>> 15; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+    return h >>> 0;
+  };
+  const rnd = (a, b, c) => h32(a, b, c) / 4294967296;
+  const vnoise = (x, z, s) => {
+    const x0 = Math.floor(x), z0 = Math.floor(z), fx = x - x0, fz = z - z0, u = fx * fx * (3 - 2 * fx), v = fz * fz * (3 - 2 * fz);
+    const a = rnd(x0, z0, s), b = rnd(x0 + 1, z0, s), c = rnd(x0, z0 + 1, s), d = rnd(x0 + 1, z0 + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  };
+
+  /* ------------------------------------------------------------------ 1 shoal: the sea floor rises where a smooth field is high and the water is shallow */
+  const shoalField = (x, z, sv) => 0.64 * vnoise(x / 19, z / 19, 4001 + sv) + 0.30 * vnoise(x / 8.5 + 31.7, z / 8.5 - 12.3, 4002 + sv) + 0.06 * vnoise(x / 3.6, z / 3.6, 4003 + sv);
+  /* new floor height (>= ih) of the column (x, z) whose generated floor is ih (< SEA) */
+  const shoalTop = (x, z, ih, sv) => {
+    const depth = SEA - ih;
+    if (depth < 1 || depth > CFG.shoalDepth) return ih;
+    const t = smooth(CFG.shoalLo, CFG.shoalHi, shoalField(x, z, sv));
+    if (t <= 0) return ih;
+    const wd = smooth(CFG.shoalDepth, 3, depth);
+    let top = ih + Math.floor((depth + 1.9) * t * wd + 0.3);
+    if (top > SEA + 2) top = SEA + 2;
+    return top < ih ? ih : top;
+  };
+  const islet = (x, z, sv) => vnoise(x / 5.5 + 7.1, z / 5.5 + 3.3, 4004 + sv) > 0.42;
+  MK.shape = function (seed, gcx, gcz, d) {
+    if (!MK.on || !MK.shoalOn || !d || !d.blocks || !d.biomes) return d;
+    try {
+      const blocks = d.blocks, bio = d.biomes, sv = (seed | 0) & 0xffff;
+      let nb = null, changed = 0;
+      for (let lx = 0; lx < 16; lx++) {
+        for (let lz = 0; lz < 16; lz++) {
+          if (bio[lx * 16 + lz] !== 0) continue;
+          const base = lx * 1024 + lz * 64;
+          let y = SEA + 1;
+          while (y > 0) { const b = blocks[base + y - 1]; if (b === BL.AIR || isW(b) || b === BL.ICE) y--; else break; }
+          const ih = y - 1;
+          if (ih < 3 || ih >= SEA) continue;
+          const g = blocks[base + ih];
+          if (g !== BL.SAND && g !== BL.GRAVEL && g !== BL.DIRT) continue;
+          let clear = true;
+          for (let q = ih + 1; q <= SEA; q++) { const b = blocks[base + q]; if (!isW(b) && !(q === SEA && b === BL.ICE)) { clear = false; break; } }
+          if (!clear || blocks[base + SEA + 1] !== BL.AIR) continue;
+          const x = gcx * 16 + lx, z = gcz * 16 + lz, top = shoalTop(x, z, ih, sv);
+          if (top <= ih) continue;
+          if (!nb) nb = blocks.slice();
+          const grass = top >= SEA + 2 && islet(x, z, sv);
+          for (let q = ih + 1; q <= top; q++) {
+            nb[base + q] = q === top ? (grass ? BL.GRASS : BL.SAND) : (q >= top - 1 && !grass ? BL.SAND : BL.DIRT);
+          }
+          if (top < SEA + 2) { for (let q = top + 1; q <= SEA + 1 && q < 64; q++) if (nb[base + q] === BL.ICE) nb[base + q] = BL.AIR; }
+          changed++;
+        }
+      }
+      if (!nb) return d;
+      MK.stats.shoal += changed;
+      return Object.assign({}, d, {blocks: nb});
+    } catch (e) { MK.fail(e, 'shape'); return d; }
+  };
+
+  /* ------------------------------------------------------------------ 2 plants: static ribbons, one buffer per chunk (11 floats / vertex) */
+  const FL = 11;
+  const mkBuf = () => ({a: new Float32Array(1 << 15), n: 0});
+  const put = (bf, v) => {
+    if (bf.n + FL > bf.a.length) { const t = new Float32Array(bf.a.length * 2); t.set(bf.a); bf.a = t; }
+    for (let i = 0; i < FL; i++) bf.a[bf.n + i] = v[i];
+    bf.n += FL;
+  };
+  const blade = (bf, rx, ry, rz, L, Wd, yaw, ph, dep, kind, segs) => {
+    const v0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const vert = (k, side) => {
+      v0[0] = rx; v0[1] = ry; v0[2] = rz; v0[3] = k / segs; v0[4] = side; v0[5] = L; v0[6] = Wd; v0[7] = yaw; v0[8] = ph; v0[9] = dep; v0[10] = kind;
+      put(bf, v0);
+    };
+    for (let k = 0; k < segs; k++) {
+      vert(k, -1); vert(k, 1); vert(k + 1, -1);
+      vert(k, 1); vert(k + 1, 1); vert(k + 1, -1);
+    }
+  };
+  /* all plants of one chunk; (cx, cz) are window chunk coordinates, the world coordinates for hashing are window + origin */
+  const buildPlants = (w, cx, cz) => {
+    const bf = mkBuf(); let blades = 0, cols = 0;
+    const ox = w.ox | 0, oz = w.oz | 0, ytop = Math.min((w.ny || 64) - 1, SEA + 6);
+    for (let lx = 0; lx < 16; lx++) {
+      for (let lz = 0; lz < 16; lz++) {
+        const X = cx * 16 + lx, Z = cz * 16 + lz, gx = X + ox, gz = Z + oz;
+        let depth = 0, gy = -1, gb = 0;
+        for (let y = ytop; y > 0; y--) {
+          const b = w.get(X, y, Z);
+          if (isW(b)) { depth++; continue; }
+          if (b === BL.AIR) { if (depth > 0) break; continue; }
+          if (depth > 0) { gy = y; gb = b; }
+          break;
+        }
+        if (gy < 0 || depth < 1) continue;
+        if (gb !== BL.SAND && gb !== BL.DIRT && gb !== BL.GRAVEL && gb !== BL.GRASS) continue;
+        const m = vnoise(gx / 7.5, gz / 7.5, 91) * 0.7 + vnoise(gx / 3.1, gz / 3.1, 92) * 0.3;
+        const dens = smooth(CFG.meadowLo, CFG.meadowHi, m) * CFG.density;
+        if (rnd(gx, gz, 1) > dens * 0.9) continue;
+        const dm = depth - 0.12, ry = gy + 1 - 0.03;
+        const kelp = depth >= 4 && rnd(gx, gz, 7) < 0.34 * smooth(3, 8, depth);
+        if (gb === BL.GRAVEL && !kelp) continue;
+        cols++;
+        const lxm = lx, lzm = lz;
+        if (kelp) {
+          const nf = 1 + (rnd(gx, gz, 8) < 0.5 ? 1 : 0);
+          for (let i = 0; i < nf; i++) {
+            const L = Math.max(1.2, Math.min(dm - 0.45, 3 + rnd(gx, gz, 20 + i) * 7));
+            const segs = Math.max(6, Math.min(14, Math.round(L * 1.5)));
+            blade(bf, lxm + 0.5 + (rnd(gx, gz, 30 + i) - 0.5) * 0.5, ry, lzm + 0.5 + (rnd(gx, gz, 40 + i) - 0.5) * 0.5, L, 0.20 + 0.06 * rnd(gx, gz, 50 + i),
+                  rnd(gx, gz, 60 + i) * 6.2831853, rnd(gx, gz, 70 + i) * 6.2831853, dm, 1, segs);
+            blades++;
+          }
+        } else {
+          const nb = 3 + Math.floor(rnd(gx, gz, 9) * 3);
+          for (let i = 0; i < nb; i++) {
+            const L0 = (0.55 + rnd(gx, gz, 100 + i) * 0.75) * (1 + 0.12 * Math.min(depth, 5));
+            const L = Math.max(0.3, Math.min(L0, dm - 0.25));
+            blade(bf, lxm + 0.5 + (rnd(gx, gz, 110 + i) - 0.5) * 0.8, ry, lzm + 0.5 + (rnd(gx, gz, 120 + i) - 0.5) * 0.8, L, 0.085 + 0.05 * rnd(gx, gz, 130 + i),
+                  rnd(gx, gz, 140 + i) * 6.2831853, rnd(gx, gz, 150 + i) * 6.2831853, dm, 0, 5);
+            blades++;
+          }
+        }
+      }
+    }
+    return {data: bf.n ? bf.a.subarray(0, bf.n) : null, blades, cols};
+  };
+  const ents = new Map();
+  MK.plants = function (r, c, cx, cz) {
+    if (!MK.on || !CFG.plants) return;
+    const gl = r.gl, res = buildPlants(r.w, cx, cz);
+    let e = ents.get(c);
+    if (!res.data) { if (e) e.n = 0; return; }
+    if (!e) { e = {vb: gl.createBuffer(), n: 0, bl: 0}; ents.set(c, e); }
+    gl.bindBuffer(gl.ARRAY_BUFFER, e.vb); gl.bufferData(gl.ARRAY_BUFFER, res.data, gl.STATIC_DRAW);
+    e.n = res.data.length / FL; MK.stats.blades += res.blades - e.bl; e.bl = res.blades; MK.stats.chunks++; MK.stats.cols += res.cols;
+  };
+
+  const mkProg = (gl, vs, fs, attrs) => {
+    const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(o)); return o; };
+    const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(p));
+    p.u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); p.u[a.name] = gl.getUniformLocation(p, a.name); }
+    return p;
+  };
+  let prog = null, sweep = 0;
+  /* called by the renderer between the opaque pass and the entities (state: depth test on, cull on, blend off, no vertex attribute enabled) */
+  MK.draw = function (r, vis, vp, eye, fr, sp, sunI, sunCol, dayMul, fog, fogR) {
+    if (!MK.on || !CFG.plants || !ents.size) return;
+    const gl = r.gl;
+    if (!prog) { prog = mkProg(gl, DATA.glsl.vs, DATA.glsl.fs, ['aRoot', 'aShape', 'aPar']); }
+    if ((++sweep & 255) === 0) {
+      const live = new Set(r.chunks);
+      for (const [c, e] of ents) if (!live.has(c)) { gl.deleteBuffer(e.vb); ents.delete(c); }
+    }
+    const under = fr.under === 'water', U = prog.u, R2 = CFG.range * CFG.range;
+    gl.useProgram(prog);
+    gl.uniformMatrix4fv(U.uVP, false, vp);
+    gl.uniform3f(U.uCam, eye[0], eye[1], eye[2]); gl.uniform2f(U.uOrg, r.w.ox, r.w.oz); gl.uniform1f(U.uTime, fr.time);
+    gl.uniform4f(U.uPl, eye[0], eye[1] - 0.9, eye[2], 1.6);
+    gl.uniform3f(U.uCur, DATA.cur[0], DATA.cur[1], DATA.cur[2]);
+    gl.uniform4f(U.uW0, DATA.waves[0][0], DATA.waves[0][1], DATA.waves[0][2], DATA.waves[0][3]);
+    gl.uniform4f(U.uW1, DATA.waves[1][0], DATA.waves[1][1], DATA.waves[1][2], DATA.waves[1][3]);
+    gl.uniform4f(U.uW2, DATA.waves[2][0], DATA.waves[2][1], DATA.waves[2][2], DATA.waves[2][3]);
+    gl.uniform3f(U.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(U.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(U.uSunI, sunI);
+    const am = under ? 0.9 : 0.55;
+    gl.uniform3f(U.uAmb, (fog[0] * am + 0.03) * dayMul, (fog[1] * am + 0.05) * dayMul, (fog[2] * am + 0.07) * dayMul);
+    gl.uniform3f(U.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(U.uFogR, fogR[0], fogR[1]);
+    gl.uniform3f(U.uK, DATA.k[0], DATA.k[1], DATA.k[2]); gl.uniform1f(U.uUnder, under ? 1 : 0);
+    gl.disable(gl.CULL_FACE);
+    for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i);
+    let n = 0;
+    for (const c of vis) {
+      const e = ents.get(c); if (!e || !e.n || c.d > R2) continue;
+      gl.uniform3f(U.uMO, c.cx * 16, 0, c.cz * 16);
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.vb);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 44, 0); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 44, 12); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 44, 28);
+      gl.drawArrays(gl.TRIANGLES, 0, e.n); n++;
+    }
+    for (let i = 0; i < 3; i++) gl.disableVertexAttribArray(i);
+    gl.enable(gl.CULL_FACE);
+    MK.stats.draws = n;
+  };
+
+  /* ------------------------------------------------------------------ the cantilever kernel (same algorithm as the vertex shader, as in the C / Rust / Python twins) */
+  const psi = (t, kind) => kind < 0.5 ? t * (2 - t) : t * (1.4 - 0.4 * t);
+  const blade2d = (theta, s, kind) => {
+    const ds = s / 6; let x = 0, y = 0;
+    for (let i = 0; i < 6; i++) { const a = theta * psi((i + 0.5) * ds, kind); x += Math.sin(a); y += Math.cos(a); }
+    return [x * ds, y * ds];
+  };
+  const bladeTable = () => {
+    const out = [];
+    for (let kind = 0; kind < 2; kind++) for (let k = 0; k <= 25; k++) for (let j = 0; j <= 8; j++) { const p = blade2d(k * 0.05, j / 8, kind); out.push(p[0], p[1]); }
+    return out;
+  };
+  MK._t = {shoalTop, shoalField, buildPlants, bladeTable, blade2d, h32, vnoise};
+
+  /* ------------------------------------------------------------------ 3 audit (decides at start-up) */
+  const audit = () => {
+    const why = [], rep = MK.report;
+    try {
+      const t = bladeTable(), ref = DATA.table; let worst = 0;
+      if (!ref || ref.length !== t.length) why.push('table size');
+      else for (let i = 0; i < t.length; i++) worst = Math.max(worst, Math.abs(t[i] - ref[i]));
+      rep.tableErr = worst; if (!(worst < 1e-6)) why.push('cantilever table differs from the cell by ' + worst);
+      for (let kind = 0; kind < 2; kind++) for (let k = 0; k <= 25; k++) {
+        let prev = -1;
+        for (let j = 0; j <= 8; j++) {
+          const p = blade2d(k * 0.05, j / 8, kind), ch = Math.hypot(p[0], p[1]);
+          if (ch > j / 8 + 1e-9) why.push('chord longer than the arc (' + kind + ',' + k + ',' + j + ')');
+          if (ch + 1e-12 < prev) why.push('chord not monotone');
+          prev = ch;
+        }
+        const tip = blade2d(k * 0.05, 1, kind);
+        if (k > 0 && !(tip[1] < 1 - 1e-9)) why.push('a bent blade must be shorter in height');
+        if (k === 0 && Math.abs(tip[1] - 1) > 1e-12) why.push('rest pose is not straight');
+      }
+      const wv = DATA.waves;
+      for (const q of wv) { const k = Math.hypot(q[0], q[1]); if (Math.abs(q[2] * q[2] - 9.81 * k) > 1e-6 * 9.81 * k) why.push('dispersion w^2 = g k violated'); }
+    } catch (e) { why.push('table: ' + e); }
+    try {                                                   /* shoal: solid from the old floor, sea above untouched, deterministic, seams */
+      const mk = () => { const b = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { const base = q * 64; b[base] = 6; for (let y = 1; y <= 17; y++) b[base + y] = 1; b[base + 18] = BL.SAND; for (let y = 19; y <= SEA; y++) b[base + y] = BL.WATER; } return {blocks: b, biomes: bi}; };
+      const was = [MK.on, MK.shoalOn]; MK.on = true; MK.shoalOn = true;
+      let raised = 0, bad = '';
+      try {
+        for (let t = 0; t < 40 && !bad; t++) {
+          const d = mk(), a = MK.shape(1234, t * 5 - 60, 77 - t * 3, d), b2 = MK.shape(1234, t * 5 - 60, 77 - t * 3, mk());
+          if (a === d) continue;
+          for (let i = 0; i < a.blocks.length; i++) if (a.blocks[i] !== b2.blocks[i]) { bad = 'not deterministic'; break; }
+          for (let col = 0; col < 256 && !bad; col++) {
+            const base = col * 64; let top = 18;
+            for (let y = 19; y < 64; y++) if (a.blocks[base + y] !== BL.AIR && a.blocks[base + y] !== BL.WATER) top = y;
+            for (let y = 1; y <= top && !bad; y++) if (a.blocks[base + y] === BL.AIR || a.blocks[base + y] === BL.WATER) bad = 'hole under the shoal';
+            for (let y = top + 1; y <= SEA && !bad; y++) if (a.blocks[base + y] !== BL.WATER) bad = 'sea above the shoal changed';
+            if (top > 18) raised++;
+            if (top > SEA + 2) bad = 'shoal too high';
+          }
+        }
+        const sv = 1234; let jump = 0;
+        for (let x = -40; x < 40; x++) for (let z = -40; z < 40; z++) { const a = shoalTop(x, z, 18, sv), b = shoalTop(x + 1, z, 18, sv), c2 = shoalTop(x, z + 1, 18, sv); jump = Math.max(jump, Math.abs(a - b), Math.abs(a - c2)); }
+        rep.shoalJump = jump; if (jump > 3) bad = bad || ('shoal slope ' + jump);
+      } finally { MK.on = was[0]; MK.shoalOn = was[1]; }
+      rep.shoalCols = raised; if (bad) why.push('shoal: ' + bad);
+    } catch (e) { why.push('shoal: ' + e); }
+    try {                                                   /* plants: built only over water, finite floats, lengths as asked */
+      const fake = {ox: 5, oz: -3, ny: 64, get: (x, y, z) => (x < 0 || z < 0 || x > 31 || z > 31) ? 0 : y < 15 ? 1 : y === 15 ? BL.SAND : y <= SEA ? BL.WATER : 0};
+      const res = buildPlants(fake, 0, 0);
+      rep.blades = res.blades;
+      if (res.data) {
+        for (let i = 0; i < res.data.length; i++) if (!isFinite(res.data[i])) { why.push('non finite vertex'); break; }
+        for (let i = 0; i < res.data.length; i += FL) { if (res.data[i + 1] < 15.9 || res.data[i + 1] > 16.1) { why.push('plant root off the floor'); break; } if (res.data[i + 5] > res.data[i + 9] + 1e-6) { why.push('blade longer than the water is deep'); break; } }
+      } else why.push('no plant on a flooded flat');
+    } catch (e) { why.push('plants: ' + e); }
+    rep.ok = !why.length; rep.why = why.join('; ');
+    return rep.ok;
+  };
+  let okA = false; try { okA = audit(); } catch (e) { MK.report.why = String(e); }
+  if (okA) {
+    MK.on = MK.user; MK.shoalOn = CFG.shoal && store.get('mk40.shoal') !== '0';
+    MK.report.features = ['plants (' + MK.report.blades + ' blades on the audit flat)', 'cantilever table err ' + MK.report.tableErr.toExponential(1), 'shoal columns ' + MK.report.shoalCols, 'max shoal slope ' + MK.report.shoalJump];
+  } else { MK.why = 'page audit failed: ' + MK.report.why; }
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F10' || !e.altKey) return; e.preventDefault();
+    if (e.shiftKey) { const on = store.get('mk40.shoal') === '0'; store.set('mk40.shoal', on ? '1' : '0'); toast('v40 shoals ' + (on ? 'ON' : 'OFF') + ' (next world load)', 2600); return; }
+    MK.user = !MK.user; MK.on = MK.user && okA && MK.err < 4; store.set('mk40.lumen', MK.user ? '1' : '0');
+    toast(MK.on ? 'v40 Lumen: living sea floor' : 'v39 water (A/B)', 2200);
+  });
+  try { console.info('[v40 Lumen]', MK.on ? 'on' : 'off', MK.why, MK.report); } catch (e) { /* console */ }
+})();
+'''
+
+# the three v39 shader edits (each exact-once; a missing anchor skips only that edit)
+_FIN40_ANCHOR = "  gl_FragColor=vec4(col,1.0);\n}\n"
+_FIN40_BODY = r'''  { /* v40 Lumen: contrast-adaptive sharpening (the amount follows the local contrast: no halos), dehaze, eye adaptation while surfacing */
+    float uw40=clamp(uQ.x,0.0,1.0);
+    if(uw40>0.01){
+      vec2 tx40=vUv/gl_FragCoord.xy;
+      vec3 cN=tap(uv+vec2(0.0,tx40.y)); vec3 cS=tap(uv-vec2(0.0,tx40.y)); vec3 cE=tap(uv+vec2(tx40.x,0.0)); vec3 cW=tap(uv-vec2(tx40.x,0.0)); vec3 cC=tap(uv);
+      vec3 mn=min(min(cN,cS),min(min(cE,cW),cC));
+      vec3 mx=max(max(cN,cS),max(max(cE,cW),cC));
+      vec3 amp=sqrt(clamp(min(mn,vec3(1.0)-mx)/max(mx,vec3(0.001)),0.0,1.0));
+      vec3 wgt=amp*(-1.0/mix(8.0,5.0,@SHARP@));
+      vec3 shp=(cC+(cN+cS+cE+cW)*wgt)/(vec3(1.0)+4.0*wgt);
+      float still40=1.0-smoothstep(0.004,0.03,vl);
+      col=mix(col,max(shp,vec3(0.0)),uw40*still40*0.85);
+      float lu40=dot(col,vec3(0.299,0.587,0.114));
+      col=lu40+(col-lu40)*(1.0+0.12*uw40);
+      col=mix(col,col*col*(3.0-2.0*col),0.10*uw40);
+    }
+    if(film>0.003){ float ad40=smoothstep(0.0,0.35,film)*(1.0-smoothstep(0.55,1.0,film)); col=mix(col,col*1.10+vec3(0.010,0.013,0.016),ad40*0.8); }
+  }
+'''
+_VOL40 = (("return clamp(0.82+0.40*a+0.34*b+0.22*c,0.04,1.8);", "return pow(clamp(0.82+0.40*a+0.34*b+0.22*c,0.04,1.8),1.4)*1.12;", "shaft contrast"),
+          ("float ci=clamp((f-0.55)*0.5,0.0,2.6);", "float ci=clamp((f-0.50)*0.62,0.0,3.0);", "caustic focus"))
+
+
+def _glsl40(ns17, items):
+    """glslangValidator on [(name, stage, text)]; True = accepted, None = tool unavailable (e.g. a browser tab); raises ValueError on rejection"""
+    if EMSCRIPTEN or not CONFIG31.get("VALIDATE", True):
+        return None
+    try:
+        import tempfile, subprocess
+        tool = ns17["glslang"]()
+        if not tool:
+            return None
+        bad = []
+        with tempfile.TemporaryDirectory() as d:
+            for name, stage, text in items:
+                p = os.path.join(d, name + "." + ("frag" if stage == "frag" else "vert"))
+                open(p, "w", encoding="utf-8").write("#version 100\n" + text)
+                r = subprocess.run([tool, "-S", stage, p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=90)
+                if r.returncode != 0:
+                    bad.append("%s: %s" % (name, r.stdout.strip()[-300:]))
+        if bad:
+            raise ValueError("glslangValidator rejects: " + " | ".join(bad))
+        return True
+    except ValueError:
+        raise
+    except Exception as e:
+        say("v40 GLSL proof skipped (%s)" % str(e)[:100])
+        return None
+
+
+def prep40(ns17):
+    """before the v39 transform runs: clearer water parameters + the three shader edits (all validated, all reversible)"""
+    if _PREP40["done"] or not CONFIG40.get("ENABLED", True) or not CONFIG40.get("LUMEN", True):
+        return
+    _PREP40["done"] = True
+    keep = (dict((k, CONFIG39[k]) for k in ("CLARITY", "SHAFT_GAIN", "CAUSTIC_GAIN", "STEPS")), GLSL_VOL39, GLSL_FIN39, dict(_GLSL_ALL39))
+    notes = []
+    try:
+        CONFIG39["CLARITY"] = float(CONFIG40["CLARITY"])
+        CONFIG39["SHAFT_GAIN"] = float(CONFIG40["SHAFT_GAIN"])
+        CONFIG39["CAUSTIC_GAIN"] = float(CONFIG40["CAUSTIC_GAIN"])
+        CONFIG39["STEPS"] = max(4, min(16, int(CONFIG40["STEPS"])))
+        vol, fin = GLSL_VOL39, GLSL_FIN39
+        for a, b, what in _VOL40:
+            if vol.count(a) == 1:
+                vol = vol.replace(a, b)
+                notes.append(what)
+        if fin.count(_FIN40_ANCHOR) == 1:
+            fin = fin.replace(_FIN40_ANCHOR, _FIN40_BODY.replace("@SHARP@", repr(float(max(0.0, min(1.0, CONFIG40["SHARP"]))))) + _FIN40_ANCHOR)
+            notes.append("underwater sharpen + dehaze + eye adaptation")
+        g = globals()
+        g["GLSL_VOL39"], g["GLSL_FIN39"] = vol, fin
+        _GLSL_ALL39["vol"], _GLSL_ALL39["fin"] = vol, fin
+        _glsl40(ns17, (("vol40", "frag", vol), ("fin40", "frag", fin)))
+        _PREP40["notes"] = notes
+    except Exception as exc:
+        g = globals()
+        for k, v in keep[0].items():
+            CONFIG39[k] = v
+        g["GLSL_VOL39"], g["GLSL_FIN39"] = keep[1], keep[2]
+        _GLSL_ALL39.clear()
+        _GLSL_ALL39.update(keep[3])
+        _PREP40["notes"] = []
+        say("v40 water edits not applied (%s) -> v39 shaders and parameters unchanged" % str(exc)[:220])
+
+
+# ---------------------------------------------------------------------------------- exact-once anchors on the v39 page core
+_A40_INSTALL = "w.installChunk(it.lx, it.lz, it.d); this.done.delete(it.k);"
+_A40_MESH = "    this.stats.meshed++;\n  }\n  nbReady(cx, cz)"
+_A40_DRAW = "    // entities + outline\n    p = this.pEnt; gl.useProgram(p); this.ent = p; const E = p.u;"
+_A40_JS = "\nboot();\n"
+
+
+def transform40(original, cfg, ns17=None):
+    s = original
+    parts = []
+    for a, what in ((_A40_INSTALL, "chunk install"), (_A40_MESH, "buildChunk end"), (_A40_DRAW, "entity pass"), (_A40_JS, "boot")):
+        n = s.count(a)
+        if n != 1:
+            raise ValueError("anchor %s found x%d, wanted 1 (core changed) - refusing partial patch" % (what, n))
+    if "MK39 = {on:" not in s:
+        raise ValueError("the v39 Abyss layer is not in the page (nothing to build on)")
+    ref, engines, notes, secs = proof40()
+    k = optics39(CONFIG39)
+    data = {"enabled": True, "k": [round(x, 5) for x in k], "waves": waves40(cfg),
+            "cur": [round(math.cos(0.6), 6), round(math.sin(0.6), 6), float(cfg["CURRENT"])],
+            "table": [round(x, 12) for x in ref],
+            "glsl": {"vs": GLSL_PLANT_VS40, "fs": GLSL_PLANT_FS40},
+            "cfg": {"plants": bool(cfg["PLANTS"]), "shoal": bool(cfg["SHOAL"]), "density": float(cfg["DENSITY"]), "range": float(cfg["RANGE"]),
+                    "shoalDepth": int(cfg["SHOAL_DEPTH"]), "shoalLo": float(cfg["SHOAL_LO"]), "shoalHi": float(cfg["SHOAL_HI"]),
+                    "meadowLo": 0.40, "meadowHi": 0.62}}
+    js = MK40_JS.replace("/*__MK40_DATA__*/null", json.dumps(data, separators=(",", ":")).replace("</", "<\\/"), 1)
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js:
+        raise ValueError("module text unsafe for embedding")
+    if cfg.get("SHOAL", True):
+        s = s.replace(_A40_INSTALL, "w.installChunk(it.lx, it.lz, (window.MK40 && MK40.shape) ? MK40.shape(this.seed, it.gcx, it.gcz, it.d) : it.d); this.done.delete(it.k);", 1)
+        parts.append("shoal hook")
+    if cfg.get("PLANTS", True):
+        s = s.replace(_A40_MESH, "    if (window.MK40 && MK40.on) { try { MK40.plants(this, c, cx, cz); } catch (e40) { MK40.fail(e40, 'plants'); } }\n" + _A40_MESH, 1)
+        s = s.replace(_A40_DRAW, "    if (window.MK40 && MK40.on) { try { MK40.draw(this, vis, vp, eye, fr, sp, sunI, sunCol, dayMul, fog, fogR); } catch (e40) { MK40.fail(e40, 'draw'); try { gl.enable(gl.CULL_FACE); for (let i40 = 0; i40 < 3; i40++) gl.disableVertexAttribArray(i40); } catch (x40) { /* gl state */ } } }\n" + _A40_DRAW, 1)
+        parts.append("plant mesh + draw hooks")
+    s = s.replace(_A40_JS, "\n" + js + "\nboot();\n", 1)
+    parts.append("module")
+    return s, parts, (engines, notes, secs)
+
+
+def _plant_proof40(ns17):
+    return _glsl40(ns17, (("plantVs", "vert", GLSL_PLANT_VS40), ("plantFs", "frag", GLSL_PLANT_FS40)))
+
+
+_PREV_PATCH_FOR_40 = patch_core18
+
+
+def patch_core18(ns17, src):
+    if CONFIG40.get("ENABLED", True) and CONFIG40.get("LUMEN", True):
+        try:
+            prep40(ns17)
+        except Exception as exc:
+            say("v40 prep skipped (%s)" % str(exc)[:160])
+    original = _PREV_PATCH_FOR_40(ns17, src)
+    if not CONFIG40.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE40:
+        return _CACHE40[key]
+    out = original
+    try:
+        cand, parts, (engines, notes, secs) = transform40(original, CONFIG40, ns17)
+        builtins.compile(cand, "mc-v40", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        proof = _plant_proof40(ns17) if CONFIG40.get("PLANTS", True) else None
+        say("v40 Lumen layer: %s | clarity %.2f, shafts x%.2f, caustics x%.2f, %d steps | water edits: %s | cantilever table 936 numbers, engines: %s%s | page JS syntax %s | plant shader proof %s | "
+            "the page self-tests at start-up and rolls back on any doubt (Alt+F10 = A/B)" % (
+                ", ".join(parts), CONFIG39["CLARITY"], CONFIG39["SHAFT_GAIN"], CONFIG39["CAUSTIC_GAIN"], CONFIG39["STEPS"], ", ".join(_PREP40.get("notes") or ["none"]), ", ".join(engines),
+                (" (" + "; ".join(notes) + ")") if notes else "", {True: "OK", False: "not checked", None: "not checked"}[syntax], {True: "OK", None: "skipped"}[proof]))
+        out = cand
+    except Exception as exc:
+        say("v40 layer not applied (%s) -> the verified v39 game runs unchanged" % str(exc)[:240])
+    _CACHE40[key] = out
+    return out
+
+
+say("v40 preflight: v39 retained; Lumen = clearer water (sharpen, shafts, caustics), eye adaptation on surfacing, shoals that break the surface, cantilever sea-grass + kelp; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
 
 NS21 = run_v18()
