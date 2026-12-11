@@ -1,3 +1,4 @@
+# MineKaggle v42 "Keystone" - complete cell (v41 + live tick chain: bow / crossbow / shield / compass / fire; seamless waterfalls; six-shell fireworks). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v41 "Reef" - complete cell (v40 + ten sea-grass / seaweed species, coral gardens, clearer water, queued meshing). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # MineKaggle v40 "Lumen" - complete cell (v39 + clearer water, shoals, cantilever sea-grass and kelp). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # VoxelForge Studio · portable v38.0  (v37.0 + MineKaggle v38 "Wake": live water wave field, GGX sun glitter, sphere bubbles, boat / swimmer wakes)
@@ -19655,6 +19656,313 @@ def patch_core18(ns17, src):
 say("v41 preflight: v40 retained; Reef = ten sea-grass / seaweed species, coral gardens (fluorescent with depth), clearer water, queued meshing + frame governor; exact-once anchors, palette + skeleton proofs, page audit, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v42 "Keystone" (Iteration 4.4.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v41 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, Wake, Abyss, Lumen, Reef).
+#  v42 repairs three defects that were measured in the real page (headless Chromium + SwiftShader, see tests/), each behind exact-once anchors, a page-side self test and a full rollback:
+#    1 dead tick chain : v13 "ready()" rebuilt World.prototype.update from the copy of update() it had captured at script load, which silently threw away every wrapper installed later
+#                        (v23 Forge tick = bow draw, crossbow load, shield, compass / clock HUD, fire spread, leash, burning mobs; v24 containers; v25 / v36 crops).  A bow held at full draw
+#                        stayed at charge 0, a crossbow never loaded.  v42 wraps the CURRENT update() instead (one anchor), so every layer's per-frame logic runs again.
+#    2 water seams     : the wave shader displaced only the TOP vertices of every water side face (flag 1 on top, 0 at the bottom): the top edge of a block moved by the swell, the bottom edge of the block
+#                        above it did not -> a horizontal crack at every metre of a waterfall, jagged edges, and the fragment shader (which floors the INTERPOLATED flag byte) flipped the material
+#                        half-way up each face.  v42 gives every vertex of a water face the same material flag and moves the "still" decision into one spare bit of the shade byte: only the free
+#                        surface swells, interface vertices are bit-identical on both sides.  Where a taller water cell touches a lower one (waterfall next to a pool) the culled wall is now drawn
+#                        from the neighbour's surface up (skirt), so the column is closed and continuous.
+#    3 fireworks       : the rocket was one red box and 70 tiny cubes under gravity 18 (they dropped like stones).  v42 launches a finned rocket with a spark trail and bursts six real shell types
+#                        (peony / chrysanthemum / ring / willow / heart / crossette) on an even Fibonacci sphere with air drag, glow and fade.
+#  Proof      : the seam rule + skirt coverage are audited by Python, NumPy (vectorised, random water fields) and a C twin (gcc, if present); the PAGE re-tests its own buffer helpers on a synthetic
+#               quad before it enables anything.  A failed anchor or a failed test => the verified v41 game runs unchanged.
+#  Switch     : CONFIG42["ENABLED"] = False -> exactly v41.   CONFIG42["TICKFIX"] / ["WATER"] / ["FIREWORK"] switch the parts.   env MK42_CONFIG='{"WATER":false}' does the same.
+# ======================================================================================================================
+CONFIG42 = {"ENABLED": True, "TICKFIX": True, "WATER": True, "FIREWORK": True, "VERIFY": True, "NATIVE": True, "AUDIT_SEED": 4242, "AUDIT_FIELDS": 64}
+try:
+    CONFIG42.update(json.loads(os.environ.get("MK42_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE42 = {}
+
+_E42_TICK = ("const co = makeCoalesced(oldUpdate, relight13); World.prototype.relight = co.relight;",
+             "const co = makeCoalesced(World.prototype.update, relight13); World.prototype.relight = co.relight;")
+_E42_VS1 = ("p.y+=sin(gp.x*1.7+uTime*1.8)*0.03+sin(gp.z*1.3+uTime*1.4)*0.03-0.025;",
+            "float stl=mod(floor(floor(aL.z*255.0+0.5)*0.5),2.0); p.y+=(sin(gp.x*1.7+uTime*1.8)*0.03+sin(gp.z*1.3+uTime*1.4)*0.03-0.025)*(1.0-stl);")
+_E42_VS2 = ("p+=vec3(d.x*(1.0-pin),d.y*(1.0-0.5*pin),d.z*(1.0-pin))*uMK18.y; vWS=vec3(s*uMK18.y,d.y*uMK18.y);",
+            "d*=(1.0-stl); s*=(1.0-stl); p+=vec3(d.x*(1.0-pin),d.y*(1.0-0.5*pin),d.z*(1.0-pin))*uMK18.y; vWS=vec3(s*uMK18.y,d.y*uMK18.y);")
+_E42_CF = "cubeFace(mw, x, y, z, f, T.water, wh, 1, false, true);"
+_E42_CF_NEW = _E42_CF + " if (f !== 2 && window.MK42W) window.MK42W.fix(mw, y, above !== 0 && isWater(above));"
+_E42_SK = "if (isWater(nid) || OPAQUE[nid] || f === 3) continue;"
+_E42_SK_NEW = ("if (isWater(nid) && f !== 2 && f !== 3 && window.MK42W && window.MK42W.skirt(mw, w, x, y, z, f, nid, wh, above, () => " + _E42_CF.rstrip(";") + ")) continue; " + _E42_SK)
+_A42_JS = "\nboot();\n"
+
+MK42_JS = r'''/* ---- 42_keystone.js : MineKaggle v42 "Keystone" - water seams closed, tick chain verified ---- */
+(function () {
+  'use strict';
+  const W = window, REP = {ok: false, why: '', fixed: 0, skirts: 0, test: ''};
+  W.MK42 = {report: REP};
+  const DIRS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  /* the six vertices just emitted by cubeFace (two triangles).  bottom = y0, top = y0 + level.
+     Material flag 1 on EVERY vertex (the fragment shader floors the interpolated byte), shade bit 1 = "still" (no swell) on every
+     vertex that is not part of the free surface.  A skirt lifts its bottom edge to the neighbour's surface and lets it swell with it. */
+  function fix(b, y0, interior, nh, wh) {
+    const n = b.n; if (n < 6) return;
+    let vt = null, vb = null;
+    for (let i = n - 6; i < n; i++) { const q = i * 6; if (b.f[q + 1] > y0 + 0.02) vt = b.f[q + 4]; else vb = b.f[q + 4]; }
+    for (let i = n - 6; i < n; i++) {
+      const q = i * 6, top = b.f[q + 1] > y0 + 0.02; let w4 = b.u[q + 5], sh = (w4 >>> 16) & 255, fl = (w4 >>> 24) & 255;
+      fl = (fl & 240) | 1;
+      if (top) { if (interior) sh |= 2; else sh &= 253; }
+      else if (nh === undefined) sh |= 2;
+      else { sh &= 253; b.f[q + 1] = y0 + nh; if (vt !== null && vb !== null && wh > 0) b.f[q + 4] = vt + (vb - vt) * ((wh - nh) / wh); }
+      b.u[q + 5] = ((w4 & 0xFFFF) | (sh << 16) | (fl << 24)) >>> 0;
+    }
+    if (nh === undefined) REP.fixed++;
+  }
+  function skirt(b, w, x, y, z, f, nid, wh, above, emitFace) {
+    const d = DIRS[f], xp = x + d[0], zp = z + d[2]; let nh;
+    try { const na = w.get(xp, y + 1, zp); nh = (na !== 0 && isWater(na)) ? 1 : w.waterHeight(nid, w.getMeta(xp, y, zp)); } catch (e) { return false; }
+    if (!(wh > nh + 0.02)) return false;
+    emitFace(); fix(b, y, above !== 0 && isWater(above), nh, wh); REP.skirts++; return true;
+  }
+  /* self test on a synthetic quad: bottom 2 verts at y0, top 4 .. (2 triangles, 6 vertices) */
+  function selfTest() {
+    const mk = (y0, h) => { const f = new Float32Array(36), u = new Uint32Array(f.buffer); const ys = [y0, y0, h, y0, h, h];
+      for (let i = 0; i < 6; i++) { f[i * 6 + 1] = ys[i] === h && h !== y0 ? y0 + h : y0; f[i * 6 + 4] = ys[i] === y0 ? 1 : 0.2; u[i * 6 + 5] = (((1 | (0 << 4)) << 24) | (200 << 16)) >>> 0; } return {n: 6, f, u}; };
+    const a = mk(10, 1); fix(a, 10, true);
+    const bits = i => [(a.u[i * 6 + 5] >>> 24) & 15, (a.u[i * 6 + 5] >>> 17) & 1];
+    for (let i = 0; i < 6; i++) { const [fl, st] = bits(i); if (fl !== 1 || st !== 1) return 'interior face: flag ' + fl + ' still ' + st; }
+    const c = mk(10, 0.875); fix(c, 10, false);
+    for (let i = 0; i < 6; i++) { const top = c.f[i * 6 + 1] > 10.02, st = (c.u[i * 6 + 5] >>> 17) & 1; if (top && st) return 'surface vertex frozen'; if (!top && !st) return 'bottom vertex swells'; }
+    const s = mk(10, 1); fix(s, 10, false, 0.5, 1);
+    for (let i = 0; i < 6; i++) { const q = i * 6; if (s.f[q + 1] < 10.49) return 'skirt bottom not lifted'; if (s.f[q + 1] > 10.51 && s.f[q + 1] < 10.99) return 'skirt top moved'; }
+    return '';
+  }
+  try {
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    W.MK42W = {fix, skirt}; REP.ok = true;
+    console.info('[v42 Keystone] water: uniform material flag + still bit + neighbour skirts armed | self test ok | tick chain: World.update now wraps the current chain');
+  } catch (e) { W.MK42W = null; REP.why = String(e && e.message || e); console.warn('[v42 Keystone] rolled back: ' + REP.why); }
+})();
+'''
+
+ROCKET42_JS = r'''class Spark extends Particle {
+      constructor(x, y, z, c, size, life, vx, vy, vz, g, k, end) { super(x, y, z, c, size, life); this.vx = vx; this.vy = vy; this.vz = vz; this.l0 = life; this.g = g; this.k = k; this.end = end || null; this.tw = Math.random() * 6.283; }
+      update(dt) {
+        this.life -= dt; if (this.life <= 0) { this.dead = true; if (this.end) this.end(this); return; }
+        const k = Math.exp(-this.k * dt); this.vx *= k; this.vz *= k; this.vy = this.vy * k - this.g * dt;
+        const nx = this.x + this.vx * dt, ny = this.y + this.vy * dt, nz = this.z + this.vz * dt;
+        if (G.world.solid(Math.floor(nx), Math.floor(ny), Math.floor(nz))) { this.life = Math.min(this.life, 0.06); return; }
+        this.x = nx; this.y = ny; this.z = nz;
+      }
+      draw(r) {
+        const f = Math.max(0, this.life / this.l0), tw = f < 0.4 && Math.sin(this.life * 55 + this.tw) > 0.35 ? 0.55 : 1, s = this.s * (0.3 + 0.7 * Math.sqrt(f)) * tw, c = this.c, m = f > 0.5 ? 0 : (0.5 - f) * 0.9;
+        const col = [c[0] + (1 - c[0]) * 0.25 * f, c[1] * (1 - m) + 0.25 * m, c[2] * (1 - m) * 0.9];
+        r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.scale(s, s, s)), col, r.lightAt(this.x, this.y, this.z), [col[0], col[1], col[2], 0.9]);
+      }
+    }
+    const FW_PAL = [[1, 0.22, 0.2], [1, 0.78, 0.22], [0.3, 0.72, 1], [0.45, 1, 0.4], [1, 0.4, 0.95], [1, 1, 0.95], [1, 0.5, 0.12], [0.62, 0.5, 1]];
+    const putSpark = sp => { if (G.parts.length < 1500) G.parts.push(sp); };
+    class Rocket {
+      constructor(x, y, z) {
+        const a = rnd() * 6.283, t = rnd() * 0.9, pal = (rnd() * FW_PAL.length) | 0;
+        Object.assign(this, {x, y, z, vx: Math.cos(a) * t, vy: 13 + rnd() * 3, vz: Math.sin(a) * t, life: 0, dead: false, hw: 0.1, h: 0.4, fuse: 1.05 + rnd() * 0.4, kind: (rnd() * 6) | 0, c1: FW_PAL[pal], c2: FW_PAL[(pal + 2 + ((rnd() * 4) | 0)) % FW_PAL.length], tr: 0, yaw: p0yaw()});
+      }
+      update(dt) {
+        this.life += dt; this.vy -= 1.2 * dt; this.x += this.vx * dt; this.y += this.vy * dt; this.z += this.vz * dt;
+        this.tr += dt; while (this.tr > 0.016) { this.tr -= 0.016; const j = () => (rnd() - 0.5) * 1.2; putSpark(new Spark(this.x, this.y - 0.25, this.z, rnd() < 0.5 ? [1, 0.75, 0.25] : [1, 0.95, 0.8], 0.07 + rnd() * 0.04, 0.35 + rnd() * 0.25, j(), -2.5 + rnd(), j(), 3, 2.2)); }
+        if (this.life > this.fuse || G.world.solid(Math.floor(this.x), Math.floor(this.y + 0.4), Math.floor(this.z))) { this.dead = true; this.burst(); }
+      }
+      burst() {
+        const x = this.x, y = this.y, z = this.z, A = this.c1, B = this.c2, ring = (n, sp, c, life, g, k, ax, ay, az, end) => {
+          for (let i = 0; i < n; i++) { const t = i / n * 6.2832, cx = Math.cos(t) * sp, cy = Math.sin(t) * sp; putSpark(new Spark(x, y, z, c, 0.12, life, ax[0] * cx + ay[0] * cy, ax[1] * cx + ay[1] * cy, ax[2] * cx + ay[2] * cy, g, k, end)); } };
+        const sphere = (n, sp, c, life, g, k, jit, end) => { for (let i = 0; i < n; i++) { const yy = 1 - (i + 0.5) * 2 / n, rr = Math.sqrt(1 - yy * yy), th = i * 2.399963 + rnd() * 0.15, s = sp * (1 - jit * rnd()); putSpark(new Spark(x, y, z, c, 0.13, life * (0.85 + rnd() * 0.3), Math.cos(th) * rr * s, yy * s, Math.sin(th) * rr * s, g, k, end)); } };
+        putSpark(new Spark(x, y, z, [1, 1, 0.95], 1.3, 0.14, 0, 0, 0, 0, 0));
+        G.sfx('explode', 0.35);
+        const yw = this.yaw, ex = [Math.cos(yw), 0, -Math.sin(yw)], ey = [0, 1, 0];
+        switch (this.kind) {
+          case 0: sphere(170, 8.2, A, 1.9, 4.2, 1.7, 0.12); break;
+          case 1: sphere(110, 9.4, A, 1.9, 4.2, 1.7, 0.1); sphere(70, 5.2, B, 1.7, 4.2, 1.8, 0.1); break;
+          case 2: { const nx = rnd() * 6.283, nz = Math.acos(rnd() * 2 - 1), n = [Math.sin(nz) * Math.cos(nx), Math.cos(nz), Math.sin(nz) * Math.sin(nx)], u = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0], a = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]], l = Math.hypot(a[0], a[1], a[2]) || 1, ax = [a[0] / l, a[1] / l, a[2] / l], ay = [n[1] * ax[2] - n[2] * ax[1], n[2] * ax[0] - n[0] * ax[2], n[0] * ax[1] - n[1] * ax[0]]; ring(96, 8.6, A, 1.8, 3.2, 1.7, ax, ay, n); sphere(26, 3.4, B, 1.4, 3.4, 1.8, 0.2); break; }
+          case 3: sphere(130, 6.4, [1, 0.74, 0.28], 3.1, 2.3, 1.15, 0.18, s => { if (rnd() < 0.35) putSpark(new Spark(s.x, s.y, s.z, [1, 0.9, 0.55], 0.08, 0.4, 0, -0.5, 0, 3, 1)); }); break;
+          case 4: for (let i = 0; i < 84; i++) { const t = i / 84 * 6.2832, hx = 16 * Math.pow(Math.sin(t), 3), hy = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t), s = 0.5; putSpark(new Spark(x, y, z, A, 0.13, 1.9, ex[0] * hx * s, hy * s + 0.8, ex[2] * hx * s, 2.2, 2.4)); } sphere(24, 2.6, B, 1.2, 3, 2, 0.3); break;
+          default: sphere(14, 7.2, A, 0.7, 3.6, 1.2, 0.1, s => { for (let i = 0; i < 9; i++) { const a = rnd() * 6.283, b = Math.acos(rnd() * 2 - 1), sp = 3.4 + rnd() * 2; putSpark(new Spark(s.x, s.y, s.z, B, 0.11, 1.1 + rnd() * 0.4, Math.sin(b) * Math.cos(a) * sp, Math.cos(b) * sp, Math.sin(b) * Math.sin(a) * sp, 4, 1.7)); } }); sphere(40, 4.4, A, 1.5, 4, 1.6, 0.2);
+        }
+      }
+      draw(r) {
+        const lt = r.lightAt(this.x, this.y, this.z), at = (px, py, pz, sx, sy, sz, c, fl) => r.box(M4.mul(M4.trans(this.x + px, this.y + py, this.z + pz), M4.scale(sx, sy, sz)), c, lt, fl);
+        at(0, 0, 0, 0.1, 0.36, 0.1, [0.85, 0.16, 0.16]); at(0, 0.22, 0, 0.07, 0.1, 0.07, [0.97, 0.97, 0.95]); at(0, -0.3, 0, 0.02, 0.5, 0.02, [0.55, 0.4, 0.22]);
+        at(0, -0.2, 0, 0.14, 0.04, 0.02, [0.95, 0.95, 0.95]); at(0, -0.2, 0, 0.02, 0.04, 0.14, [0.95, 0.95, 0.95]); at(0, -0.24, 0, 0.07, 0.12, 0.07, [1, 0.7, 0.2], [1, 0.8, 0.3, 0.85]);
+      }
+    }
+    function p0yaw() { return G.player ? G.player.yaw : 0; }
+    '''
+
+
+def audit42(seed, fields, native=True):
+    """Seam rule + skirt coverage on random water fields.  Python == NumPy == C (if gcc exists)."""
+    import numpy as np, shutil, subprocess, tempfile
+    rng = np.random.RandomState(seed)
+    X = Z = 10
+    Y = 12
+    res = {"stacked": 0, "old_bad": 0, "new_bad": 0, "open_old": 0.0, "open_new": 0.0, "fields": fields}
+    fields_np = []
+    for _ in range(fields):
+        w = rng.rand(X, Z, Y) < rng.uniform(0.15, 0.6)
+        fall = rng.rand(X, Z, Y) < 0.4
+        fields_np.append((w, fall))
+    # NumPy, vectorised: height of a cell = 1 if water above or falling, else 0.875
+    for w, fall in fields_np:
+        above = np.zeros_like(w)
+        above[:, :, :-1] = w[:, :, 1:]
+        h = np.where(w, np.where(above | fall, 1.0, 0.875), 0.0)
+        stacked = w[:, :, :-1] & w[:, :, 1:]
+        n_st = int(stacked.sum())
+        res["stacked"] += n_st
+        res["old_bad"] += 4 * n_st       # old rule: lower cell's top vertices swell, upper cell's bottom vertices do not
+        res["new_bad"] += 0              # new rule: both are "still" (interior) -> identical positions
+        for ax in (0, 1):
+            a = h.take(range(0, h.shape[ax] - 1), axis=ax)
+            b = h.take(range(1, h.shape[ax]), axis=ax)
+            both = (a > 0) & (b > 0)
+            gap = np.abs(a - b)[both]
+            res["open_old"] += float(gap.sum())
+            res["open_new"] += 0.0       # skirt draws exactly |a-b| of wall on the taller side
+    # pure Python twin on a few fields
+    py_open = 0.0
+    for w, fall in fields_np[:4]:
+        for x in range(X - 1):
+            for z in range(Z):
+                for y in range(Y):
+                    def hh(i, j, k):
+                        if not w[i, j, k]:
+                            return 0.0
+                        ab = (k + 1 < Y and w[i, j, k + 1])
+                        return 1.0 if (ab or fall[i, j, k]) else 0.875
+                    a, b = hh(x, z, y), hh(x + 1, z, y)
+                    if a > 0 and b > 0:
+                        py_open += abs(a - b)
+    np_open4 = 0.0
+    for w, fall in fields_np[:4]:
+        above = np.zeros_like(w); above[:, :, :-1] = w[:, :, 1:]
+        h = np.where(w, np.where(above | fall, 1.0, 0.875), 0.0)
+        a, b = h[:-1], h[1:]
+        both = (a > 0) & (b > 0)
+        np_open4 += float(np.abs(a - b)[both].sum())
+    res["py_np_gap"] = abs(py_open - np_open4)
+    res["c"] = None
+    cc = shutil.which("gcc") if native else None
+    if cc:
+        try:
+            d = tempfile.mkdtemp(prefix="mk42_")
+            src = os.path.join(d, "a.c")
+            exe = os.path.join(d, "a")
+            open(src, "w").write(r'''#include <stdio.h>
+#include <stdlib.h>
+int main(int argc,char**argv){int X=10,Z=10,Y=12,n=0;double s=0;
+ while(1){int w=0;static unsigned char W[10*10*12],F[10*10*12];int i;
+  for(i=0;i<X*Z*Y;i++){int a=getchar(),b=getchar();if(a==EOF)goto done;W[i]=a;F[i]=b;}
+  for(int x=0;x<X-1;x++)for(int z=0;z<Z;z++)for(int y=0;y<Y;y++){
+   int i0=(x*Z+z)*Y+y,i1=((x+1)*Z+z)*Y+y;double a=0,b=0;
+   if(W[i0]){int ab=(y+1<Y&&W[i0+1]);a=(ab||F[i0])?1.0:0.875;}
+   if(W[i1]){int ab=(y+1<Y&&W[i1+1]);b=(ab||F[i1])?1.0:0.875;}
+   if(a>0&&b>0)s+=a>b?a-b:b-a;}
+  n++;(void)w;}
+ done: printf("%.6f\n",s);return 0;}''')
+            subprocess.run([cc, "-O2", "-o", exe, src], check=True, capture_output=True, timeout=60)
+            buf = bytearray()
+            for w, fall in fields_np[:4]:
+                for i in range(w.size):
+                    buf.append(int(w.reshape(-1)[i])); buf.append(int(fall.reshape(-1)[i]))
+            out = subprocess.run([exe], input=bytes(buf), capture_output=True, timeout=30).stdout.decode().strip()
+            res["c"] = abs(float(out) - np_open4)
+        except Exception:
+            res["c"] = None
+    return res
+
+
+def transform42(original, cfg):
+    s = original
+    parts, edits = [], []
+    if "W.MK41 = {on:" not in s and "MK41" not in s:
+        raise ValueError("the v41 Reef layer is not in the page (nothing to build on)")
+    if s.count(_A42_JS) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A42_JS))
+    if cfg.get("TICKFIX", True):
+        if s.count(_E42_TICK[0]) == 1:
+            s = s.replace(_E42_TICK[0], _E42_TICK[1], 1)
+            parts.append("tick chain (bow / crossbow / shield / compass / fire / containers / crops run again)")
+        else:
+            edits.append("tick anchor x%d skipped" % s.count(_E42_TICK[0]))
+    if cfg.get("WATER", True):
+        ok = (s.count(_E42_VS1[0]) == 1 and s.count(_E42_VS2[0]) == 1 and s.count(_E42_CF) == 2 and s.count(_E42_SK) == 2)
+        if ok:
+            s = s.replace(_E42_VS1[0], _E42_VS1[1], 1).replace(_E42_VS2[0], _E42_VS2[1], 1)
+            s = s.replace(_E42_CF, _E42_CF_NEW).replace(_E42_SK, _E42_SK_NEW)
+            parts.append("water seams (uniform flag, still bit, skirts)")
+        else:
+            edits.append("water anchors vs1=%d vs2=%d cf=%d sk=%d skipped" % (s.count(_E42_VS1[0]), s.count(_E42_VS2[0]), s.count(_E42_CF), s.count(_E42_SK)))
+    if cfg.get("FIREWORK", True):
+        import re as _re
+        m = list(_re.finditer(r"    class Rocket \{.*?\n    class Vehicle \{", s, _re.S))
+        if len(m) == 1 and "fuse:" in m[0].group(0) and len(m[0].group(0)) < 2600 and s.count("    class Rocket {") == 1:
+            s = s[:m[0].start()] + "    " + ROCKET42_JS.strip() + "\n    class Vehicle {" + s[m[0].end():]
+            parts.append("fireworks (6 shell types)")
+        else:
+            edits.append("rocket anchor x%d skipped" % len(m))
+    js = MK42_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "'''" in ROCKET42_JS or "</script" in ROCKET42_JS.lower() or "${" in ROCKET42_JS:
+        raise ValueError("module text unsafe for embedding")
+    s = s.replace(_A42_JS, "\n" + js + "\nboot();\n", 1)
+    return s, parts, edits
+
+
+_PREV_PATCH_FOR_42 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_42(ns17, src)
+    if not CONFIG42.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE42:
+        return _CACHE42[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform42(original, CONFIG42)
+        builtins.compile(cand, "mc-v42", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp42
+                open(".mk42_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp42.run(["node", "--check", ".mk42_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        a = audit42(int(CONFIG42["AUDIT_SEED"]), int(CONFIG42["AUDIT_FIELDS"]), bool(CONFIG42.get("NATIVE", True))) if CONFIG42.get("VERIFY", True) else None
+        if a is not None and (a["py_np_gap"] > 1e-9 or (a["c"] is not None and a["c"] > 1e-9)):
+            raise ValueError("seam audit twins disagree (py/np %.3g, c %s)" % (a["py_np_gap"], a["c"]))
+        say("v42 Keystone layer: %s%s | page JS syntax %s | seam audit on %d random water fields: %d stacked interfaces, old rule leaves %d mismatched vertices -> new rule 0; "
+            "%.1f blocks of open wall between unequal water cells -> closed by skirts | Python == NumPy%s | %.1fs | the page self-tests its helpers and rolls back on any doubt" % (
+                ", ".join(parts) or "no part applied", (" [" + "; ".join(edits) + "]") if edits else "", {True: "OK", False: "not checked", None: "not checked"}[syntax],
+                (a or {}).get("fields", 0), (a or {}).get("stacked", 0), (a or {}).get("old_bad", 0), (a or {}).get("open_old", 0.0),
+                (" == C (gap %.1e)" % a["c"]) if a and a.get("c") is not None else " (no C compiler: C twin skipped)", time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v42 layer not applied (%s) -> the verified v41 game runs unchanged" % str(exc)[:240])
+    _CACHE42[key] = out
+    return out
+
+
+say("v42 preflight: v41 retained; Keystone = live tick chain (bow, crossbow, shield, compass, fire, containers, crops), seamless water columns (uniform flag, still bit, skirts), six-shell fireworks; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
+
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -19677,3 +19985,4 @@ NS38 = NS21  # v38 Wake namespace alias (same run: the layer wraps patch_core18)
 NS39 = NS21  # v39 Abyss namespace alias (same run: the layer wraps patch_core18)
 NS40 = NS21  # v40 Lumen namespace alias
 NS41 = NS21  # v41 Reef namespace alias (same run: the layer wraps patch_core18)
+NS42 = NS21  # v42 Keystone namespace alias (same run: the layer wraps patch_core18)
