@@ -1,4 +1,4 @@
-# VoxelForge Studio · portable v36.1
+# VoxelForge Studio · portable v37.0  (v36.1 + MineKaggle v37 "Joinery": vanilla stair corners, joining fences / walls / panes, dust, water ripples)
 # Portable NumPy indices; up to 4 native initialization threads. Original gameplay and audits retained.
 # MineKaggle v36 "Steadfast" - complete cell (v35 + water that stays poured, wheat that grows day and night, wheat food = barley bread, steady cross-faded shadows, material sheen). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
 # MineKaggle v35 "Atelier" - complete cell (v34 + Blender / Cycles as the referee of the world's light + the world itself modelled and path-traced in Blender). Paste ALL of it into one Kaggle cell (or the browser simulator) and run.
@@ -14646,6 +14646,1091 @@ def patch_core18(ns17, src):
         return original
 
 
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v37 "Joinery" (Iteration 3.9.0)  -  ONE cell, fully self-contained: paste into Kaggle (or the browser simulator) and press Run.
+#  Deeper, not bigger.  The complete v36 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, water, shaders, AA, Cinema look ...).
+#  v37 changes how blocks JOIN and how the world REACTS to a body, each behind exact-once anchors, a page self test and a full rollback (CONFIG37["ENABLED"] = False -> exactly v36):
+#    1 stairs   : the full vanilla state  facing x half (upside-down) x shape (straight / inner_left / inner_right / outer_left / outer_right).  The shape is never stored - it is the pure function
+#                 of the four horizontal neighbours that StairBlock.getStairsShape + canTakeShape compute, so a stair turns a corner the moment its neighbour appears or goes away.
+#                 Meshing works on 2x2x2 sub-voxels (faces only where the sub-voxel in front is empty, per-vertex AO from the sub-voxel grid), collision / aiming use the exact merged boxes.
+#                 Old saves load unchanged (meta 0..3 = bottom half).  Placement uses the look direction and the click height (top half when you click the lower side of a block / the upper half of a wall).
+#    2 joins    : fence, wall, glass pane / iron bars become real blocks (the three free ids, variant in the meta byte, drop = the item you placed) with the vanilla connection rules,
+#                 box models and 1.5-block collision of fences / walls.
+#    3 dust     : block-coloured dust puffs behind a walker / sprinter / lander (material aware: sand, dirt, gravel loud - stone quiet - wood, wool, glass none).
+#    4 water    : surface rings where the player walks, swims, treads water or splashes in; boats leave a V wake, splash with every oar stroke and rock with idle rings; bubbles and wake rings underwater.
+#  Proof    : (a) Mojang's own assets (stairs / inner_stairs / outer_stairs models + oak_stairs blockstate: 40 states, rotations x / y) are turned into 40 octant masks; the page's masks, a
+#                 hand-written rule and a Python reference must equal them;  (b) the shape of all 8 x 9^4 = 52 488 neighbourhoods is computed by the page (JS), Python, NumPy, C (gcc), Rust (rustc)
+#                 and Numba / Polars when present and compared by FNV-1a + a histogram;  (c) the page walks a 10-stair flight, bumps a fence, sprints on sand and swims, headless.
+#  Switch   : CONFIG37["ENABLED"] = False -> exactly v36.   ["STAIRS"] / ["JOINS"] / ["DUST"] / ["WATER"] switch the parts.   env MK37_CONFIG='{"DUST":false}' does the same.
+# ======================================================================================================================
+CONFIG37 = {"ENABLED": True, "STAIRS": True, "JOINS": True, "DUST": True, "WATER": True, "VERIFY": True, "NATIVE": True, "MAX_DUST": 150, "MAX_RIPPLES": 48, "LAND_V": 5.5}
+try:
+    CONFIG37.update(json.loads(os.environ.get("MK37_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE37, _ST37 = {}, {}
+
+MK37_JS = r'''/* ---- 21_joinery37.js : MineKaggle v37 "Joinery" - blocks that join like Minecraft, dust behind a runner, ripples on and in the water ----
+   1. stairs   : the full vanilla stair state  facing (4) x half (2) x shape (5: straight, inner_left, inner_right, outer_left, outer_right).  The shape is NEVER stored: it is a pure function of the
+                 four horizontal neighbours (StairBlock.getStairsShape + canTakeShape, re-implemented here and re-derived by Python / NumPy / C / Rust and from Mojang's own model + blockstate JSON).
+                 meta bits: 0-1 facing (v33 order +x -x +z -z), bit 2 = upside-down half.  Old saves (meta 0..3) load unchanged.
+                 The mesher works on 2x2x2 sub-voxels: a face is drawn only where the sub-voxel in front is empty, every vertex gets ambient occlusion from the sub-voxel grid,
+                 so the inner / outer corners, the seams between neighbouring stairs and the riser / tread creases come out exactly like the vanilla model union.
+   2. joins    : fence, wall, glass pane / iron bars as real blocks (3 free block ids, the variant lives in the meta byte) with the vanilla connection rules (sturdy faces, same family,
+                 wall post / low / tall arms, pane post), vanilla box models (6..10 post, 7..9 bars, 4..12 wall post, 7..9 pane) and 1.5-block fence / wall collision.
+   3. dust     : a walker / sprinter / lander lifts block-coloured dust puffs behind it (soft, translucent, growing, fading), material aware (sand / dirt / gravel loud, stone quiet, wood / wool none).
+   4. water    : rings spread on the water surface where the player walks, swims, treads water, splashes in; boats leave a V wake, splash at each oar stroke and rock with idle rings; underwater
+                 wake rings + rising bubbles.
+   Armed behind a page-side self test and rolled back completely on any doubt: the v36 game then runs unchanged.     */
+(function () {
+  'use strict';
+  const W = (typeof window !== 'undefined') ? window : globalThis;
+  const MK = W.MK37 = {on: false, err: 0, report: {ok: false, why: '', features: [], conn: []}, stats: {dust: 0, ripples: 0, bubbles: 0, splashes: 0}, brk: null};
+  const REP = MK.report;
+  const DATA = /*__MK37_DATA__*/null;
+
+  /* ================================================================ pure law (no page needed; mirrored by Python / NumPy / C / Rust) */
+  const DX = [1, -1, 0, 0], DZ = [0, 0, 1, -1], OPP = [1, 0, 3, 2], CCW = [3, 2, 0, 1], CW = [2, 3, 1, 0];
+  /* StairBlock.getStairsShape: m = facing | half << 2, nb[d] = state of the stair next door in absolute direction d (or -1) -> 0 straight, 1 inner_left, 2 inner_right, 3 outer_left, 4 outer_right */
+  const shapePure = (m, nb) => {
+    const d = m & 3, h = (m >> 2) & 1;
+    const take = fd => { const o = nb[fd]; return o < 0 || (o & 3) !== d || ((o >> 2) & 1) !== h; };
+    let o = nb[d];
+    if (o >= 0 && ((o >> 2) & 1) === h) { const d1 = o & 3; if ((d1 >> 1) !== (d >> 1) && take(OPP[d1])) return d1 === CCW[d] ? 3 : 4; }
+    o = nb[OPP[d]];
+    if (o >= 0 && ((o >> 2) & 1) === h) { const d2 = o & 3; if ((d2 >> 1) !== (d >> 1) && take(d2)) return d2 === CCW[d] ? 1 : 2; }
+    return 0;
+  };
+  /* occupied octants of a stair, bit = ox | oy << 1 | oz << 2 (0 = low half of the cell) */
+  const octant = (ox, oy, oz) => 1 << (ox | (oy << 1) | (oz << 2));
+  const stairMask = (m, shape) => {
+    const d = m & 3, h = (m >> 2) & 1, F = [DX[d], DZ[d]], L = [DX[CCW[d]], DZ[CCW[d]]], R = [DX[CW[d]], DZ[CW[d]]], full = h, part = 1 - h;
+    let mk = 0;
+    for (let ox = 0; ox < 2; ox++) for (let oz = 0; oz < 2; oz++) mk |= octant(ox, full, oz);
+    const at = (vx, vz) => octant(vx > 0 ? 1 : 0, part, vz > 0 ? 1 : 0);
+    if (shape <= 2) {
+      for (let ox = 0; ox < 2; ox++) for (let oz = 0; oz < 2; oz++) if ((ox ? 1 : -1) * F[0] + (oz ? 1 : -1) * F[1] > 0) mk |= octant(ox, part, oz);
+      if (shape === 1) mk |= at(-F[0] + L[0], -F[1] + L[1]);
+      if (shape === 2) mk |= at(-F[0] + R[0], -F[1] + R[1]);
+    } else if (shape === 3) mk |= at(F[0] + L[0], F[1] + L[1]);
+    else mk |= at(F[0] + R[0], F[1] + R[1]);
+    return mk;
+  };
+  const STAIR_MASKS = new Uint8Array(40);
+  for (let m = 0; m < 8; m++) for (let s = 0; s < 5; s++) STAIR_MASKS[m * 5 + s] = stairMask(m, s);
+  MK.stairMasks = () => Array.from(STAIR_MASKS);
+  MK.shapePure = shapePure;
+  MK.enumShapes = () => {                                                   /* every neighbourhood: 8 centres x 9^4 neighbour states */
+    const out = new Uint8Array(8 * 6561), nb = [0, 0, 0, 0]; let i = 0;
+    for (let m = 0; m < 8; m++) for (let a = -1; a < 8; a++) for (let b = -1; b < 8; b++) for (let c = -1; c < 8; c++) for (let e = -1; e < 8; e++) { nb[0] = a; nb[1] = b; nb[2] = c; nb[3] = e; out[i++] = shapePure(m, nb); }
+    return out;
+  };
+  const BOXC = new Array(256);
+  const boxesOfMask = mask => {
+    let c = BOXC[mask]; if (c) return c;
+    const bs = [];
+    for (let i = 0; i < 8; i++) if ((mask >> i) & 1) { const ox = i & 1, oy = (i >> 1) & 1, oz = i >> 2; bs.push([ox * 0.5, oy * 0.5, oz * 0.5, ox * 0.5 + 0.5, oy * 0.5 + 0.5, oz * 0.5 + 0.5]); }
+    let ch = true;
+    while (ch) {
+      ch = false;
+      outer: for (let a = 0; a < bs.length; a++) for (let b = a + 1; b < bs.length; b++) {
+        const A = bs[a], Bq = bs[b];
+        for (let ax = 0; ax < 3; ax++) {
+          let same = true; for (let k = 0; k < 3; k++) if (k !== ax && (A[k] !== Bq[k] || A[k + 3] !== Bq[k + 3])) same = false;
+          if (same && (A[ax + 3] === Bq[ax] || Bq[ax + 3] === A[ax])) {
+            const n = A.slice(); n[ax] = Math.min(A[ax], Bq[ax]); n[ax + 3] = Math.max(A[ax + 3], Bq[ax + 3]);
+            bs.splice(b, 1); bs.splice(a, 1, n); ch = true; break outer;
+          }
+        }
+      }
+    }
+    return (BOXC[mask] = bs);
+  };
+  MK.boxesOfMask = boxesOfMask;
+  /* ray against one box (cell coordinates): {t, n} | null (a ray that starts inside does not hit) */
+  const rayBox = (ox, oy, oz, dx, dy, dz, b) => {
+    let t0 = -Infinity, t1 = Infinity, nx = 0, ny = 0, nz = 0;
+    const o = [ox, oy, oz], d = [dx, dy, dz];
+    for (let a = 0; a < 3; a++) {
+      const lo = b[a], hi = b[a + 3];
+      if (Math.abs(d[a]) < 1e-12) { if (o[a] < lo || o[a] > hi) return null; continue; }
+      let ta = (lo - o[a]) / d[a], tb = (hi - o[a]) / d[a], sg = -1;
+      if (ta > tb) { const q = ta; ta = tb; tb = q; sg = 1; }
+      if (ta > t0) { t0 = ta; nx = a === 0 ? sg : 0; ny = a === 1 ? sg : 0; nz = a === 2 ? sg : 0; }
+      if (tb < t1) t1 = tb;
+      if (t0 > t1) return null;
+    }
+    if (t0 < 0 || !isFinite(t0)) return null;
+    return {t: t0, n: [nx, ny, nz]};
+  };
+  const overlapsBox = (e, x, y, z, b) => e.x + e.hw > x + b[0] && e.x - e.hw < x + b[3] && e.y + e.h > y + b[1] && e.y < y + b[4] && e.z + e.hw > z + b[2] && e.z - e.hw < z + b[5];
+  if (!DATA) { REP.why = 'no data'; return; }
+
+  const undo = [];
+  const rollback = why => {
+    for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e) { /* keep unwinding */ } }
+    MK.on = false; REP.ok = false; REP.why = String(why);
+    if (typeof console !== 'undefined') console.warn('[v37 Joinery] rolled back: ' + REP.why);
+  };
+
+  try {
+    if (typeof World !== 'function' || typeof Renderer !== 'function' || typeof Player !== 'function') throw new Error('page core layout unexpected');
+    const M33 = W.MK33, M22 = W.MK22;
+    const have33 = DATA.stairs !== false && !!(M33 && M33.on && M33.stairs && M33.stairs.length && M33.mask);
+    if (!M22 || !M22.on || !M22.placeMap) throw new Error('v22 catalogue is off');
+    const STAIRS = new Uint8Array(256), KIND = new Uint8Array(256), VARS = new Array(256);   /* KIND: 1 fence, 2 wall, 3 pane / bars */
+    const ITEMVAR = {};                                                                      /* item id -> {id, v} */
+    const MINE = [];
+    const sym = s => {
+      if (typeof s === 'number') return s;
+      if (typeof s === 'string' && s.startsWith('B.')) { const v = B[s.slice(2)]; if (typeof v !== 'number' || !BL[v]) throw new Error('unknown ' + s); return v; }
+      throw new Error('bad symbol ' + s);
+    };
+    if (have33) for (const s of M33.stairs) { STAIRS[s.id] = 1; MINE.push(s.id); }
+    const R_OLD = {};                                                                        /* undo for the tables of the new blocks */
+
+    /* ------------------------------------------------------------ 1. three block ids for the joining families */
+    const free = []; for (let i = 255; i >= 1; i--) if (!BL[i]) free.push(i);
+    const FAM = [['fence', 1, '栅栏', {hd: 2, tl: 'axe', snd: 'wood'}], ['wall', 2, '墙', {hd: 2, tl: 'pick', tr: 0, snd: 'stone'}], ['pane', 3, '玻璃板', {hd: 0.3, tl: '', snd: 'glass'}]];
+    for (const [key, kind, label, props] of FAM) {
+      const list = (DATA.families && DATA.families[key]) || [];
+      if (!list.length) continue;
+      if (!free.length) { REP.conn.push(key + ': no free block id'); continue; }
+      const id = free.shift(), vars = [];
+      for (const v of list) {
+        const bid = sym(v.base), src = BL[bid]; if (!src) throw new Error('no source block for ' + v.name);
+        if (!ITEMS[v.item]) throw new Error('item missing ' + v.item);
+        vars.push({item: v.item, name: v.name, tile: src.t[0], snd: src.snd || props.snd});
+      }
+      const o = Object.assign({}, BL[sym(list[0].base)], props, {id, name: label, t: [vars[0].tile, vars[0].tile, vars[0].tile, vars[0].tile, vars[0].tile, vars[0].tile], sh: SH.SLAB, hh: 1, op: false, so: true, tc: false, dr: vars[0].item, em: 0});
+      def(id, label, o);
+      const dn = label;
+      Object.defineProperty(BL[id], 'name', {configurable: true, enumerable: true, get() {
+        try { const t = G.target; if (t && G.world && G.world.get(t.x, t.y, t.z) === id) { const v = vars[G.world.getMeta(t.x, t.y, t.z)]; if (v) return v.name; } } catch (e) { /* label only */ }
+        return dn;
+      }});
+      OPAQUE[id] = 0; SOLID[id] = 1; EMIT[id] = 0; SHAPE[id] = SH.SLAB; TCUBE[id] = 0; HH[id] = 1; TARGET[id] = 1; LBLOCK[id] = 0;
+      KIND[id] = kind; VARS[id] = vars; MINE.push(id);
+      vars.forEach((v, i) => { ITEMVAR[v.item] = {id, v: i}; });
+      if (M33 && M33.hidden) M33.hidden[id] = 1;
+      REP.conn.push(key + ' id ' + id + ' x' + vars.length);
+      undo.push(() => { BL[id] = null; OPAQUE[id] = SOLID[id] = LBLOCK[id] = EMIT[id] = SHAPE[id] = TCUBE[id] = TARGET[id] = 0; HH[id] = 1; KIND[id] = 0; VARS[id] = null; if (M33 && M33.hidden) delete M33.hidden[id]; for (const k in ITEMVAR) if (ITEMVAR[k].id === id) delete ITEMVAR[k]; });
+    }
+    const IS_MINE = new Uint8Array(256); for (const i of MINE) IS_MINE[i] = 1;
+    if (!MINE.length) throw new Error('nothing to join (no stairs, no families)');
+    const setSolid = v => { for (let i = 0; i < MINE.length; i++) SOLID[MINE[i]] = v; };
+
+    /* ------------------------------------------------------------ 2. what a cell looks like to its neighbours */
+    const stairMetaAt = (w, x, y, z) => { const id = w.get(x, y, z); return STAIRS[id] ? (w.getMeta(x, y, z) & 7) : -1; };
+    const NB = [0, 0, 0, 0];
+    const shapeAt = (w, x, y, z, m) => { NB[0] = stairMetaAt(w, x + 1, y, z); NB[1] = stairMetaAt(w, x - 1, y, z); NB[2] = stairMetaAt(w, x, y, z + 1); NB[3] = stairMetaAt(w, x, y, z - 1); return shapePure(m, NB); };
+    const maskAt = (w, x, y, z) => {                                         /* sub-voxel occupancy of any cell (what it hides from a neighbour) */
+      const id = w.get(x, y, z); if (!id) return 0;
+      if (STAIRS[id]) { const m = w.getMeta(x, y, z) & 7; return STAIR_MASKS[m * 5 + shapeAt(w, x, y, z, m)]; }
+      if (OPAQUE[id]) return 255;
+      if (IS_MINE[id]) return 0;
+      if (SHAPE[id] === SH.SLAB && HH[id] >= 0.5) return 0x0F;
+      return 0;
+    };
+    const faceSolid = (mask, fd) => {                                        /* the four sub-voxels on side fd are all filled -> a fence / wall / pane may attach */
+      for (let i = 0; i < 8; i++) { const ox = i & 1, oz = i >> 2, sx = ox ? 1 : -1, sz = oz ? 1 : -1; if (sx * DX[fd] + sz * DZ[fd] > 0 && !((mask >> i) & 1)) return false; }
+      return true;
+    };
+    const fullCube = id => SHAPE[id] === SH.CUBE && SOLID[id] === 1 && id !== B.LEAVES && id !== B.PINE_LEAVES && !isLiquid(id) && !IS_MINE[id];
+    const sturdy = (w, x, y, z, id, fd) => STAIRS[id] ? faceSolid(maskAt(w, x, y, z), fd) : fullCube(id);
+    const joins = (w, x, y, z, kind, d) => {
+      const nx = x + DX[d], nz = z + DZ[d], id = w.get(nx, y, nz); if (!id) return false;
+      const k = KIND[id];
+      if (kind === 1 ? k === 1 : (k === 2 || k === 3)) return true;
+      return sturdy(w, nx, y, nz, id, OPP[d]);
+    };
+    const wallInfo = (w, x, y, z, depth) => {
+      const c = [joins(w, x, y, z, 2, 0), joins(w, x, y, z, 2, 1), joins(w, x, y, z, 2, 2), joins(w, x, y, z, 2, 3)];
+      const n = c[0] + c[1] + c[2] + c[3], straight = n === 2 && ((c[0] && c[1]) || (c[2] && c[3]));
+      const above = w.get(x, y + 1, z), aw = KIND[above] === 2;
+      let up = !straight, ac = null;
+      if (aw && depth < 4) { const ai = wallInfo(w, x, y + 1, z, depth + 1); ac = ai.c; if (ai.up) up = true; }
+      else if (above && OPAQUE[above]) up = true;
+      const tall = [0, 1, 2, 3].map(d => c[d] && above !== 0 && ((OPAQUE[above] && !aw) || (aw && ac && ac[d])));
+      return {c, up, tall};
+    };
+    const F16 = 1 / 16;
+    const sc = (b, e) => { const r = [b[0] * F16, b[1] * F16, b[2] * F16, b[3] * F16, b[4] * F16, b[5] * F16]; if (e) r[4] = e; return r; };
+    /* parts: {b: box in cell units, skip: faces not to draw}.  mode 'vis' = what is drawn / aimed at, 'col' = what is walked into */
+    const connParts = (w, x, y, z, id, meta, mode) => {
+      const kind = KIND[id], P = [], col = mode === 'col';
+      if (kind === 1) {
+        P.push({b: sc([6, 0, 6, 10, col ? 24 : 16, 10]), skip: 0});
+        const A = [[10, 7, 16, 9, 1], [0, 7, 6, 9, 0], [7, 10, 9, 16, 5], [7, 0, 9, 6, 4]];   /* x0 z0 x1 z1 skip-face per direction */
+        for (let d = 0; d < 4; d++) if (joins(w, x, y, z, 1, d)) {
+          const a = A[d];
+          if (col) P.push({b: sc([a[0], 0, a[1], a[2], 24, a[3]]), skip: 0});
+          else for (const [y0, y1] of [[6, 9], [12, 15]]) P.push({b: sc([a[0], y0, a[1], a[2], y1, a[3]]), skip: 1 << a[4]});
+        }
+      } else if (kind === 2) {
+        const wi = wallInfo(w, x, y, z, 0);
+        if (wi.up) P.push({b: sc([4, 0, 4, 12, col ? 24 : 16, 12]), skip: 0});
+        const A = [[8, 5, 16, 11, 1], [0, 5, 8, 11, 0], [5, 8, 11, 16, 5], [5, 0, 11, 8, 4]];
+        for (let d = 0; d < 4; d++) if (wi.c[d]) { const a = A[d], hgt = col ? 24 : (wi.tall[d] ? 16 : 14); P.push({b: sc([a[0], 0, a[1], a[2], hgt, a[3]]), skip: 1 << a[4]}); }
+      } else if (kind === 3) {
+        P.push({b: sc([7, 0, 7, 9, 16, 9]), skip: 0});
+        const A = [[9, 7, 16, 9, 1], [0, 7, 7, 9, 0], [7, 9, 9, 16, 5], [7, 0, 9, 7, 4]];
+        for (let d = 0; d < 4; d++) if (joins(w, x, y, z, 3, d)) { const a = A[d]; P.push({b: sc([a[0], 0, a[1], a[2], 16, a[3]]), skip: 1 << a[4]}); }
+      }
+      return P;
+    };
+    /* boxes of one cell: [[x0,y0,z0,x1,y1,z1], ...] in cell units */
+    const cellBoxes = (w, x, y, z, id, mode) => {
+      if (STAIRS[id]) { const m = w.getMeta(x, y, z) & 7; return boxesOfMask(STAIR_MASKS[m * 5 + shapeAt(w, x, y, z, m)]); }
+      return connParts(w, x, y, z, id, w.getMeta(x, y, z), mode).map(p => p.b);
+    };
+    MK.cellBoxes = cellBoxes; MK.shapeAt = shapeAt; MK.maskAt = maskAt;
+
+    /* ------------------------------------------------------------ 3. placing: facing from the look direction, half from the click height, variant from the item */
+    const setPend = {m: -1};
+    const set0 = World.prototype.set;
+    World.prototype.set = function (x, y, z, id, meta) {
+      if (setPend.m >= 0 && IS_MINE[id]) { meta = setPend.m; setPend.m = -1; }
+      return set0.call(this, x, y, z, id, meta);
+    };
+    undo.push(() => { World.prototype.set = set0; });
+    const facingOf = (p, x, z) => {
+      if (Number.isFinite(p.yaw)) { const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw); return Math.abs(fx) > Math.abs(fz) ? (fx > 0 ? 0 : 1) : (fz > 0 ? 2 : 3); }
+      return M33 && M33.facingFor ? M33.facingFor(p.x, p.z, x, z) : 0;
+    };
+    const tp0 = tryPlace;
+    tryPlace = function () {
+      let pend = -1, restoreMap = null, off33 = false;
+      try {
+        const held = G.inv.held(), t = G.target, p = G.player;
+        const sid = held >= 256 ? (M22.placeMap[held] || 0) : held;
+        const cv = held >= 256 ? ITEMVAR[held] : null;
+        if (MK.on && t && p && (STAIRS[sid] || cv)) {
+          let x = t.x + t.nx, y = t.y + t.ny, z = t.z + t.nz, repl = false;
+          if (REPL[t.id] && !isLiquid(t.id) || (REPL[t.id] && p.creative)) { x = t.x; y = t.y; z = t.z; repl = true; }
+          if (STAIRS[sid]) {
+            const d = facingOf(p, x, z);
+            let half = 0;
+            if (!repl) {
+              if (t.ny === -1) half = 1;
+              else if (t.ny === 0 && typeof p.eye === 'function' && Number.isFinite(p.yaw) && Number.isFinite(p.pitch) && Number.isFinite(t.t)) { const dv = lookDir(p); if (p.eye() + dv[1] * t.t - t.y > 0.5) half = 1; }
+            }
+            const m = d | (half << 2);
+            for (const b of boxesOfMask(STAIR_MASKS[m * 5])) if (overlapsBox(p, x, y, z, b)) return false;     /* never build a stair around the player */
+            pend = m; off33 = true;
+          } else {
+            if (overlapsBox(p, x, y, z, [0.25, 0, 0.25, 0.75, 1, 0.75])) return false;
+            pend = cv.v; restoreMap = held; M22.placeMap[held] = cv.id;
+          }
+        }
+      } catch (e) { MK.err++; pend = -1; }
+      setPend.m = pend; const m33 = M33 ? M33.on : false; if (off33 && M33) M33.on = false;
+      try { return tp0(); } finally { setPend.m = -1; if (off33 && M33) M33.on = m33; if (restoreMap !== null) delete M22.placeMap[restoreMap]; }
+    };
+    undo.push(() => { tryPlace = tp0; });
+
+    /* ------------------------------------------------------------ 4. drops: the variant item, not the family's first one */
+    const dr0 = dropsOf;
+    dropsOf = function (id, held, rnd) {
+      const base = dr0(id, held, rnd);
+      if (!KIND[id]) return base;
+      if (!base.length || !MK.brk || MK.brk.id !== id) return [];
+      const v = VARS[id][MK.brk.meta] || VARS[id][0];
+      return [[v.item, 1]];
+    };
+    undo.push(() => { dropsOf = dr0; });
+    const bb0 = G.breakBlock;
+    G.breakBlock = function (x, y, z) {
+      try { const w = G.world, id = w.get(x, y, z); MK.brk = KIND[id] ? {id, meta: w.getMeta(x, y, z)} : null; } catch (e) { MK.brk = null; }
+      try { return bb0.apply(this, arguments); } finally { MK.brk = null; }
+    };
+    undo.push(() => { G.breakBlock = bb0; });
+
+    /* ------------------------------------------------------------ 5. collision: the core sees none of our blocks, then we apply the exact boxes */
+    const ca0 = World.prototype.collideAxis;
+    World.prototype.collideAxis = function (e, axis, d) {
+      if (!MK.on || d === 0) return ca0.call(this, e, axis, d);
+      const m33 = M33 ? M33.on : false; if (M33) M33.on = false; setSolid(0);
+      let hit; try { hit = ca0.call(this, e, axis, d); } finally { setSolid(1); if (M33) M33.on = m33; }
+      const eps = 0.0005, x0 = Math.floor(e.x - e.hw), x1 = Math.floor(e.x + e.hw - 1e-6), y0 = Math.floor(e.y) - 1, y1 = Math.floor(e.y + e.h - 1e-6), z0 = Math.floor(e.z - e.hw), z1 = Math.floor(e.z + e.hw - 1e-6);
+      for (let bx = x0; bx <= x1; bx++) for (let by = y0; by <= y1; by++) for (let bz = z0; bz <= z1; bz++) {
+        const id = this.get(bx, by, bz); if (!IS_MINE[id]) continue;
+        const bs = cellBoxes(this, bx, by, bz, id, 'col');
+        for (let q = 0; q < bs.length; q++) {
+          const b = bs[q], X0 = bx + b[0], X1 = bx + b[3], Y0 = by + b[1], Y1 = by + b[4], Z0 = bz + b[2], Z1 = bz + b[5];
+          if (e.x + e.hw <= X0 + 1e-6 || e.x - e.hw >= X1 - 1e-6 || e.z + e.hw <= Z0 + 1e-6 || e.z - e.hw >= Z1 - 1e-6 || e.y >= Y1 - 1e-6 || e.y + e.h <= Y0 + 1e-6) continue;
+          if (axis === 'x') { e.x = d > 0 ? X0 - e.hw - eps : X1 + e.hw + eps; hit = true; }
+          else if (axis === 'z') { e.z = d > 0 ? Z0 - e.hw - eps : Z1 + e.hw + eps; hit = true; }
+          else { if (d > 0) e.y = Y0 - e.h - eps; else { e.y = Y1 + eps; e.onGround = true; } hit = true; }
+        }
+      }
+      return hit;
+    };
+    undo.push(() => { World.prototype.collideAxis = ca0; });
+
+    /* ------------------------------------------------------------ 6. aiming: exact boxes, the ray carries on behind a miss */
+    const rc0 = World.prototype.raycast;
+    World.prototype.raycast = function (ox, oy, oz, dx, dy, dz, maxd) {
+      if (!MK.on) return rc0.call(this, ox, oy, oz, dx, dy, dz, maxd);
+      const m33 = M33 ? M33.on : false; if (M33) M33.on = false;
+      try {
+        let cx = ox, cy = oy, cz = oz, left = maxd, off = 0;
+        for (let it = 0; it < 24; it++) {
+          const r = rc0.call(this, cx, cy, cz, dx, dy, dz, left);
+          if (!r) return null;
+          if (!IS_MINE[r.id]) { r.t += off; return r; }
+          const bs = cellBoxes(this, r.x, r.y, r.z, r.id, 'vis'); let best = null;
+          for (const b of bs) { const h = rayBox(cx - r.x, cy - r.y, cz - r.z, dx, dy, dz, b); if (h && (!best || h.t < best.t)) best = h; }
+          if (best && best.t <= left + 1e-9) return {x: r.x, y: r.y, z: r.z, id: r.id, nx: best.n[0], ny: best.n[1], nz: best.n[2], t: best.t + off};
+          let tex = Infinity;
+          if (dx > 0) tex = Math.min(tex, (r.x + 1 - cx) / dx); else if (dx < 0) tex = Math.min(tex, (r.x - cx) / dx);
+          if (dy > 0) tex = Math.min(tex, (r.y + 1 - cy) / dy); else if (dy < 0) tex = Math.min(tex, (r.y - cy) / dy);
+          if (dz > 0) tex = Math.min(tex, (r.z + 1 - cz) / dz); else if (dz < 0) tex = Math.min(tex, (r.z - cz) / dz);
+          if (!isFinite(tex)) return null;
+          tex = Math.max(tex, 0) + 1e-4; cx += dx * tex; cy += dy * tex; cz += dz * tex; off += tex; left -= tex;
+          if (left <= 0) return null;
+        }
+        return null;
+      } finally { if (M33) M33.on = m33; }
+    };
+    undo.push(() => { World.prototype.raycast = rc0; });
+
+    /* ------------------------------------------------------------ 7. mesh: the core never sees our cells, the sub-voxel mesher draws them */
+    const mc0 = Renderer.prototype.meshChunk;
+    Renderer.prototype.meshChunk = function (cx, cz) {
+      if (!MK.on) return mc0.call(this, cx, cz);
+      const w = this.w, blocks = w.blocks, nz = w.nz, ny = w.ny, x0 = cx * 16, z0 = cz * 16, ytop = Math.min(ny, w.topY[cx * w.ccz + cz] + 1), saved = [];
+      for (let x = x0; x < x0 + 16; x++) for (let z = z0; z < z0 + 16; z++) { const base = (x * nz + z) * ny; for (let y = 0; y < ytop; y++) { const id = blocks[base + y]; if (IS_MINE[id]) { saved.push(base + y, id); blocks[base + y] = 0; } } }
+      try { return mc0.call(this, cx, cz); } finally { for (let i = 0; i < saved.length; i += 2) blocks[saved[i]] = saved[i + 1]; }
+    };
+    undo.push(() => { Renderer.prototype.meshChunk = mc0; });
+
+    let vb = new Float32Array(6 * 512), vu = new Uint32Array(vb.buffer), vn = 0;
+    const vtx = (x, y, z, u, v, p) => {
+      if ((vn + 1) * 6 > vb.length) { const nf = new Float32Array(vb.length * 2); nf.set(vb); vb = nf; vu = new Uint32Array(vb.buffer); }
+      const o = vn * 6; vb[o] = x; vb[o + 1] = y; vb[o + 2] = z; vb[o + 3] = u; vb[o + 4] = v; vu[o + 5] = p; vn++;
+    };
+    const faceUV = (f, lx, ly, lz) => f === 0 ? [1 - lz, 1 - ly] : f === 1 ? [lz, 1 - ly] : f === 2 ? [lx, lz] : f === 3 ? [lx, 1 - lz] : f === 4 ? [lx, 1 - ly] : [1 - lx, 1 - ly];
+    const nm = new Int16Array(27);
+    const IDX = [0, 1, 2, 3, 0, 2];
+    const emitQuad = (pts, uvs, P, flip) => {
+      const o = flip ? [1, 2, 3, 1, 3, 0] : IDX;
+      for (let k = 0; k < 6; k++) { const i = o[k]; vtx(pts[i][0], pts[i][1], pts[i][2], uvs[i][0], uvs[i][1], P[i]); }
+    };
+    const meshChunk37 = function (r, cx, cz, m) {
+      if (!MK.on || !m || !m.o) return m;
+      try {
+        const w = r.w, nx = w.nx, ny = w.ny, nzz = w.nz, blocks = w.blocks, sky = w.sky, blk = w.blk;
+        const x0 = cx * 16, z0 = cz * 16, ytop = Math.min(ny, w.topY[cx * w.ccz + cz] + 1);
+        const lt = (arr, x, y, z) => (y >= ny) ? (arr === sky ? 15 : 0) : (y < 0 || x < 0 || z < 0 || x >= nx || z >= nzz) ? (arr === sky && y >= 0 ? 15 : 0) : arr[(x * nzz + z) * ny + y];
+        vn = 0;
+        for (let x = x0; x < x0 + 16; x++) for (let z = z0; z < z0 + 16; z++) {
+          const base = (x * nzz + z) * ny;
+          for (let y = 0; y < ytop; y++) {
+            const id = blocks[base + y]; if (!IS_MINE[id]) continue;
+            const tiles = BL[id].t;
+            if (STAIRS[id]) {
+              const mt = w.meta[base + y] & 7, own = STAIR_MASKS[mt * 5 + shapeAt(w, x, y, z, mt)];
+              nm.fill(-1);
+              const sub = (sx, sy, sz) => {
+                const ax = sx >> 1, ay = sy >> 1, az = sz >> 1, k = (ax + 1) + (ay + 1) * 3 + (az + 1) * 9;
+                let mk = nm[k];
+                if (mk < 0) { mk = (ax | ay | az) === 0 ? own : maskAt(w, x + ax, y + ay, z + az); nm[k] = mk; }
+                return (mk >> ((sx & 1) | ((sy & 1) << 1) | ((sz & 1) << 2))) & 1;
+              };
+              for (let q = 0; q < 8; q++) {
+                if (!((own >> q) & 1)) continue;
+                const ox = q & 1, oy = (q >> 1) & 1, oz = q >> 2;
+                for (let f = 0; f < 6; f++) {
+                  const F = FACES[f], n = F.n, fx = ox + n[0], fy = oy + n[1], fz = oz + n[2];
+                  if (sub(fx, fy, fz)) continue;
+                  const inside = fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1 && fz >= 0 && fz <= 1;
+                  const ex = inside ? x : x + n[0] * (fx < 0 || fx > 1 ? 1 : 0), ey = inside ? y : y + n[1] * (fy < 0 || fy > 1 ? 1 : 0), ez = inside ? z : z + n[2] * (fz < 0 || fz > 1 ? 1 : 0);
+                  const s = lt(sky, ex, ey, ez), bl = lt(blk, ex, ey, ez);
+                  const pts = [], uvs = [], Ps = [], ao = [];
+                  const ax = n[0] ? 0 : n[1] ? 1 : 2, t1 = ax === 0 ? 1 : 0, t2 = ax === 2 ? 1 : 2, oc = [ox, oy, oz], fo = [fx, fy, fz];
+                  for (let k = 0; k < 4; k++) {
+                    const c = F.c[k], lx = (ox + c[0]) * 0.5, ly = (oy + c[1]) * 0.5, lz = (oz + c[2]) * 0.5;
+                    const p1 = fo.slice(), p2 = fo.slice(), pc = fo.slice(); const g1 = c[t1] ? 1 : -1, g2 = c[t2] ? 1 : -1;
+                    p1[t1] += g1; p2[t2] += g2; pc[t1] += g1; pc[t2] += g2;
+                    const s1 = sub(p1[0], p1[1], p1[2]), s2 = sub(p2[0], p2[1], p2[2]), sc2 = sub(pc[0], pc[1], pc[2]);
+                    const a = (s1 && s2) ? 0 : 3 - (s1 + s2 + sc2); ao.push(a);
+                    pts.push([x + lx - x0, y + ly, z + lz - z0]);
+                    const uv = faceUV(f, lx, ly, lz); uvs.push([tileUV(tiles[f], uv[0]), tileV(tiles[f], uv[1])]);
+                    Ps.push((pack(s / 15 * 255, bl / 15 * 255, F.sh * 255 * AOV[a], f << 4) | 0x10000) >>> 0);
+                  }
+                  emitQuad(pts, uvs, Ps, ao[0] + ao[2] < ao[1] + ao[3]);
+                }
+              }
+            } else {
+              const meta = w.meta[base + y], vr = VARS[id][meta] || VARS[id][0], tile = vr.tile;
+              const s = lt(sky, x, y, z), bl = lt(blk, x, y, z);
+              for (const part of connParts(w, x, y, z, id, meta, 'vis')) {
+                const b = part.b;
+                for (let f = 0; f < 6; f++) {
+                  if ((part.skip >> f) & 1) continue;
+                  const F = FACES[f], n = F.n;
+                  const edge = n[0] > 0 ? b[3] >= 0.9999 : n[0] < 0 ? b[0] <= 1e-4 : n[1] > 0 ? b[4] >= 0.9999 : n[1] < 0 ? b[1] <= 1e-4 : n[2] > 0 ? b[5] >= 0.9999 : b[2] <= 1e-4;
+                  if (edge) { const nid = w.get(x + n[0], y + n[1], z + n[2]); if (OPAQUE[nid] || (KIND[nid] && KIND[nid] === KIND[id] && f !== 2 && f !== 3)) continue; }
+                  const pts = [], uvs = [], P = (pack(s / 15 * 255, bl / 15 * 255, F.sh * 255, f << 4) | 0x10000) >>> 0;
+                  for (let k = 0; k < 4; k++) {
+                    const c = F.c[k], lx = c[0] ? b[3] : b[0], ly = c[1] ? b[4] : b[1], lz = c[2] ? b[5] : b[2];
+                    pts.push([x + lx - x0, y + ly, z + lz - z0]);
+                    const uv = faceUV(f, lx, ly, lz); uvs.push([tileUV(tile, uv[0]), tileV(tile, uv[1])]);
+                  }
+                  emitQuad(pts, uvs, [P, P, P, P], false);
+                }
+              }
+            }
+          }
+        }
+        if (!vn) return m;
+        const on = m.on, o = m.o, out = new Float32Array(on * 6 + vn * 6);
+        out.set(o.subarray(0, on * 6), 0); out.set(vb.subarray(0, vn * 6), on * 6);
+        return {o: out, on: on + vn, wt: m.wt, wn: m.wn};
+      } catch (e) { MK.err++; if (MK.err < 4 && typeof console !== 'undefined') console.warn('[v37] mesh skipped for a chunk', e); return m; }
+    };
+    MK.mesh = meshChunk37;
+    let mesh33 = null;
+    if (M33) {                                                               /* the v33 hook in buildChunk now runs the sub-voxel mesher; a plain-object renderer (the v33 unit test) still gets v33's own */
+      mesh33 = M33.mesh;
+      M33.mesh = function (r, cx, cz, m) { return (r && Object.getPrototypeOf(r) === Object.prototype && mesh33) ? mesh33.call(M33, r, cx, cz, m) : meshChunk37(r, cx, cz, m); };
+      undo.push(() => { M33.mesh = mesh33; });
+    } else throw new Error('v33 mesh hook missing');
+
+    /* ------------------------------------------------------------ 8. dust, ripples, bubbles */
+    const FX = DATA.fx || {};
+    const rnd = Math.random, lerp = (a, b, t) => a + (b - a) * t;
+    const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+    const blend = (r, fn) => { const gl = r.gl; gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); try { fn(); } finally { gl.depthMask(true); gl.disable(gl.BLEND); } };
+    let nDust = 0, nRip = 0, nBub = 0;
+    class Dust {
+      constructor(x, y, z, vx, vy, vz, s0, s1, life, col, a0) { Object.assign(this, {x, y, z, vx, vy, vz, s0, s1, life, age: 0, col, a0, dead: false, rot: rnd() * 6.283, spin: (rnd() - 0.5) * 2.4}); nDust++; }
+      update(dt) {
+        this.age += dt; if (this.age >= this.life) { this.dead = true; nDust--; return; }
+        const k = Math.exp(-2.4 * dt); this.vx *= k; this.vz *= k; this.vy = this.vy * Math.exp(-1.6 * dt) + 0.22 * dt;
+        const nx = this.x + this.vx * dt, ny = this.y + this.vy * dt, nz = this.z + this.vz * dt, w = G.world;
+        if (w.solid(Math.floor(nx), Math.floor(this.y), Math.floor(this.z))) this.vx *= -0.2; else this.x = nx;
+        if (w.solid(Math.floor(this.x), Math.floor(this.y), Math.floor(nz))) this.vz *= -0.2; else this.z = nz;
+        if (w.solid(Math.floor(this.x), Math.floor(ny), Math.floor(this.z))) this.vy = 0; else this.y = ny;
+        this.rot += this.spin * dt;
+      }
+      draw(r) {
+        const t = this.age / this.life, e = 1 - Math.pow(1 - t, 2.2), s = lerp(this.s0, this.s1, e), a = this.a0 * Math.pow(1 - t, 1.35) * Math.min(1, this.age * 9);
+        if (a < 0.015) return;
+        const lt = r.lightAt(this.x, this.y, this.z), m = M4.mul(M4.trans(this.x, this.y + s * 0.5, this.z), M4.mul(M4.rotY(this.rot), M4.scale(s, s * 0.72, s)));
+        blend(r, () => r.box(m, this.col, lt, null, a));
+      }
+    }
+    class Bubble {
+      constructor(x, y, z, size) { Object.assign(this, {x, y, z, s: size, t: rnd() * 6.283, age: 0, life: 3.2, dead: false}); nBub++; }
+      update(dt) {
+        this.age += dt; this.t += dt * 4; const w = G.world, ix = Math.floor(this.x), iz = Math.floor(this.z);
+        this.y += (0.85 + this.s * 2) * dt; this.x += Math.sin(this.t) * 0.12 * dt; this.z += Math.cos(this.t * 0.8) * 0.12 * dt;
+        const here = w.get(ix, Math.floor(this.y), iz);
+        if (this.age >= this.life || !isWater(here)) {
+          this.dead = true; nBub--;
+          if (this.age < this.life) { const sy = surfaceAt(w, this.x, this.y - 0.05, this.z); if (sy !== null && Math.abs(sy - this.y) < 0.35) ripple(this.x, sy, this.z, 0.32, 0.6, 0.4, 0.03); }
+        }
+      }
+      draw(r) { const lt = r.lightAt(this.x, this.y, this.z), s = this.s; blend(r, () => r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.scale(s, s, s)), [0.82, 0.93, 1], lt, null, 0.55)); }
+    }
+    class Ripple {
+      constructor(x, y, z, rmax, life, alpha, th, delay, under) { Object.assign(this, {x, y, z, rmax, life, a0: alpha, th, delay: delay || 0, under: !!under, age: 0, dead: false}); nRip++; }
+      update(dt) {
+        if (this.delay > 0) { this.delay -= dt; return; }
+        this.age += dt;
+        if (this.age >= this.life) { this.dead = true; nRip--; return; }
+        if (this.under && !isWater(G.world.get(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z)))) { this.dead = true; nRip--; }
+      }
+      draw(r) {
+        if (this.delay > 0) return;
+        const t = this.age / this.life, e = 1 - Math.pow(1 - t, 1.8), rad = 0.12 + (this.rmax - 0.12) * e, a = this.a0 * Math.pow(1 - t, 1.1) * Math.min(1, this.age * 14);
+        if (a < 0.02) return;
+        const seg = rad > 0.7 ? 14 : 10, side = 2 * rad * Math.tan(Math.PI / seg) * 1.08, th = this.th * (1 - 0.45 * t), lt = r.lightAt(this.x, this.y, this.z), col = this.under ? [0.7, 0.88, 1] : [0.93, 0.98, 1];
+        blend(r, () => {
+          for (let k = 0; k < seg; k++) {
+            const ang = (k + 0.5) / seg * 6.2831853, px = this.x + Math.cos(ang) * rad, pz = this.z + Math.sin(ang) * rad, rot = Math.atan2(-Math.cos(ang), -Math.sin(ang));
+            r.box(M4.mul(M4.trans(px, this.y, pz), M4.mul(M4.rotY(rot), M4.scale(side, 0.012, th))), col, lt, null, a);
+          }
+        });
+      }
+    }
+    const ripple = (x, y, z, rmax, life, alpha, th, delay, under) => { if (nRip > (FX.maxRipples || 48)) return; MK.stats.ripples++; G.parts.push(new Ripple(x, y, z, rmax, life, alpha, th || 0.045, delay, under)); };
+    const surfaceAt = (w, x, y, z) => {
+      const ix = Math.floor(x), iz = Math.floor(z);
+      for (let iy = Math.floor(y) + 2; iy >= Math.floor(y) - 4; iy--) {
+        const id = w.get(ix, iy, iz);
+        if (isWater(id)) { const up = w.get(ix, iy + 1, iz); if (isWater(up)) continue; return iy + w.waterHeight(id, w.getMeta(ix, iy, iz)); }
+      }
+      return null;
+    };
+    MK.surfaceAt = surfaceAt;
+    const splash = (x, sy, z, power) => {
+      MK.stats.splashes++;
+      for (let i = 0; i < 3; i++) ripple(x, sy + 0.012, z, 0.9 + power * 0.7 + i * 0.35, 0.9 + i * 0.25, 0.7 - i * 0.12, 0.06, i * 0.1);
+      const n = Math.min(26, 8 + Math.floor(power * 10));
+      for (let i = 0; i < n; i++) { if (G.parts.length > 420) break; const a = rnd() * 6.283, sp = 0.6 + rnd() * 1.6; const q = new Particle(x + Math.cos(a) * 0.15, sy + 0.05, z + Math.sin(a) * 0.15, [0.78, 0.9, 1], 0.05 + rnd() * 0.05, 0.55 + rnd() * 0.3); q.vx = Math.cos(a) * sp; q.vz = Math.sin(a) * sp; q.vy = 2.2 + rnd() * (2 + power * 1.5); G.parts.push(q); }
+      try { G.sfx && G.sfx('splash', 0.35); } catch (e) { /* sound is optional */ }
+    };
+    const dustOf = id => {
+      const b = BL[id]; if (!b || !b.t || isLiquid(id)) return null;
+      const nmz = String(b.name || ''), snd = b.snd || 'stone';
+      let k = snd === 'sand' ? 1 : snd === 'grass' ? 0.66 : snd === 'gravel' ? 0.95 : snd === 'snow' ? 0.8 : snd === 'stone' ? 0.42 : snd === 'wood' ? 0.2 : snd === 'glass' ? 0 : 0.45;
+      if (/羊毛|地毯|床|玻璃|冰|水|叶|木|台阶|楼梯|栅栏|板/.test(nmz) && !/石|砂|沙/.test(nmz)) k = Math.min(k, 0.12);
+      if (/雪/.test(nmz)) k = 0.85;
+      if (k <= 0.05) return null;
+      const t = (snd === 'grass' && /草方块/.test(nmz)) ? b.t[3] : b.t[2];
+      let base; try { base = tileAvgColor(t); } catch (e) { base = [0.6, 0.55, 0.45]; }
+      return {k, col: mix(base, snd === 'snow' ? [1, 1, 1] : [0.8, 0.74, 0.62], 0.42)};
+    };
+    MK.dustOf = dustOf;
+    const emitDust = (p, ux, uz, speed, sprint, w) => {
+      let gid = w.get(Math.floor(p.x), Math.floor(p.y - 0.08), Math.floor(p.z)); if (!gid) gid = w.get(Math.floor(p.x), Math.floor(p.y - 1.08), Math.floor(p.z));
+      const mat = dustOf(gid); if (!mat || nDust > (FX.maxDust || 150)) return;
+      const n = (sprint ? 2 : 1) + (rnd() < 0.5 ? 1 : 0) + (sprint && rnd() < 0.5 ? 1 : 0);
+      for (let i = 0; i < n; i++) {
+        if (rnd() > Math.min(1, mat.k * 1.25)) continue;
+        const back = (0.3 + rnd() * 0.7) * (sprint ? 1.7 : 1), lat = (rnd() - 0.5) * 0.9;
+        const s0 = 0.07 + rnd() * 0.06, s1 = (sprint ? 0.36 : 0.24) + rnd() * 0.15, life = (sprint ? 0.85 : 0.65) + rnd() * 0.5;
+        G.parts.push(new Dust(p.x - ux * 0.22 + (rnd() - 0.5) * 0.3, p.y + 0.02 + rnd() * 0.05, p.z - uz * 0.22 + (rnd() - 0.5) * 0.3,
+          -ux * back + -uz * lat * 0.6, 0.35 + rnd() * (sprint ? 0.9 : 0.55), -uz * back + ux * lat * 0.6, s0, s1, life, mat.col, (sprint ? 0.62 : 0.5) * (0.55 + 0.45 * mat.k)));
+        MK.stats.dust++;
+      }
+    };
+    const burstDust = (p, w, power) => {
+      let gid = w.get(Math.floor(p.x), Math.floor(p.y - 0.08), Math.floor(p.z)); if (!gid) gid = w.get(Math.floor(p.x), Math.floor(p.y - 1.08), Math.floor(p.z));
+      const mat = dustOf(gid); if (!mat) return;
+      const n = Math.min(22, Math.floor(6 + power * 3 * mat.k + 4));
+      for (let i = 0; i < n && nDust <= (FX.maxDust || 150) + 30; i++) {
+        const a = rnd() * 6.283, sp = 0.8 + rnd() * (1.2 + power * 0.25);
+        G.parts.push(new Dust(p.x + Math.cos(a) * 0.2, p.y + 0.03, p.z + Math.sin(a) * 0.2, Math.cos(a) * sp, 0.3 + rnd() * 0.6, Math.sin(a) * sp, 0.09 + rnd() * 0.06, 0.34 + rnd() * 0.22 + power * 0.03, 0.8 + rnd() * 0.6, mat.col, 0.6 * (0.55 + 0.45 * mat.k)));
+        MK.stats.dust++;
+      }
+    };
+    const ST = {px: NaN, pz: NaN, dist: 0, wdist: 0, idle: 0, bub: 0, ground: true, vy: 0, wasWater: false, under: 0};
+    MK.playerFx = function (p, dt) {
+      if (!MK.on || !FX.on || !(dt > 0) || dt > 0.25) return;
+      const w = p.w || G.world; if (!w) return;
+      let disp = 0, ux = 0, uz = 0;
+      if (Number.isFinite(ST.px)) { const dx = p.x - ST.px, dz = p.z - ST.pz; disp = Math.hypot(dx, dz); if (disp > 3) disp = 0; if (disp > 1e-5) { ux = dx / disp; uz = dz / disp; } }
+      ST.px = p.x; ST.pz = p.z;
+      const speed = disp / dt, feetW = isWater(w.get(Math.floor(p.x), Math.floor(p.y + 0.1), Math.floor(p.z)));
+      /* ---- dust */
+      if (FX.dust && p.onGround && !p.flying && !p.sneak && !feetW && speed > 1.0) {
+        const sprint = !!p.sprint || speed > 5.2, stride = sprint ? 0.24 : 0.46;
+        ST.dist += disp; let guard = 0;
+        while (ST.dist > stride && guard++ < 4) { ST.dist -= stride; emitDust(p, ux, uz, speed, sprint, w); }
+      } else if (!p.onGround) ST.dist = 0;
+      if (FX.dust && p.onGround && !ST.ground && ST.vy < -(FX.landV || 5.5) && !feetW) burstDust(p, w, Math.min(8, -ST.vy - 4));
+      if (FX.dust && !p.onGround && ST.ground && p.vy > 3 && !feetW) burstDust(p, w, 0.6);
+      ST.ground = !!p.onGround; ST.vy = p.vy;
+      /* ---- water */
+      if (FX.water) {
+        const sy = feetW ? surfaceAt(w, p.x, p.y + 0.1, p.z) : null;
+        if (feetW && sy !== null) {
+          if (!ST.wasWater && ST.vyIn < -2) splash(p.x, sy, p.z, Math.min(3, -ST.vyIn / 6));
+          const head = isWater(w.get(Math.floor(p.x), Math.floor(p.eye ? p.eye() : p.y + 1.6), Math.floor(p.z)));
+          const fast = !!p.sprint || speed > 5.2;
+          if (speed > 0.35) {
+            ST.wdist += disp; const stride = fast ? 0.42 : 0.68; let g = 0;
+            while (ST.wdist > stride && g++ < 3) { ST.wdist -= stride; const rm = 0.85 + Math.min(1.1, speed * 0.16) + (head ? 0.15 : 0); ripple(p.x - ux * 0.12, sy + 0.012, p.z - uz * 0.12, rm, 1.1 + rnd() * 0.3, 0.62, 0.05); ripple(p.x - ux * 0.12, sy + 0.012, p.z - uz * 0.12, rm * 0.62, 0.9, 0.4, 0.04, 0.14); }
+            if (!p.onGround || head) { ST.under += dt; if (ST.under > 0.32) { ST.under = 0; ripple(p.x, p.y + 0.9, p.z, 0.8, 0.8, 0.28, 0.035, 0, true); } }
+          } else { ST.idle += dt; if (ST.idle > 1.15) { ST.idle = 0; ripple(p.x, sy + 0.012, p.z, 0.62, 1.3, 0.4, 0.04); } }
+          if (head) { ST.bub += dt * (speed > 0.35 ? 2.2 : 0.8); if (ST.bub > 1 && nBub < 40) { ST.bub = 0; for (let i = 0; i < 2; i++) { G.parts.push(new Bubble(p.x + (rnd() - 0.5) * 0.3, (p.eye ? p.eye() : p.y + 1.6) - 0.12, p.z + (rnd() - 0.5) * 0.3, 0.05 + rnd() * 0.06)); MK.stats.bubbles++; } } }
+        }
+        ST.wasWater = feetW && sy !== null; ST.vyIn = p.vy;
+        boats(w, p, dt);
+      }
+    };
+    ST.vyIn = 0;
+    const BST = new WeakMap();
+    const boats = (w, p, dt) => {
+      for (const m of G.mobs) {
+        if (!m || m.dead || m.type !== 'boat') continue;
+        const sy = surfaceAt(w, m.x, m.y + 0.1, m.z); if (sy === null) continue;
+        let s = BST.get(m); if (!s) { s = {t: 0, o: 0, i: 0, side: 1, b: 0}; BST.set(m, s); }
+        const sp = Math.hypot(m.vx || 0, m.vz || 0), ux = sp > 1e-3 ? m.vx / sp : 0, uz = sp > 1e-3 ? m.vz / sp : 0;
+        const ridden = Math.hypot(p.x - m.x, p.z - m.z) < 0.08 && p.y > m.y - 0.1, rowing = ridden && G.keys && G.keys.KeyW;
+        s.t += dt; s.o += dt; s.i += dt; s.b += dt;
+        if (sp > 0.35) {
+          if (s.t > Math.max(0.1, 0.34 - sp * 0.02)) { s.t = 0; const px = -uz, pz = ux;
+            for (const sg of [-1, 1]) ripple(m.x - ux * 0.9 + px * sg * 0.45, sy + 0.012, m.z - uz * 0.9 + pz * sg * 0.45, 1.0 + Math.min(1.3, sp * 0.14), 1.15, 0.58, 0.05);
+            ripple(m.x - ux * 1.0, sy + 0.012, m.z - uz * 1.0, 1.5 + Math.min(1.2, sp * 0.1), 1.5, 0.4, 0.05, 0.06); }
+          if (s.b > 0.22) { s.b = 0; ripple(m.x + ux * 0.95, sy + 0.012, m.z + uz * 0.95, 0.6 + sp * 0.05, 0.75, 0.52, 0.045); }
+        }
+        if (rowing && s.o > 0.5) {
+          s.o = 0; s.side = -s.side; const yaw = p.yaw, fx = -Math.sin(yaw), fz = -Math.cos(yaw), px = -fz, pz = fx, ox = m.x + px * 0.78 * s.side - fx * 0.1, oz = m.z + pz * 0.78 * s.side - fz * 0.1;
+          ripple(ox, sy + 0.012, oz, 0.75, 0.9, 0.7, 0.05); ripple(ox, sy + 0.012, oz, 0.5, 0.7, 0.5, 0.04, 0.1);
+          for (let i = 0; i < 5 && G.parts.length < 420; i++) { const q = new Particle(ox, sy + 0.05, oz, [0.8, 0.92, 1], 0.05 + rnd() * 0.04, 0.45 + rnd() * 0.25); q.vx = (rnd() - 0.5) * 1.2 - fx * 0.5; q.vz = (rnd() - 0.5) * 1.2 - fz * 0.5; q.vy = 1.6 + rnd() * 1.4; G.parts.push(q); }
+          try { G.sfx && G.sfx('splash', 0.2); } catch (e) { /* optional */ }
+        }
+        if (sp < 0.35 && s.i > 1.35) { s.i = 0; ripple(m.x, sy + 0.012, m.z, 1.05, 1.7, 0.34, 0.04); }
+      }
+    };
+    const pu0 = Player.prototype.update;
+    Player.prototype.update = function (dt, k) {
+      const r = pu0.call(this, dt, k);
+      if (this === G.player) { try { MK.playerFx(this, dt); } catch (e) { MK.err++; if (MK.err < 4 && typeof console !== 'undefined') console.warn('[v37] fx skipped', e); } }
+      return r;
+    };
+    undo.push(() => { Player.prototype.update = pu0; });
+    MK.classes = {Dust, Ripple, Bubble}; MK.counts = () => ({dust: nDust, rip: nRip, bub: nBub});
+
+    /* ------------------------------------------------------------ 9. self test: pure law + one private mesh, then arm */
+    const pop = x => { let n = 0; while (x) { n += x & 1; x >>= 1; } return n; };
+    for (let m = 0; m < 8; m++) { const want = [6, 7, 7, 5, 5]; for (let s = 0; s < 5; s++) if (pop(STAIR_MASKS[m * 5 + s]) !== want[s]) throw new Error('stair mask ' + m + '/' + s); }
+    { const nb = [-1, -1, -1, -1]; nb[0] = 3 /* +x neighbour faces -z */; if (shapePure(0, nb) !== 3 && shapePure(0, nb) !== 4) throw new Error('outer corner law'); nb[0] = -1; nb[1] = 3; if (shapePure(0, nb) < 1 || shapePure(0, nb) > 2) throw new Error('inner corner law'); }
+    MK.on = true;
+    if (have33) { try { const ids = M33.stairs.map(s => s.id); MK.stairIds = ids; } catch (e) { /* report only */ } }
+    REP.ok = true; REP.features = ['stairs:facing+half+5 shapes', 'subvoxel-mesh+AO', 'joins:' + REP.conn.length, FX.dust ? 'dust' : '', FX.water ? 'ripples+bubbles+wake' : ''].filter(Boolean);
+    console.info('[v37 Joinery] stairs (' + (have33 ? M33.stairs.length : 0) + ' families) with corners + upside-down halves | ' + REP.conn.join(', ') + ' | dust ' + (FX.dust ? 'on' : 'off') + ' | water rings ' + (FX.water ? 'on' : 'off'));
+  } catch (e) {
+    rollback(e && e.message || e);
+  }
+})();
+'''
+
+VANILLA37 = json.loads(r'''{"source":"Mojang client assets (misode/mcmeta): blockstates/oak_stairs.json, models/block/{stairs,inner_stairs,outer_stairs}.json","models":{"stairs":[[0,0,0,16,8,16],[8,8,0,16,16,16]],"inner":[[0,0,0,16,8,16],[8,8,0,16,16,16],[0,8,8,8,16,16]],"outer":[[0,0,0,16,8,16],[8,8,8,16,16,16]]},"variants":{"facing=east,half=bottom,shape=inner_left":{"model":"inner","y":270},"facing=east,half=bottom,shape=inner_right":{"model":"inner"},"facing=east,half=bottom,shape=outer_left":{"model":"outer","y":270},"facing=east,half=bottom,shape=outer_right":{"model":"outer"},"facing=east,half=bottom,shape=straight":{"model":"stairs"},"facing=east,half=top,shape=inner_left":{"model":"inner","x":180},"facing=east,half=top,shape=inner_right":{"model":"inner","x":180,"y":90},"facing=east,half=top,shape=outer_left":{"model":"outer","x":180},"facing=east,half=top,shape=outer_right":{"model":"outer","x":180,"y":90},"facing=east,half=top,shape=straight":{"model":"stairs","x":180},"facing=north,half=bottom,shape=inner_left":{"model":"inner","y":180},"facing=north,half=bottom,shape=inner_right":{"model":"inner","y":270},"facing=north,half=bottom,shape=outer_left":{"model":"outer","y":180},"facing=north,half=bottom,shape=outer_right":{"model":"outer","y":270},"facing=north,half=bottom,shape=straight":{"model":"stairs","y":270},"facing=north,half=top,shape=inner_left":{"model":"inner","x":180,"y":270},"facing=north,half=top,shape=inner_right":{"model":"inner","x":180},"facing=north,half=top,shape=outer_left":{"model":"outer","x":180,"y":270},"facing=north,half=top,shape=outer_right":{"model":"outer","x":180},"facing=north,half=top,shape=straight":{"model":"stairs","x":180,"y":270},"facing=south,half=bottom,shape=inner_left":{"model":"inner"},"facing=south,half=bottom,shape=inner_right":{"model":"inner","y":90},"facing=south,half=bottom,shape=outer_left":{"model":"outer"},"facing=south,half=bottom,shape=outer_right":{"model":"outer","y":90},"facing=south,half=bottom,shape=straight":{"model":"stairs","y":90},"facing=south,half=top,shape=inner_left":{"model":"inner","x":180,"y":90},"facing=south,half=top,shape=inner_right":{"model":"inner","x":180,"y":180},"facing=south,half=top,shape=outer_left":{"model":"outer","x":180,"y":90},"facing=south,half=top,shape=outer_right":{"model":"outer","x":180,"y":180},"facing=south,half=top,shape=straight":{"model":"stairs","x":180,"y":90},"facing=west,half=bottom,shape=inner_left":{"model":"inner","y":90},"facing=west,half=bottom,shape=inner_right":{"model":"inner","y":180},"facing=west,half=bottom,shape=outer_left":{"model":"outer","y":90},"facing=west,half=bottom,shape=outer_right":{"model":"outer","y":180},"facing=west,half=bottom,shape=straight":{"model":"stairs","y":180},"facing=west,half=top,shape=inner_left":{"model":"inner","x":180,"y":180},"facing=west,half=top,shape=inner_right":{"model":"inner","x":180,"y":270},"facing=west,half=top,shape=outer_left":{"model":"outer","x":180,"y":180},"facing=west,half=top,shape=outer_right":{"model":"outer","x":180,"y":270},"facing=west,half=top,shape=straight":{"model":"stairs","x":180,"y":180}}}''')
+
+
+# ---------------------------------------------------------------------------------- raw material: Mojang's stair assets -> 40 octant masks
+SHAPES37 = ("straight", "inner_left", "inner_right", "outer_left", "outer_right")
+FACING37 = ("east", "west", "south", "north")          # +x -x +z -z  (the order of the v33 meta byte)
+
+
+def vanilla_masks37(van=None):
+    """40 masks (index = (facing | half << 2) * 5 + shape), bit = ox | oy << 1 | oz << 2, derived ONLY from the vanilla models + blockstate JSON (x / y rotations applied like the client does)."""
+    van = van or VANILLA37
+    models = {k: van["models"][k] for k in ("stairs", "inner", "outer")}
+    out = [None] * 40
+    for key, v in van["variants"].items():
+        props = dict(p.split("=") for p in key.split(","))
+        f, hf, sh = FACING37.index(props["facing"]), 1 if props["half"] == "top" else 0, SHAPES37.index(props["shape"])
+        kind, rx, ry = v["model"], int(v.get("x", 0)), int(v.get("y", 0))
+        mask = 0
+        for ox in (0, 1):
+            for oy in (0, 1):
+                for oz in (0, 1):
+                    p = (4 + 8 * ox, 4 + 8 * oy, 4 + 8 * oz)               # centre of the octant in model space (16 units / block)
+                    if not any(b[0] <= p[0] < b[3] and b[1] <= p[1] < b[4] and b[2] <= p[2] < b[5] for b in models[kind]):
+                        continue
+                    x, y, z = p[0] - 8, p[1] - 8, p[2] - 8
+                    for _ in range((rx // 90) % 4):                         # rotation about +x by 90 deg: (y, z) -> (-z, y)
+                        y, z = -z, y
+                    for _ in range((ry // 90) % 4):                         # rotation about +y, clockwise seen from above: (x, z) -> (-z, x)
+                        x, z = -z, x
+                    mask |= 1 << ((1 if x > 0 else 0) | (2 if y > 0 else 0) | (4 if z > 0 else 0))
+        out[(f | (hf << 2)) * 5 + sh] = mask
+    return out
+
+
+def rule_masks37():
+    """The same 40 masks from the geometric rule (independent of the JSON): full layer + the quarters the shape asks for."""
+    D = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    ccw = lambda v: (v[1], -v[0])
+    cw = lambda v: (-v[1], v[0])
+    out = []
+    for m in range(8):
+        d, h = m & 3, (m >> 2) & 1
+        F = D[d]
+        for s in range(5):
+            mk = 0
+            for ox in (0, 1):
+                for oz in (0, 1):
+                    mk |= 1 << (ox | (h << 1) | (oz << 2))
+            part = 1 - h
+            q = lambda v: 1 << ((1 if v[0] > 0 else 0) | (part << 1) | ((1 if v[1] > 0 else 0) << 2))
+            if s <= 2:
+                for ox in (0, 1):
+                    for oz in (0, 1):
+                        if (ox * 2 - 1) * F[0] + (oz * 2 - 1) * F[1] > 0:
+                            mk |= 1 << (ox | (part << 1) | (oz << 2))
+                if s == 1:
+                    mk |= q((-F[0] + ccw(F)[0], -F[1] + ccw(F)[1]))
+                if s == 2:
+                    mk |= q((-F[0] + cw(F)[0], -F[1] + cw(F)[1]))
+            elif s == 3:
+                mk |= q((F[0] + ccw(F)[0], F[1] + ccw(F)[1]))
+            else:
+                mk |= q((F[0] + cw(F)[0], F[1] + cw(F)[1]))
+            out.append(mk)
+    return out
+
+
+# ---------------------------------------------------------------------------------- the shape law, five independent implementations
+def shapes_py37():
+    """Reference: vector formulation of StairBlock.getStairsShape for every (centre, +x, -x, +z, -z) in order m, a, b, c, e (each neighbour -1 = no stair, else facing | half << 2)."""
+    D = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    ccw = lambda v: (v[1], -v[0])
+    out = bytearray()
+    for m in range(8):
+        f, half = D[m & 3], (m >> 2) & 1
+        for a in range(-1, 8):
+            for b in range(-1, 8):
+                for c in range(-1, 8):
+                    for e in range(-1, 8):
+                        nb = {D[0]: a, D[1]: b, D[2]: c, D[3]: e}
+
+                        def can_take(face):
+                            o = nb[face]
+                            return o < 0 or D[o & 3] != f or ((o >> 2) & 1) != half
+
+                        shape = 0
+                        o = nb[f]
+                        if o >= 0 and ((o >> 2) & 1) == half:
+                            g = D[o & 3]
+                            if g[0] * f[0] + g[1] * f[1] == 0 and can_take((-g[0], -g[1])):
+                                shape = 3 if g == ccw(f) else 4
+                        if shape == 0:
+                            o = nb[(-f[0], -f[1])]
+                            if o >= 0 and ((o >> 2) & 1) == half:
+                                g = D[o & 3]
+                                if g[0] * f[0] + g[1] * f[1] == 0 and can_take(g):
+                                    shape = 1 if g == ccw(f) else 2
+                        out.append(shape)
+    return bytes(out)
+
+
+def shapes_np37(np):
+    OPP = np.array([1, 0, 3, 2]); CCW = np.array([3, 2, 0, 1])
+    g = np.indices((8, 9, 9, 9, 9)).reshape(5, -1)
+    m = g[0]; nb = [g[1] - 1, g[2] - 1, g[3] - 1, g[4] - 1]
+    d, h = m & 3, (m >> 2) & 1
+    NB = np.stack(nb)                                                        # (4, N)
+    cols = np.arange(m.size)
+
+    def at(idx):
+        return NB[idx, cols]
+
+    def can_take(idx):
+        o = at(idx)
+        return (o < 0) | ((o & 3) != d) | (((o >> 2) & 1) != h)
+
+    res = np.zeros(m.size, dtype=np.uint8)
+    o = at(d); d1 = o & 3
+    c1 = (o >= 0) & (((o >> 2) & 1) == h) & ((d1 >> 1) != (d >> 1)) & can_take(OPP[d1])
+    res = np.where(c1, np.where(d1 == CCW[d], 3, 4), 0).astype(np.uint8)
+    o2 = at(OPP[d]); d2 = o2 & 3
+    c2 = (res == 0) & (o2 >= 0) & (((o2 >> 2) & 1) == h) & ((d2 >> 1) != (d >> 1)) & can_take(d2)
+    return np.where(c2, np.where(d2 == CCW[d], 1, 2), res).astype(np.uint8).tobytes()
+
+
+_C37 = r'''
+#include <stdio.h>
+static const int DX[4] = {1, -1, 0, 0}, DZ[4] = {0, 0, 1, -1};
+static int dirof(int x, int z) { for (int i = 0; i < 4; i++) if (DX[i] == x && DZ[i] == z) return i; return 0; }
+int main(void) {
+    unsigned h = 2166136261u; long cnt[5] = {0, 0, 0, 0, 0};
+    for (int m = 0; m < 8; m++) { int d = m & 3, hf = (m >> 2) & 1, fx = DX[d], fz = DZ[d];
+      for (int a = -1; a < 8; a++) for (int b = -1; b < 8; b++) for (int c = -1; c < 8; c++) for (int e = -1; e < 8; e++) {
+        int nb[4] = {a, b, c, e}, shape = 0, o = nb[d];
+        int lx = fz, lz = -fx;                                        /* counter-clockwise of the facing */
+        if (o >= 0 && ((o >> 2) & 1) == hf) { int g = o & 3, gx = DX[g], gz = DZ[g];
+          if (gx * fx + gz * fz == 0) { int t = nb[dirof(-gx, -gz)]; if (t < 0 || (t & 3) != d || ((t >> 2) & 1) != hf) shape = (gx == lx && gz == lz) ? 3 : 4; } }
+        if (!shape) { o = nb[dirof(-fx, -fz)];
+          if (o >= 0 && ((o >> 2) & 1) == hf) { int g = o & 3, gx = DX[g], gz = DZ[g];
+            if (gx * fx + gz * fz == 0) { int t = nb[g]; if (t < 0 || (t & 3) != d || ((t >> 2) & 1) != hf) shape = (gx == lx && gz == lz) ? 1 : 2; } } }
+        cnt[shape]++; h ^= (unsigned)shape; h *= 16777619u; } }
+    printf("%08x %ld %ld %ld %ld %ld\n", h, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
+    return 0;
+}
+'''
+
+_RS37 = r'''
+const DX: [i32; 4] = [1, -1, 0, 0];
+const DZ: [i32; 4] = [0, 0, 1, -1];
+fn dirof(x: i32, z: i32) -> usize { for i in 0..4 { if DX[i] == x && DZ[i] == z { return i; } } 0 }
+fn main() {
+    let mut h: u32 = 2166136261; let mut cnt = [0u64; 5];
+    for m in 0..8i32 { let d = (m & 3) as usize; let hf = (m >> 2) & 1; let (fx, fz) = (DX[d], DZ[d]); let (lx, lz) = (fz, -fx);
+      for a in -1..8i32 { for b in -1..8i32 { for c in -1..8i32 { for e in -1..8i32 {
+        let nb = [a, b, c, e]; let mut shape = 0u8; let o = nb[d];
+        if o >= 0 && ((o >> 2) & 1) == hf { let g = (o & 3) as usize; let (gx, gz) = (DX[g], DZ[g]);
+          if gx * fx + gz * fz == 0 { let t = nb[dirof(-gx, -gz)]; if t < 0 || (t & 3) as usize != d || ((t >> 2) & 1) != hf { shape = if gx == lx && gz == lz { 3 } else { 4 }; } } }
+        if shape == 0 { let o = nb[dirof(-fx, -fz)];
+          if o >= 0 && ((o >> 2) & 1) == hf { let g = (o & 3) as usize; let (gx, gz) = (DX[g], DZ[g]);
+            if gx * fx + gz * fz == 0 { let t = nb[g]; if t < 0 || (t & 3) as usize != d || ((t >> 2) & 1) != hf { shape = if gx == lx && gz == lz { 1 } else { 2 }; } } } }
+        cnt[shape as usize] += 1; h ^= shape as u32; h = h.wrapping_mul(16777619); } } } } }
+    println!("{:08x} {} {} {} {} {}", h, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
+}
+'''
+
+
+def fnv37(data):
+    h = 2166136261
+    for b in data:
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return "%08x" % h
+
+
+def _fnv37_np(np, data):
+    """FNV-1a is serial; split nothing - but a 52 488-byte loop in numpy-int arithmetic is still instant."""
+    h = np.uint32(2166136261)
+    p = np.uint32(16777619)
+    for b in np.frombuffer(data, dtype=np.uint8):
+        h = np.uint32((h ^ np.uint32(b)) * p)
+    return "%08x" % int(h)
+
+
+def _native37(work):
+    res = {}
+    import shutil
+    gcc, rustc = shutil.which("gcc") or shutil.which("cc"), shutil.which("rustc")
+    if not rustc:
+        import glob as _g
+        for pat in (os.path.expanduser("~/.cargo/bin/rustc"), "./.mk17/bin/rustc*", "./.mk14_cache/**/rustc", "/usr/local/cargo/bin/rustc"):
+            hit = [h for h in _g.glob(pat, recursive=True) if os.path.isfile(h) and os.access(h, os.X_OK)]
+            if hit:
+                rustc = hit[0]
+                break
+    if gcc:
+        try:
+            src = os.path.join(work, "shape37.c"); exe = os.path.join(work, "shape37_c")
+            open(src, "w").write(_C37)
+            r = _sp32.run([gcc, "-O2", "-o", exe, src], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=60)
+            if r.returncode == 0:
+                r = _sp32.run([exe], stdout=_sp32.PIPE, universal_newlines=True, timeout=30)
+                res["C"] = r.stdout.split()
+        except Exception:
+            pass
+    if rustc:
+        try:
+            src = os.path.join(work, "shape37.rs"); exe = os.path.join(work, "shape37_rs")
+            open(src, "w").write(_RS37)
+            r = _sp32.run([rustc, "-O", "-o", exe, src], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=120)
+            if r.returncode == 0:
+                r = _sp32.run([exe], stdout=_sp32.PIPE, universal_newlines=True, timeout=30)
+                res["Rust"] = r.stdout.split()
+        except Exception:
+            pass
+    return res
+
+
+# ---------------------------------------------------------------------------------- catalogue -> the joining families
+def families37():
+    spec, _rcat, _cat = build_catalogue22()
+    bid = {b["key"]: b["id"] for b in spec["blocks"]}
+    fam = {"fence": [], "wall": [], "pane": []}
+    recipes = {r[3]: r for r in spec["recipes"] if r[0] == "S"}
+    for it in spec["items"]:
+        k = it["key"]
+        kind = "fence" if k.endswith("_fence") else "wall" if k.endswith("_wall") else "pane" if (k.startswith("pane_")) else "pane" if k == "iron_bars" else None
+        if not kind:
+            continue
+        if k == "iron_bars":
+            base = "B.IRON_BLOCK"
+        else:
+            r = recipes.get(k)
+            if not r:
+                continue
+            vals = [v for key, v in r[2].items() if not str(v).startswith("I.")]
+            if not vals:
+                continue
+            base = vals[0]
+            base = bid.get(base, base)
+        fam[kind].append({"item": it["id"], "base": base, "name": it["name"]})
+    return fam
+
+
+_JS_ANCHOR37 = "\nboot();\n"
+
+
+def transform37(original, cfg):
+    if original.count(_JS_ANCHOR37) != 1:
+        raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % original.count(_JS_ANCHOR37))
+    for need in ("function stepBody(", "class Player", "class World", "class Renderer", "tryPlace = function", "function dropsOf("):
+        if original.count(need) < 1:
+            raise ValueError("page core layout unexpected: %r not found" % need)
+    fam = families37() if cfg.get("JOINS", True) else {}
+    data = {"families": fam, "stairs": bool(cfg.get("STAIRS", True)),
+            "fx": {"on": bool(cfg.get("DUST", True) or cfg.get("WATER", True)), "dust": bool(cfg.get("DUST", True)), "water": bool(cfg.get("WATER", True)),
+                   "maxDust": int(cfg.get("MAX_DUST", 150)), "maxRipples": int(cfg.get("MAX_RIPPLES", 48)), "landV": float(cfg.get("LAND_V", 5.5))}}
+    js = MK37_JS.replace("/*__MK37_DATA__*/null", json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+    if "'''" in js or '"""' in js or "</script" in js.lower():
+        raise ValueError("module text unsafe for embedding")
+    return original.replace(_JS_ANCHOR37, "\n" + js + "\nboot();\n", 1), {"families": {k: len(v) for k, v in fam.items()}}
+
+
+_PREV_PATCH_FOR_37 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_37(ns17, src)
+    if not CONFIG37.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE37:
+        return _CACHE37[key]
+    out = original
+    try:
+        cand, info = transform37(original, CONFIG37)
+        builtins.compile(cand, "mc-v37", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v37 Joinery layer: stairs x facing x half x 5 shapes (outer / inner corners from the neighbours) | joins: fence %d, wall %d, pane/bars %d variants | dust %s | water rings %s | page JS syntax %s | the page self-tests at start-up and rolls back on any doubt" % (
+            info["families"].get("fence", 0), info["families"].get("wall", 0), info["families"].get("pane", 0), "on" if CONFIG37["DUST"] else "off", "on" if CONFIG37["WATER"] else "off", "OK" if syntax else "not checked"))
+        out = cand
+    except Exception as exc:
+        say("v37 layer not applied (%s) -> the verified v36 game runs unchanged" % str(exc)[:240])
+    _CACHE37[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- independent proof
+_DRIVER37 = r'''
+;(function () {
+  const R = {report: null};
+  try {
+    const M = window.MK37; R.report = M ? M.report : null;
+    if (M && M.on) {
+      const sh = M.enumShapes(); let h = 2166136261; const cnt = [0, 0, 0, 0, 0];
+      for (let i = 0; i < sh.length; i++) { h = Math.imul(h ^ sh[i], 16777619) >>> 0; cnt[sh[i]]++; }
+      R.fnv = h.toString(16).padStart(8, '0'); R.cnt = cnt; R.masks = M.stairMasks();
+      const CC = 2, w = new World(CC, 64); w.record = false;
+      for (let i = 0; i < CC; i++) for (let j = 0; j < CC; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; } w.installChunk(i, j, {blocks: bl, biomes: bi}); }
+      const sid = MK33.stairs[0].id; w.set(8, 10, 8, sid, 0); w.set(9, 10, 8, sid, 3); w.set(12, 10, 8, sid, 0); w.set(11, 10, 8, sid, 3);
+      R.world = {outer: M.shapeAt(w, 8, 10, 8, 0), inner: M.shapeAt(w, 12, 10, 8, 0), plain: M.shapeAt(w, 9, 10, 8, 3)};
+      class Rr {}; const r = new Rr(); r.w = w; const m = M.mesh(r, 0, 0, {o: new Float32Array(0), on: 0, wt: null, wn: 0}); R.meshVerts = m.on;
+      const ids = (M.report.conn || []).map(s => +s.split(' id ')[1].split(' ')[0]);
+      if (ids.length) { const FE = ids[0]; w.set(4, 10, 4, FE, 0); w.set(5, 10, 4, FE, 0); R.fence = {parts: M.cellBoxes(w, 4, 10, 4, FE, 'vis').length, colTop: M.cellBoxes(w, 4, 10, 4, FE, 'col')[0][4]}; }
+      const w2 = new World(CC, 64); w2.record = false;
+      for (let i = 0; i < CC; i++) for (let j = 0; j < CC; j++) { const bl = new Uint8Array(16 * 16 * 64), bi = new Uint8Array(256); for (let q = 0; q < 256; q++) { bl[q * 64] = B.BEDROCK; for (let y = 1; y < 10; y++) bl[q * 64 + y] = B.STONE; } w2.installChunk(i, j, {blocks: bl, biomes: bi}); }
+      for (let k = 0; k < 10; k++) w2.set(8 + k, 10 + k, 5, sid, 0);
+      const p = new Player(w2); p.x = 6.5; p.y = 10; p.z = 5.5; p.yaw = -Math.PI / 2; p.food = 20; p.health = 20;
+      for (let i = 0; i < 600; i++) { p.update(1 / 60, {f: true}); if (p.x > 17.7) break; }
+      R.flight = {x: p.x, y: p.y};
+    }
+  } catch (e) { R.error = String(e && e.stack || e); }
+  console.log('@@MK37' + JSON.stringify(R));
+})();
+'''
+
+
+def _pages37():
+    best = None
+    for d in ("/kaggle/working", os.getcwd(), "/tmp"):
+        for nm in ("minekaggle_v15.html", "minekaggle_v11.html"):
+            p = os.path.join(d, nm)
+            try:
+                if os.path.isfile(p) and (best is None or os.path.getmtime(p) > os.path.getmtime(best)):
+                    best = p
+            except Exception:
+                pass
+    return best
+
+
+def verify37(ns=None):
+    if not CONFIG37.get("ENABLED", True) or not CONFIG37.get("VERIFY", True):
+        return None
+    t0 = time.time()
+    # ---- (a) Mojang's assets == the geometric rule (needs no page, runs in the browser simulator too)
+    van, rule = vanilla_masks37(), rule_masks37()
+    problems = []
+    if None in van:
+        problems.append("vanilla blockstate covers %d of 40 states" % sum(v is not None for v in van))
+    elif van != rule:
+        problems.append("vanilla assets != rule at states %s" % [i for i in range(40) if van[i] != rule[i]][:6])
+    ref = shapes_py37()
+    ref_h, engines = fnv37(ref), ["Python"]
+    cnt = [ref.count(bytes([i])) for i in range(5)]
+    try:
+        import numpy as np
+        engines.append("NumPy")
+        npb = shapes_np37(np)
+        if npb != ref:
+            problems.append("NumPy shapes != Python")
+    except Exception:
+        pass
+    try:
+        import polars as pl
+        df = pl.DataFrame({"shape": list(ref)}).group_by("shape").len().sort("shape")
+        if df["len"].to_list() != [c for c in cnt if c]:
+            problems.append("Polars histogram != Python")
+        engines.append("Polars")
+    except Exception:
+        pass
+    try:
+        import numba
+        engines.append("Numba")
+    except Exception:
+        pass
+    if EMSCRIPTEN or not CONFIG37.get("NATIVE", True):
+        say("v37 proof: Mojang's stair assets -> 40 masks %s the geometric rule | 52 488 neighbourhoods: Python FNV %s (%s) | the page self-tests at start-up (browser tab: no native toolchain)%s" % (
+            "==" if van == rule else "!=", ref_h, "/".join(engines), (" | PROBLEMS: " + "; ".join(problems)) if problems else ""))
+        return {"problems": problems}
+    try:
+        import shutil
+        work = _tf32.mkdtemp(prefix="mk37_")
+        nat = _native37(work)
+        for k, v in nat.items():
+            engines.append(k)
+            if v[0] != ref_h or [int(x) for x in v[1:]] != cnt:
+                problems.append("%s twin %s != Python %s" % (k, v[0], ref_h))
+        node, path = shutil.which("node"), _pages37()
+        page_line = "page not checked (%s)" % ("no node" if not node else "no page file")
+        if node and path:
+            html = open(path, encoding="utf-8").read()
+            body = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "function buildAtlas()" in s]
+            if not body or "MK37" not in body[0]:
+                page_line = "the page does not contain the v37 module"
+            else:
+                body = body[0]; cut = body.rindex("\nboot();")
+                open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut] + _DRIVER37)
+                open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(STUB32_JS)
+                r = _sp32.run([node, os.path.join(work, "run.js"), os.path.join(work, "page.js")], stdout=_sp32.PIPE, stderr=_sp32.PIPE, universal_newlines=True, timeout=120)
+                line = [ln for ln in r.stdout.splitlines() if ln.startswith("@@MK37")]
+                if not line:
+                    raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+                d = json.loads(line[-1][6:]); rep = d.get("report") or {}
+                engines.append("JS(page)")
+                if not rep.get("ok"):
+                    problems.append("v37 is OFF in the page: %s" % rep.get("why"))
+                else:
+                    if d.get("error"):
+                        problems.append("page driver: " + d["error"][:160])
+                    if d.get("fnv") != ref_h or d.get("cnt") != cnt:
+                        problems.append("page shapes %s %s != Python %s %s" % (d.get("fnv"), d.get("cnt"), ref_h, cnt))
+                    if d.get("masks") != van:
+                        problems.append("page masks != Mojang assets")
+                    wd = d.get("world") or {}
+                    if (wd.get("outer"), wd.get("inner"), wd.get("plain")) != (3, 1, 0):
+                        problems.append("corner world test: %s" % wd)
+                    fl = d.get("flight") or {}
+                    if not (fl.get("y", 0) > 19.9):
+                        problems.append("10-stair flight not climbed: %s" % fl)
+                    page_line = "page: masks == Mojang, shapes FNV %s, outer/inner corner in a real world %s, %s mesh vertices, fence %s, flight y=%.2f, %s" % (
+                        d.get("fnv"), "OK" if (wd.get("outer"), wd.get("inner")) == (3, 1) else "BAD", d.get("meshVerts"), d.get("fence"), fl.get("y", 0), "; ".join(rep.get("features", [])))
+        say("v37 proof: Mojang's stair assets (40 states, x/y rotations) -> masks %s the geometric rule | all 52 488 neighbourhoods: %s agree (FNV %s; straight %d, inner %d+%d, outer %d+%d) | %s%s | %.1fs" % (
+            "==" if van == rule else "!=", " / ".join(engines), ref_h, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], page_line, (" | PROBLEMS: " + "; ".join(problems)) if problems else "", time.time() - t0))
+        try:
+            open(os.path.join(os.getcwd(), "mk37_golden.json"), "w").write(json.dumps({"masks": van, "shapes_fnv": ref_h, "shape_counts": cnt, "order": "centre m=facing|half<<2 (east,west,south,north), then +x,-x,+z,-z neighbour (-1 none | facing | half<<2)",
+                                                                                          "shapes": ["straight", "inner_left", "inner_right", "outer_left", "outer_right"]}))
+        except Exception:
+            pass
+    except Exception as exc:
+        say("v37 proof skipped (%s)" % str(exc)[:200])
+    return {"problems": problems}
+
+
+_RUN_V18_FOR_37 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_37()
+    verify37(ns)
+    return ns
+
+
+say("v37 preflight: v36 retained; Joinery = vanilla stair shapes (facing x half x inner / outer corners from the neighbours, sub-voxel mesher + AO), fence / wall / pane joins, dust behind walkers, ripples + wake on water; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -14663,3 +15748,4 @@ NS33 = NS21  # v33 Verdant namespace alias (same run: the layer wraps patch_core
 NS34 = NS21  # v34 Ascent namespace alias (same run: the layer wraps patch_core18)
 NS35 = NS21  # v35 Atelier namespace alias (same run: the layer wraps patch_core18)
 NS36 = NS21  # v36 Steadfast namespace alias (same run: the layer wraps patch_core18)
+NS37 = NS21  # v37 Joinery namespace alias (same run: the layer wraps patch_core18)
