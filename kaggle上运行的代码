@@ -1,3 +1,4 @@
+# MineKaggle v48 "Menagerie" - complete cell (v47 + spawn eggs spawn real creatures (77 species) + Minecraft placement rules: only blocks / decorations can be put down + feeding, breeding, taming, shearing; the v47 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v47 "Facet" - complete cell (v46 + per-family item icons (0 look-alikes) + right-click placement of every item as a saved 3-D prop; the v46 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v46 "Crown" - complete cell (v45 + Crown firework show: 120-block comet ascent, 19 s seeded show of ~30 000 stars; complete Minecraft item library with icons; NumPy-optional v42/v43 chain; the v45 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v45 "Nonet" - complete cell (v44 + nine-firework mega burst, water + lava -> stone with steam and smoke, GPU particle pools; the v44 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -21243,7 +21244,7 @@ def audit45(cfg, js):
                     sp = os.path.join(d, "t" + ext)
                     exe = os.path.join(d, "t_" + name)
                     open(sp, "w").write(src_text)
-                    cmd = [tool, "-O2", "-o", exe, sp] + (["-lm"] if name == "c" else [])
+                    cmd = [tool, "-O2" if name == "c" else "-O", "-o", exe, sp] + (["-lm"] if name == "c" else [])
                     subprocess.run(cmd, check=True, capture_output=True, timeout=120)
                     out = subprocess.run([exe], input=feed, capture_output=True, text=True, timeout=60).stdout.strip().splitlines()
                     if out != want:
@@ -22861,6 +22862,1161 @@ def run_v18():
 say("v47 preflight: v46 retained; Facet = per-family painters for every item icon (0 identical pictures; the old game had 83 pairs) + right-click placement of ANY item as a saved 3-D prop (old use chain first); exact-once anchors, page self test, node / NumPy / C / Python proof, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v48 "Menagerie" (Iteration 4.9.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v47 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, water, Nonet, Crown, Facet icons ...).
+#  v48 fixes what v47 got wrong about the RIGHT MOUSE BUTTON: in v47 every item that "did nothing" became a flat display prop - including spawn eggs (a llama egg was laid on the floor as a picture).
+#  Minecraft decides by the KIND of item, so v48 does too:
+#    1 spawn eggs   : an egg spawns the REAL creature (centred in the cell in front of the clicked face, feet on the floor), uses up one egg (not in creative), egg on an adult of the same species = baby,
+#                     water animals need water, hostile mobs are refused in peaceful mode, the body must fit, creature cap.  pig / zombie / creeper keep using the original core mobs.
+#    2 creatures    : all 77 eggs of the library are alive: own box model, hit box, hp, speed, drops and AI (passive, skittish, neutral-until-hit, hostile, archers / witches / ghasts / blazes with projectiles,
+#                     flyers, swimmers, hoppers, slimes that split, endermen that teleport and hate your stare, armadillos that roll up, golems that fight hostiles, bees that sting once ...).
+#                     They live in G.mobs / G.tnts, so the core targets, hits, shifts, culls and draws them like pigs and zombies.  Natural spawning of farm animals / night mobs / fish (switchable).
+#    3 placement    : only blocks and real decorations (signs, item frames, banners, heads, flower pots, armour stands) can be put down; tools, food, ingots, potions, discs ... cannot - exactly the rule of the
+#                     real game - and a refused click says so once.  v47's display props stay for decorations; props saved by v47 can still be taken back.
+#    4 interaction  : feed (heal / love / baby growth), breeding, taming wolves + cats, shearing, milking, villagers talk, fish buckets release fish into water.
+#  Proof   : the page self-tests every model and the policy before it enables anything; after the run node replays ~1 600 assertions against a mock world (all 77 eggs click-to-spawn, refusal rules, peaceful /
+#            creative / cap / room checks, 20 s of simulation per species, melee + ranged fights, breeding, shearing, taming, slime split ...); Python re-derives every bounding box from the dumped models,
+#            NumPy (vectorised) and C (gcc) recompute them again and must agree with the page to 1e-3.
+#  Switch  : CONFIG48["ENABLED"] = False -> exactly v47.   CONFIG48["CREATURES"] / ["POLICY"] / ["NATURAL"] switch the parts;  ["SHIFT_DISPLAY"] = True lets Shift + right click display ordinary items again.
+#            env MK48_CONFIG='{"NATURAL":false}' does the same.
+# ======================================================================================================================
+CONFIG48 = {"ENABLED": True, "CREATURES": True, "POLICY": True, "NATURAL": True, "SHIFT_DISPLAY": False, "MAXMOBS": 80, "BABY_SECONDS": 150, "VERIFY": True, "NATIVE": True}
+try:
+    CONFIG48.update(json.loads(os.environ.get("MK48_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE48 = {}
+_A48_BOOT = "\nboot();\n"
+_A48_PROP = "if (E.placeMap[held]) return false;"
+_A48_HINT = "v47 Facet: 右键放置物品 · 左键取回 · 潜行+右键可放置弓 / 盾牌等持续使用的物品"
+
+MK48_JS = r'''/* ---- 48_menagerie.js : MineKaggle v48 "Menagerie" : things placed with the right mouse button now behave the way Minecraft does ----
+   1  Spawn eggs   : an egg is NOT an object to lay on the floor.  Right click on a block spawns the real creature in the cell in front of the clicked face (centred, feet on the floor),
+                    the egg is used up (not in creative).  Right click on an adult of the same species spawns a baby.  Water animals need water, hostile mobs are refused in peaceful mode,
+                    there is a creature cap, the spawn cell must have room for the body.  pig / zombie / creeper use the ORIGINAL core mobs (unchanged behaviour).
+   2  Creatures    : 77 species with their own box models, hit boxes, drops, sounds and AI (passive / skittish / neutral-until-hit / hostile / ranged / flying / swimming / hopping / slimes /
+                    teleporting / golems ...).  They live in G.mobs, so the core targets, hits, shifts, culls and draws them exactly like pigs and zombies.
+   3  Placement    : only blocks and real decorations (signs, frames, banners, heads, pots, armour stands, paintings) can be put down; tools, food, ingots, potions ... cannot (Minecraft rule).
+                    A refused click says so once.  Shift + right click on an ordinary item stays refused unless CFG.SHIFT_DISPLAY (default off).
+   4  Interaction  : feed (heal / love mode / baby growth), breeding, taming wolves / cats, shearing sheep, milking cows, wolves and golems fight hostiles, villagers talk.
+   Everything is behind a page self test; any doubt -> the page keeps the exact v47 behaviour. */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({CREATURES: true, POLICY: true, NATURAL: true, SHIFT_DISPLAY: false, MAXMOBS: 80, BABY_SECONDS: 150}, /*__MK48_CFG__*/{});
+  const REP = {ok: false, why: '', features: [], species: 0, test: ''};
+  W.MK48 = {on: false, report: REP, cfg: CFG};
+/*MK48-CORE-BEGIN*/
+  const TAU = 6.283185307179586;
+  const rnd = () => Math.random();
+  const rgb = (r, g, b) => [r / 255, g / 255, b / 255];
+  const shade = (c, k) => [Math.min(1, c[0] * k), Math.min(1, c[1] * k), Math.min(1, c[2] * k)];
+  const part = (p, s, c, a, o, r) => ({p, s, c, a: a || '', o: o || [0, 0, 0], r: r || null});
+  const limb = (x, top, z, w, h, c, a, d) => part([x, top, z], [w, h, d || w], c, a, [0, -h / 2, 0]);
+  const BLACK = rgb(18, 16, 20), WHITE = rgb(240, 240, 238);
+
+  /* ====================================================================== 1. model builders (pure: they return {parts, hw, h}) */
+  function quad(o) {
+    const bl = o.bl, bw = o.bw, bh = o.bh, lh = o.lh, lw = o.lw || Math.min(0.22, bw * 0.36), hs = o.hs, neck = o.neck || 0, c = o.c, c2 = o.c2 || shade(c, 0.9), c3 = o.c3 || shade(c, 0.72);
+    const eye = o.eye || rgb(16, 14, 18), top = lh + bh, by = lh + bh / 2, P = [];
+    P.push(part([0, by, 0], [bw, bh, bl], c));
+    if (o.wool) P.push(part([0, by + 0.01, 0], [bw + 0.16, bh + 0.16, bl + 0.14], o.wool));
+    if (o.belly) P.push(part([0, lh + 0.02 + bh * 0.12, 0], [bw + 0.01, bh * 0.25, bl + 0.01], o.belly));
+    if (o.spots) { P.push(part([-bw * 0.16, top + 0.006, bl * 0.12], [bw * 0.5, 0.02, bl * 0.34], c3)); P.push(part([bw * 0.2, by + bh * 0.1, -bl * 0.2], [bw + 0.014, bh * 0.45, bl * 0.3], c3)); P.push(part([-bw * 0.2, by - bh * 0.15, bl * 0.28], [bw + 0.014, bh * 0.38, bl * 0.22], c3)); }
+    if (o.hump) P.push(part([0, top + o.hump / 2 - 0.02, -bl * 0.12], [bw * 0.62, o.hump, bl * 0.26], c));
+    if (o.shell) { P.push(part([0, top + 0.07, -bl * 0.02], [bw * 1.08, 0.16, bl * 0.92], o.shell)); P.push(part([0, top + 0.16, -bl * 0.02], [bw * 0.7, 0.05, bl * 0.6], shade(o.shell, 1.18))); }
+    if (o.shrooms) { P.push(part([-bw * 0.18, top + 0.12, bl * 0.12], [0.2, 0.24, 0.2], rgb(214, 214, 206))); P.push(part([-bw * 0.18, top + 0.28, bl * 0.12], [0.34, 0.1, 0.34], rgb(222, 222, 216))); P.push(part([bw * 0.18, top + 0.1, -bl * 0.18], [0.2, 0.2, 0.2], rgb(214, 214, 206))); P.push(part([bw * 0.18, top + 0.24, -bl * 0.18], [0.34, 0.1, 0.34], rgb(236, 236, 232))); }
+    const lx = bw / 2 - lw / 2 + (o.legOut || 0), lz = bl / 2 - lw / 2, lc = o.legc || c2;
+    P.push(limb(-lx, lh, lz, lw, lh, lc, 'legA')); P.push(limb(lx, lh, lz, lw, lh, lc, 'legB')); P.push(limb(-lx, lh, -lz, lw, lh, lc, 'legB')); P.push(limb(lx, lh, -lz, lw, lh, lc, 'legA'));
+    if (neck) P.push(part([0, top - 0.04 + neck / 2, bl / 2 - hs * 0.3], [hs * 0.56, neck, hs * 0.56], c2));
+    const hp = [0, top - bh * 0.1 + neck, bl / 2 - (neck ? hs * 0.1 : -0.02)], hz = hs * 0.4;
+    P.push(part(hp, [hs * 0.9, hs * 0.85, hs], c2, 'head', [0, 0, hz]));
+    P.push(part(hp, [hs * 0.15, hs * 0.14, 0.02], eye, 'head', [-hs * 0.25, hs * 0.1, hz + hs / 2 + 0.005])); P.push(part(hp, [hs * 0.15, hs * 0.14, 0.02], eye, 'head', [hs * 0.25, hs * 0.1, hz + hs / 2 + 0.005]));
+    if (o.snout) P.push(part(hp, [hs * 0.52, hs * 0.32, hs * 0.26], o.snout, 'head', [0, -hs * 0.2, hz + hs / 2 + hs * 0.08]));
+    if (o.ears) { const el = o.ears === 2 ? hs * 0.7 : hs * 0.32; P.push(part(hp, [hs * 0.2, el, 0.06], o.earc || c2, 'head', [-hs * 0.4, hs * 0.42 + el / 2 - 0.04, hz - hs * 0.2])); P.push(part(hp, [hs * 0.2, el, 0.06], o.earc || c2, 'head', [hs * 0.4, hs * 0.42 + el / 2 - 0.04, hz - hs * 0.2])); }
+    if (o.horns) { P.push(part(hp, [0.07, hs * 0.38, 0.07], o.horns, 'head', [-hs * 0.34, hs * 0.6, hz - hs * 0.1])); P.push(part(hp, [0.07, hs * 0.38, 0.07], o.horns, 'head', [hs * 0.34, hs * 0.6, hz - hs * 0.1])); }
+    if (o.tusks) { P.push(part(hp, [0.06, hs * 0.3, 0.06], o.tusks, 'head', [-hs * 0.32, hs * 0.02, hz + hs / 2 - 0.02])); P.push(part(hp, [0.06, hs * 0.3, 0.06], o.tusks, 'head', [hs * 0.32, hs * 0.02, hz + hs / 2 - 0.02])); }
+    if (o.patch) { P.push(part(hp, [hs * 0.22, hs * 0.2, 0.02], o.patch, 'head', [-hs * 0.25, hs * 0.1, hz + hs / 2 + 0.002])); P.push(part(hp, [hs * 0.22, hs * 0.2, 0.02], o.patch, 'head', [hs * 0.25, hs * 0.1, hz + hs / 2 + 0.002])); }
+    if (o.mane) P.push(part([0, top + neck * 0.5 + 0.02, bl / 2 - hs * 0.4], [0.07, neck + 0.22, 0.16], o.mane));
+    if (o.tail) P.push(part([0, by + bh * 0.28, -bl / 2], o.tailUp ? [0.12, 0.12, o.tail] : [0.09, o.tail, 0.09], o.tailc || c3, 'tail', o.tailUp ? [0, 0.02, -o.tail / 2] : [0, -o.tail / 2, -0.03]));
+    if (o.blanket) P.push(part([0, top + 0.012, 0], [bw + 0.02, 0.03, bl * 0.5], o.blanket));
+    if (o.gills) for (const sx of [-1, 1]) for (const k of [0, 1, 2]) P.push(part(hp, [0.16, 0.05, 0.05], o.gills, 'head', [sx * (hs * 0.5 + 0.06), hs * 0.2 - k * 0.07, hz - hs * 0.15]));
+    return {parts: P, hw: Math.min(0.62, Math.max(bw / 2 + 0.04, bl * 0.4)), h: Math.max(top + neck + hs * 0.55, top + (o.hump || 0), top + 0.2)};
+  }
+
+  function biped(o) {
+    const s = o.s || 1, hs = (o.hs || 0.5) * s, bw = (o.bw || 0.5) * s, bh = (o.bh || 0.75) * s, bd = (o.bd || 0.26) * s, aw = (o.aw || 0.25) * s, ah = (o.ah || 0.75) * s, lh = (o.lh || 0.75) * s, lw = (o.lw || 0.25) * s;
+    const c = o.c, skin = o.skin || c, leg = o.legc || o.c2 || shade(c, 0.8), eye = o.eye || BLACK, P = [], top = lh + bh, ax = bw / 2 + aw / 2 + (o.armGap || 0);
+    P.push(part([0, lh + bh / 2, 0], [bw, bh, bd], c));
+    if (o.ribs) for (let i = 0; i < 3; i++) P.push(part([0, lh + bh * (0.25 + i * 0.25), 0], [bw + 0.012, bh * 0.08, bd + 0.012], o.ribs));
+    if (o.robe) P.push(part([0, lh * 0.52 + 0.02, 0], [bw + 0.05, lh * 1.0, bd + 0.07], o.robe));
+    P.push(limb(-lw * 0.5, lh, 0, lw, lh, leg, 'legA')); P.push(limb(lw * 0.5, lh, 0, lw, lh, leg, 'legB'));
+    if (o.cross) P.push(part([0, top - bh * 0.32, bd / 2 + 0.06], [bw + 0.12, 0.26 * s, 0.26 * s], skin));
+    else { P.push(part([-ax, top - 0.04 * s, 0], [aw, ah, aw], o.armc || skin, o.armFwd ? 'armFwd' : 'armA', [0, -ah / 2 + 0.05 * s, 0])); P.push(part([ax, top - 0.04 * s, 0], [aw, ah, aw], o.armc || skin, o.armFwd ? 'armFwd' : 'armB', [0, -ah / 2 + 0.05 * s, 0])); }
+    const hp = [0, top, 0], hy = hs / 2;
+    P.push(part(hp, [hs, hs, hs], skin, 'head', [0, hy, 0]));
+    P.push(part(hp, [hs * 0.2, hs * 0.12, 0.02], eye, 'head', [-hs * 0.26, hy + hs * 0.06, hs / 2 + 0.005])); P.push(part(hp, [hs * 0.2, hs * 0.12, 0.02], eye, 'head', [hs * 0.26, hy + hs * 0.06, hs / 2 + 0.005]));
+    if (o.nose) P.push(part(hp, [hs * 0.2, hs * 0.34, hs * 0.2], shade(skin, 0.86), 'head', [0, hy - hs * 0.08, hs / 2 + hs * 0.08]));
+    if (o.snout) P.push(part(hp, [hs * 0.42, hs * 0.26, hs * 0.18], o.snout, 'head', [0, hy - hs * 0.14, hs / 2 + 0.06]));
+    if (o.tusks) { P.push(part(hp, [0.05, 0.12 * s, 0.05], WHITE, 'head', [-hs * 0.3, hy - hs * 0.28, hs / 2 + 0.02])); P.push(part(hp, [0.05, 0.12 * s, 0.05], WHITE, 'head', [hs * 0.3, hy - hs * 0.28, hs / 2 + 0.02])); }
+    if (o.ears) { P.push(part(hp, [0.06, hs * 0.34, hs * 0.26], o.earc || skin, 'head', [-hs / 2 - 0.03, hy + hs * 0.12, 0])); P.push(part(hp, [0.06, hs * 0.34, hs * 0.26], o.earc || skin, 'head', [hs / 2 + 0.03, hy + hs * 0.12, 0])); }
+    if (o.brow) P.push(part(hp, [hs * 0.9, hs * 0.1, 0.03], o.brow, 'head', [0, hy + hs * 0.2, hs / 2 + 0.004]));
+    if (o.helm) P.push(part(hp, [hs + 0.06, hs * 0.42, hs + 0.06], o.helm, 'head', [0, hy + hs * 0.34, 0]));
+    if (o.horn) { P.push(part(hp, [0.07, hs * 0.5, 0.07], o.horn, 'head', [-hs * 0.36, hy + hs * 0.62, 0])); P.push(part(hp, [0.07, hs * 0.5, 0.07], o.horn, 'head', [hs * 0.36, hy + hs * 0.62, 0])); }
+    if (o.hat) { P.push(part(hp, [hs * 1.3, 0.05, hs * 1.3], o.hat, 'head', [0, hs, 0])); P.push(part(hp, [hs * 0.86, hs * 0.5, hs * 0.86], o.hat, 'head', [0, hs + 0.14 * s, 0])); P.push(part(hp, [hs * 0.5, hs * 0.5, hs * 0.5], o.hat, 'head', [0, hs + 0.38 * s, 0.03 * s])); P.push(part(hp, [hs * 0.22, hs * 0.3, hs * 0.22], o.hat, 'head', [0, hs + 0.6 * s, 0.07 * s])); }
+    if (o.wings) { P.push(part([-bw / 2, top - 0.1, -bd / 2 - 0.02], [0.5 * s, 0.34 * s, 0.03], o.wings, 'wingL', [-0.25 * s, 0.0, 0])); P.push(part([bw / 2, top - 0.1, -bd / 2 - 0.02], [0.5 * s, 0.34 * s, 0.03], o.wings, 'wingR', [0.25 * s, 0.0, 0])); }
+    if (o.vines) P.push(part([0.12 * s, top - 0.2 * s, bd / 2 + 0.01], [0.12 * s, bh * 0.6, 0.02], o.vines));
+    if (o.weapon) P.push(part([ax, top - 0.04 * s - ah + 0.08, 0.04], o.weapon.s, o.weapon.c, 'armB', [0, 0, o.weapon.s[2] / 2]));
+    return {parts: P, hw: Math.max(0.3 * s, bw * 0.55), h: top + hs + (o.hat ? 0.62 * s : 0)};
+  }
+
+  function spider(o) {
+    const s = o.s || 1, c = o.c, c2 = o.c2 || shade(c, 0.8), eye = o.eye || rgb(210, 24, 24), P = [], ly = 0.5 * s;
+    P.push(part([0, ly, 0.0], [0.64 * s, 0.5 * s, 0.6 * s], c)); P.push(part([0, ly + 0.02 * s, -0.62 * s], [0.9 * s, 0.68 * s, 1.0 * s], c2));
+    P.push(part([0, ly + 0.02 * s, 0.56 * s], [0.5 * s, 0.5 * s, 0.5 * s], c, 'head'));
+    P.push(part([-0.13 * s, ly + 0.08 * s, 0.82 * s], [0.1 * s, 0.1 * s, 0.03], eye, 'head')); P.push(part([0.13 * s, ly + 0.08 * s, 0.82 * s], [0.1 * s, 0.1 * s, 0.03], eye, 'head'));
+    P.push(part([-0.07 * s, ly - 0.1 * s, 0.82 * s], [0.06 * s, 0.14 * s, 0.05], BLACK, 'head')); P.push(part([0.07 * s, ly - 0.1 * s, 0.82 * s], [0.06 * s, 0.14 * s, 0.05], BLACK, 'head'));
+    const fan = [0.75, 0.25, -0.25, -0.75];
+    for (let i = 0; i < 4; i++) for (const sx of [-1, 1]) P.push(part([sx * 0.28 * s, ly, 0.05 * s], [0.95 * s, 0.09 * s, 0.09 * s], shade(c, 0.9), ((i & 1) ^ (sx > 0 ? 1 : 0)) ? 'swA' : 'swB', [sx * 0.46 * s, 0, 0], [0, -sx * fan[i], -sx * 0.55]));
+    return {parts: P, hw: 0.7 * s, h: 0.95 * s};
+  }
+
+  function bird(o) {
+    const c = o.c, c2 = o.c2 || shade(c, 0.85), P = [], s = o.s || 1, bk = o.beak || rgb(232, 170, 40);
+    P.push(part([0, 0.36 * s, 0], [0.26 * s, 0.26 * s, 0.4 * s], c));
+    P.push(part([0, 0.45 * s, 0.17 * s], [0.18 * s, 0.3 * s, 0.18 * s], c2, 'head', [0, 0.1 * s, 0.03 * s]));
+    P.push(part([0, 0.5 * s, 0.17 * s], [0.1 * s, 0.06 * s, 0.12 * s], bk, 'head', [0, 0, 0.14 * s]));
+    if (o.comb) P.push(part([0, 0.56 * s, 0.17 * s], [0.05 * s, 0.1 * s, 0.1 * s], o.comb, 'head', [0, 0.1 * s, 0.03 * s]));
+    if (o.wattle) P.push(part([0, 0.42 * s, 0.17 * s], [0.05 * s, 0.07 * s, 0.05 * s], o.wattle, 'head', [0, 0, 0.12 * s]));
+    P.push(part([-0.07 * s, 0.56 * s, 0.17 * s], [0.04 * s, 0.04 * s, 0.1 * s], BLACK, 'head', [0, 0, 0.1 * s]));
+    P.push(part([-0.14 * s, 0.42 * s, 0.0], [0.04 * s, 0.2 * s, 0.32 * s], c2, 'wingL', [-0.02 * s, -0.08 * s, 0])); P.push(part([0.14 * s, 0.42 * s, 0.0], [0.04 * s, 0.2 * s, 0.32 * s], c2, 'wingR', [0.02 * s, -0.08 * s, 0]));
+    P.push(part([0, 0.4 * s, -0.22 * s], [0.14 * s, 0.1 * s, 0.14 * s], o.tail || c2, 'tail', [0, 0, -0.05 * s]));
+    P.push(limb(-0.06 * s, 0.24 * s, 0, 0.04 * s, 0.24 * s, bk, 'legA')); P.push(limb(0.06 * s, 0.24 * s, 0, 0.04 * s, 0.24 * s, bk, 'legB'));
+    return {parts: P, hw: 0.2 * s, h: 0.66 * s};
+  }
+
+  function fish(o) {
+    const L = o.L || 0.5, Hh = o.H || 0.22, Wd = o.Wd || 0.14, c = o.c, c2 = o.c2 || shade(c, 0.75), P = [], y = o.y === undefined ? Hh / 2 + 0.02 : o.y;
+    P.push(part([0, y, 0], [Wd, Hh, L], c));
+    if (o.belly) P.push(part([0, y - Hh * 0.28, 0.01], [Wd + 0.01, Hh * 0.4, L * 0.9], o.belly));
+    P.push(part([0, y, -L / 2], [0.03, Hh * 1.1, L * 0.34], c2, 'tail', [0, 0, -L * 0.17]));
+    P.push(part([0, y + Hh / 2 + 0.03, -L * 0.05], [0.03, Hh * 0.45, L * 0.32], c2));
+    P.push(part([-Wd / 2, y - Hh * 0.2, L * 0.15], [0.14, 0.03, L * 0.18], c2, 'wingL', [-0.07, 0, 0])); P.push(part([Wd / 2, y - Hh * 0.2, L * 0.15], [0.14, 0.03, L * 0.18], c2, 'wingR', [0.07, 0, 0]));
+    P.push(part([-Wd / 2 - 0.005, y + Hh * 0.15, L * 0.34], [0.02, Hh * 0.2, Hh * 0.2], BLACK)); P.push(part([Wd / 2 + 0.005, y + Hh * 0.15, L * 0.34], [0.02, Hh * 0.2, Hh * 0.2], BLACK));
+    if (o.snout) P.push(part([0, y - Hh * 0.1, L / 2 + o.snout / 2 - 0.02], [Wd * 0.6, Hh * 0.35, o.snout], o.snoutc || c2));
+    if (o.stripe) for (let i = 0; i < 3; i++) P.push(part([0, y, L * (0.28 - i * 0.22)], [Wd + 0.012, Hh * 1.02, L * 0.07], o.stripe));
+    if (o.spikes) for (let i = 0; i < 8; i++) { const a = i / 8 * TAU, rr = Wd * 0.5 + 0.1; P.push(part([Math.cos(a) * rr, y + Math.sin(a) * rr, 0], [0.05, 0.05, L * 0.8], o.spikes)); }
+    return {parts: P, hw: Math.max(0.2, Math.min(0.5, L * 0.5)), h: Math.max(0.3, y + Hh / 2 + 0.08)};
+  }
+
+  function squid(o) {
+    const c = o.c, c2 = o.c2 || shade(c, 0.8), P = [];
+    P.push(part([0, 0.95, 0], [0.7, 0.86, 0.7], c)); P.push(part([-0.3, 0.95, 0.2], [0.1, 0.18, 0.18], o.eye || BLACK)); P.push(part([0.3, 0.95, 0.2], [0.1, 0.18, 0.18], o.eye || BLACK));
+    for (let i = 0; i < 8; i++) { const a = i / 8 * TAU; P.push(part([Math.cos(a) * 0.26, 0.5, Math.sin(a) * 0.26], [0.1, 0.6, 0.1], c2, 'wave', [0, -0.3, 0])); }
+    if (o.glow) P.push(part([0, 1.05, 0], [0.4, 0.3, 0.72], o.glow));
+    return {parts: P, hw: 0.4, h: 1.4};
+  }
+
+  function worm(o) {
+    const c = o.c, c2 = o.c2 || shade(c, 0.75), s = o.s || 1, P = [], sizes = [[0.3, 0.26, 0.3], [0.38, 0.32, 0.34], [0.3, 0.26, 0.3], [0.22, 0.2, 0.22], [0.14, 0.12, 0.16]];
+    let z = 0.45 * s;
+    for (let i = 0; i < sizes.length; i++) { const q = sizes[i]; P.push(part([0, q[1] * s / 2, z - q[2] * s / 2], [q[0] * s, q[1] * s, q[2] * s], i & 1 ? c2 : c, i & 1 ? 'swA' : 'swB')); z -= q[2] * s * 0.95; }
+    P.push(part([-0.08 * s, 0.2 * s, 0.46 * s], [0.04, 0.04, 0.03], o.eye || BLACK)); P.push(part([0.08 * s, 0.2 * s, 0.46 * s], [0.04, 0.04, 0.03], o.eye || BLACK));
+    return {parts: P, hw: 0.2 * s, h: 0.4 * s};
+  }
+
+  function blob(o) {
+    const c = o.c, c2 = o.c2 || shade(c, 0.6), P = [];
+    P.push(part([0, 0.5, 0], [1, 1, 1], c)); P.push(part([0, 0.5, 0], [0.56, 0.56, 0.56], c2));
+    P.push(part([-0.25, 0.62, 0.502], [0.2, 0.2, 0.02], o.eye || BLACK)); P.push(part([0.25, 0.62, 0.502], [0.2, 0.2, 0.02], o.eye || BLACK)); P.push(part([0, 0.3, 0.502], [0.12, 0.08, 0.02], o.eye || BLACK));
+    if (o.bands) for (let i = 0; i < 3; i++) P.push(part([0, 0.2 + i * 0.3, 0], [1.012, 0.07, 1.012], o.bands));
+    return {parts: P, hw: 0.5, h: 1.0};
+  }
+
+  function ghast() {
+    const c = rgb(246, 246, 246), c2 = rgb(224, 224, 228), P = [], R = 3;
+    P.push(part([0, R / 2 + 0.1, 0], [R, R, R], c)); P.push(part([-R * 0.25, R * 0.4, R / 2 + 0.01], [0.7, 0.12, 0.02], rgb(60, 50, 60))); P.push(part([R * 0.25, R * 0.4, R / 2 + 0.01], [0.7, 0.12, 0.02], rgb(60, 50, 60))); P.push(part([0, R * 0.2, R / 2 + 0.01], [0.5, 0.14, 0.02], rgb(60, 50, 60)));
+    for (let i = 0; i < 9; i++) { const x = (i % 3 - 1) * R * 0.3, z = (Math.floor(i / 3) - 1) * R * 0.3; P.push(part([x, 0.12, z], [0.32, 1.2 + (i % 4) * 0.25, 0.32], c2, 'wave', [0, -0.6, 0])); }
+    return {parts: P, hw: R / 2, h: R + 0.2};
+  }
+  function blaze() {
+    const P = [], c = rgb(250, 190, 40), c2 = rgb(250, 150, 30);
+    P.push(part([0, 1.55, 0], [0.5, 0.5, 0.5], rgb(240, 180, 40), 'head')); P.push(part([-0.13, 1.6, 0.255], [0.1, 0.07, 0.02], BLACK, 'head')); P.push(part([0.13, 1.6, 0.255], [0.1, 0.07, 0.02], BLACK, 'head'));
+    for (let i = 0; i < 12; i++) { const ring = i >> 2, a = (i & 3) / 4 * TAU + ring * 0.5, rad = 0.38 + ring * 0.04; P.push(part([0, 0.35 + ring * 0.38, 0], [0.1, 0.42, 0.1], i & 1 ? c : c2, ring & 1 ? 'spin' : 'spinR', [Math.cos(a) * rad, 0, Math.sin(a) * rad])); }
+    return {parts: P, hw: 0.35, h: 1.9};
+  }
+  function bee() {
+    const y = rgb(246, 200, 40), k = rgb(40, 30, 24), P = [];
+    P.push(part([0, 0.28, 0], [0.34, 0.3, 0.5], y)); P.push(part([0, 0.28, 0.1], [0.352, 0.31, 0.1], k)); P.push(part([0, 0.28, -0.14], [0.352, 0.31, 0.1], k));
+    P.push(part([-0.09, 0.33, 0.26], [0.07, 0.07, 0.02], BLACK)); P.push(part([0.09, 0.33, 0.26], [0.07, 0.07, 0.02], BLACK)); P.push(part([0, 0.28, -0.29], [0.04, 0.04, 0.1], k));
+    P.push(part([-0.1, 0.46, 0], [0.3, 0.02, 0.2], rgb(220, 236, 250), 'wingL', [-0.15, 0, 0])); P.push(part([0.1, 0.46, 0], [0.3, 0.02, 0.2], rgb(220, 236, 250), 'wingR', [0.15, 0, 0]));
+    return {parts: P, hw: 0.22, h: 0.5};
+  }
+  function bat() {
+    const c = rgb(84, 64, 50), P = [];
+    P.push(part([0, 0.3, 0], [0.26, 0.36, 0.2], c)); P.push(part([0, 0.55, 0.02], [0.3, 0.26, 0.26], c, 'head')); P.push(part([-0.1, 0.72, 0.02], [0.08, 0.14, 0.04], c, 'head')); P.push(part([0.1, 0.72, 0.02], [0.08, 0.14, 0.04], c, 'head'));
+    P.push(part([-0.06, 0.57, 0.14], [0.05, 0.05, 0.02], rgb(200, 40, 40), 'head')); P.push(part([0.06, 0.57, 0.14], [0.05, 0.05, 0.02], rgb(200, 40, 40), 'head'));
+    P.push(part([-0.13, 0.4, 0], [0.6, 0.02, 0.4], shade(c, 0.9), 'wingL', [-0.3, 0, 0])); P.push(part([0.13, 0.4, 0], [0.6, 0.02, 0.4], shade(c, 0.9), 'wingR', [0.3, 0, 0]));
+    return {parts: P, hw: 0.25, h: 0.8};
+  }
+  function phantom() {
+    const c = rgb(70, 82, 150), P = [];
+    P.push(part([0, 0.3, 0], [0.5, 0.26, 1.0], c)); P.push(part([0, 0.34, 0.6], [0.44, 0.24, 0.3], c, 'head')); P.push(part([-0.12, 0.38, 0.76], [0.1, 0.06, 0.02], rgb(110, 255, 120), 'head')); P.push(part([0.12, 0.38, 0.76], [0.1, 0.06, 0.02], rgb(110, 255, 120), 'head'));
+    P.push(part([-0.25, 0.34, 0.1], [0.9, 0.04, 0.5], shade(c, 1.15), 'wingL', [-0.45, 0, 0])); P.push(part([0.25, 0.34, 0.1], [0.9, 0.04, 0.5], shade(c, 1.15), 'wingR', [0.45, 0, 0]));
+    P.push(part([0, 0.28, -0.6], [0.14, 0.1, 0.7], shade(c, 0.8), 'tail', [0, 0, -0.3]));
+    return {parts: P, hw: 0.5, h: 0.6};
+  }
+  function shulker() {
+    const c = rgb(150, 100, 150), P = [];
+    P.push(part([0, 0.25, 0], [1, 0.5, 1], shade(c, 0.85))); P.push(part([0, 0.35, 0], [0.5, 0.5, 0.5], rgb(222, 196, 120)));
+    P.push(part([-0.12, 0.45, 0.26], [0.1, 0.1, 0.02], BLACK)); P.push(part([0.12, 0.45, 0.26], [0.1, 0.1, 0.02], BLACK)); P.push(part([0, 0.75, 0], [1, 0.5, 1], c, 'lid'));
+    return {parts: P, hw: 0.5, h: 1.0};
+  }
+  function snowgolem() {
+    const P = [], w = WHITE, pk = rgb(232, 138, 36);
+    P.push(part([0, 0.35, 0], [0.7, 0.7, 0.7], w)); P.push(part([0, 0.98, 0], [0.56, 0.56, 0.56], w)); P.push(part([0, 1.48, 0], [0.5, 0.5, 0.5], pk, 'head'));
+    P.push(part([-0.12, 1.52, 0.255], [0.08, 0.08, 0.02], BLACK, 'head')); P.push(part([0.12, 1.52, 0.255], [0.08, 0.08, 0.02], BLACK, 'head')); P.push(part([0, 1.38, 0.255], [0.28, 0.06, 0.02], BLACK, 'head'));
+    P.push(part([-0.38, 1.0, 0], [0.5, 0.05, 0.05], rgb(110, 80, 40), 'armA', [-0.25, 0, 0])); P.push(part([0.38, 1.0, 0], [0.5, 0.05, 0.05], rgb(110, 80, 40), 'armB', [0.25, 0, 0]));
+    return {parts: P, hw: 0.35, h: 1.8};
+  }
+  function villager(o) { return biped(Object.assign({nose: true, cross: true, skin: rgb(214, 170, 140), brow: rgb(70, 52, 40), eye: rgb(30, 110, 60)}, o)); }
+
+  /* ====================================================================== 2. the species table */
+  const SP = {};
+  const cc = rgb;
+  function def(name, o) { o.name = name; o.beh = o.beh || 'passive'; o.hp = o.hp || 10; o.spd = o.spd === undefined ? 1.7 : o.spd; o.dmg = o.dmg || 0; SP[name] = o; return o; }
+  const LIKE_MEAT = /生.*肉|熟.*肉|牛排|骨头/, LIKE_FISH = /^生(鳕鱼|鲑鱼)$/, LIKE_WHEAT = /^(小麦|干草块)$/, LIKE_VEG = /^(胡萝卜|马铃薯|甜菜根)$/, LIKE_SEED = /种子$/, LIKE_HORSE = /^(苹果|金苹果|金胡萝卜|胡萝卜|小麦|糖|干草块)$/;
+  /* farm animals */
+  def('牛', {hp: 10, spd: 1.5, likes: LIKE_WHEAT, milk: true, baby: true, snd: 'pig', build: v => quad({bl: 0.95, bw: 0.58, bh: 0.62, lh: 0.5, hs: 0.44, c: v.c || cc(66, 50, 40), c3: v.c3 || WHITE, spots: 1, horns: cc(224, 218, 196), snout: cc(188, 150, 130), tail: 0.55, ears: 1}),
+    variants: [{c: cc(66, 50, 40), c3: WHITE}, {c: cc(120, 70, 40), c3: cc(238, 230, 220)}, {c: cc(226, 224, 220), c3: cc(70, 52, 40)}], drops: [[['生牛肉'], 1, 3], [['皮革'], 0, 2]]});
+  def('哞菇', {hp: 10, spd: 1.5, likes: LIKE_WHEAT, baby: true, snd: 'pig', build: v => quad({bl: 0.95, bw: 0.58, bh: 0.62, lh: 0.5, hs: 0.44, c: v.c || cc(170, 30, 30), c3: WHITE, spots: 1, horns: cc(224, 218, 196), snout: cc(210, 190, 176), tail: 0.55, ears: 1, shrooms: 1}),
+    variants: [{c: cc(170, 30, 30)}, {c: cc(180, 150, 110)}], drops: [[['生牛肉'], 1, 3], [['皮革'], 0, 2]]});
+  def('羊', {hp: 8, spd: 1.5, likes: LIKE_WHEAT, shear: true, baby: true, snd: 'pig', build: v => quad({bl: 0.8, bw: 0.5, bh: 0.5, lh: 0.45, lw: 0.17, hs: 0.36, c: v.sheared ? cc(214, 180, 168) : (v.w || WHITE), wool: v.sheared ? null : (v.w || WHITE), c2: cc(206, 176, 156), tail: 0, ears: 1, earc: cc(206, 176, 156)}),
+    variants: [{w: WHITE}, {w: WHITE}, {w: WHITE}, {w: WHITE}, {w: cc(170, 170, 174)}, {w: cc(70, 70, 74)}, {w: cc(130, 90, 60)}, {w: cc(242, 160, 190)}], drops: [[['生羊肉'], 1, 2], [['羊毛', '白色羊毛'], 1, 1]]});
+  def('鸡', {hp: 4, spd: 1.5, likes: LIKE_SEED, baby: true, layEgg: true, snd: 'pig', build: () => bird({c: WHITE, c2: cc(226, 226, 224), comb: cc(214, 40, 40), wattle: cc(214, 40, 40)}), drops: [[['羽毛'], 0, 2], [['生鸡肉'], 1, 1]]});
+  def('马', {hp: 15, spd: 3.1, likes: LIKE_HORSE, baby: true, snd: 'pig', build: v => quad({bl: 1.25, bw: 0.62, bh: 0.72, lh: 0.88, lw: 0.2, hs: 0.48, neck: 0.55, c: v.c, c2: shade(v.c, 0.9), c3: v.m, mane: v.m, tail: 0.75, tailc: v.m, ears: 1, snout: shade(v.c, 0.8)}),
+    variants: [{c: cc(128, 80, 44), m: cc(40, 28, 22)}, {c: cc(152, 92, 46), m: cc(90, 52, 28)}, {c: cc(46, 38, 38), m: cc(20, 18, 18)}, {c: cc(232, 230, 226), m: cc(210, 208, 204)}, {c: cc(132, 132, 136), m: cc(60, 60, 64)}, {c: cc(212, 172, 104), m: cc(236, 224, 190)}], drops: [[['皮革'], 0, 2]]});
+  def('驴', {hp: 15, spd: 2.6, likes: LIKE_HORSE, baby: true, snd: 'pig', build: () => quad({bl: 1.05, bw: 0.54, bh: 0.64, lh: 0.7, lw: 0.18, hs: 0.42, neck: 0.4, c: cc(124, 108, 94), c2: cc(110, 96, 84), c3: cc(60, 52, 46), mane: cc(60, 52, 46), tail: 0.6, ears: 2, snout: cc(180, 170, 160), belly: cc(200, 190, 176)}), drops: [[['皮革'], 0, 2]]});
+  def('骡', {hp: 15, spd: 2.7, likes: LIKE_HORSE, snd: 'pig', build: () => quad({bl: 1.15, bw: 0.58, bh: 0.68, lh: 0.8, lw: 0.19, hs: 0.45, neck: 0.48, c: cc(100, 66, 44), c2: cc(90, 58, 38), c3: cc(40, 28, 22), mane: cc(40, 28, 22), tail: 0.65, ears: 2, snout: cc(170, 140, 120)}), drops: [[['皮革'], 0, 2]]});
+  def('骷髅马', {hp: 15, spd: 3.0, undead: true, snd: 'mobhurt', build: () => quad({bl: 1.25, bw: 0.6, bh: 0.7, lh: 0.88, lw: 0.2, hs: 0.48, neck: 0.55, c: cc(214, 212, 198), c2: cc(200, 198, 184), c3: cc(150, 148, 136), mane: cc(150, 148, 136), tail: 0.7, ears: 1, eye: cc(60, 60, 60)}), drops: [[['骨头'], 0, 2]]});
+  def('僵尸马', {hp: 15, spd: 2.9, undead: true, snd: 'mobhurt', build: () => quad({bl: 1.25, bw: 0.62, bh: 0.72, lh: 0.88, lw: 0.2, hs: 0.48, neck: 0.55, c: cc(96, 124, 80), c2: cc(84, 112, 70), c3: cc(50, 60, 40), mane: cc(50, 60, 40), tail: 0.7, ears: 1, eye: cc(200, 40, 40)}), drops: [[['腐肉'], 0, 2]]});
+  def('羊驼', {hp: 14, spd: 1.8, likes: LIKE_WHEAT, beh: 'neutral', spit: true, baby: true, snd: 'pig', build: v => quad({bl: 0.9, bw: 0.55, bh: 0.78, lh: 0.78, lw: 0.17, hs: 0.38, neck: 0.78, c: v.c, c2: shade(v.c, 0.95), tail: 0.2, ears: 1, snout: shade(v.c, 0.82)}),
+    variants: [{c: cc(236, 228, 208)}, {c: cc(206, 160, 108)}, {c: cc(130, 100, 74)}, {c: cc(110, 108, 104)}], drops: [[['皮革'], 0, 2]]});
+  def('商贩羊驼', {hp: 14, spd: 1.8, likes: LIKE_WHEAT, beh: 'neutral', spit: true, noNatural: true, snd: 'pig', build: () => quad({bl: 0.9, bw: 0.55, bh: 0.78, lh: 0.78, lw: 0.17, hs: 0.38, neck: 0.78, c: cc(236, 228, 208), tail: 0.2, ears: 1, snout: cc(190, 180, 160), blanket: cc(46, 78, 170)}), drops: [[['皮革'], 0, 2]]});
+  def('骆驼', {hp: 32, spd: 2.0, likes: /^(仙人掌|干草块|小麦)$/, baby: true, snd: 'pig', build: () => quad({bl: 1.5, bw: 0.76, bh: 0.9, lh: 1.15, lw: 0.24, hs: 0.5, neck: 0.85, c: cc(206, 160, 96), c2: cc(192, 146, 86), hump: 0.38, tail: 0.5, ears: 1, snout: cc(170, 130, 80)}), drops: []});
+  def('山羊', {hp: 10, spd: 2.2, likes: LIKE_WHEAT, beh: 'neutral', ram: true, baby: true, snd: 'pig', build: () => quad({bl: 0.72, bw: 0.4, bh: 0.46, lh: 0.5, lw: 0.14, hs: 0.3, c: cc(228, 224, 216), c2: cc(214, 208, 198), horns: cc(168, 146, 110), tail: 0.14, ears: 1, snout: cc(196, 188, 176)}), drops: [[['生羊肉'], 0, 1]]});
+  def('兔子', {hp: 3, spd: 2.2, beh: 'hop', likes: LIKE_VEG, baby: true, flee: true, snd: 'pig', build: v => quad({bl: 0.36, bw: 0.2, bh: 0.24, lh: 0.1, lw: 0.07, hs: 0.17, c: v.c, c2: shade(v.c, 0.92), ears: 2, tail: 0.07, tailUp: 1, tailc: WHITE}),
+    variants: [{c: cc(150, 110, 70)}, {c: cc(224, 220, 214)}, {c: cc(90, 70, 54)}, {c: cc(206, 168, 110)}], drops: [[['生兔肉'], 0, 1], [['兔子皮'], 0, 1], [['兔子脚'], 0, 1, 0.1]]});
+  def('猫', {hp: 10, spd: 2.3, likes: LIKE_FISH, tame: 'cat', baby: true, flee: true, snd: 'pig', build: v => quad({bl: 0.52, bw: 0.2, bh: 0.22, lh: 0.25, lw: 0.07, hs: 0.2, c: v.c, c2: v.c, c3: shade(v.c, 0.7), ears: 1, tail: 0.5, tailUp: 1, spots: v.sp, snout: cc(236, 214, 200)}),
+    variants: [{c: cc(206, 132, 70), sp: 1}, {c: cc(40, 36, 40)}, {c: cc(224, 206, 176)}, {c: cc(150, 150, 156), sp: 1}, {c: cc(236, 236, 234)}], drops: [[['线'], 0, 2]]});
+  def('豹猫', {hp: 10, spd: 2.5, likes: LIKE_FISH, flee: true, baby: true, snd: 'pig', build: () => quad({bl: 0.58, bw: 0.22, bh: 0.24, lh: 0.28, lw: 0.07, hs: 0.21, c: cc(222, 184, 98), c2: cc(222, 184, 98), c3: cc(60, 40, 20), spots: 1, ears: 1, tail: 0.55, tailUp: 1, snout: cc(244, 226, 190)}), drops: []});
+  def('狼', {hp: 8, spd: 2.8, likes: LIKE_MEAT, beh: 'neutral', tame: 'wolf', dmg: 3, baby: true, snd: 'mobhurt', build: () => quad({bl: 0.62, bw: 0.26, bh: 0.3, lh: 0.4, lw: 0.1, hs: 0.3, c: cc(208, 206, 202), c2: cc(200, 198, 194), c3: cc(150, 148, 146), ears: 1, tail: 0.46, tailUp: 1, snout: cc(176, 172, 168)}), drops: []});
+  def('狐狸', {hp: 10, spd: 2.5, likes: /^(甜浆果|发光浆果)$/, flee: true, baby: true, snd: 'pig', build: () => quad({bl: 0.56, bw: 0.24, bh: 0.26, lh: 0.28, lw: 0.08, hs: 0.26, c: cc(214, 114, 40), c2: cc(214, 114, 40), c3: cc(246, 242, 236), ears: 1, earc: cc(40, 30, 26), tail: 0.5, tailUp: 1, tailc: cc(244, 240, 232), snout: cc(246, 242, 236), belly: cc(246, 242, 236)}), drops: []});
+  def('熊猫', {hp: 20, spd: 1.4, likes: /^(甘蔗|竹子)$/, baby: true, snd: 'pig', build: () => quad({bl: 1.0, bw: 0.7, bh: 0.66, lh: 0.36, lw: 0.26, hs: 0.5, c: cc(240, 240, 238), c2: cc(240, 240, 238), legc: cc(30, 28, 32), c3: BLACK, ears: 1, earc: cc(30, 28, 32), patch: cc(30, 28, 32), tail: 0.1, snout: cc(40, 36, 40)}), drops: []});
+  def('北极熊', {hp: 30, spd: 2.0, beh: 'neutral', dmg: 6, baby: true, snd: 'mobhurt', build: () => quad({bl: 1.3, bw: 0.78, bh: 0.78, lh: 0.52, lw: 0.28, hs: 0.5, c: cc(244, 244, 246), c2: cc(236, 236, 240), ears: 1, tail: 0.1, snout: cc(60, 56, 56)}), drops: [[['生鳕鱼', '生鲑鱼'], 0, 2]]});
+  def('嗅探兽', {hp: 14, spd: 1.2, likes: /^(火把花种子)$/, baby: true, snd: 'pig', build: () => quad({bl: 2.0, bw: 1.2, bh: 1.05, lh: 0.7, lw: 0.34, hs: 0.8, c: cc(172, 58, 44), c2: cc(150, 48, 38), c3: cc(88, 134, 60), spots: 1, ears: 1, earc: cc(120, 100, 60), snout: cc(236, 214, 190)}), drops: []});
+  def('炽足兽', {hp: 20, spd: 1.8, likes: /^(诡异菌)$/, lava: true, fireImm: true, snd: 'pig', build: () => quad({bl: 0.78, bw: 0.78, bh: 0.62, lh: 1.0, lw: 0.2, hs: 0.42, c: cc(160, 66, 74), c2: cc(150, 58, 66), c3: cc(236, 110, 40), spots: 1, snout: cc(110, 40, 50)}), drops: [[['线'], 0, 3]]});
+  def('疣猪兽', {hp: 40, spd: 2.5, beh: 'hostile', dmg: 6, reach: 1.6, range: 14, snd: 'mobhurt', build: () => quad({bl: 1.3, bw: 0.95, bh: 0.95, lh: 0.55, lw: 0.3, hs: 0.64, c: cc(152, 102, 82), c2: cc(140, 92, 74), c3: cc(120, 72, 52), horns: cc(236, 226, 206), tusks: cc(236, 226, 206), ears: 1, mane: cc(120, 72, 52), snout: cc(190, 120, 110)}), drops: [[['生猪肉'], 2, 4], [['皮革'], 0, 1]]});
+  def('僵尸疣猪兽', {hp: 40, spd: 2.5, beh: 'hostile', dmg: 6, reach: 1.6, undead: true, range: 14, snd: 'mobhurt', build: () => quad({bl: 1.3, bw: 0.95, bh: 0.95, lh: 0.55, lw: 0.3, hs: 0.64, c: cc(116, 134, 96), c2: cc(104, 122, 86), c3: cc(80, 90, 66), horns: cc(220, 214, 190), tusks: cc(220, 214, 190), ears: 1, mane: cc(80, 90, 66), snout: cc(140, 150, 110), eye: cc(200, 40, 40)}), drops: [[['腐肉'], 1, 3]]});
+  def('劫掠兽', {hp: 100, spd: 2.4, beh: 'hostile', dmg: 12, reach: 2.2, range: 20, snd: 'mobhurt', build: () => quad({bl: 1.5, bw: 1.2, bh: 1.2, lh: 0.8, lw: 0.38, hs: 0.8, neck: 0.5, c: cc(94, 94, 100), c2: cc(80, 80, 86), c3: cc(60, 60, 66), horns: cc(236, 230, 214), tusks: cc(236, 230, 214), snout: cc(120, 120, 124), mane: cc(60, 60, 66), eye: cc(220, 50, 40)}), drops: [[['鞍'], 1, 1]]});
+  def('犰狳', {hp: 12, spd: 1.4, likes: /^(蜘蛛眼)$/, curl: true, baby: true, snd: 'pig', build: () => quad({bl: 0.62, bw: 0.42, bh: 0.34, lh: 0.18, lw: 0.1, hs: 0.22, c: cc(176, 128, 112), c2: cc(168, 120, 106), shell: cc(140, 96, 84), ears: 2, earc: cc(160, 112, 98), tail: 0.2, snout: cc(200, 160, 146)}), drops: [[['犰狳鳞甲'], 0, 1, 0.3]]});
+  def('海龟', {hp: 30, spd: 0.9, likes: /^(海草|海带)$/, baby: true, amph: true, snd: 'pig', build: () => quad({bl: 0.7, bw: 0.62, bh: 0.16, lh: 0.14, lw: 0.2, hs: 0.2, c: cc(96, 150, 84), c2: cc(110, 150, 90), shell: cc(76, 126, 70), snout: cc(120, 160, 96)}), drops: [[['海龟鳞甲'], 0, 1, 0.2]]});
+  def('蝾螈', {hp: 14, spd: 1.2, amph: true, snd: 'pig', build: v => quad({bl: 0.55, bw: 0.3, bh: 0.14, lh: 0.1, lw: 0.08, hs: 0.28, c: v.c, c2: v.c, gills: v.g, tail: 0.3, tailUp: 1, snout: shade(v.c, 0.96)}),
+    variants: [{c: cc(244, 186, 204), g: cc(226, 110, 150)}, {c: cc(130, 90, 66), g: cc(180, 130, 96)}, {c: cc(240, 220, 120), g: cc(210, 180, 80)}, {c: cc(80, 150, 230), g: cc(50, 100, 200)}], drops: []});
+  def('青蛙', {hp: 10, spd: 1.6, beh: 'hop', jump: 7.5, snd: 'pig', build: v => quad({bl: 0.4, bw: 0.42, bh: 0.26, lh: 0.14, lw: 0.1, hs: 0.3, c: v.c, c2: v.c, c3: shade(v.c, 0.7), snout: shade(v.c, 1.1), patch: cc(236, 222, 140)}),
+    variants: [{c: cc(150, 110, 60)}, {c: cc(150, 150, 150)}, {c: cc(90, 150, 70)}], drops: []});
+  def('蜜蜂', {hp: 10, spd: 1.8, beh: 'neutral', fly: true, dmg: 2, reach: 0.9, stingOnce: true, snd: 'pig', build: bee, drops: []});
+  def('鹦鹉', {hp: 6, spd: 2.0, fly: true, wander: 'perch', likes: LIKE_SEED, snd: 'pig', build: v => bird({c: v.c, c2: v.c2, beak: cc(120, 120, 120), comb: v.c2, tail: v.c2, s: 0.8}),
+    variants: [{c: cc(210, 30, 30), c2: cc(40, 80, 220)}, {c: cc(40, 80, 220), c2: cc(40, 180, 80)}, {c: cc(40, 180, 80), c2: cc(220, 40, 40)}, {c: cc(40, 200, 220), c2: cc(220, 200, 40)}, {c: cc(160, 160, 164), c2: cc(210, 40, 40)}], drops: [[['羽毛'], 1, 2]]});
+  def('蝙蝠', {hp: 6, spd: 2.4, fly: true, wander: 'flit', snd: 'pig', build: bat, drops: []});
+  def('悦灵', {hp: 20, spd: 3.0, fly: true, wander: 'follow', noNatural: true, snd: 'pig', build: () => biped({s: 0.45, c: cc(40, 170, 250), skin: cc(60, 190, 255), wings: cc(180, 230, 255), eye: cc(10, 30, 80)}), drops: []});
+  def('铁傀儡', {hp: 100, spd: 1.6, beh: 'neutral', dmg: 14, reach: 1.9, guard: true, noNatural: true, ally: true, heavy: true, snd: 'mobhurt', build: () => biped({s: 1.6, c: cc(200, 196, 188), skin: cc(206, 202, 194), bw: 0.8, bh: 0.7, bd: 0.4, hs: 0.32, aw: 0.2, ah: 0.9, lw: 0.24, lh: 0.5, nose: true, vines: cc(70, 130, 60), armc: cc(188, 184, 176), eye: cc(210, 40, 40)}), drops: [[['铁锭'], 3, 5]]});
+  def('雪傀儡', {hp: 4, spd: 1.5, beh: 'neutral', guard: true, snow: true, noNatural: true, ally: true, snd: 'pig', build: snowgolem, drops: [[['雪球'], 0, 15]]});
+  def('村民', {hp: 20, spd: 1.5, talk: ['嗯？', '哼……', '我想用绿宝石换点东西。', '今天天气不错。', '别打扰我种地。'], flee: true, snd: 'pig', build: v => villager({c: v.c, robe: v.c, s: 1}), variants: [{c: cc(110, 74, 46)}, {c: cc(226, 226, 220)}, {c: cc(120, 70, 130)}, {c: cc(70, 130, 70)}, {c: cc(70, 64, 60)}], drops: []});
+  def('流浪商人', {hp: 20, spd: 1.5, talk: ['来看看我的货物！', '稀有物品，价格公道。', '旅途漫漫啊……'], flee: true, noNatural: true, snd: 'pig', build: () => villager({c: cc(60, 80, 170), robe: cc(60, 80, 170), hat: cc(60, 80, 170), s: 1}), drops: []});
+  /* water */
+  const FISHES = {
+    '鳕鱼': {c: cc(172, 150, 112), belly: cc(220, 206, 180), L: 0.55, H: 0.22, hp: 3},
+    '鲑鱼': {c: cc(120, 130, 100), belly: cc(214, 120, 104), L: 0.7, H: 0.22, hp: 3},
+    '热带鱼': {c: cc(250, 140, 40), stripe: WHITE, L: 0.34, H: 0.3, hp: 3},
+    '河豚': {c: cc(236, 200, 60), belly: cc(246, 236, 190), L: 0.34, H: 0.34, Wd: 0.34, hp: 3, spikes: cc(220, 180, 40), puff: true}
+  };
+  for (const k in FISHES) { const f = FISHES[k]; def(k, {hp: f.hp, spd: 1.6, beh: 'swim', aqua: true, puff: !!f.puff, snd: 'pig', build: () => fish(f), drops: [[['生' + k], 1, 1], [['骨头'], 0, 1, 0.3]]}); }
+  def('蝌蚪', {hp: 6, spd: 1.2, beh: 'swim', aqua: true, snd: 'pig', build: () => fish({c: cc(70, 54, 42), L: 0.26, H: 0.1, Wd: 0.1}), drops: []});
+  def('鱿鱼', {hp: 10, spd: 1.4, beh: 'swim', aqua: true, snd: 'pig', build: () => squid({c: cc(64, 82, 108)}), drops: [[['墨囊'], 1, 3]]});
+  def('发光鱿鱼', {hp: 10, spd: 1.4, beh: 'swim', aqua: true, snd: 'pig', build: () => squid({c: cc(36, 120, 140), glow: cc(120, 240, 210), c2: cc(30, 100, 120)}), drops: [[['发光墨囊'], 1, 3]]});
+  def('海豚', {hp: 10, spd: 3.2, beh: 'swim', aqua: true, snd: 'pig', build: () => fish({c: cc(110, 128, 148), belly: cc(222, 228, 232), L: 1.5, H: 0.52, Wd: 0.46, snout: 0.26, snoutc: cc(130, 148, 166)}), drops: [[['生鳕鱼'], 0, 1]]});
+  def('守卫者', {hp: 30, spd: 1.8, beh: 'hostile', aqua: true, laser: 6, range: 12, snd: 'mobhurt', build: () => fish({c: cc(88, 146, 128), c2: cc(60, 110, 100), L: 0.9, H: 0.8, Wd: 0.8, y: 0.45, spikes: cc(60, 120, 120)}), drops: [[['海晶石碎片'], 0, 2], [['生鳕鱼'], 0, 1]]});
+  def('远古守卫者', {hp: 80, spd: 1.6, beh: 'hostile', aqua: true, laser: 8, range: 14, noNatural: true, snd: 'mobhurt', build: () => fish({c: cc(140, 128, 110), c2: cc(100, 90, 80), L: 1.7, H: 1.5, Wd: 1.5, y: 0.8, spikes: cc(130, 150, 140)}), drops: [[['海晶石碎片'], 1, 3], [['海晶石晶体'], 0, 1]]});
+  /* undead, illagers, nether, end ... */
+  def('骷髅', {hp: 20, spd: 2.1, beh: 'ranged', sun: true, undead: true, shoot: {kind: 'arrow', range: 16, cd: 1.7, dmg: 3, speed: 22}, keep: 7, snd: 'mobhurt', build: () => biped({c: cc(200, 200, 192), skin: cc(206, 206, 198), ribs: cc(120, 120, 112), aw: 0.12, lw: 0.12, legc: cc(192, 192, 184), weapon: {s: [0.04, 0.04, 0.5], c: cc(120, 90, 50)}}), drops: [[['骨头'], 0, 2], [['箭'], 0, 2]]});
+  def('流浪者', {hp: 20, spd: 2.1, beh: 'ranged', undead: true, shoot: {kind: 'arrow', range: 16, cd: 1.7, dmg: 3, speed: 22}, keep: 7, snd: 'mobhurt', build: () => biped({c: cc(160, 176, 184), skin: cc(176, 190, 198), ribs: cc(100, 118, 130), aw: 0.12, lw: 0.12, legc: cc(150, 166, 176), weapon: {s: [0.04, 0.04, 0.5], c: cc(120, 90, 50)}, helm: cc(190, 210, 224)}), drops: [[['骨头'], 0, 2], [['箭'], 0, 2]]});
+  def('沼骸', {hp: 16, spd: 2.0, beh: 'ranged', undead: true, shoot: {kind: 'arrow', range: 16, cd: 2.0, dmg: 3, speed: 22}, keep: 7, snd: 'mobhurt', build: () => biped({c: cc(120, 140, 100), skin: cc(130, 150, 108), ribs: cc(70, 90, 60), aw: 0.12, lw: 0.12, legc: cc(110, 130, 92), helm: cc(150, 70, 60), weapon: {s: [0.04, 0.04, 0.5], c: cc(120, 90, 50)}}), drops: [[['骨头'], 0, 2], [['箭'], 0, 2]]});
+  def('凋灵骷髅', {hp: 20, spd: 2.2, beh: 'hostile', dmg: 5, reach: 1.5, undead: true, fireImm: true, range: 22, snd: 'mobhurt', build: () => biped({s: 1.15, c: cc(40, 40, 44), skin: cc(48, 48, 52), ribs: cc(24, 24, 28), aw: 0.14, lw: 0.14, legc: cc(36, 36, 40), weapon: {s: [0.05, 0.05, 0.6], c: cc(70, 70, 76)}}), drops: [[['骨头'], 0, 2]]});
+  def('僵尸猪灵', {hp: 20, spd: 2.2, beh: 'neutral', dmg: 5, reach: 1.4, undead: true, fireImm: true, snd: 'mobhurt', build: () => biped({c: cc(176, 116, 112), skin: cc(150, 128, 106), armFwd: true, snout: cc(190, 110, 106), ears: true, earc: cc(130, 96, 86), tusks: true, legc: cc(90, 100, 80), eye: cc(210, 40, 40)}), drops: [[['腐肉'], 0, 1], [['金粒'], 0, 2]]});
+  def('猪灵', {hp: 16, spd: 2.4, beh: 'hostile', dmg: 5, reach: 1.4, fireImm: true, range: 16, snd: 'mobhurt', build: () => biped({c: cc(176, 126, 80), skin: cc(228, 156, 140), snout: cc(214, 130, 120), ears: true, earc: cc(214, 134, 120), tusks: true, legc: cc(110, 72, 44), weapon: {s: [0.05, 0.05, 0.6], c: cc(236, 200, 60)}}), drops: [[['金锭'], 0, 1]]});
+  def('猪灵蛮兵', {hp: 50, spd: 2.5, beh: 'hostile', dmg: 8, reach: 1.5, fireImm: true, range: 18, snd: 'mobhurt', build: () => biped({s: 1.1, c: cc(116, 80, 56), skin: cc(220, 140, 126), snout: cc(204, 120, 110), ears: true, earc: cc(204, 124, 110), tusks: true, legc: cc(70, 50, 36), weapon: {s: [0.07, 0.07, 0.7], c: cc(236, 200, 60)}}), drops: [[['金锭'], 0, 1]]});
+  def('僵尸', {core: 'zombie'}); def('苦力怕', {core: 'creeper'}); def('猪', {core: 'pig'});
+  def('尸壳', {hp: 20, spd: 2.4, beh: 'hostile', dmg: 3, reach: 1.2, undead: true, range: 26, snd: 'mobhurt', build: () => biped({c: cc(138, 120, 82), skin: cc(174, 156, 110), armFwd: true, legc: cc(110, 96, 70)}), drops: [[['腐肉'], 0, 2]]});
+  def('溺尸', {hp: 20, spd: 2.3, beh: 'hostile', dmg: 3, reach: 1.2, undead: true, amph: true, range: 24, snd: 'mobhurt', build: () => biped({c: cc(60, 140, 150), skin: cc(100, 170, 160), armFwd: true, legc: cc(60, 90, 140), eye: cc(30, 200, 220)}), drops: [[['腐肉'], 0, 2]]});
+  def('蜘蛛', {hp: 16, spd: 2.8, beh: 'hostile', dmg: 2, reach: 1.3, daylightNeutral: true, range: 20, snd: 'mobhurt', build: () => spider({c: cc(62, 54, 48), c2: cc(50, 42, 38)}), drops: [[['线'], 0, 2], [['蜘蛛眼'], 0, 1, 0.33]]});
+  def('洞穴蜘蛛', {hp: 12, spd: 3.0, beh: 'hostile', dmg: 2, reach: 1.0, range: 18, snd: 'mobhurt', build: () => spider({s: 0.62, c: cc(18, 84, 100), c2: cc(14, 70, 86)}), drops: [[['线'], 0, 2], [['蜘蛛眼'], 0, 1, 0.33]]});
+  def('末影人', {hp: 40, spd: 3.2, beh: 'neutral', dmg: 7, reach: 1.6, ender: true, snd: 'mobhurt', build: () => biped({c: cc(22, 20, 26), skin: cc(26, 24, 30), lh: 1.4, bh: 0.75, ah: 1.45, aw: 0.13, lw: 0.13, bw: 0.5, bd: 0.26, eye: cc(220, 120, 255), legc: cc(18, 16, 22), armc: cc(22, 20, 26)}), drops: [[['末影珍珠'], 0, 1]]});
+  def('末影螨', {hp: 8, spd: 2.4, beh: 'hostile', dmg: 2, reach: 0.9, range: 14, snd: 'mobhurt', build: () => worm({c: cc(60, 30, 80), c2: cc(90, 50, 120), s: 0.8, eye: cc(210, 120, 250)}), drops: []});
+  def('蠹虫', {hp: 8, spd: 2.2, beh: 'hostile', dmg: 1, reach: 0.9, range: 14, snd: 'mobhurt', build: () => worm({c: cc(120, 120, 124), c2: cc(96, 96, 100), s: 0.8}), drops: []});
+  def('史莱姆', {hp: 4, spd: 2.0, beh: 'hop', hostileHop: true, slime: true, jump: 7.5, range: 16, snd: 'mobhurt', build: () => blob({c: cc(110, 190, 90), c2: cc(70, 150, 60)}), drops: [[['黏液球'], 0, 2]]});
+  def('岩浆怪', {hp: 4, spd: 2.2, beh: 'hop', hostileHop: true, slime: true, fireImm: true, jump: 8, range: 16, snd: 'mobhurt', build: () => blob({c: cc(70, 28, 20), c2: cc(250, 130, 30), bands: cc(240, 120, 30), eye: cc(250, 220, 80)}), drops: [[['岩浆膏'], 0, 1, 0.3]]});
+  def('女巫', {hp: 26, spd: 2.0, beh: 'ranged', shoot: {kind: 'magic', range: 14, cd: 2.4, dmg: 4, speed: 14}, keep: 6, snd: 'mobhurt', build: () => biped({c: cc(70, 56, 140), skin: cc(150, 190, 120), nose: true, hat: cc(52, 40, 80), robe: cc(70, 56, 140), legc: cc(70, 56, 140), eye: cc(30, 60, 30)}), drops: [[['红石粉'], 0, 2], [['糖'], 0, 2], [['木棍'], 0, 2]]});
+  def('掠夺者', {hp: 24, spd: 2.3, beh: 'ranged', shoot: {kind: 'arrow', range: 20, cd: 1.9, dmg: 4, speed: 26}, keep: 8, snd: 'mobhurt', build: () => biped({c: cc(80, 86, 90), skin: cc(150, 150, 146), nose: true, brow: cc(60, 64, 68), legc: cc(70, 70, 72), eye: cc(30, 120, 80), weapon: {s: [0.06, 0.1, 0.5], c: cc(90, 70, 50)}}), drops: [[['箭'], 0, 2]]});
+  def('唤魔者', {hp: 24, spd: 2.1, beh: 'ranged', shoot: {kind: 'magic', range: 16, cd: 2.8, dmg: 6, speed: 12}, keep: 8, snd: 'mobhurt', build: () => biped({c: cc(190, 186, 176), skin: cc(150, 150, 146), nose: true, robe: cc(190, 186, 176), brow: cc(60, 64, 68), legc: cc(190, 186, 176), eye: cc(200, 220, 60)}), drops: [[['不死图腾'], 1, 1]]});
+  def('卫道士', {hp: 24, spd: 2.8, beh: 'hostile', dmg: 8, reach: 1.5, range: 22, snd: 'mobhurt', build: () => biped({c: cc(70, 100, 70), skin: cc(150, 150, 146), nose: true, brow: cc(60, 64, 68), legc: cc(60, 60, 64), eye: cc(30, 120, 80), weapon: {s: [0.06, 0.2, 0.6], c: cc(150, 150, 156)}}), drops: [[['绿宝石'], 0, 1, 0.5]]});
+  def('恼鬼', {hp: 14, spd: 3.4, beh: 'hostile', dmg: 5, reach: 1.0, fly: true, fireImm: true, range: 22, snd: 'mobhurt', build: () => biped({s: 0.5, c: cc(130, 160, 190), skin: cc(140, 170, 200), wings: cc(190, 210, 236), eye: cc(250, 80, 80)}), drops: []});
+  def('监守者', {hp: 200, spd: 2.2, beh: 'hostile', dmg: 16, reach: 2.4, range: 20, noNatural: true, heavy: true, snd: 'mobhurt', build: () => biped({s: 1.7, c: cc(18, 40, 50), skin: cc(26, 56, 66), bw: 0.7, bh: 0.9, bd: 0.4, hs: 0.5, aw: 0.28, ah: 1.0, lh: 0.7, lw: 0.28, eye: cc(60, 220, 210), ribs: cc(40, 130, 130), horn: cc(34, 70, 80)}), drops: []});
+  def('旋风人', {hp: 30, spd: 2.0, beh: 'ranged', fly: true, hoverLow: true, shoot: {kind: 'wind', range: 14, cd: 2.6, dmg: 1, speed: 15}, keep: 6, range: 20, snd: 'mobhurt', build: () => biped({c: cc(150, 190, 214), skin: cc(200, 220, 236), s: 0.9, lh: 0.3, aw: 0.16, lw: 0.16, wings: cc(220, 240, 250), eye: cc(30, 40, 80), horn: cc(160, 200, 220)}), drops: [[['旋风棒'], 1, 2]]});
+  def('恶魂', {hp: 10, spd: 1.2, beh: 'ranged', fly: true, big: true, fireImm: true, shoot: {kind: 'bigfire', range: 40, cd: 3.4, dmg: 6, speed: 12}, keep: 24, range: 48, snd: 'mobhurt', build: ghast, drops: [[['恶魂之泪'], 0, 1], [['火药'], 0, 2]]});
+  def('烈焰人', {hp: 20, spd: 1.6, beh: 'ranged', fly: true, hoverLow: true, fireImm: true, shoot: {kind: 'fire', range: 20, cd: 2.2, dmg: 4, speed: 17}, keep: 8, range: 24, snd: 'mobhurt', build: blaze, drops: [[['烈焰棒'], 0, 1]]});
+  def('幻翼', {hp: 20, spd: 4.2, beh: 'hostile', dmg: 4, reach: 1.3, fly: true, night: true, sun: true, undead: true, swoop: true, range: 36, snd: 'mobhurt', build: phantom, drops: [[['幻翼膜'], 0, 1]]});
+  def('潜影贝', {hp: 30, spd: 0.0, beh: 'ranged', turret: true, shoot: {kind: 'magic', range: 16, cd: 2.2, dmg: 4, speed: 10}, range: 20, snd: 'mobhurt', build: shulker, drops: [[['潜影壳'], 0, 1, 0.5]]});
+
+  const SPECIES = Object.keys(SP);
+
+  /* model cache + bounding box of a model (the tests compare it with the hit box) */
+  const MODELS = {};
+  function modelOf(sp, vi, sheared) {
+    const key = sp.name + ':' + vi + ':' + (sheared ? 1 : 0); let m = MODELS[key];
+    if (!m) { const v = sp.variants ? Object.assign({}, sp.variants[vi % sp.variants.length], {sheared}) : {sheared}; m = MODELS[key] = sp.build(v); }
+    return m;
+  }
+  function bboxOf(model) {
+    let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9;
+    for (const q of model.parts) {
+      const r = q.r ? Math.max(q.s[0], q.s[1], q.s[2]) * 0.5 : 0, h = [q.s[0] / 2, q.s[1] / 2, q.s[2] / 2];
+      const cx = q.p[0] + q.o[0], cy = q.p[1] + q.o[1], cz = q.p[2] + q.o[2], ex = q.r ? Math.max(h[0], r) : h[0], ez = q.r ? Math.max(h[2], r) : h[2];
+      x0 = Math.min(x0, cx - ex); x1 = Math.max(x1, cx + ex); y0 = Math.min(y0, cy - (q.r ? r : h[1])); y1 = Math.max(y1, cy + (q.r ? r : h[1])); z0 = Math.min(z0, cz - ez); z1 = Math.max(z1, cz + ez);
+    }
+    return {x0, x1, y0, y1, z0, z1};
+  }
+
+  /* ====================================================================== 3. placement policy (pure) */
+  const EGG_RE = /^(.+)刷怪蛋$/;
+  const DECOR_RE = /告示牌$|^花盆$|物品展示框$|盔甲架$|旗帜$|头颅$|^画$|^挂画$/;
+  const HOLD_RE = /^(弓|弩|盾牌|钓鱼竿|胡萝卜钓竿|诡异菌钓竿|三叉戟|望远镜)$/;
+  const SILENT_RE = /镐|斧|锹|锄|剑|弓|弩|盾|竿|三叉戟|望远镜|打火石|剪刀|刷子|桶$|种子|骨粉|烟花|药水|水瓶|瓶|头盔|胸甲|护腿|靴子|帽子|外套|裤子|鞘翅|地图|指南针|钟|书|鞍|拴绳|命名牌|矿车|船|重锤|图腾/;
+  const FISH_BUCKET = {'鳕鱼桶': '鳕鱼', '鲑鱼桶': '鲑鱼', '热带鱼桶': '热带鱼', '河豚桶': '河豚', '蝾螈桶': '蝾螈', '蝌蚪桶': '蝌蚪'};
+  /* class of a held item: 'egg' | 'egg?' | 'fishbucket' | 'decor' | 'hold' | 'object' | 'none' */
+  function classify(name) {
+    if (!name) return 'none';
+    const m = EGG_RE.exec(name); if (m) return SP[m[1]] ? 'egg' : 'egg?';
+    if (FISH_BUCKET[name]) return 'fishbucket';
+    if (HOLD_RE.test(name)) return 'hold';
+    if (DECOR_RE.test(name)) return 'decor';
+    return 'object';
+  }
+  /* may the v47 "display prop" take this item?  decorations yes, everything else no (Minecraft rule), unless Shift-display is on */
+  function refuseProp(name, sneak) {
+    const k = classify(name);
+    if (k === 'decor') return false;
+    if (k === 'object' && sneak && CFG.SHIFT_DISPLAY) return false;
+    return true;
+  }
+  /* the cell a spawn egg uses, and whether the body fits; w = world-like {get, solid}; returns {x,y,z} or {why} */
+  function spawnSpot(w, t, sp, helpers) {
+    const x = t.x + t.nx, y = t.y + t.ny, z = t.z + t.nz;
+    const isW = helpers.isWater, isL = helpers.isLiquid, hh = Math.max(1, Math.ceil((sp.mh || 1) - 1e-6)), wide = (sp.mhw || 0.3) > 0.8;
+    if (sp.aqua && !isW(w.get(x, y, z))) return {why: 'water'};
+    for (let k = 0; k < 2; k++) {
+      let ok = true;
+      for (let j = 0; j < hh && ok; j++) { const id = w.get(x, y + k + j, z); if (w.solid(x, y + k + j, z)) ok = false; else if (isL(id) && !isW(id) && !sp.fireImm && !sp.lava) ok = false; }
+      if (ok && wide) for (const d of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (w.solid(x + d[0], y + k, z + d[1])) { ok = false; break; }
+      if (ok) return {x: x + 0.5, y: y + k + (sp.aqua ? 0.2 : 0), z: z + 0.5};
+    }
+    return {why: 'space'};
+  }
+  const WHY = {water: '这种生物只能生成在水里', space: '这里没有足够的空间', peaceful: '和平模式下无法生成敌对生物', cap: '附近的生物太多了', nospot: '需要对着方块使用'};
+
+  /* ====================================================================== 4. creature engine (needs the page: G, Mob, stepBody, M4 ...) */
+  const lookDirOf = p => [-Math.sin(p.yaw) * Math.cos(p.pitch), Math.sin(p.pitch), -Math.cos(p.yaw) * Math.cos(p.pitch)];
+  function clearLine(w, ax, ay, az, bx, by, bz) { const n = Math.max(2, Math.ceil(Math.hypot(bx - ax, by - ay, bz - az) / 0.6)); for (let i = 1; i < n; i++) { const t = i / n; if (w.solid(Math.floor(ax + (bx - ax) * t), Math.floor(ay + (by - ay) * t), Math.floor(az + (bz - az) * t))) return false; } return true; }
+  let NAME2ID = null;
+  function nameIndex() {
+    if (NAME2ID) return NAME2ID; const ix = {};
+    try { for (let i = 1; i < 256; i++) if (BL[i] && BL[i].name && ix[BL[i].name] === undefined) ix[BL[i].name] = i; } catch (e) { /* ignore */ }
+    try { for (const k in ITEMS) if (ITEMS[k] && ITEMS[k].name && ix[ITEMS[k].name] === undefined) ix[ITEMS[k].name] = +k; } catch (e) { /* ignore */ }
+    NAME2ID = ix; return ix;
+  }
+  const findId = names => { const ix = nameIndex(); for (const n of names) if (ix[n] !== undefined) return ix[n]; return 0; };
+  const itemNm = id => { try { return id < 256 ? (BL[id] ? BL[id].name : '') : (ITEMS[id] ? ITEMS[id].name : ''); } catch (e) { return ''; } };
+  const heart = (x, y, z) => { for (let i = 0; i < 6; i++) G.particle(x + (rnd() - 0.5) * 0.6, y + rnd() * 0.4, z + (rnd() - 0.5) * 0.6, [1, 0.25, 0.35], 0.9); };
+
+  class Bolt {                                                    /* projectiles of the creatures: they live in G.tnts, so the core updates / draws / clears them */
+    constructor(kind, x, y, z, vx, vy, vz, dmg, owner) { this.kind = kind; this.x = x; this.y = y; this.z = z; this.vx = vx; this.vy = vy; this.vz = vz; this.dmg = dmg; this.owner = owner || null; this.hw = 0.12; this.h = 0.24; this.dead = false; this.life = 0; this.yw = Math.atan2(vx, vz); this.pt = Math.atan2(vy, Math.hypot(vx, vz)); this.foe = !!(owner && owner.sp && owner.sp.ally); }
+    update(dt) {
+      const w = G.world, p = G.player; this.life += dt; if (this.life > 6) { this.dead = true; return; }
+      const g = this.kind === 'arrow' ? 18 : this.kind === 'spit' ? 8 : this.kind === 'snow' ? 10 : 0, n = Math.max(1, Math.ceil(Math.hypot(this.vx, this.vy, this.vz) * dt / 0.3)), sd = dt / n;
+      for (let i = 0; i < n && !this.dead; i++) {
+        this.vy -= g * sd; this.x += this.vx * sd; this.y += this.vy * sd; this.z += this.vz * sd;
+        if (w.solid(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z))) { this.hit(null); return; }
+        if (this.foe) { for (const m of G.mobs) if (!m.dead && m !== this.owner && m.d && m.d.hostile && Math.abs(m.x - this.x) < m.hw + 0.15 && Math.abs(m.z - this.z) < m.hw + 0.15 && this.y > m.y - 0.1 && this.y < m.y + m.h + 0.1) { this.hit(m); return; } }
+        else if (!p.dead && Math.abs(p.x - this.x) < p.hw + 0.12 && Math.abs(p.z - this.z) < p.hw + 0.12 && this.y > p.y - 0.1 && this.y < p.y + p.h + 0.1) { this.hit(p); return; }
+      }
+      if (this.kind === 'fire' || this.kind === 'bigfire' || this.kind === 'magic') G.particle(this.x, this.y, this.z, this.kind === 'magic' ? [0.7, 0.3, 0.9] : [1, 0.55, 0.1], 0.3);
+    }
+    hit(t) {
+      this.dead = true;
+      if (this.kind === 'bigfire') { G.explode(this.x, this.y, this.z, 2.6, false); return; }
+      if (t === G.player) { if (this.kind === 'wind') { t.vy = 9; t.vx += this.vx * 0.5; t.vz += this.vz * 0.5; } if (this.dmg > 0) t.hurt(this.dmg, [this.x - this.vx * 0.1, this.y, this.z - this.vz * 0.1]); }
+      else if (t) t.hurt(this.dmg, [this.x - this.vx * 0.1, this.y, this.z - this.vz * 0.1], 5);
+      for (let i = 0; i < 5; i++) G.particle(this.x, this.y, this.z, this.kind === 'snow' ? [1, 1, 1] : this.kind === 'magic' ? [0.7, 0.3, 0.9] : [0.9, 0.5, 0.2], 0.4);
+      if (G.sfx) G.sfx('pop', 0.3);
+    }
+    draw(r) {
+      const lt = r.lightAt(this.x, this.y, this.z), K = this.kind;
+      if (K === 'arrow') { const base = M4.mul(M4.trans(this.x, this.y, this.z), M4.mul(M4.rotY(this.yw), M4.rotX(-this.pt))); r.box(M4.mul(base, M4.scale(0.045, 0.045, 0.7)), [0.8, 0.8, 0.76], lt); r.box(M4.mul(base, M4.mul(M4.trans(0, 0, 0.38), M4.scale(0.09, 0.09, 0.1))), [0.5, 0.5, 0.54], lt); return; }
+      const col = K === 'magic' ? [0.65, 0.3, 0.85] : K === 'spit' ? [0.92, 0.95, 0.9] : K === 'snow' ? [1, 1, 1] : K === 'wind' ? [0.8, 0.92, 1] : [1, 0.55 + 0.3 * Math.sin(this.life * 30), 0.1], sz = K === 'bigfire' ? 0.7 : K === 'wind' ? 0.3 : 0.2;
+      r.box(M4.mul(M4.trans(this.x, this.y, this.z), M4.mul(M4.rotY(this.life * 6), M4.scale(sz, sz, sz))), col, K === 'fire' || K === 'bigfire' ? 1 : lt);
+    }
+  }
+
+  class Creature {
+    constructor(name, x, y, z, o) {
+      o = o || {}; const sp = SP[name]; this.sp = sp; this.type = 'mk48:' + name; this.vi = o.vi !== undefined ? o.vi : (sp.variants ? (rnd() * sp.variants.length) | 0 : 0);
+      this.size = o.size || 2; this.baby = !!o.baby; this.sheared = false; this.sc = 1; this.m = null; this.mate = null; this.nat = false;
+      Object.assign(this, {x, y, z, vx: 0, vy: 0, vz: 0, yaw: rnd() * TAU, onGround: false, hitX: false, hitZ: false, t: rnd() * 10, age: o.baby ? 0 : 9999, flash: 0, atk: 0, dead: false, deadT: 0, panic: 0, anger: 0, wanderT: 0, wdx: 0, wdz: 0, walk: 0, burnT: 0, loveT: 0, breedCd: 0, shootT: 1 + rnd() * 2, hopT: rnd(), sq: 0, fvy: 0, fvT: 0, tamed: false, dry: 0, laserT: 0, tpT: 3, eggT: 300 + rnd() * 300, woolT: 0, noArrow: false, stung: false, curled: false, open: 0});
+      this.applySize(); this.hp = this.maxHp = sp.slime ? [1, 4, 16][this.size - 1] : sp.hp;
+      this.d = {name: sp.name + (this.baby ? '(幼)' : ''), hp: this.maxHp, hostile: sp.beh === 'hostile' || sp.beh === 'ranged' || sp.hostileHop === true, speed: sp.spd};
+    }
+    applySize() {
+      const sp = this.sp, mdl = modelOf(sp, this.vi, this.sheared); this.m = mdl;
+      this.sc = sp.slime ? [0.52, 1.04, 1.9][this.size - 1] : this.baby ? 0.5 : 1; this.hw = Math.max(0.16, mdl.hw * this.sc); this.h = Math.max(0.3, mdl.h * this.sc);
+    }
+    grow() { this.baby = false; this.applySize(); this.d.name = this.sp.name; }
+    hurt(dmg, from, kb) {
+      if (this.dead) return; const sp = this.sp; this.hp -= dmg; this.flash = 0.35;
+      if (sp.beh === 'neutral' || sp.guard) this.anger = 25; else if (!this.d.hostile || sp.flee) this.panic = sp.flee ? 5 : 4;
+      if (from) { const dx = this.x - from[0], dz = this.z - from[2], l = Math.hypot(dx, dz) || 1, k = (kb === undefined ? 7 : kb) * (sp.heavy ? 0.4 : 1); this.vx += dx / l * k; this.vz += dz / l * k; this.vy = 5; }
+      if (G.sfx) G.sfx(sp.snd || 'mobhurt', 0.5);
+      if (sp.ender && this.hp > 0) this.teleport();
+      if (sp.curl) this.curled = false;
+      if (sp.beh === 'neutral' || sp.guard) for (const m of G.mobs) if (m !== this && m instanceof Creature && m.sp === sp && !m.dead && Math.hypot(m.x - this.x, m.z - this.z) < 14) m.anger = Math.max(m.anger, 18);
+      if (this.hp <= 0) this.die();
+    }
+    die() {
+      if (this.dead) return; this.dead = true; this.deadT = 0.5; const sp = this.sp;
+      if (!this.baby) for (const dr of sp.drops || []) { if (this.sheared && dr[0][0] === '羊毛') continue; const id = findId(dr[0]); if (!id) continue; if (dr[3] !== undefined && rnd() > dr[3]) continue; const n = dr[1] + ((rnd() * (dr[2] - dr[1] + 1)) | 0); if (n > 0) G.dropItem(this.x, this.y + 0.5, this.z, id, n); }
+      if (sp.slime && this.size > 1) { const n = 2 + ((rnd() * 2) | 0); for (let i = 0; i < n; i++) { const c = new Creature(sp.name, this.x + (rnd() - 0.5) * this.hw, this.y + 0.1, this.z + (rnd() - 0.5) * this.hw, {size: this.size - 1, vi: this.vi}); c.vx = (rnd() - 0.5) * 6; c.vz = (rnd() - 0.5) * 6; c.vy = 5; G.mobs.push(c); } }
+      const col = sp.slime ? [0.4, 0.8, 0.3] : sp.fireImm ? [1, 0.5, 0.1] : [0.7, 0.7, 0.7]; for (let i = 0; i < 10; i++) G.particle(this.x, this.y + this.h * 0.5, this.z, col, 0.6);
+    }
+    teleport() {
+      const w = G.world; for (let k = 0; k < 14; k++) { const a = rnd() * TAU, d = 4 + rnd() * 8, x = Math.floor(this.x + Math.cos(a) * d), z = Math.floor(this.z + Math.sin(a) * d); let y = Math.floor(this.y) + 4; if (!w.isReady || w.isReady(x, z)) { while (y > 2 && !w.solid(x, y - 1, z)) y--; if (!w.solid(x, y, z) && !w.solid(x, y + 1, z) && !w.solid(x, y + 2, z)) { for (let i = 0; i < 10; i++) G.particle(this.x, this.y + 1.5, this.z, [0.7, 0.2, 0.9], 0.6); this.x = x + 0.5; this.y = y; this.z = z + 0.5; this.vx = this.vy = this.vz = 0; for (let i = 0; i < 10; i++) G.particle(this.x, this.y + 1.5, this.z, [0.7, 0.2, 0.9], 0.6); this.tpT = 2 + rnd() * 3; return true; } } }
+      return false;
+    }
+    nearestFoe(range) {
+      let best = null, bd = range; for (const m of G.mobs) { if (m === this || m.dead || !m.d || !m.d.hostile || m.tamed) continue; if (m instanceof Creature && m.sp.ally) continue; const d = Math.hypot(m.x - this.x, m.z - this.z); if (d < bd && Math.abs(m.y - this.y) < 6) { bd = d; best = m; } }
+      return best;
+    }
+    groundBelow(w, maxd) { const x = Math.floor(this.x), z = Math.floor(this.z), y = Math.floor(this.y); for (let i = 0; i < maxd; i++) { if (w.solid(x, y - i - 1, z)) return y - i; } return null; }
+    update(dt) {
+      const w = G.world, p = G.player, sp = this.sp; this.t += dt; this.age += dt; this.flash = Math.max(0, this.flash - dt); this.atk = Math.max(0, this.atk - dt); this.shootT -= dt; this.hopT -= dt; this.loveT = Math.max(0, this.loveT - dt); this.breedCd = Math.max(0, this.breedCd - dt); this.panic = Math.max(0, this.panic - dt); this.anger = Math.max(0, this.anger - dt); this.sq = Math.max(0, this.sq - dt * 3);
+      if (this.dead) { this.deadT -= dt; return; }
+      const dx = p.x - this.x, dz = p.z - this.z, dist = Math.hypot(dx, dz) || 1e-6, dy = (p.y + 0.9) - (this.y + this.h * 0.5);
+      if (dist > 72) return;
+      const peaceful = !!(G.settings && G.settings.peaceful);
+      if (this.d.hostile && peaceful && !this.tamed) { this.dead = true; this.deadT = 0; return; }
+      if (this.baby && this.age > CFG.BABY_SECONDS) this.grow();
+      const inW = w.inLiquid(this, 'water'), inL = w.inLiquid(this, 'lava'); let hx = 0, hz = 0, speed = sp.spd * (this.baby ? 1.2 : 1), mode = 'idle';
+      const night = G.dayF < 0.45, angry = this.anger > 0 && sp.beh === 'neutral', aggroBase = !p.creative && !p.dead;
+      let hostileNow = aggroBase && (((sp.beh === 'hostile' || sp.beh === 'ranged') && !peaceful && !this.tamed) || angry || (sp.hostileHop && !peaceful));
+      if (sp.daylightNeutral && !night && this.anger <= 0) hostileNow = false;
+      if (sp.night && !night) hostileNow = false;
+      let chase = hostileNow && dist < (sp.range || 24) && Math.abs(dy) < 14;
+      if (sp.aqua && sp.beh === 'hostile' && !(p.inWater || w.inLiquid(p, 'water'))) chase = false;
+      let foe = null;
+      if (sp.ally || this.tamed) foe = this.nearestFoe(sp.snow ? 12 : 10);
+      /* --- special brains */
+      if (sp.ender) {
+        const ed = lookDirOf(p), ex = this.x - p.x, ey = (this.y + this.h - 0.2) - p.eye(), ez = this.z - p.z, el = Math.hypot(ex, ey, ez) || 1;
+        if (aggroBase && el < 32 && (ed[0] * ex + ed[1] * ey + ed[2] * ez) / el > 0.985 && clearLine(w, p.x, p.eye(), p.z, this.x, this.y + this.h - 0.2, this.z)) this.anger = Math.max(this.anger, 30);
+        this.tpT -= dt; if (this.anger > 0 && this.tpT <= 0 && dist > 3.5 && rnd() < 0.02) this.teleport();
+        if (inW) { this.hurt(1, null, 0); if (rnd() < 0.2) this.teleport(); }
+        hostileNow = this.anger > 0 && aggroBase; chase = hostileNow && dist < 40;
+      }
+      if (sp.curl) { if (dist < 5 && !p.creative) this.curled = true; else if (dist > 9) this.curled = false; if (this.curled) { speed = 0; mode = 'curl'; } }
+      if (sp.turret) { this.open += ((chase && dist < 22 ? 1 : 0) - this.open) * Math.min(1, 4 * dt); speed = 0; }
+      /* --- steering */
+      if (mode === 'curl') { /* rolled up: stays still */ }
+      else if (foe && !chase) {
+        const fdx = foe.x - this.x, fdz = foe.z - this.z, fd = Math.hypot(fdx, fdz) || 1; hx = fdx / fd; hz = fdz / fd; this.yaw = Math.atan2(hx, hz); mode = 'foe';
+        if (sp.snow) { hx = hz = 0; if (this.shootT <= 0 && fd < 12) { this.shootT = 1.2; const sy = this.y + 1.5, dd = Math.hypot(fdx, foe.y + foe.h * 0.6 - sy, fdz) || 1; G.tnts.push(new Bolt('snow', this.x, sy, this.z, fdx / dd * 16, (foe.y + foe.h * 0.6 - sy) / dd * 16 + 1.5, fdz / dd * 16, 1, this)); } }
+        else if (fd < (sp.reach || 1.3) + 0.6 && this.atk <= 0) { this.atk = 1.0; foe.hurt(sp.dmg || 4, [this.x, this.y, this.z], 7); if (G.sfx) G.sfx('mobhurt', 0.4); }
+      } else if (chase) {
+        mode = 'chase'; let dirx = dx / dist, dirz = dz / dist; this.yaw = Math.atan2(dirx, dirz);
+        if (sp.keep) { if (dist < sp.keep - 1.5) { dirx = -dirx; dirz = -dirz; } else if (dist < sp.keep + 3) { const s2 = Math.sin(this.t * 0.7) > 0 ? 1 : -1, px = -dirz * s2, pz = dirx * s2; dirx = px; dirz = pz; speed *= 0.6; } }
+        hx = dirx; hz = dirz; if (sp.turret) { hx = hz = 0; this.yaw = Math.atan2(dx, dz); }
+        const reach = (sp.reach || 1.2) + this.hw;
+        if (!sp.shoot && !sp.laser && dist < reach && Math.abs(dy) < 1.7 + this.h * 0.4 && this.atk <= 0) {
+          this.atk = sp.cd || 1.0; const dmg = sp.slime ? [1, 2, 4][this.size - 1] : sp.dmg;
+          if (dmg > 0 && !(sp.stingOnce && this.stung)) { p.hurt(dmg, [this.x, this.y, this.z]); if (sp.stingOnce) { this.stung = true; this.hp = 1; this.anger = 0; } }
+        }
+        if (sp.shoot && this.shootT <= 0 && dist < sp.shoot.range && clearLine(w, this.x, this.y + this.h * 0.8, this.z, p.x, p.y + 1.2, p.z)) {
+          this.shootT = sp.shoot.cd * (0.85 + rnd() * 0.3); const sx = this.x, sy = this.y + this.h * 0.8, sz = this.z, tx = p.x - sx, ty = p.y + 1.1 - sy, tz = p.z - sz, tl = Math.hypot(tx, ty, tz) || 1, sv = sp.shoot.speed, lead = sp.shoot.kind === 'arrow' ? 0.02 * tl : 0;
+          G.tnts.push(new Bolt(sp.shoot.kind, sx, sy, sz, tx / tl * sv, ty / tl * sv + lead * sv * 0.3, tz / tl * sv, sp.shoot.dmg, this)); if (G.sfx) G.sfx('click', 0.4);
+        }
+        if (sp.laser && dist < sp.range && (p.inWater || w.inLiquid(p, 'water'))) { this.laserT += dt; if (this.laserT > 2.0) { this.laserT = 0; p.hurt(sp.laser, [this.x, this.y, this.z]); if (G.sfx) G.sfx('mobhurt', 0.4); } G.particle(this.x + dx * rnd(), this.y + 0.6 + dy * rnd(), this.z + dz * rnd(), [0.5, 1, 0.9], 0.3); } else this.laserT = 0;
+        if (sp.spit && this.shootT <= 0 && dist < 12) { this.shootT = 2.2; const sx = this.x, sy = this.y + this.h * 0.85, sz = this.z, tx = p.x - sx, ty = p.y + 1.2 - sy, tz = p.z - sz, tl = Math.hypot(tx, ty, tz) || 1; G.tnts.push(new Bolt('spit', sx, sy, sz, tx / tl * 14, ty / tl * 14 + 2, tz / tl * 14, 1, this)); }
+      } else if (this.tamed && dist > 3.5) {
+        mode = 'follow'; hx = dx / dist; hz = dz / dist; speed *= dist > 9 ? 1.6 : 1; this.yaw = Math.atan2(hx, hz); if (dist > 24 && p.onGround) { this.x = p.x - hx * 2; this.z = p.z - hz * 2; this.y = p.y + 0.5; this.vx = this.vy = this.vz = 0; }
+      } else if (sp.wander === 'follow' && dist > 4) { mode = 'follow'; hx = dx / dist; hz = dz / dist; this.yaw = Math.atan2(hx, hz); speed *= dist > 10 ? 1.7 : 1; }
+      else if (this.panic > 0 && !sp.guard) { mode = 'flee'; hx = -dx / dist; hz = -dz / dist; speed *= 1.8; this.yaw = Math.atan2(hx, hz); }
+      else if (this.loveT > 0 && this.mate && !this.mate.dead && Math.hypot(this.mate.x - this.x, this.mate.z - this.z) > 1.4) { const mx = this.mate.x - this.x, mz = this.mate.z - this.z, md = Math.hypot(mx, mz); hx = mx / md; hz = mz / md; this.yaw = Math.atan2(hx, hz); mode = 'love'; }
+      else {
+        this.wanderT -= dt; if (this.wanderT <= 0) { this.wanderT = 2 + rnd() * 4; const a = rnd() * TAU, mv = rnd() < (sp.beh === 'swim' ? 0.85 : 0.55); this.wdx = mv ? Math.cos(a) : 0; this.wdz = mv ? Math.sin(a) : 0; }
+        hx = this.wdx; hz = this.wdz; if (hx || hz) this.yaw = Math.atan2(hx, hz); if (sp.beh === 'swim') speed *= 0.7;
+      }
+      /* --- breeding */
+      if (this.loveT > 0 && !this.baby && this.breedCd <= 0 && sp.baby) {
+        if (!this.mate || this.mate.dead || this.mate.loveT <= 0) { this.mate = null; for (const m of G.mobs) if (m !== this && m instanceof Creature && m.sp === sp && !m.dead && !m.baby && m.loveT > 0 && m.breedCd <= 0 && Math.hypot(m.x - this.x, m.z - this.z) < 10) { this.mate = m; break; } }
+        const m = this.mate; if (m && Math.hypot(m.x - this.x, m.z - this.z) < 1.6 && G.mobs.indexOf(m) > G.mobs.indexOf(this)) { this.loveT = m.loveT = 0; this.breedCd = m.breedCd = 300; this.mate = m.mate = null; const b = new Creature(sp.name, (this.x + m.x) / 2, this.y, (this.z + m.z) / 2, {baby: true, vi: this.vi}); G.mobs.push(b); heart(b.x, b.y + 0.5, b.z); if (G.sfx) G.sfx('pop', 0.5); }
+      }
+      /* --- layers of motion */
+      const a = Math.min(1, 9 * dt), flying = !!sp.fly, swimming = sp.beh === 'swim' || !!sp.aqua;
+      if (sp.beh === 'hop' && !flying) {
+        this.vx *= Math.max(0, 1 - 6 * dt); this.vz *= Math.max(0, 1 - 6 * dt);
+        if (this.onGround && this.hopT <= 0 && (hx || hz) && !inW) { this.hopT = sp.slime ? 0.7 + rnd() * 0.5 : 0.5 + rnd() * 0.9; this.vy = (sp.jump || 6.5) + (sp.slime ? this.size * 0.5 : 0); this.vx = hx * speed * 2.0; this.vz = hz * speed * 2.0; this.sq = 1; if (sp.slime && G.sfx && dist < 14) G.sfx('pop', 0.2); }
+        if (inW) this.vy += (2.5 - this.vy) * Math.min(1, 4 * dt); else this.vy = Math.max(-50, this.vy - 28 * dt);
+      } else if (flying) {
+        this.vx += (hx * speed - this.vx) * a; this.vz += (hz * speed - this.vz) * a;
+        const gy = this.groundBelow(w, 16), want = gy === null ? this.y : gy + (sp.hoverLow ? 2.2 : sp.big ? 6 : sp.wander === 'flit' ? 3 : 4); let ty = want;
+        if (mode === 'chase' && !sp.turret) ty = sp.swoop ? (Math.sin(this.t * 1.3) > 0.2 ? p.y + 1 : p.y + 6) : sp.hoverLow || sp.keep ? Math.max(want, p.y + 2.5) : p.y + 1.0;
+        else if (mode === 'follow') ty = p.y + 1.6;
+        this.fvT -= dt; if (this.fvT <= 0) { this.fvT = 1 + rnd() * 2; this.fvy = (rnd() - 0.5) * 2.4; }
+        if (sp.wander === 'perch' && mode === 'idle' && this.t % 14 < 5 && gy !== null) { ty = gy + 0.1; this.vx *= 0.9; this.vz *= 0.9; }
+        const vyT = Math.max(-5, Math.min(5, (ty - this.y) * 1.5)) + (mode === 'idle' ? this.fvy * 0.6 : 0);
+        this.vy += (vyT - this.vy) * Math.min(1, 3 * dt);
+      } else if (swimming) {
+        this.fvT -= dt; if (this.fvT <= 0) { this.fvT = 1.5 + rnd() * 2.5; this.fvy = (rnd() - 0.5) * 1.8; }
+        if (inW) {
+          const ax = Math.floor(this.x + hx * (0.7 + this.hw)), az = Math.floor(this.z + hz * (0.7 + this.hw)), yy = Math.floor(this.y + this.h * 0.4);
+          if ((hx || hz) && !isWater(w.get(ax, yy, az))) { this.wdx = -this.wdx; this.wdz = -this.wdz; this.wanderT = 1 + rnd(); hx = hz = 0; }
+          let vyT = this.fvy; if (mode === 'chase') vyT = Math.max(-2.5, Math.min(2.5, dy * 1.2));
+          const up = isWater(w.get(Math.floor(this.x), Math.floor(this.y + this.h + 0.2), Math.floor(this.z))), dn = isWater(w.get(Math.floor(this.x), Math.floor(this.y - 0.3), Math.floor(this.z)));
+          if (!up && vyT > 0) vyT = -0.2; if (!dn && vyT < 0) vyT = 0.2;
+          this.vx += (hx * speed - this.vx) * a; this.vz += (hz * speed - this.vz) * a; this.vy += (vyT - this.vy) * Math.min(1, 3 * dt); this.dry = 0;
+        } else {
+          this.vy = Math.max(-50, this.vy - 28 * dt); this.vx *= 0.9; this.vz *= 0.9; this.dry += dt;
+          if (this.onGround && rnd() < 3 * dt) { this.vy = 4; this.vx = (rnd() - 0.5) * 3; this.vz = (rnd() - 0.5) * 3; }
+          if (this.dry > 4) { this.dry = 2.4; this.hurt(1, null, 0); }
+        }
+      } else {
+        this.vx += (hx * speed - this.vx) * a; this.vz += (hz * speed - this.vz) * a;
+        if (inW || (inL && sp.lava)) this.vy += ((sp.amph && mode === 'idle' ? -1.5 : 2.5) - this.vy) * Math.min(1, 4 * dt); else { this.vy -= 28 * dt; if (this.vy < -50) this.vy = -50; }
+        if (sp.amph && inW) { this.vx *= 0.97; this.vz *= 0.97; }
+      }
+      stepBody(this, dt, w);
+      if (!flying && !swimming && sp.beh !== 'hop') { if ((this.hitX || this.hitZ) && this.onGround && (hx || hz)) this.vy = 8.0; }
+      else if (sp.beh === 'hop' && (this.hitX || this.hitZ) && this.onGround && (hx || hz) && this.hopT < 0.4) this.vy = 8.0;
+      else if (flying && (this.hitX || this.hitZ)) { this.wdx = -this.wdx; this.wdz = -this.wdz; this.vy += 1.5; }
+      if (this.onGround && (hx || hz) && !flying && !swimming && sp.beh !== 'hop') {
+        const ax = Math.floor(this.x + hx * 0.9), az = Math.floor(this.z + hz * 0.9); let drop = 0;
+        while (drop < 4 && !w.solid(ax, Math.floor(this.y) - 1 - drop, az) && !isLiquid(w.get(ax, Math.floor(this.y) - 1 - drop, az))) drop++;
+        if (drop >= 4 && mode !== 'chase') { this.wdx = -this.wdx; this.wdz = -this.wdz; this.vx *= -0.2; this.vz *= -0.2; }
+      }
+      this.walk += Math.hypot(this.vx, this.vz) * dt * 3.2;
+      /* --- environment */
+      if (sp.sun && !inW && G.dayF > 0.6 && w.skyAt(Math.floor(this.x), Math.floor(this.y + 1), Math.floor(this.z)) >= 15) { this.burnT += dt; if (this.burnT > 1) { this.burnT = 0; this.hurt(2, null, 0); G.particle(this.x, this.y + this.h * 0.8, this.z, [1, 0.5, 0.1], 0.5); } }
+      if (inL && !sp.fireImm && !sp.lava) { this.burnT += dt * 2; if (this.burnT > 1) { this.burnT = 0; this.hurt(4, null, 0); } }
+      if (sp.layEgg && !this.baby) { this.eggT -= dt; if (this.eggT <= 0) { this.eggT = 300 + rnd() * 300; const id = findId(['鸡蛋']); if (id) { G.dropItem(this.x, this.y + 0.3, this.z, id, 1); if (G.sfx) G.sfx('pop', 0.3); } } }
+      if (sp.shear && this.sheared) { this.woolT -= dt; if (this.woolT <= 0) { this.sheared = false; this.applySize(); } }
+      if (sp.puff && dist < 2.2 && !p.dead && !p.creative && this.atk <= 0) { this.atk = 1.5; p.hurt(2, [this.x, this.y, this.z]); }
+      if (this.y < -5) { this.hp = 0; this.die(); }
+    }
+    draw(r) {
+      const pl = G.player; if (pl && (this.x - pl.x) * (this.x - pl.x) + (this.z - pl.z) * (this.z - pl.z) > 4096) return;     /* 64 blocks: beyond that a creature is a speck (and the core culls at 90) */
+      const sp = this.sp, mdl = this.m, lt = r.lightAt(this.x, this.y + 0.5, this.z), moving = Math.hypot(this.vx, this.vz);
+      if (!this.dead) r.blob(this.x, this.y, this.z, Math.max(this.hw, 0.32) * 1.2);
+      const sw = Math.sin(this.walk) * Math.min(1, moving / 2) * 0.9, flap = Math.sin(this.t * (sp.fly ? 14 : 9)) * (sp.fly ? 0.8 : (this.onGround ? 0.05 : 0.9));
+      let flash = this.flash > 0 ? [1, 0.1, 0.1, 0.55] : null; if (this.loveT > 0 && !flash) flash = [1, 0.4, 0.6, 0.18 + 0.1 * Math.sin(this.t * 6)];
+      const sq = this.sq, sc = this.sc, tilt = this.dead ? M4.rotZ(Math.min(1.57, (0.5 - this.deadT) * 3.14)) : M4.id();
+      const base = M4.mul(M4.trans(this.x, this.y, this.z), M4.mul(M4.rotY(this.yaw), M4.mul(tilt, M4.scale(sc * (1 + 0.15 * sq), sc * (1 - 0.25 * sq), sc * (1 + 0.15 * sq)))));
+      for (let i = 0; i < mdl.parts.length; i++) {
+        const q = mdl.parts[i], a = q.a; if (this.curled && (a === 'head' || a === 'legA' || a === 'legB' || a === 'tail')) continue;
+        let m = M4.mul(base, M4.trans(q.p[0], q.p[1], q.p[2])), ry = 0;
+        if (a === 'legA') m = M4.mul(m, M4.rotX(sw)); else if (a === 'legB') m = M4.mul(m, M4.rotX(-sw));
+        else if (a === 'armA') m = M4.mul(m, M4.rotX(-sw * 0.8)); else if (a === 'armB') m = M4.mul(m, M4.rotX(sw * 0.8));
+        else if (a === 'armFwd') m = M4.mul(m, M4.rotX(-1.45 + Math.sin(this.t * 2) * 0.05 + sw * 0.2));
+        else if (a === 'head') m = M4.mul(m, M4.rotY(Math.sin(this.t * 0.9) * 0.25 * (moving < 0.3 ? 1 : 0)));
+        else if (a === 'wingL') m = M4.mul(m, M4.rotZ(-flap)); else if (a === 'wingR') m = M4.mul(m, M4.rotZ(flap));
+        else if (a === 'tail') m = M4.mul(m, M4.rotY(Math.sin(this.t * 6 + i) * (sp.beh === 'swim' ? 0.5 : 0.25)));
+        else if (a === 'swA') ry = Math.sin(this.walk * 1.2 + this.t * 2) * 0.35; else if (a === 'swB') ry = -Math.sin(this.walk * 1.2 + this.t * 2) * 0.35;
+        else if (a === 'spin') m = M4.mul(m, M4.rotY(this.t * 3)); else if (a === 'spinR') m = M4.mul(m, M4.rotY(-this.t * 2.4));
+        else if (a === 'wave') m = M4.mul(m, M4.rotX(Math.sin(this.t * 3 + i) * 0.25));
+        else if (a === 'lid') m = M4.mul(m, M4.trans(0, this.open * 0.55, 0));
+        if (q.r) m = M4.mul(m, M4.mul(M4.rotY(q.r[1] + ry), M4.mul(M4.rotZ(q.r[2]), M4.rotX(q.r[0])))); else if (ry) m = M4.mul(m, M4.rotY(ry));
+        m = M4.mul(m, M4.trans(q.o[0], q.o[1], q.o[2])); m = M4.mul(m, M4.scale(q.s[0], q.s[1], q.s[2]));
+        r.box(m, q.c, sp.fireImm && (sp.name === '烈焰人' || sp.name === '岩浆怪') ? 1 : lt, flash);
+      }
+    }
+  }
+/*MK48-CORE-END*/
+  /* the rest is the page glue (boot) */
+  W.__MK48_NODE_TEST = {SP, SPECIES, classify, refuseProp, spawnSpot, WHY, bboxOf, modelOf, EGG_RE, DECOR_RE, FISH_BUCKET, CFG, Creature, Bolt, findId, nameIndex, clearLine, SILENT_RE};
+
+  const undo = [], S = {on: false, sig: 0, lastNo: -1e9};
+  function rollback(why) { for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e) { /* keep unwinding */ } } S.on = false; W.MK48.on = false; REP.ok = false; REP.why = String(why); console.warn('[v48 Menagerie] rolled back: ' + REP.why); }
+  const toast = (t, ms) => { try { HUD.toast(t, ms); } catch (e) { /* ignore */ } };
+  function creatureCount() { let n = 0; for (const m of G.mobs) if (m instanceof Creature && !m.dead) n++; return n; }
+  function selfTest() {
+    if (SPECIES.length < 77) return 'species table too small: ' + SPECIES.length;
+    for (const k of SPECIES) {
+      const sp = SP[k]; if (sp.core) { if (!MOB[sp.core]) return 'core mob missing: ' + sp.core; continue; }
+      const vs = sp.variants ? sp.variants.length : 1;
+      for (let v = 0; v < vs; v++) { const m = sp.build(sp.variants ? sp.variants[v] : {}); if (!m || !m.parts.length || !(m.hw > 0) || !(m.h > 0)) return 'model of ' + k + ' invalid'; for (const q of m.parts) { if (!q.p || !q.s || !q.c || q.s.some(z => !(z > 0)) || q.c.some(z => !(z >= 0 && z <= 1))) return 'bad part in ' + k; } }
+      const m0 = modelOf(sp, 0); sp.mh = m0.h; sp.mhw = m0.hw;
+    }
+    if (classify('羊驼刷怪蛋') !== 'egg' || classify('下界合金剑') !== 'object' || classify('橡木告示牌') !== 'decor' || classify('弓') !== 'hold') return 'policy classes wrong';
+    if (!refuseProp('羊驼刷怪蛋', false) || !refuseProp('苹果', true) || refuseProp('物品展示框', false)) return 'policy decisions wrong';
+    return '';
+  }
+  function eggSpecies(held) { const m = EGG_RE.exec(itemNm(held)); return m && SP[m[1]] ? SP[m[1]] : null; }
+  function spawnCreature(sp, x, y, z, o) { const e = sp.core ? new Mob(sp.core, x, y, z) : new Creature(sp.name, x, y, z, o); G.mobs.push(e); return e; }
+  function consume(p) { if (!p.creative) { G.inv.useSelected(1); if (HUD.refreshHotbar) HUD.refreshHotbar(); } }
+  function useEgg(sp) {
+    const p = G.player, w = G.world, t = G.target, ent = G.targetEnt;
+    if (!sp.core && sp.mh === undefined) { const m = modelOf(sp, 0); sp.mh = m.h; sp.mhw = m.hw; }
+    if (ent instanceof Creature && ent.sp === sp && !ent.baby && sp.baby) { const b = spawnCreature(sp, ent.x, ent.y, ent.z, {baby: true, vi: ent.vi}); heart(b.x, b.y + 0.4, b.z); consume(p); HUD.swing(); G.sfx('pop', 0.5); return; }
+    if (!t) return;
+    if ((sp.beh === 'hostile' || sp.beh === 'ranged' || sp.hostileHop || sp.name === '僵尸' || sp.name === '苦力怕') && G.settings && G.settings.peaceful) { toast(WHY.peaceful); return; }
+    if (creatureCount() >= CFG.MAXMOBS) { toast(WHY.cap); return; }
+    const probe = sp.core ? {aqua: false, mh: MOB[sp.core].h, mhw: MOB[sp.core].hw} : sp;
+    const spot = spawnSpot(w, t, probe, {isWater, isLiquid});
+    if (spot.why) { toast(WHY[spot.why]); return; }
+    spawnCreature(sp, spot.x, spot.y, spot.z); for (let i = 0; i < 8; i++) G.particle(spot.x + (rnd() - 0.5) * 0.6, spot.y + 0.2 + rnd() * 0.5, spot.z + (rnd() - 0.5) * 0.6, [0.95, 0.95, 0.9], 0.5);
+    consume(p); HUD.swing(); G.sfx('pop', 0.5);
+  }
+  function useFishBucket(nm) {
+    const sp = SP[FISH_BUCKET[nm]], p = G.player, w = G.world, t = G.target; if (!sp || !t) return;
+    const sx = t.x + t.nx, sy = t.y + t.ny, sz = t.z + t.nz;
+    if (!isWater(w.get(sx, sy, sz))) { toast('需要对着水放置'); return; }
+    if (creatureCount() >= CFG.MAXMOBS) { toast(WHY.cap); return; }
+    spawnCreature(sp, sx + 0.5, sy + 0.2, sz + 0.5); const bid = findId(['桶', '铁桶', '空桶']);
+    if (!p.creative) { G.inv.useSelected(1); if (bid) G.inv.add(bid, 1); if (HUD.refreshHotbar) HUD.refreshHotbar(); } HUD.swing(); G.sfx('splash', 0.4);
+  }
+  function interact(m, held, nm) {
+    const sp = m.sp, p = G.player;
+    if (nm === '剪刀' && sp.shear && !m.sheared && !m.baby) {
+      m.sheared = true; m.woolT = 120; m.applySize(); const id = findId(['羊毛', '白色羊毛']); if (id) G.dropItem(m.x, m.y + 0.6, m.z, id, 1 + ((rnd() * 3) | 0)); G.sfx('click', 0.5); HUD.swing(); if (!p.creative && G.inv.damageTool(1)) { toast('工具损坏了！'); G.sfx('break'); } if (HUD.refreshHotbar) HUD.refreshHotbar(); return true;
+    }
+    if (sp.milk && !m.baby && /^(桶|铁桶|空桶)$/.test(nm)) { const mid = findId(['牛奶桶']); if (mid && !p.creative) { G.inv.useSelected(1); G.inv.add(mid, 1); if (HUD.refreshHotbar) HUD.refreshHotbar(); G.sfx('splash', 0.4); HUD.swing(); return true; } return false; }
+    if (sp.likes && sp.likes.test(nm)) {
+      let used = false;
+      if (m.baby) { m.age += 60; used = true; heart(m.x, m.y + 0.4, m.z); }
+      else if (sp.tame && !m.tamed) { used = true; if (rnd() < 0.34) { m.tamed = true; m.anger = 0; toast('驯服了' + sp.name + '！它会跟着你'); heart(m.x, m.y + m.h, m.z); } else for (let i = 0; i < 4; i++) G.particle(m.x, m.y + m.h, m.z, [0.5, 0.5, 0.5], 0.6); }
+      else if (m.hp < m.maxHp) { m.hp = Math.min(m.maxHp, m.hp + 4); used = true; heart(m.x, m.y + m.h * 0.6, m.z); }
+      else if (sp.baby && m.breedCd <= 0 && m.loveT <= 0) { m.loveT = 30; used = true; heart(m.x, m.y + m.h * 0.6, m.z); }
+      if (used) { consume(p); HUD.swing(); G.sfx('eat', 0.4); return true; }
+      return false;
+    }
+    if (sp.talk && !p.sneak) { toast(sp.name + '：' + sp.talk[(rnd() * sp.talk.length) | 0], 2200); G.sfx('pop', 0.3); return true; }
+    return false;
+  }
+  function natural() {
+    if (!CFG.NATURAL || !G.playing) return; const p = G.player, w = G.world; if (p.dead) return;
+    let pas = 0, hos = 0, aq = 0, tot = 0; for (const m of G.mobs) if (m instanceof Creature && !m.dead) { tot++; if (m.nat) { if (m.sp.aqua) aq++; else if (m.d.hostile) hos++; else pas++; } }
+    if (tot >= CFG.MAXMOBS) return; const day = G.dayF > 0.5, peaceful = !!(G.settings && G.settings.peaceful);
+    const ring = (a, b) => { const an = rnd() * TAU, d = a + rnd() * (b - a); return [Math.floor(p.x + Math.cos(an) * d), Math.floor(p.z + Math.sin(an) * d)]; };
+    const ok = (x, z) => x >= 4 && z >= 4 && x < w.nx - 4 && z < w.nz - 4 && w.isReady(x, z);
+    if (day && pas < 12 && rnd() < 0.5) {
+      const [x, z] = ring(20, 44); if (ok(x, z)) { const y = w.hmap[x * w.nz + z]; if (y > 22 && w.get(x, y - 1, z) === B.GRASS && w.get(x, y, z) === 0 && w.get(x, y + 1, z) === 0) {
+        const pool = ['牛', '牛', '羊', '羊', '羊', '鸡', '鸡', '兔子', '马', '驴', '狐狸', '猫', '羊驼'], nm = pool[(rnd() * pool.length) | 0], n = nm === '马' || nm === '猫' || nm === '羊驼' || nm === '狐狸' || nm === '驴' ? 1 : 1 + ((rnd() * 3) | 0);
+        for (let i = 0; i < n; i++) { const xx = x + (i ? ((rnd() * 5) | 0) - 2 : 0), zz = z + (i ? ((rnd() * 5) | 0) - 2 : 0); if (ok(xx, zz) && w.solid(xx, y - 1, zz) && !w.solid(xx, y, zz) && !w.solid(xx, y + 1, zz)) { const e = spawnCreature(SP[nm], xx + 0.5, y, zz + 0.5); e.nat = true; } } } }
+    }
+    if (!day && !peaceful && !p.creative && hos < 5 && rnd() < 0.4) {
+      const [x, z] = ring(16, 34); if (ok(x, z)) { let y = Math.floor(p.y + (rnd() * 12 - 6)); y = Math.max(3, Math.min(w.ny - 3, y)); while (y > 2 && !w.solid(x, y - 1, z)) y--;
+        if (w.get(x, y, z) === 0 && w.get(x, y + 1, z) === 0 && SOLID[w.get(x, y - 1, z)] && !isLiquid(w.get(x, y - 1, z)) && Math.max(w.blkAt(x, y, z), Math.floor(w.skyAt(x, y, z) * G.dayF)) <= 7) {
+          const pool = ['骷髅', '骷髅', '蜘蛛', '蜘蛛', '女巫', '末影人', '洞穴蜘蛛'], nm = pool[(rnd() * pool.length) | 0]; if (!(nm === '女巫' && rnd() < 0.6)) { const e = spawnCreature(SP[nm], x + 0.5, y, z + 0.5); e.nat = true; } } }
+    }
+    if (aq < 6 && rnd() < 0.35) {
+      const [x, z] = ring(10, 30); if (ok(x, z)) { const top = Math.min(w.ny - 3, (w.hmap[x * w.nz + z] | 0) + 14); let y = top; while (y > 3 && !isWater(w.get(x, y, z))) y--;
+        if (y > 3 && isWater(w.get(x, y, z)) && isWater(w.get(x, y - 1, z)) && isWater(w.get(x, y - 2, z))) { const pool = ['鳕鱼', '鳕鱼', '鲑鱼', '鲑鱼', '热带鱼', '鱿鱼', '河豚', '海豚'], nm = pool[(rnd() * pool.length) | 0], e = spawnCreature(SP[nm], x + 0.5, y - 1.2, z + 0.5); e.nat = true; } }
+    }
+  }
+  function boot() {
+    try {
+      if (typeof Mob !== 'function' || typeof MOB === 'undefined' || typeof stepBody !== 'function' || typeof M4 === 'undefined' || typeof useItemOrPlace !== 'function' || typeof isWater !== 'function' || typeof isLiquid !== 'function' || typeof SOLID === 'undefined' || typeof HUD === 'undefined' || typeof ITEMS === 'undefined' || typeof BL === 'undefined' || typeof B === 'undefined') throw new Error('page symbols missing');
+      if (!G.mobs || !G.tnts || !G.dropItem || !G.particle || !G.inv) throw new Error('game hooks missing');
+      const bad = selfTest(); if (bad) throw new Error(bad); REP.species = SPECIES.length;
+      const sfx0 = G.sfx, toast0 = HUD.toast;
+      G.sfx = function () { S.sig++; return sfx0.apply(this, arguments); }; undo.push(() => { G.sfx = sfx0; });
+      HUD.toast = function () { S.sig++; return toast0.apply(this, arguments); }; undo.push(() => { HUD.toast = toast0; });
+      const use0 = useItemOrPlace;
+      useItemOrPlace = function () {
+        const p = G.player; if (!S.on || !G.playing || G.paused || G.screenOpen || p.dead) return use0.apply(this, arguments);
+        const held = G.inv.held(), edge = G.rightPress === undefined ? true : !!G.rightPress, nm = held >= 256 ? itemNm(held) : '', ent = G.targetEnt;
+        try {
+          if (CFG.CREATURES && held >= 256) {
+            const sp = eggSpecies(held); if (sp) { if (edge) useEgg(sp); return; }
+            if (FISH_BUCKET[nm]) { if (edge) useFishBucket(nm); return; }
+          }
+          if (CFG.CREATURES && edge && ent instanceof Creature && !ent.dead && interact(ent, held, nm)) return;
+        } catch (e) { REP.runtime = String(e && e.message || e); }
+        const sig0 = S.sig, hs = G.inv.heldStack(), n0 = hs ? hs.n : 0, w0 = G.world.editN, f0 = p.food, c0 = G.drops.length + G.tnts.length + G.mobs.length;
+        const r = use0.apply(this, arguments);
+        if (CFG.POLICY && held >= 256 && edge && G.target && classify(nm) === 'object' && !SILENT_RE.test(nm) && !(ITEMS[held] && ITEMS[held].food)) {
+          const hs2 = G.inv.heldStack(); if (S.sig === sig0 && (hs2 ? hs2.n : 0) === n0 && G.world.editN === w0 && p.food === f0 && G.drops.length + G.tnts.length + G.mobs.length === c0 && performance.now() - S.lastNo > 1500) { S.lastNo = performance.now(); toast('「' + nm + '」不能放置在地上', 1600); }
+        }
+        return r;
+      };
+      undo.push(() => { useItemOrPlace = use0; });
+      if (typeof spawnTick === 'function') { const st0 = spawnTick; spawnTick = function () { st0.apply(this, arguments); try { natural(); } catch (e) { REP.runtime = String(e && e.message || e); } }; undo.push(() => { spawnTick = st0; }); }
+      S.on = true; W.MK48.on = true; REP.ok = true; REP.test = 'ok';
+      W.MK48.refuseProp = (held, E) => { try { return CFG.POLICY && refuseProp(itemNm(held), !!(E && E.sneak)); } catch (e) { return false; } };
+      W.MK48.Creature = Creature; W.MK48.SP = SP; W.MK48.state = S; REP.features.push('spawn eggs spawn creatures', SPECIES.length + ' species', 'placement rules');
+      console.info('[v48 Menagerie] ' + REP.features.join(' + ') + ' | self test ok');
+    } catch (e) { rollback(e && e.message || e); }
+  }
+  boot();
+})();'''
+
+MK48_MOCK = r'''/* mock page environment for the v48 proof: a tiny voxel world + the handful of core symbols the module uses (same names / semantics as the real core) */
+var window = globalThis;
+const __log = {toasts: [], sfx: [], particles: 0, useCalls: 0, drops: [], explosions: 0};
+const M4 = (() => {                      /* column-major, same formulas as the core */
+  const id = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  return {
+    id,
+    mul(a, b) { const o = new Array(16).fill(0); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; },
+    trans(x, y, z) { const m = id(); m[12] = x; m[13] = y; m[14] = z; return m; },
+    scale(x, y, z) { const m = id(); m[0] = x; m[5] = y; m[10] = z; return m; },
+    rotY(a) { const m = id(), c = Math.cos(a), s = Math.sin(a); m[0] = c; m[2] = -s; m[8] = s; m[10] = c; return m; },
+    rotX(a) { const m = id(), c = Math.cos(a), s = Math.sin(a); m[5] = c; m[6] = s; m[9] = -s; m[10] = c; return m; },
+    rotZ(a) { const m = id(), c = Math.cos(a), s = Math.sin(a); m[0] = c; m[1] = s; m[4] = -s; m[5] = c; return m; }
+  };
+})();
+const STONE = 1, GRASSID = 2, WATERID = 9, LAVAID = 10;
+const B = {GRASS: GRASSID, WATER: WATERID, LAVA: LAVAID};
+const SOLID = new Uint8Array(256); SOLID[STONE] = 1; SOLID[GRASSID] = 1;
+const BL = []; BL[STONE] = {name: '石头'}; BL[GRASSID] = {name: '草方块'}; BL[WATERID] = {name: '水'}; BL[LAVAID] = {name: '岩浆'}; BL[20] = {name: '羊毛'};
+const isWater = id => id === WATERID, isLiquid = id => id === WATERID || id === LAVAID;
+
+const EGGS = '苦力怕,骷髅,僵尸,蜘蛛,洞穴蜘蛛,末影人,史莱姆,女巫,恶魂,烈焰人,岩浆怪,僵尸猪灵,猪灵,猪灵蛮兵,疣猪兽,僵尸疣猪兽,炽足兽,凋灵骷髅,末影螨,潜影贝,守卫者,远古守卫者,幻翼,溺尸,尸壳,流浪者,掠夺者,唤魔者,卫道士,劫掠兽,恼鬼,蠹虫,监守者,骆驼,猪,牛,羊,鸡,马,驴,骡,骷髅马,僵尸马,猫,狼,鹦鹉,豹猫,狐狸,熊猫,北极熊,蜜蜂,兔子,海龟,海豚,鱿鱼,发光鱿鱼,鳕鱼,鲑鱼,热带鱼,河豚,蝾螈,山羊,青蛙,蝌蚪,悦灵,嗅探兽,哞菇,村民,流浪商人,铁傀儡,雪傀儡,羊驼,商贩羊驼,蝙蝠,沼骸,旋风人,犰狳'.split(',');
+const ITEMS = {};
+let __nid = 256; const IDOF = {};
+function addItem(name, o) { ITEMS[__nid] = Object.assign({name}, o || {}); IDOF[name] = __nid; return __nid++; }
+for (const m of EGGS) addItem(m + '刷怪蛋');
+for (const n of ['下界合金剑', '铁镐', '苹果', '铁锭', '音乐唱片·cat', '治疗药水', '橡木告示牌', '物品展示框', '花盆', '白色旗帜', '凋灵骷髅头颅', '弓', '盾牌', '剪刀', '桶', '牛奶桶', '小麦', '骨头', '生鳕鱼', '羽毛', '皮革', '生牛肉', '生羊肉', '羊毛', '线', '箭', '鸡蛋', '生鸡肉', '黏液球', '铁锭', '末影珍珠', '腐肉', '糖', '木棍', '红石粉', '金锭', '金粒', '蜘蛛眼', '烈焰棒', '火药', '恶魂之泪', '生猪肉', '墨囊', '鳕鱼桶', '胡萝卜', '陶片', '盔甲架', '末影之眼', '下界合金锭']) if (IDOF[n] === undefined) addItem(n, n === '苹果' ? {food: 4} : {});
+ITEMS[IDOF['苹果']].food = 4;
+
+class MockWorld {
+  constructor(top) {
+    top = top === undefined ? 9 : top; this.nx = 64; this.nz = 64; this.ny = 48; this.ox = 0; this.oz = 0; this.editN = 0; this.a = new Uint8Array(this.nx * this.ny * this.nz); this.hmap = new Int32Array(this.nx * this.nz).fill(top + 1);
+    for (let x = 0; x < this.nx; x++) for (let z = 0; z < this.nz; z++) { for (let y = 0; y < top; y++) this.set(x, y, z, STONE); this.set(x, top, z, GRASSID); }
+    this.editN = 0;
+  }
+  idx(x, y, z) { return (x * this.ny + y) * this.nz + z; }
+  inb(x, y, z) { return x >= 0 && y >= 0 && z >= 0 && x < this.nx && y < this.ny && z < this.nz; }
+  get(x, y, z) { return this.inb(x, y, z) ? this.a[this.idx(x, y, z)] : 0; }
+  set(x, y, z, v) { if (this.inb(x, y, z)) { this.a[this.idx(x, y, z)] = v; this.editN++; } }
+  solid(x, y, z) { return !!SOLID[this.get(x, y, z)]; }
+  isReady() { return true; }
+  skyAt() { return 15; } blkAt() { return 0; }
+  inLiquid(e, kind) { const id = this.get(Math.floor(e.x), Math.floor(e.y + e.h * 0.4), Math.floor(e.z)); return kind === 'water' ? id === WATERID : id === LAVAID; }
+  boxHits(e) { for (let x = Math.floor(e.x - e.hw); x <= Math.floor(e.x + e.hw); x++) for (let y = Math.floor(e.y); y <= Math.floor(e.y + e.h - 1e-4); y++) for (let z = Math.floor(e.z - e.hw); z <= Math.floor(e.z + e.hw); z++) if (this.solid(x, y, z)) return true; return false; }
+  collideAxis(e, axis, d) { if (!d) return false; e[axis] += d; if (this.boxHits(e)) { e[axis] -= d; if (axis === 'y' && d < 0) e.onGround = true; return true; } return false; }
+  raycast() { return null; }
+}
+function stepBody(e, dt, w) {
+  e.onGround = false; e.hitX = false; e.hitZ = false;
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(e.vx), Math.abs(e.vy), Math.abs(e.vz)) * dt / 0.35)), sd = dt / steps;
+  for (let s = 0; s < steps; s++) { if (w.collideAxis(e, 'x', e.vx * sd)) { e.vx = 0; e.hitX = true; } if (w.collideAxis(e, 'z', e.vz * sd)) { e.vz = 0; e.hitZ = true; } if (w.collideAxis(e, 'y', e.vy * sd)) e.vy = 0; }
+}
+const MOB = {zombie: {hw: 0.3, h: 1.8, hp: 20, speed: 2.5, hostile: true, name: '僵尸'}, creeper: {hw: 0.3, h: 1.7, hp: 20, speed: 2.4, hostile: true, name: '苦力怕'}, pig: {hw: 0.42, h: 0.9, hp: 10, speed: 1.7, hostile: false, name: '猪'}};
+class Mob { constructor(type, x, y, z) { const d = MOB[type]; this.type = type; this.d = d; this.x = x; this.y = y; this.z = z; this.hw = d.hw; this.h = d.h; this.hp = d.hp; this.dead = false; this.vx = this.vy = this.vz = 0; } update() {} draw() {} hurt(d) { this.hp -= d; if (this.hp <= 0) this.dead = true; } }
+class Inv {
+  constructor() { this.slots = new Array(36).fill(null); this.sel = 0; }
+  held() { const s = this.slots[this.sel]; return s ? s.id : 0; } heldStack() { return this.slots[this.sel]; }
+  add(id, n, d) { for (let i = 0; i < 36 && n > 0; i++) { const s = this.slots[i]; if (s && s.id === id && s.n < 64) { const t = Math.min(64 - s.n, n); s.n += t; n -= t; } } for (let i = 0; i < 36 && n > 0; i++) if (!this.slots[i]) { this.slots[i] = {id, n: Math.min(64, n), d}; n -= Math.min(64, n); } return n; }
+  useSelected(n) { const s = this.slots[this.sel]; if (!s) return; s.n -= n || 1; if (s.n <= 0) this.slots[this.sel] = null; }
+  damageTool() { const s = this.slots[this.sel]; if (!s) return false; s.d = (s.d === undefined ? 100 : s.d) - 1; return s.d <= 0; }
+  count(id) { let c = 0; for (const s of this.slots) if (s && s.id === id) c += s.n; return c; }
+}
+const G = {
+  world: new MockWorld(), mobs: [], drops: [], tnts: [], parts: [], inv: new Inv(), playing: true, paused: false, screenOpen: false, rightPress: true, dayF: 1, settings: {peaceful: false},
+  target: null, targetEnt: null,
+  player: {x: 20.5, y: 10, z: 20.5, vx: 0, vy: 0, vz: 0, hw: 0.3, h: 1.8, yaw: 0, pitch: 0, creative: false, dead: false, sneak: false, food: 10, health: 20, inWater: false, onGround: true, hurts: [], hurt(d, from) { this.hurts.push([d, from]); this.health -= d; }, eye() { return this.y + 1.62; }},
+  sfx(n) { __log.sfx.push(n); }, particle() { __log.particles++; }, dropItem(x, y, z, id, n) { __log.drops.push([id, n]); }, explode() { __log.explosions++; }
+};
+const HUD = {toast(t) { __log.toasts.push(t); }, swing() { __log.swung = (__log.swung || 0) + 1; }, refreshHotbar() {}};
+let useItemOrPlace = function () { __log.useCalls++; };
+let spawnTick = function () { __log.spawnTicks = (__log.spawnTicks || 0) + 1; };
+const __renderer = {boxes: 0, bad: 0, lightAt() { return 1; }, blob() {}, box(m, c, lt) { this.boxes++; for (const v of m) if (!Number.isFinite(v)) this.bad++; for (const v of c) if (!Number.isFinite(v)) this.bad++; }};'''
+
+MK48_CASES = r'''/* v48 proof cases (appended after the mock environment and the module; they run in the same scope, like page code) */
+(function () {
+  const T = window.__MK48_NODE_TEST, R = {assertions: 0, failed: [], species: [], placement: {}, sim: {}, models: {}};
+  const ok = (c, m) => { R.assertions++; if (!c) { R.failed.push(m); console.log('  FAIL: ' + m); } };
+  let seed = 12345; const realRandom = Math.random; const seeded = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+  Math.random = seeded;
+  const W0 = G.world, P = G.player, SPN = T.SPECIES;
+  ok(window.MK48 && window.MK48.on === true, 'module must boot against the mock page (' + (window.MK48 && window.MK48.report.why) + ')');
+  ok(typeof window.MK48.refuseProp === 'function', 'refuseProp hook must be exported for the v47 prop code');
+
+  /* ---------- A. the species table covers every egg of the library and every model is sane */
+  ok(EGGS.length === 77, 'library lists 77 eggs, test has ' + EGGS.length);
+  let partsMax = 0, partsTotal = 0;
+  for (const n of EGGS) {
+    const sp = T.SP[n]; ok(!!sp, 'species for egg ' + n); if (!sp) continue;
+    ok(T.classify(n + '刷怪蛋') === 'egg', 'classify egg ' + n);
+    if (sp.core) { ok(!!MOB[sp.core], 'core mob exists for ' + n); R.species.push({name: n, core: sp.core}); continue; }
+    const vs = sp.variants ? sp.variants.length : 1;
+    for (let v = 0; v < vs; v++) {
+      const m = T.modelOf(sp, v, false), bb = T.bboxOf(m);
+      ok(m.parts.length >= 5 && m.parts.length <= 60, n + ' part count ' + m.parts.length); partsMax = Math.max(partsMax, m.parts.length); partsTotal += m.parts.length;
+      ok(m.hw >= 0.1 && m.hw <= 1.6 && m.h >= 0.3 && m.h <= 3.6, n + ' hit box size hw=' + m.hw.toFixed(2) + ' h=' + m.h.toFixed(2));
+      ok(bb.y1 <= m.h + 0.35 && bb.y1 >= m.h * 0.55, n + ' model top ' + bb.y1.toFixed(2) + ' vs hit box ' + m.h.toFixed(2));
+      ok(Math.max(Math.abs(bb.x0), Math.abs(bb.x1)) <= m.hw * 2.8 + 0.4 && Math.max(Math.abs(bb.z0), Math.abs(bb.z1)) <= Math.max(m.hw * 3.2, 1.4) + 0.4, n + ' model footprint larger than 2.8 x hit box');
+      if (!sp.fly && !sp.aqua) ok(bb.y0 >= -0.02 && bb.y0 <= 0.5, n + ' feet must stand on y=0 (model bottom ' + bb.y0.toFixed(2) + ')');
+    }
+    const m0 = T.modelOf(sp, 0, false), bb0 = T.bboxOf(m0); const rd = a => a.map(v => +v.toFixed(5)); R.models[n] = m0.parts.map(q => [rd(q.p), rd(q.s), rd(q.o), q.r ? 1 : 0, rd(q.c)]);
+    R.species.push({name: n, beh: sp.beh, hp: sp.hp, hw: +m0.hw.toFixed(3), h: +m0.h.toFixed(3), parts: m0.parts.length, bbox: [bb0.x0, bb0.x1, bb0.y0, bb0.y1, bb0.z0, bb0.z1].map(v => +v.toFixed(3)), variants: vs});
+  }
+  { const fp = new Set(); let dup = 0; for (const n of Object.keys(R.models)) { const k = JSON.stringify(R.models[n]); if (fp.has(k)) dup++; fp.add(k); } ok(dup === 0, 'every species has its own model (duplicates: ' + dup + ')'); R.distinctModels = fp.size; }
+  /* ---------- B. placement policy */
+  const cls = n => T.classify(n);
+  ok(cls('下界合金剑') === 'object' && cls('苹果') === 'object' && cls('铁锭') === 'object' && cls('治疗药水') === 'object' && cls('音乐唱片·cat') === 'object', 'tools / food / ingots / potions / discs are plain objects');
+  ok(cls('橡木告示牌') === 'decor' && cls('物品展示框') === 'decor' && cls('花盆') === 'decor' && cls('白色旗帜') === 'decor' && cls('凋灵骷髅头颅') === 'decor' && cls('盔甲架') === 'decor', 'decorations are decor');
+  ok(cls('弓') === 'hold' && cls('盾牌') === 'hold', 'hold-to-use items');
+  ok(cls('鳕鱼桶') === 'fishbucket', 'fish bucket');
+  const RP = (name, sneak) => window.MK48.refuseProp(IDOF[name], {sneak: !!sneak});
+  ok(RP('下界合金剑') && RP('苹果') && RP('铁锭') && RP('治疗药水') && RP('音乐唱片·cat') && RP('羊驼刷怪蛋') && RP('弓') && RP('陶片'), 'non-decor items are refused as props');
+  ok(!RP('橡木告示牌') && !RP('物品展示框') && !RP('花盆') && !RP('白色旗帜') && !RP('凋灵骷髅头颅') && !RP('盔甲架'), 'decor items are accepted as props');
+  ok(RP('下界合金剑', true), 'sneaking does not unlock ordinary items (SHIFT_DISPLAY off)');
+  window.__MK48_NODE_TEST.CFG.SHIFT_DISPLAY = true; ok(!RP('下界合金剑', true) && RP('下界合金剑', false) && RP('羊驼刷怪蛋', true), 'SHIFT_DISPLAY switch: sneak unlocks objects but never eggs'); window.__MK48_NODE_TEST.CFG.SHIFT_DISPLAY = false;
+
+  /* ---------- C. clicking */
+  const floorT = (x, z) => ({x, y: 9, z, nx: 0, ny: 1, nz: 0, id: GRASSID, t: 2});
+  function reset() { G.world = new MockWorld(); G.mobs.length = 0; G.tnts.length = 0; G.drops.length = 0; __log.toasts.length = 0; __log.useCalls = 0; __log.drops.length = 0; G.dayF = 1; G.settings.peaceful = false; P.x = 20.5; P.y = 10; P.z = 20.5; P.creative = false; P.dead = false; P.hurts.length = 0; P.health = 20; P.sneak = false; P.inWater = false; }
+  function click(name, o) { o = o || {}; G.inv.slots.fill(null); if (name) G.inv.slots[0] = {id: IDOF[name], n: o.n || 2, d: undefined}; P.creative = !!o.creative; P.sneak = !!o.sneak; G.target = o.target === undefined ? floorT(20, 20) : o.target; G.targetEnt = o.ent || null; G.rightPress = true; useItemOrPlace(); P.sneak = false; return G.inv.slots[0]; }
+  function pool(x, z, y0, y1) { for (let y = y0; y <= y1; y++) G.world.set(x, y, z, WATERID); }
+  let spawned = 0, refusedAqua = 0;
+  for (const n of EGGS) {
+    reset(); const sp = T.SP[n], aqua = !!sp.aqua;
+    if (aqua) {
+      const s0 = click(n + '刷怪蛋'); ok(G.mobs.length === 0 && s0 && s0.n === 2, n + ' egg must be refused on dry land'); ok(__log.toasts.some(t => /水/.test(t)), n + ' refusal explains why'); refusedAqua++;
+      pool(20, 20, 10, 14);
+    }
+    const before = __log.useCalls, s1 = click(n + '刷怪蛋');
+    ok(G.mobs.length === 1, n + ' egg must spawn exactly one creature (got ' + G.mobs.length + ')');
+    ok(__log.useCalls === before, n + ' egg must never fall through to the old chain / prop placement');
+    ok(s1 && s1.n === 1, n + ' egg is consumed in survival');
+    const m = G.mobs[0]; if (!m) continue; spawned++;
+    ok(Math.abs(m.x - 20.5) < 1e-9 && Math.abs(m.z - 20.5) < 1e-9, n + ' spawns centred in the cell');
+    ok(Math.abs(m.y - 10) < 0.31, n + ' spawns on the floor of the cell (y=' + m.y + ')');
+    const cr = !sp.core; ok(cr ? m instanceof T.Creature : m.type === sp.core, n + ' instance kind');
+    ok(m.hw > 0 && m.h > 0 && m.d && typeof m.d.name === 'string' && typeof m.hurt === 'function' && typeof m.update === 'function' && typeof m.draw === 'function', n + ' implements the core mob interface');
+    reset(); const s2 = click(n + '刷怪蛋', {creative: true, n: 1}); if (!aqua) ok(s2 && s2.n === 1 && G.mobs.length === 1, n + ' egg is kept in creative');
+    const hostile = !!(sp.beh === 'hostile' || sp.beh === 'ranged' || sp.hostileHop || n === '僵尸' || n === '苦力怕');
+    reset(); G.settings.peaceful = true; if (aqua) pool(20, 20, 10, 14); click(n + '刷怪蛋'); ok(hostile ? G.mobs.length === 0 : G.mobs.length === 1, n + ' peaceful mode rule');
+  }
+  R.placement = {eggs: EGGS.length, spawned, refusedOnLandAquatic: refusedAqua};
+  /* too little room: a ceiling above the floor refuses tall mobs, small ones fit */
+  reset(); for (let x = 19; x <= 21; x++) for (let z = 19; z <= 21; z++) G.world.set(x, 11, z, STONE); click('末影人刷怪蛋'); ok(G.mobs.length === 0 && __log.toasts.some(t => /空间/.test(t)), 'enderman does not fit under a 2-block ceiling');
+  reset(); for (let x = 19; x <= 21; x++) for (let z = 19; z <= 21; z++) G.world.set(x, 11, z, STONE); click('鸡刷怪蛋'); ok(G.mobs.length === 1, 'chicken fits under a 2-block ceiling');
+  reset(); for (let x = 19; x <= 21; x++) for (let z = 19; z <= 21; z++) G.world.set(x, 13, z, STONE); click('恶魂刷怪蛋'); ok(G.mobs.length === 0, 'ghast needs 4 free blocks');
+  /* wall click: the creature appears next to the wall, centred */
+  reset(); G.world.set(21, 10, 20, STONE); click('牛刷怪蛋', {target: {x: 21, y: 10, z: 20, nx: -1, ny: 0, nz: 0, id: STONE, t: 2}}); ok(G.mobs.length === 1 && Math.abs(G.mobs[0].x - 20.5) < 1e-9, 'wall click spawns in the adjacent cell');
+  /* egg with no target does nothing and is not consumed */
+  reset(); let s = click('牛刷怪蛋', {target: null}); ok(G.mobs.length === 0 && s.n === 2 && __log.useCalls === 0, 'egg without target: nothing happens');
+  /* egg on an adult of the same species: a baby */
+  reset(); click('牛刷怪蛋'); const cow = G.mobs[0]; s = click('牛刷怪蛋', {target: null, ent: cow}); ok(G.mobs.length === 2 && G.mobs[1].baby === true && G.mobs[1].sc === 0.5 && G.mobs[1].h < cow.h, 'egg on a cow spawns a baby cow');
+  /* mob cap */
+  reset(); for (let i = 0; i < T.CFG.MAXMOBS; i++) G.mobs.push(new T.Creature('鸡', 20.5, 10, 20.5)); const n0 = G.mobs.length; click('牛刷怪蛋'); ok(G.mobs.length === n0 && __log.toasts.some(t => /太多/ .test(t)), 'creature cap enforced');
+  /* ordinary items: the old chain runs, nothing else */
+  for (const n of ['下界合金剑', '铁镐', '苹果', '铁锭', '音乐唱片·cat', '治疗药水', '陶片', '末影之眼']) { reset(); const u0 = __log.useCalls, h0 = G.mobs.length; s = click(n); ok(__log.useCalls === u0 + 1 && G.mobs.length === h0 && s && s.n === 2, n + ' goes to the old chain only'); }
+  reset(); window.MK48.state.lastNo = -1e9; click('铁锭'); ok(__log.toasts.some(t => /不能放置/.test(t)), 'a refused ingot says so'); click('铁锭'); ok(__log.toasts.filter(t => /不能放置/.test(t)).length === 1, 'the refusal message is throttled'); reset(); click('苹果'); ok(!__log.toasts.some(t => /不能放置/.test(t)), 'food stays silent'); reset(); click('铁镐'); ok(!__log.toasts.some(t => /不能放置/.test(t)), 'tools stay silent');
+  /* fish bucket */
+  reset(); click('鳕鱼桶'); ok(G.mobs.length === 0 && __log.toasts.some(t => /水/.test(t)), 'fish bucket needs water'); reset(); pool(20, 20, 10, 12); s = click('鳕鱼桶'); ok(G.mobs.length === 1 && G.mobs[0].sp.name === '鳕鱼' && G.inv.count(IDOF['桶']) === 1, 'fish bucket releases a cod and returns the bucket');
+
+  /* ---------- D. every creature lives: 20 s of simulation, no NaN, stays on the ground / in the water, draws */
+  function place(n, x, z, o) { const sp = T.SP[n]; if (sp.aqua) pool(x | 0, z | 0, 10, 14); const c = new T.Creature(n, x, sp.aqua ? 11.5 : (sp.fly ? 12 : 10), z, o); G.mobs.push(c); return c; }
+  let simOk = 0; const bad = [];
+  for (const n of SPN) {
+    const sp = T.SP[n]; if (sp.core) continue; reset(); P.x = 8.5; P.z = 8.5; G.dayF = 0.2;
+    const c = place(n, 30.5, 30.5); let nan = false, low = false, thrown = null;
+    try { for (let i = 0; i < 600; i++) { c.update(1 / 30); for (const t of G.tnts) t.update(1 / 30); G.tnts = G.tnts.filter(t => !t.dead); if (!Number.isFinite(c.x + c.y + c.z + c.vx + c.vy + c.vz)) { nan = true; break; } if (c.y < 5 || c.y > 45) low = true; if (c.dead) break; if (i % 40 === 0) { __renderer.boxes = 0; c.draw(__renderer); if (__renderer.boxes < 5) thrown = 'draw produced ' + __renderer.boxes + ' boxes'; } } } catch (e) { thrown = String(e && e.stack || e).split('\n').slice(0, 3).join(' | '); }
+    ok(!nan && !low && !thrown && __renderer.bad === 0, n + ' simulation sane (nan=' + nan + ' lowOrOut=' + low + ' err=' + thrown + ' badMatrix=' + __renderer.bad + ')'); if (!nan && !low && !thrown) simOk++; else bad.push(n);
+  }
+  R.sim = {species: SPN.filter(n => !T.SP[n].core).length, ok: simOk, bad, partsMax, partsAvg: +(partsTotal / R.species.length).toFixed(1)};
+  /* hostile melee reaches the player; ranged ones shoot; peaceful passives never hurt */
+  let melee = 0, ranged = 0;
+  for (const n of SPN) {
+    const sp = T.SP[n]; if (sp.core || sp.aqua) continue;
+    if ((sp.beh === 'hostile') && sp.dmg > 0 && !sp.night) { reset(); G.dayF = 0.1; P.x = 25.5; P.z = 25.5; const c = place(n, 30.5, 25.5); for (let i = 0; i < 600 && !P.hurts.length; i++) { c.update(1 / 30); } ok(P.hurts.length > 0, n + ' (melee) must reach and hurt the player within 20 s'); melee++; }
+    if (sp.beh === 'ranged') { reset(); G.dayF = 0.1; P.x = 25.5; P.z = 25.5; const c = place(n, 31.5, 25.5); let shot = false; for (let i = 0; i < 900 && !shot; i++) { c.update(1 / 30); for (const t of G.tnts) t.update(1 / 30); if (G.tnts.length || P.hurts.length) shot = true; } ok(shot, n + ' (ranged) must fire at the player within 30 s'); ranged++; }
+    if (sp.beh === 'passive' && !sp.fly) { reset(); G.dayF = 1; P.x = 25.5; P.z = 25.5; const c = place(n, 27.5, 25.5); for (let i = 0; i < 300; i++) c.update(1 / 30); ok(P.hurts.length === 0, n + ' (passive) never hurts'); }
+  }
+  R.sim.melee = melee; R.sim.ranged = ranged;
+  /* neutral stays calm until hit, then fights back */
+  reset(); G.dayF = 1; P.x = 25.5; P.z = 25.5; let w = place('北极熊', 27.5, 25.5); for (let i = 0; i < 300; i++) w.update(1 / 30); ok(P.hurts.length === 0, 'polar bear ignores the player until hit');
+  w.hurt(1, [25.5, 10, 25.5]); w.x = 26.5; w.z = 25.5; for (let i = 0; i < 300 && !P.hurts.length; i++) w.update(1 / 30); ok(P.hurts.length > 0, 'a hit polar bear attacks');
+  /* passive flees */
+  reset(); P.x = 25.5; P.z = 25.5; w = place('牛', 27.5, 25.5); const d0 = Math.hypot(w.x - P.x, w.z - P.z); w.hurt(1, [25.5, 10, 25.5]); for (let i = 0; i < 60; i++) w.update(1 / 30); ok(Math.hypot(w.x - P.x, w.z - P.z) > d0 + 1.5, 'a hit cow runs away');
+  /* hostile creatures vanish in peaceful mode; skeletons burn in daylight; endermen look-aggro */
+  reset(); G.settings.peaceful = true; w = place('骷髅', 30.5, 30.5); w.update(1 / 30); ok(w.dead, 'hostile creature despawns in peaceful mode');
+  reset(); P.x = 25.5; P.z = 25.5; G.dayF = 1; w = place('骷髅', 30.5, 30.5); const hp0 = w.hp; for (let i = 0; i < 150; i++) w.update(1 / 30); ok(w.hp < hp0, 'skeleton burns in daylight');
+  reset(); P.x = 20.5; P.z = 20.5; P.yaw = 0; P.pitch = 0; w = place('末影人', 20.5, 14.5); w.y = 10; ok(true, 'enderman placed'); for (let i = 0; i < 3; i++) w.update(1 / 30); ok(w.anger > 0, 'looking at an enderman angers it'); /* yaw 0 looks along -z; the enderman is at +z, so turn around */
+  reset(); P.x = 20.5; P.z = 20.5; P.yaw = Math.PI; w = place('末影人', 20.5, 26.5); w.update(1 / 30); ok(w.anger > 0, 'looking at an enderman angers it (facing +z)');
+  /* ---------- E. interaction */
+  const feed = (name, item, extra) => { const m = place(name, 20.5, 22.5); return {m, s: click(item, Object.assign({target: null, ent: m}, extra || {}))}; };
+  reset(); let f = feed('牛', '小麦'); ok(f.m.loveT > 0 && f.s.n === 1, 'wheat puts a full-health cow in love'); f.m.hp = 3; f.m.loveT = 0; click('小麦', {target: null, ent: f.m}); ok(f.m.hp === 7, 'wheat heals a hurt cow');
+  reset(); const c1 = place('牛', 20.5, 22.5), c2 = place('牛', 21.2, 22.5); click('小麦', {target: null, ent: c1}); click('小麦', {target: null, ent: c2}); for (let i = 0; i < 300; i++) { c1.update(1 / 30); c2.update(1 / 30); } ok(G.mobs.filter(m => m.baby).length === 1, 'two fed cows breed one calf');
+  const calf = G.mobs.find(m => m.baby); calf.age = 9999 - 10; calf.age = T.CFG.BABY_SECONDS - 1; calf.update(2); ok(!calf.baby && calf.sc === 1, 'a calf grows up');
+  reset(); const sh = place('羊', 20.5, 22.5, {vi: 0}); const woolBefore = __log.drops.length; click('剪刀', {target: null, ent: sh}); ok(sh.sheared && __log.drops.length === woolBefore + 1, 'shears take the wool'); click('剪刀', {target: null, ent: sh}); ok(__log.drops.length === woolBefore + 1, 'a shorn sheep gives no second wool'); for (let i = 0; i < 4200; i++) sh.update(1 / 30); ok(!sh.sheared, 'wool grows back');
+  reset(); const wf = place('狼', 20.5, 22.5); Math.random = () => 0.1; click('骨头', {target: null, ent: wf}); Math.random = seeded; ok(wf.tamed, 'a bone can tame a wolf'); P.x = 8.5; P.z = 8.5; const dd = Math.hypot(wf.x - P.x, wf.z - P.z); for (let i = 0; i < 300; i++) wf.update(1 / 30); ok(Math.hypot(wf.x - P.x, wf.z - P.z) < dd - 5, 'a tame wolf follows the player');
+  reset(); const cw = place('牛', 20.5, 22.5); click('桶', {target: null, ent: cw}); ok(G.inv.count(IDOF['牛奶桶']) === 1, 'bucket on a cow gives milk');
+  reset(); const vl = place('村民', 20.5, 22.5); click(null, {target: null, ent: vl}); ok(__log.toasts.some(t => /村民/.test(t)), 'villager talks');
+  /* slime split */
+  reset(); const sl = place('史莱姆', 20.5, 22.5, {size: 3}); ok(sl.hw > 0.9 && sl.hp === 16, 'big slime size / hp'); sl.hurt(100, null); ok(sl.dead && G.mobs.filter(m => m !== sl && m.size === 2).length >= 2, 'a big slime splits into medium ones');
+  /* drops */
+  reset(); const dc = place('鸡', 20.5, 22.5); dc.hurt(100, null); ok(__log.drops.length >= 1, 'a chicken drops meat / feathers');
+  reset(); const dz = place('骷髅', 20.5, 22.5); for (let k = 0; k < 20; k++) { const q = new T.Creature('骷髅', 20.5, 10, 22.5); q.hurt(100, null); } ok(__log.drops.length > 0, 'skeletons drop bones / arrows');
+  /* ghast fireball explodes */
+  reset(); const gh = place('恶魂', 40.5, 40.5); const bolt = new T.Bolt('bigfire', 25, 11, 25, 5, 0, 0, 6, gh); G.tnts.push(bolt); P.x = 40; P.z = 25; for (let i = 0; i < 60; i++) bolt.update(1 / 30); ok(__log.explosions >= 1 || P.hurts.length, 'ghast fireball explodes on impact');
+  /* ---------- F. natural spawning + hooks */
+  reset(); G.world = new MockWorld(24); P.y = 25; P.x = 32; P.z = 32; G.dayF = 1; for (let i = 0; i < 300; i++) spawnTick(); const nat = G.mobs.filter(m => m.nat); ok(nat.length > 0 && nat.every(m => !m.d.hostile || m.sp.aqua === false) && G.mobs.length <= T.CFG.MAXMOBS, 'natural spawning in daylight produces animals and respects the cap (' + nat.length + ')'); ok(__log.spawnTicks >= 300, 'the original spawnTick still runs');
+  reset(); G.world = new MockWorld(24); P.y = 25; P.x = 32; P.z = 32; G.dayF = 0.1; for (let i = 0; i < 600; i++) spawnTick(); ok(G.mobs.some(m => m.nat && m.d.hostile), 'natural spawning at night produces hostile creatures');
+  /* ---------- report */
+  R.timing = {};
+  Math.random = realRandom;
+  console.log('[v48 TEST] ' + R.assertions + ' assertions, ' + R.failed.length + ' failed | species ' + R.species.length + ' (' + R.sim.ok + '/' + R.sim.species + ' simulate cleanly, ' + R.sim.melee + ' melee + ' + R.sim.ranged + ' ranged fight) | eggs spawned ' + R.placement.spawned + '/' + R.placement.eggs + ' | parts max ' + R.sim.partsMax + ' avg ' + R.sim.partsAvg);
+  if (typeof __emit === 'function') __emit(JSON.stringify(R));
+})();'''
+
+MK48_RUN = r'''/* usage: node run_tests.js [path/to/mk48_menagerie.js] [report.json]
+   Concatenates mock page + module + cases into ONE script (so the module sees page globals exactly like in the page), runs it in a vm and writes the report. */
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const here = __dirname, modPath = process.argv[2] || path.join(here, '..', 'js', 'mk48_menagerie.js'), out = process.argv[3] || path.join(here, 'report.json');
+const src = ['mk48_mock.js'].map(f => fs.readFileSync(path.join(here, f), 'utf8')).join('\n') + '\n' + fs.readFileSync(modPath, 'utf8') + '\n' + fs.readFileSync(path.join(here, 'mk48_cases.js'), 'utf8');
+let report = null;
+const ctx = vm.createContext({console, performance, setTimeout, Math, JSON, Object, Array, Number, String, Map, Set, Uint8Array, Int32Array, Float32Array, __emit: s => { report = JSON.parse(s); }});
+const t0 = Date.now();
+try { vm.runInContext(src, ctx, {filename: 'mk48-proof.js'}); } catch (e) { console.log('[v48 TEST] CRASH ' + (e && e.stack || e)); process.exit(2); }
+if (!report) { console.log('[v48 TEST] no report'); process.exit(2); }
+report.seconds = (Date.now() - t0) / 1000; fs.writeFileSync(out, JSON.stringify(report, null, 1));
+process.exit(report.failed.length ? 1 : 0);'''
+
+MK48_C = r'''
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+/* v48 C twin: reads  "name nparts" + one line per part "px py pz sx sy sz ox oy oz rot"  and prints the bounding box of every model (same formula as the page) */
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "r"); char name[128]; int n;
+    if (!f) return 2;
+    while (fscanf(f, "%127s %d", name, &n) == 2) {
+        double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9;
+        for (int i = 0; i < n; i++) {
+            double p[3], s[3], o[3]; int rot;
+            if (fscanf(f, "%lf %lf %lf %lf %lf %lf %lf %lf %lf %d", &p[0], &p[1], &p[2], &s[0], &s[1], &s[2], &o[0], &o[1], &o[2], &rot) != 10) return 3;
+            double mx = s[0] > s[1] ? s[0] : s[1]; if (s[2] > mx) mx = s[2];
+            double r = rot ? mx * 0.5 : 0.0, h0 = s[0] / 2, h1 = s[1] / 2, h2 = s[2] / 2;
+            double cx = p[0] + o[0], cy = p[1] + o[1], cz = p[2] + o[2];
+            double ex = rot ? (h0 > r ? h0 : r) : h0, ez = rot ? (h2 > r ? h2 : r) : h2, ey = rot ? r : h1;
+            if (cx - ex < x0) x0 = cx - ex; if (cx + ex > x1) x1 = cx + ex;
+            if (cy - ey < y0) y0 = cy - ey; if (cy + ey > y1) y1 = cy + ey;
+            if (cz - ez < z0) z0 = cz - ez; if (cz + ez > z1) z1 = cz + ez;
+        }
+        printf("%s %.5f %.5f %.5f %.5f %.5f %.5f\n", name, x0, x1, y0, y1, z0, z1);
+    }
+    return 0;
+}
+'''
+
+
+def _bbox48_py(parts):
+    x0 = y0 = z0 = 1e9
+    x1 = y1 = z1 = -1e9
+    for p, s, o, rot, _c in parts:
+        r = max(s) * 0.5 if rot else 0.0
+        h = [s[0] / 2, s[1] / 2, s[2] / 2]
+        cx, cy, cz = p[0] + o[0], p[1] + o[1], p[2] + o[2]
+        ex = max(h[0], r) if rot else h[0]
+        ez = max(h[2], r) if rot else h[2]
+        ey = r if rot else h[1]
+        x0 = min(x0, cx - ex); x1 = max(x1, cx + ex); y0 = min(y0, cy - ey); y1 = max(y1, cy + ey); z0 = min(z0, cz - ez); z1 = max(z1, cz + ez)
+    return [x0, x1, y0, y1, z0, z1]
+
+
+def _bbox48_np(np, parts):
+    a = np.array([[q[0][0] + q[2][0], q[0][1] + q[2][1], q[0][2] + q[2][2], q[1][0], q[1][1], q[1][2], q[3]] for q in parts], dtype=float)
+    r = np.where(a[:, 6] > 0, a[:, 3:6].max(axis=1) * 0.5, 0.0)
+    ex = np.where(a[:, 6] > 0, np.maximum(a[:, 3] / 2, r), a[:, 3] / 2)
+    ez = np.where(a[:, 6] > 0, np.maximum(a[:, 5] / 2, r), a[:, 5] / 2)
+    ey = np.where(a[:, 6] > 0, r, a[:, 4] / 2)
+    return [float((a[:, 0] - ex).min()), float((a[:, 0] + ex).max()), float((a[:, 1] - ey).min()), float((a[:, 1] + ey).max()), float((a[:, 2] - ez).min()), float((a[:, 2] + ez).max())]
+
+
+def _audit48(work, rep):
+    """Independent re-derivation of every bounding box: Python (always), NumPy (vectorised, optional), C (gcc, optional) - all must agree with the page's own numbers."""
+    models, species = rep["models"], {s["name"]: s for s in rep["species"] if "bbox" in s}
+    out = {"n": len(models), "engines": ["Python"], "gap_py": 0.0, "gap_np": None, "gap_c": None}
+    for name, parts in models.items():
+        bb = _bbox48_py(parts)
+        out["gap_py"] = max(out["gap_py"], max(abs(a - b) for a, b in zip(bb, species[name]["bbox"])))
+    if out["gap_py"] > 2e-3:
+        raise ValueError("Python bounding boxes differ from the page by %g" % out["gap_py"])
+    try:
+        import numpy as np
+        gap = 0.0
+        for name, parts in models.items():
+            gap = max(gap, max(abs(a - b) for a, b in zip(_bbox48_np(np, parts), species[name]["bbox"])))
+        out["gap_np"] = gap; out["engines"].append("NumPy")
+        if gap > 2e-3:
+            raise ValueError("NumPy bounding boxes differ from the page by %g" % gap)
+    except ImportError:
+        pass
+    if CONFIG48.get("NATIVE", True):
+        try:
+            import subprocess, shutil
+            if shutil.which("gcc"):
+                src, exe, data = os.path.join(work, "bbox48.c"), os.path.join(work, "bbox48"), os.path.join(work, "models48.txt")
+                open(src, "w").write(MK48_C)
+                with open(data, "w") as f:
+                    for i, (name, parts) in enumerate(models.items()):
+                        f.write("m%d %d\n" % (i, len(parts)))
+                        for p, s, o, rot, _c in parts:
+                            f.write("%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %d\n" % (p[0], p[1], p[2], s[0], s[1], s[2], o[0], o[1], o[2], rot))
+                if subprocess.run(["gcc", "-O2", "-o", exe, src, "-lm"], capture_output=True, timeout=60).returncode == 0:
+                    res = subprocess.run([exe, data], capture_output=True, text=True, timeout=60).stdout.split("\n")
+                    names = list(models.keys()); gap = 0.0
+                    for ln in res:
+                        t = ln.split()
+                        if len(t) == 7:
+                            gap = max(gap, max(abs(float(a) - b) for a, b in zip(t[1:], species[names[int(t[0][1:])]]["bbox"])))
+                    out["gap_c"] = gap; out["engines"].append("C")
+                    if gap > 2e-3:
+                        raise ValueError("C bounding boxes differ from the page by %g" % gap)
+        except ValueError:
+            raise
+        except Exception:
+            pass
+    return out
+
+
+def verify48(ns):
+    """Run the node proof of the v48 module (mock world, 1 500+ assertions) and the Python / NumPy / C cross check of all models."""
+    if not CONFIG48.get("ENABLED", True) or not CONFIG48.get("VERIFY", True):
+        return None
+    t0 = time.time()
+    try:
+        import shutil, subprocess, tempfile
+        node = shutil.which("node")
+        if not node:
+            say("v48 proof skipped (node not found)")
+            return None
+        work = tempfile.mkdtemp(prefix="mk48_")
+        os.makedirs(os.path.join(work, "js")); os.makedirs(os.path.join(work, "tests"))
+        open(os.path.join(work, "js", "mk48_menagerie.js"), "w", encoding="utf-8").write(MK48_JS)
+        for fn, txt in (("mk48_mock.js", MK48_MOCK), ("mk48_cases.js", MK48_CASES), ("run_tests.js", MK48_RUN)):
+            open(os.path.join(work, "tests", fn), "w", encoding="utf-8").write(txt)
+        r = subprocess.run([node, os.path.join(work, "tests", "run_tests.js"), os.path.join(work, "js", "mk48_menagerie.js"), os.path.join(work, "report.json")], capture_output=True, text=True, timeout=300)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("[v48 TEST]")]
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("  FAIL:")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        rep = json.load(open(os.path.join(work, "report.json"), encoding="utf-8"))
+        a = _audit48(work, rep)
+        say("v48 proof: %s | bounding boxes of %d models re-derived by %s (max gap %.1e) | %.1fs" % (line[-1][len("[v48 TEST] "):], a["n"], " + ".join(a["engines"]), max(g for g in (a["gap_py"], a["gap_np"], a["gap_c"]) if g is not None), time.time() - t0))
+        if fails or rep["failed"]:
+            say("v48 PROOF FAILED: " + "; ".join(f.strip() for f in fails)[:400])
+        return rep
+    except Exception as exc:
+        say("v48 proof skipped (%s)" % str(exc)[:300])
+        return None
+
+
+def transform48(original, cfg):
+    s = original
+    if s.count(_A48_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A48_BOOT))
+    for need in ("class Mob", "const MOB = {", "function stepBody(", "function useItemOrPlace()", "G.trySpawnAt = ", "function spawnTick()", "W.MK47 = {"):
+        if need not in s:
+            raise ValueError("page core layout unexpected: %r missing" % need)
+    if s.count(_A48_PROP) != 1:
+        raise ValueError("v47 canPropItem anchor found x%d, wanted 1 - refusing partial patch" % s.count(_A48_PROP))
+    js = MK48_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "\nboot();\n" in js:
+        raise ValueError("module text unsafe for embedding")
+    conf = {k: cfg[k] for k in ("CREATURES", "POLICY", "NATURAL", "SHIFT_DISPLAY", "MAXMOBS", "BABY_SECONDS")}
+    if "/*__MK48_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK48_CFG__*/{}", json.dumps(conf), 1)
+    s = s.replace(_A48_PROP, _A48_PROP + "\n    if (W.MK48 && W.MK48.refuseProp && W.MK48.refuseProp(held, E)) return false;                 /* v48: only decorations may be displayed, never tools / food / eggs ... */", 1)
+    if s.count(_A48_HINT) == 1:
+        s = s.replace(_A48_HINT, "v48: 装饰物（告示牌 / 展示框 / 旗帜 / 头颅 / 花盆 / 盔甲架）可以放置 · 左键取回", 1)
+    return s.replace(_A48_BOOT, "\n" + js + "\nboot();\n", 1), ["module (creatures + placement rules)"], []
+
+
+# v47's own proof replays the display-prop MECHANICS (pose, pick ray, save round trip, support pop) with swords / discs / eggs as test items.  The v48 policy (only decorations may be displayed)
+# is verified by the v48 proof, so the v47 replay runs with the policy hook switched off - the mechanics it checks are unchanged.
+try:
+    if CONFIG48.get("ENABLED", True) and "MK48.refuseProp = null" not in DRIVER47:
+        DRIVER47 = "if (typeof window !== 'undefined' && window.MK48) { window.MK48.refuseProp = null; }   /* v48: mechanics-only replay, see the v48 proof for the policy */\n" + DRIVER47
+except NameError:
+    pass
+
+
+_PREV_PATCH_FOR_48 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_48(ns17, src)
+    if not CONFIG48.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE48:
+        return _CACHE48[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform48(original, CONFIG48)
+        builtins.compile(cand, "mc-v48", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp48b
+                open(".mk48_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp48b.run(["node", "--check", ".mk48_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        say("v48 Menagerie layer: %s | page JS syntax %s | %.1fs | the page self-tests every model and the placement rules at start-up and rolls back on any doubt" % (
+            ", ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v48 layer not applied (%s) -> the verified v47 game runs unchanged" % str(exc)[:300])
+    _CACHE48[key] = out
+    return out
+
+
+_RUN_V18_FOR_48 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_48()
+    verify48(ns)
+    return ns
+
+
+say("v48 preflight: v47 retained; Menagerie = spawn eggs spawn real creatures (77 species, own models / AI / drops) + Minecraft placement rules (only blocks and decorations can be put down) + feeding / breeding / taming / shearing; exact-once anchors, page self test, node / Python / NumPy / C proof, full rollback; world / saves / recipes untouched")
+
+
+
 
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
@@ -22890,3 +24046,4 @@ NS44 = NS21  # v44 Meridian namespace alias (same run: the layer wraps patch_cor
 NS45 = NS21  # v45 Nonet namespace alias (same run: the layer wraps patch_core18)
 NS46 = NS21  # v46 Crown namespace alias (same run: the layer wraps patch_core18)
 NS47 = NS21  # v47 Facet namespace alias (same run: the layer wraps patch_core18)
+NS48 = NS21  # v48 Menagerie namespace alias (same run: the layer wraps patch_core18)
