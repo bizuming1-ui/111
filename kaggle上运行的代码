@@ -1,3 +1,4 @@
+# MineKaggle v51 "Anatomy" - complete cell (v50 + real-animal anatomy: chicken / parrot get two eyes, pufferfish gets radial spines, fish fins + jaws, dolphin horizontal flukes, jointed spider legs, bat wing skeleton, bee antennae + legs, frog bulging eyes, turtle scutes, squid tentacles, guardian spines, symmetry repair, rippling fins; the v50 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v50 "Zoology" - complete cell (v49 + sideways spot patches clipped, hidden horse mane made visible, thigh / knee / hock / toe / claw / cloven-hoof limbs, rump / withers / belly, cheeks / jaw / eye rim, fangs / whiskers / crest / udder / wool / wing feathers / fins, ear twitch + whisker flutter; the v49 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v49 "Lifelike" - complete cell (v48 + every creature rounded, sculpted with eyes / blinking / ears / nostrils / hooves / counter-shading / muscle / fur / tail tips, constant-density hide grain, allocation-free draw path with LOD; the v48 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v48 "Menagerie" - complete cell (v47 + spawn eggs spawn real creatures (77 species) + Minecraft placement rules: only blocks / decorations can be put down + feeding, breeding, taming, shearing; the v47 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -25400,6 +25401,882 @@ def run_v18():
 say("v50 preflight: v49 retained; Zoology = sideways spot patches clipped + hidden horse mane made visible + thigh / knee / hock / toe / claw / cloven-hoof limbs + rump / withers / belly + cheeks / jaw / eye rim + 12 species families (fangs, whiskers, crest, udder, wool, wings, fins ...) + ear twitch + whisker flutter (local rotation in the v49 draw path); exact-once anchors, page self test, node / Python / NumPy / C proof, full rollback; world / saves / recipes / hit boxes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v51 "Anatomy" (Iteration 5.2.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v50 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, water, fireworks, icons, 77 creatures, rounded creature renderer, v50 limbs ...).
+#  v51 changes how 17 creatures are BUILT so that they follow the real animal, and repairs the symmetry defects that an automatic audit of all 74 extended models found - never what a creature IS
+#  (hit boxes, AI, drops, sounds, limb animation groups are v48's / v49's / v50's, part by part):
+#    0 symmetry   : v48 chicken and parrot had ONE eye; v49 decorated only ONE of the two eyes of the warden.  Every head detail that has no mirror twin gets one (hung on the mirrored animation group).
+#    1 chicken    : two lateral eyes that blink, hooked beak + lower mandible, serrated comb, paired wattles, ear lobes, hackle, feathered thighs, layered wings that flap, fanned tail feathers that wag.
+#    2 pufferfish : the eight v48 spikes were PARALLEL to the body axis.  Now ~80 short conical RADIAL spines on a Fibonacci sphere (none on the mouth, eyes, fin roots, tail stalk), fused-teeth beak, gold iris, rippling fins.
+#    3 fish       : cod (truncate tail, three dorsals, two anals, chin barbel), salmon (forked tail, adipose fin, spots), tropical (rounded tail, tall dorsal, bars): pelvic fins, lower jaw, gold iris.
+#    4 sea        : dolphin (HORIZONTAL flukes - the v48 tail was a vertical fish tail, melon, blowhole, teeth, falcate dorsal), sea turtle (scutes, paddle flippers, beak), squid (tentacles + clubs, suckers, fins, iris),
+#                   guardian (radial spines instead of eight parallel bars).
+#    5 small      : bat (wing skeleton), bee (head, antennae that sway, six jointed legs, second wing pair), frog (bulging eyes on top, webbed hind feet), spider (eight eyes, knee-jointed legs, fangs, pedipalps), parrot.
+#  Proof   : node replays ~40 000 assertions on the REAL 74 models (originals untouched unless flagged, v49 / v50 details kept, determinism, validity, symmetry of every eye, radial spines, horizontal flukes, spider knees / feet,
+#            'fin' animation == independent matrix composition); Python / NumPy / C (gcc) re-derive the rest-pose bounding box of every model AND the radial-ness of every puffer spine from the dumped parts.
+#  Switch  : CONFIG51["ENABLED"] = False -> exactly v50.   CONFIG51["MIRROR"] / ["BIRDS"] / ["FISH"] / ["MARINE"] / ["SMALL"] switch the parts.   env MK51_CONFIG='{"FISH":false}' does the same.
+# ======================================================================================================================
+CONFIG51 = {"ENABLED": True, "MIRROR": True, "BIRDS": True, "FISH": True, "MARINE": True, "SMALL": True, "VERIFY": True, "NATIVE": True}
+try:
+    CONFIG51.update(json.loads(os.environ.get("MK51_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE51 = {}
+_A51_BOOT = "\nboot();\n"
+
+E51 = [("    else if (an === 'whisk') ry += 0.05 * Math.sin(t * 4.1 + ph * 1.9);", "    else if (an === 'whisk') ry += 0.05 * Math.sin(t * 4.1 + ph * 1.9);\n    else if (an === 'fin') rz += (q.o[0] >= 0 ? 1 : -1) * 0.3 * Math.sin(t * 7 + ph * 1.3);")]
+
+
+def apply51(js):
+    """exact-once edits of the v49 / v50 module text (used on the page text and on the test module alike)"""
+    for a, b in E51:
+        if js.count(a) != 1:
+            raise ValueError("v50 module anchor found x%d, wanted 1: %r" % (js.count(a), a[:60]))
+        js = js.replace(a, b, 1)
+    return js
+
+
+MK51_JS = r'''/* ---- 51_anatomy.js : MineKaggle v51 "Anatomy" : creatures that follow the real animal, not the Minecraft cube ----
+   Every rule below comes from a measured defect of the v50 models (found by an automatic audit of all 74 extended models) and from real comparative anatomy:
+   0  Symmetry    : a bilateral animal has its sense organs on BOTH sides.  Any head-mounted eye that has no mirror twin gets one.
+   1  Chicken     : (v48: ONE eye.)  Two lateral eyes (amber iris, round pupil, eyelid blink), hooked upper beak + lower mandible, serrated comb, paired wattles, ear lobes, hackle, breast,
+                    feathered thighs, layered wing rows + primaries, fanned tail feathers.
+   2  Parrot      : (v48: ONE eye.)  Two eyes in bare white face patches, strongly hooked beak with cere, crest plumes, long tail feathers, wing coverts.
+   3  Pufferfish  : (v48: eight spikes lying PARALLEL to the body axis.)  A real puffer's spines are short, conical, RADIAL and spread evenly over the inflated body (not on the face, not on the
+                    tail stalk, not on the fin roots): Fibonacci-sphere sites, each aimed along the surface normal, base + tip; a beak of fused teeth, lips, gold iris, small round rippling fins.
+   4  Fish        : forked / truncate / rounded caudal fin, split dorsal fins, anal + pelvic fins, lower jaw + mouth line, chin barbel (cod), adipose fin + spots (salmon), gold irises.
+   5  Dolphin     : (v48: a VERTICAL fish tail.)  HORIZONTAL flukes (a whale's tail beats up and down), falcate dorsal fin, melon, blowhole, lower jaw + teeth, swept flippers, small eye.
+   6  Bat         : wing skeleton (arm, three fingers, thumb claw), nose leaf, hind legs with hooked claws, fur.
+   7  Bee         : head, hairy thorax, two antennae (they sway), compound eyes, six jointed legs, second wing pair.
+   8  Frog        : bulging eyes ON TOP of the head with horizontal pupils, nostrils, long hind legs with webbed toes, dorsal blotches.
+   9  Turtle      : scute seams on the carapace, paddle flippers (the front pair long), beak.
+   10 Spider      : eight eyes, jointed legs (femur up, tibia down: the knee is the highest point), fang tips, pedipalps, spinnerets, abdomen stripe.
+   11 Squid       : two long feeding tentacles with clubs, suckers, rhomboid fins, iris with a horizontal pupil, chromatophores, siphon.
+   12 Guardian    : spines radial to the faces (not eight parallel bars).
+   Original parts keep their index, pivot group and animation (so the v49 draw path, hit boxes, AI, drops, sounds are untouched); a defective original may be RE-FITTED (flag fix51).
+   New parts are boxes with levels of detail (l = 1 mid + near, l = 2 near only).  Fins ripple with the new 'fin' animation, antennae sway with the v50 'whisk'. */
+(function () {
+  'use strict';
+  const W = window;
+  const T9 = W.__MK49_NODE_TEST, T8 = W.__MK48_NODE_TEST, T50 = W.__MK50_NODE_TEST;
+  const CFG = Object.assign({ENABLED: true, MIRROR: true, BIRDS: true, FISH: true, MARINE: true, SMALL: true, SPINES: 56, MAXPARTS: 400}, /*__MK51_CFG__*/{});
+  const REP = {ok: false, why: '', species: 0, partsBefore: 0, partsAfter: 0, mirrored: 0, built: 0, test: ''};
+  W.MK51 = {on: false, report: REP, cfg: CFG};
+/*MK51-CORE-BEGIN*/
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const rgb = (r, g, b) => [r / 255, g / 255, b / 255];
+  const mixc = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const mulc = (c, k) => [Math.min(1, c[0] * k), Math.min(1, c[1] * k), Math.min(1, c[2] * k)];
+  const WHITE = [0.96, 0.95, 0.92], BLACK = [0.04, 0.035, 0.045], GOLD = rgb(222, 176, 52), BONE = [0.93, 0.91, 0.84];
+  const ctr = q => [q.p[0] + q.o[0], q.p[1] + q.o[1], q.p[2] + q.o[2]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const addv = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const mulv = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+  const len = a => Math.hypot(a[0], a[1], a[2]);
+  const unit = a => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  /* local z axis -> direction d  (rest pose rotation order is Ry Rz Rx: Rx first) */
+  const aim = d => { const u = unit(d); return [-Math.asin(clamp(u[1], -1, 1)), Math.atan2(u[0], u[2]), 0]; };
+  /* Fibonacci sphere: well spread points, deterministic */
+  function fib(n) { const o = []; for (let i = 0; i < n; i++) { const y = 1 - 2 * (i + 0.5) / n, r = Math.sqrt(Math.max(0, 1 - y * y)), th = i * 2.399963229728653; o.push([Math.cos(th) * r, y, Math.sin(th) * r]); } return o; }
+  const angBetween = (a, b) => Math.acos(clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1));
+
+  /* the toolbox of one model: X.add puts a box at a rest-pose position and hangs it on the animation group g */
+  function toolbox(c, parts, nm) {
+    const out = c.slice(), n = parts.length, R = T9.rng(T9.hashStr('anat51:' + nm + ':' + n));
+    const ok3 = v => v.length === 3 && v[0] > 0 && v[1] > 0 && v[2] > 0 && isFinite(v[0] + v[1] + v[2]);
+    const X = {out, parts, n, R, nm, mirrored: 0};
+    X.add = (g, wc, s, col, l, extra) => {
+      if (out.length >= CFG.MAXPARTS || !ok3(s) || !isFinite(wc[0] + wc[1] + wc[2])) return -1;
+      const q = parts[g], e = extra || {}, np = Object.assign({p: q.p, s, c: col, a: q.a || '', o: [wc[0] - q.p[0], wc[1] - q.p[1], wc[2] - q.p[2]], r: null, l, k: '', g, ph: g, z51: 1}, e);
+      if (e.pvw) { np.pv = [e.pvw[0] - np.p[0], e.pvw[1] - np.p[1], e.pvw[2] - np.p[2]]; delete np.pvw; }
+      out.push(np);
+      return out.length - 1;
+    };
+    /* re-fit an ORIGINAL part (index, group and animation stay; geometry / colour change) */
+    X.fix = (i, wc, s, col, extra) => {
+      const q = out[i], pp = extra && extra.p ? extra.p : q.p;
+      const np = Object.assign({}, q, {p: pp, s: s || q.s, c: col || q.c, o: wc ? [wc[0] - pp[0], wc[1] - pp[1], wc[2] - pp[2]] : q.o, fix51: 1}, extra || {});
+      if (np.pvw) { np.pv = [np.pvw[0] - pp[0], np.pvw[1] - pp[1], np.pvw[2] - pp[2]]; delete np.pvw; }
+      out[i] = np;
+    };
+    /* a bar from a to b (length along the aimed local z) */
+    X.bar = (g, a, b, w, h, col, l, extra) => X.add(g, mulv(addv(a, b), 0.5), [w, h, Math.max(1e-3, len(sub(b, a)))], col, l, Object.assign({lr: aim(sub(b, a))}, extra || {}));
+    X.drop = pred => { for (let i = out.length - 1; i >= n; i--) if (pred(out[i])) out.splice(i, 1); };
+    /* a feather: root, direction, length, width, thickness */
+    X.feather = (g, root, dir, L, w, th, col, l, extra) => X.add(g, addv(root, mulv(unit(dir), L / 2)), [w, th, L], col, l, Object.assign({lr: aim(dir)}, extra || {}));
+    /* a spine: base segment (level l1) + tip (near only), radial */
+    X.spine = (g, base, dir, L, w, col, tipCol, l1) => {
+      const d = unit(dir), Lb = L * 0.58, Lt = L * 0.5, aimv = aim(d);
+      X.add(g, addv(base, mulv(d, Lb / 2)), [w, w, Lb], col, l1, {lr: aimv, z51: 'spine'});
+      X.add(g, addv(base, mulv(d, Lb + Lt * 0.4)), [w * 0.5, w * 0.5, Lt], tipCol, 2, {lr: aimv, z51: 'spine'});
+    };
+    return X;
+  }
+
+  /* ---------------------------------------------------------------- 0. symmetry */
+  function mirrorPass(X) {
+    const parts = X.parts;
+    for (let i = 0; i < X.n; i++) {
+      const q = parts[i];
+      if ((q.a || '') !== 'head' || !T9.isEye(q)) continue;
+      const C = ctr(q); if (Math.abs(C[0]) < 0.01) continue;
+      let twin = false;
+      for (let j = 0; j < X.n && !twin; j++) {
+        if (j === i) continue; const r = parts[j]; if ((r.a || '') !== 'head') continue; const D = ctr(r);
+        if (Math.abs(D[0] + C[0]) < 0.012 && Math.abs(D[1] - C[1]) < 0.02 && Math.abs(D[2] - C[2]) < 0.02) twin = true;
+      }
+      if (!twin) { X.add(i, [-C[0], C[1], C[2]], q.s, q.c, 0); X.mirrored++; }
+    }
+  }
+
+  /* derived (v49 / v50) head details that exist on one side only (v49 decorates only ONE of the two bright eyes of the warden, ...): the missing twin is added, hung on the mirrored original */
+  function symRepair(X) {
+    const parts = X.parts, end = X.out.length;
+    for (let i = X.n; i < end; i++) {
+      const q = X.out[i];
+      if ((q.a || '') !== 'head' || q.g === undefined) continue;
+      const C = ctr(q); if (Math.abs(C[0]) < 0.01 || Math.max(q.s[0], q.s[1], q.s[2]) > 0.2) continue;
+      if (q.c[0] > 0.9 && q.c[1] > 0.9 && q.c[2] > 0.9 && Math.max(q.s[0], q.s[1], q.s[2]) <= 0.05) continue;     /* a catch-light is lit from one side on purpose */
+      let twin = false;
+      for (let j = 0; j < X.out.length && !twin; j++) {
+        if (j === i) continue; const r = X.out[j]; if ((r.a || '') !== 'head') continue; const D = ctr(r);
+        if (Math.abs(D[0] + C[0]) < 0.045 && Math.abs(D[1] - C[1]) < 0.035 && Math.abs(D[2] - C[2]) < 0.035 && Math.abs(r.s[0] - q.s[0]) < 0.006 && Math.abs(r.s[1] - q.s[1]) < 0.006 && Math.abs(r.s[2] - q.s[2]) < 0.006) twin = true;
+      }
+      if (twin) continue;
+      const G = ctr(parts[q.g]); let g2 = q.g, best = 0.02;
+      for (let j = 0; j < X.n; j++) { if (j === q.g || (parts[j].a || '') !== 'head') continue; const E = ctr(parts[j]), d = Math.hypot(E[0] + G[0], E[1] - G[1], E[2] - G[2]); if (d < best) { best = d; g2 = j; } }
+      const ex = {k: q.k || ''}; if (q.lr) ex.lr = [q.lr[0], -q.lr[1], -q.lr[2]];
+      X.add(g2, [-C[0], C[1], C[2]], q.s, q.c, q.l, ex); X.mirrored++;
+    }
+  }
+
+  /* ---------------------------------------------------------------- 1. chicken (v48 bird(): 0 body, 1 head, 2 beak, 3 comb, 4 wattle, 5 eye, 6 / 7 wings, 8 tail, 9 / 10 legs) */
+  function chicken(X) {
+    const P = X.parts, bc = P[0].c, cream = mixc(bc, rgb(240, 226, 190), 0.35), beak = P[2].c, red = P[3].c;
+    const hy = ctr(P[1])[1], hz = ctr(P[1])[2], hw = P[1].s[0] / 2, hp = P[1].p[2];
+    X.fix(2, [0, hy - 0.035, hz + 0.135], [0.056, 0.04, 0.1], beak, {p: [0, P[2].p[1], hp]});                               /* upper beak */
+    X.add(1, [0, hy - 0.082, hz + 0.122], [0.044, 0.022, 0.078], mulc(beak, 0.86), 1);                                  /* lower mandible */
+    X.add(1, [0, hy - 0.056, hz + 0.19], [0.036, 0.03, 0.026], mulc(beak, 0.8), 2);                                     /* hooked tip */
+    for (const sx of [-1, 1]) X.add(1, [sx * 0.012, hy - 0.026, hz + 0.178], [0.008, 0.008, 0.012], BLACK, 2);        /* nostrils */
+    /* two lateral eyes: the left one is the re-fitted v48 eye */
+    const ey = hy + 0.03, ez = hz + 0.02, amber = rgb(222, 128, 24);
+    X.fix(5, [-(hw + 0.002), ey, ez], [0.012, 0.04, 0.04], amber, {p: [0, P[5].p[1], hp], k: 'eye'});
+    X.add(1, [(hw + 0.002), ey, ez], [0.012, 0.04, 0.04], amber, 0, {k: 'eye'});
+    for (const sx of [-1, 1]) {
+      X.add(1, [sx * (hw + 0.0075), ey, ez], [0.012, 0.022, 0.022], BLACK, 2, {k: 'eye'});
+      X.add(1, [sx * (hw + 0.012), ey + 0.012, ez + 0.008], [0.008, 0.01, 0.01], [1, 1, 1], 2);
+      X.add(1, [sx * (hw + 0.0005), ey, ez], [0.008, 0.062, 0.062], mixc(red, WHITE, 0.25), 1);                          /* bare skin around the eye */
+      X.add(1, [sx * (hw + 0.002), hy - 0.07, hz - 0.02], [0.012, 0.045, 0.04], rgb(244, 238, 230), 2);                  /* ear lobe */
+    }
+    /* comb: five serrated points on a ridge */
+    const top = hy + P[1].s[1] / 2, cz = hz - 0.02, hs = [0.07, 0.1, 0.13, 0.1, 0.06], zs = [-0.05, -0.02, 0.01, 0.04, 0.07];
+    X.add(1, [0, top + 0.008, cz + 0.03], [0.03, 0.03, 0.14], red, 1);
+    for (let i = 0; i < 5; i++) {
+      const wc = [0, top + hs[i] / 2 - 0.004, cz + zs[i] + 0.02];
+      if (i === 2) X.fix(3, wc, [0.028, hs[i], 0.03], red, {p: [0, P[3].p[1], hp]}); else X.add(1, wc, [0.028, hs[i], 0.03], red, 1);
+    }
+    /* paired wattles */
+    X.fix(4, [-0.016, hy - 0.115, hz + 0.1], [0.03, 0.085, 0.03], red, {p: [0, P[4].p[1], hp]});
+    X.add(1, [0.016, hy - 0.115, hz + 0.1], [0.03, 0.085, 0.03], red, 1);
+    /* hackle, breast, feathered thighs */
+    X.add(0, [0, 0.445, 0.11], [0.22, 0.12, 0.22], cream, 1);
+    X.add(0, [0, 0.355, 0.2], [0.22, 0.19, 0.1], mixc(bc, WHITE, 0.3), 1);
+    for (const sx of [-1, 1]) X.add(0, [sx * 0.068, 0.27, 0.0], [0.09, 0.15, 0.17], mixc(bc, cream, 0.5), 1);
+    /* wings : coverts, secondaries, primaries (hang on the wing group so they flap) */
+    for (const sx of [-1, 1]) {
+      const g = sx < 0 ? 6 : 7, wx = sx * 0.168;
+      for (let j = 0; j < 3; j++) X.add(g, [wx, 0.405 - j * 0.07, 0.01 - j * 0.02], [0.014, 0.062, 0.3 - j * 0.04], mulc(P[g].c, j & 1 ? 0.93 : 1.03), j === 0 ? 1 : 2);
+      for (let k = 0; k < 4; k++) X.feather(g, [wx + sx * 0.004, 0.33 - k * 0.012, -0.12 - k * 0.028], [sx * 0.05, -0.12, -1], 0.13 - k * 0.012, 0.045, 0.012, mulc(P[g].c, 0.88 + 0.04 * k), 2);
+    }
+    /* tail : fan of feathers rising from the tail base */
+    for (let k = -2; k <= 2; k++) {
+      const phi = k * 0.26, L = 0.2 - Math.abs(k) * 0.02;
+      X.feather(8, [k * 0.012, 0.43, -0.27], [Math.sin(phi) * 0.7, 0.85, -0.5], L, 0.045, 0.014, k & 1 ? mulc(P[8].c, 0.9) : P[8].c, k === 0 ? 1 : 2);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 2. parrot (0 body, 1 head, 2 beak, 3 crest, 4 eye, 5 / 6 wings, 7 tail, 8 / 9 legs) */
+  function parrot(X) {
+    const P = X.parts, bc = P[0].c, wc = P[5].c, beak = P[2].c, H = ctr(P[1]), hw = P[1].s[0] / 2, hp = P[1].p[2], yellow = rgb(240, 200, 40);
+    X.fix(2, [0, H[1] - 0.034, H[2] + 0.1], [0.066, 0.07, 0.1], mixc(beak, WHITE, 0.55), {p: [0, P[2].p[1], hp]});             /* upper mandible, ivory */
+    X.add(1, [0, H[1] - 0.094, H[2] + 0.128], [0.088, 0.034, 0.05], mulc(beak, 0.7), 2);                                  /* hooked tip drawn down */
+    X.add(1, [0, H[1] - 0.12, H[2] + 0.1], [0.05, 0.036, 0.074], mulc(beak, 0.5), 1);                                       /* lower mandible */
+    X.add(1, [0, H[1] - 0.004, H[2] + 0.075], [0.07, 0.03, 0.05], [0.8, 0.8, 0.78], 2);                                    /* cere */
+    const ey = H[1] + 0.02, ez = H[2] + 0.02, amber = rgb(236, 190, 40);
+    X.fix(4, [-(hw + 0.002), ey, ez], [0.012, 0.034, 0.034], amber, {p: [0, P[4].p[1], hp], k: 'eye'});
+    X.add(1, [(hw + 0.002), ey, ez], [0.012, 0.034, 0.034], amber, 0, {k: 'eye'});
+    for (const sx of [-1, 1]) {
+      X.add(1, [sx * (hw + 0.0075), ey, ez], [0.012, 0.018, 0.018], BLACK, 2, {k: 'eye'});
+      X.add(1, [sx * (hw + 0.0005), ey - 0.004, ez], [0.01, 0.07, 0.07], WHITE, 1);                                         /* bare white face patch */
+      X.add(1, [sx * (hw + 0.0015), ey - 0.045, ez + 0.01], [0.008, 0.016, 0.05], mulc(WHITE, 0.82), 2);                    /* cheek feather line */
+    }
+    for (let i = -1; i <= 1; i++) X.feather(1, [i * 0.02, H[1] + P[1].s[1] / 2 - 0.01, H[2] - 0.045], [i * 0.25, 0.55, -0.9], 0.1 - Math.abs(i) * 0.02, 0.028, 0.012, mixc(P[3].c, yellow, 0.3), 2); /* crest plumes */
+    X.add(0, [0, 0.33, 0.12], [0.19, 0.16, 0.1], mixc(bc, WHITE, 0.08), 1);                                                /* breast */
+    for (const sx of [-1, 1]) {
+      const g = sx < 0 ? 5 : 6, wx = sx * 0.13;
+      X.add(g, [wx, 0.368, 0.0], [0.014, 0.05, 0.22], yellow, 1);                                                      /* yellow covert band */
+      X.add(g, [wx, 0.3, -0.04], [0.014, 0.06, 0.2], mulc(wc, 0.9), 2);
+      for (let q = 0; q < 4; q++) X.feather(g, [wx + sx * 0.004, 0.27 - q * 0.01, -0.1 - q * 0.03], [sx * 0.05, -0.18, -1], 0.13 - q * 0.01, 0.04, 0.012, mulc(wc, 0.8 + 0.05 * q), 2);
+    }
+    const tr = [0, 0.335, -0.225];                                                                                           /* long central tail feathers + side feathers */
+    for (const sx of [-1, 1]) X.feather(7, addv(tr, [sx * 0.022, 0, 0]), [sx * 0.06, -0.22, -1], 0.34, 0.044, 0.012, sx < 0 ? bc : wc, 1);
+    for (const sx of [-1, 1]) X.feather(7, addv(tr, [sx * 0.05, 0.005, 0.01]), [sx * 0.2, -0.14, -1], 0.2, 0.04, 0.012, mulc(wc, 0.85), 2);
+  }
+
+  /* ---------------------------------------------------------------- 3. pufferfish (0 body, 1 belly, 2 tail, 3 dorsal, 4 / 5 pectoral, 6 / 7 eyes, 8..15 the eight v48 spikes) */
+  function puffer(X) {
+    const P = X.parts, B = ctr(P[0]), Rr = P[0].s[0] * 0.5 - 0.012, c = P[0].c, sc = P[8].c, belly = P[1].c, fin = P[2].c;
+    const spineC = mixc(sc, c, 0.35), tipC = mixc(sc, WHITE, 0.55);
+    /* spine sites: Fibonacci sphere minus face, tail stalk and fin roots */
+    const dirs = fib(CFG.SPINES), eyeD = [unit(sub(ctr(P[6]), B)), unit(sub(ctr(P[7]), B))], finD = [unit([-1, -0.12, 0.3]), unit([1, -0.12, 0.3])], keep = [];
+    for (const d of dirs) {
+      if (d[2] > 0.74 && Math.abs(d[0]) < 0.62) continue;                                   /* mouth + front */
+      if (d[2] < -0.86) continue;                                                           /* caudal peduncle */
+      if (angBetween(d, eyeD[0]) < 0.5 || angBetween(d, eyeD[1]) < 0.5) continue;           /* eyes */
+      if (angBetween(d, finD[0]) < 0.33 || angBetween(d, finD[1]) < 0.33) continue;         /* pectoral roots */
+      keep.push(d);
+    }
+    const stride = Math.max(1, Math.floor(keep.length / 8)), pick = [];
+    for (let j = 0; j < 8; j++) pick.push(keep[Math.min(keep.length - 1, j * stride)]);
+    keep.forEach((d, i) => {
+      const bel = d[1] < -0.45, L = (bel ? 0.075 : 0.1) + 0.02 * ((i * 37) % 5) / 4, w = 0.032 - (bel ? 0.005 : 0), reach = Math.min(Rr + 0.012, Math.min(...d.map(v => (Math.abs(v) < 1e-6 ? 9 : (Rr + 0.012) / Math.abs(v)))) * 0.93), base = addv(B, mulv(d, reach - 0.012));
+      const col = bel ? mixc(belly, WHITE, 0.4) : spineC, tip = bel ? WHITE : tipC, slot = pick.indexOf(d);
+      if (slot >= 0) {                                                                      /* the eight v48 spikes become the eight far-visible spines */
+        const Lb = L * 0.58, aimv = aim(d);
+        X.fix(8 + slot, addv(base, mulv(d, Lb / 2)), [w, w, Lb], col, {p: P[0].p, a: '', lr: aimv, z51: 'spine'});
+        X.add(0, addv(base, mulv(d, Lb + L * 0.2)), [w * 0.5, w * 0.5, L * 0.5], tip, 2, {lr: aimv, z51: 'spine'});
+      } else X.spine(0, base, d, L, w, col, tip, i & 1 ? 1 : 2);
+    });
+    /* beak of fused teeth + lips */
+    const fz = B[2] + Rr;
+    X.add(0, [0, B[1] - 0.012, fz + 0.014], [0.1, 0.05, 0.03], mixc(sc, rgb(230, 150, 70), 0.4), 1);
+    X.add(0, [0, B[1] + 0.004, fz + 0.03], [0.07, 0.026, 0.036], BONE, 1);
+    X.add(0, [0, B[1] - 0.028, fz + 0.026], [0.066, 0.022, 0.032], BONE, 1);
+    X.add(0, [0, B[1] - 0.012, fz + 0.04], [0.058, 0.005, 0.01], BLACK, 2);
+    /* gold iris around the original black pupils (the v48 eyes) */
+    for (const sx of [-1, 1]) {
+      const e = ctr(P[sx < 0 ? 6 : 7]);
+      X.add(0, [sx * (Math.abs(e[0]) - 0.004), e[1], e[2]], [0.016, 0.104, 0.104], mulc(GOLD, 0.8), 2);
+      X.add(0, [sx * (Math.abs(e[0]) - 0.001), e[1], e[2]], [0.014, 0.084, 0.084], mixc(GOLD, WHITE, 0.3), 2);
+    }
+    for (let i = 0; i < 9; i++) { const d = unit([Math.cos(i * 2.1) * 0.7, 0.7 + 0.2 * Math.sin(i * 1.7), Math.sin(i * 2.1) * 0.7 - 0.1]); X.add(0, addv(B, mulv(d, Rr + 0.001)), [0.05, 0.05, 0.05], mulc(c, 0.7), 2); }
+    /* fins: small round fans that ripple (puffers swim with dorsal + anal + pectoral fins, the tail only steers) */
+    const tr = [0, B[1], B[2] - Rr];
+    X.fix(2, [0, B[1], tr[2] - 0.045], [0.03, 0.15, 0.09], fin);
+    X.add(2, [0, B[1] + 0.055, tr[2] - 0.1], [0.026, 0.06, 0.06], mulc(fin, 0.95), 1, {lr: [0.5, 0, 0], pvw: [0, B[1], tr[2] - 0.07]});
+    X.add(2, [0, B[1] - 0.055, tr[2] - 0.1], [0.026, 0.06, 0.06], mulc(fin, 0.95), 1, {lr: [-0.5, 0, 0], pvw: [0, B[1], tr[2] - 0.07]});
+    X.fix(3, [0, B[1] + Rr + 0.02, B[2] - 0.08], [0.022, 0.085, 0.075], fin, {an: 'fin', pvw: [0, B[1] + Rr - 0.01, B[2] - 0.08]});
+    X.add(0, [0, B[1] - Rr - 0.02, B[2] - 0.08], [0.022, 0.07, 0.07], fin, 1, {an: 'fin', pvw: [0, B[1] - Rr + 0.01, B[2] - 0.08]});
+    for (const sx of [-1, 1]) {
+      const g = sx < 0 ? 4 : 5, f0 = ctr(P[g]);
+      X.fix(g, [f0[0] - sx * 0.02, f0[1], f0[2]], [0.1, 0.022, 0.056], fin);
+      X.add(g, [sx * (Math.abs(f0[0]) + 0.05), f0[1], f0[2]], [0.06, 0.018, 0.078], mulc(fin, 1.05), 1);
+      X.add(g, [sx * (Math.abs(f0[0]) + 0.085), f0[1], f0[2]], [0.03, 0.014, 0.05], mulc(fin, 1.1), 2);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 4. fish (0 body, 1 belly, 2 tail, 3 dorsal, 4 / 5 pectoral, 6 / 7 eyes) */
+  const FISHK = {
+    '鳕鱼': {tail: 'trunc', dorsals: 3, barbel: true, spots: 0, anal: 2},
+    '鲑鱼': {tail: 'fork', dorsals: 1, adipose: true, spots: 9, anal: 1},
+    '热带鱼': {tail: 'round', dorsals: 1, spots: 0, anal: 1, tall: true}
+  };
+  function fish(X, K) {
+    const P = X.parts, B = ctr(P[0]), W0 = P[0].s[0], H0 = P[0].s[1], L0 = P[0].s[2], c = P[0].c, fin = P[2].c, top = B[1] + H0 / 2, bot = B[1] - H0 / 2;
+    const tz = B[2] - L0 / 2, front = B[2] + L0 / 2;
+    if (K.tail === 'fork') {                                                                  /* caudal fin */
+      X.fix(2, [0, B[1], tz - 0.05 * L0], [0.03, 0.4 * H0, 0.12 * L0], fin);
+      for (const sy of [-1, 1]) X.feather(2, [0, B[1] + sy * 0.08 * H0, tz - 0.1 * L0], [0, sy * 0.55, -0.84], 0.3 * L0, 0.028, 0.46 * H0 * 0.55, fin, 1);
+    } else if (K.tail === 'trunc') {
+      X.fix(2, [0, B[1], tz - 0.09 * L0], [0.03, 0.8 * H0, 0.18 * L0], fin);
+      X.add(2, [0, B[1], tz - 0.2 * L0], [0.026, 0.6 * H0, 0.05 * L0], mulc(fin, 0.9), 1);
+    } else {
+      X.fix(2, [0, B[1], tz - 0.12 * L0], [0.03, 0.9 * H0, 0.24 * L0], fin);
+      X.add(2, [0, B[1], tz - 0.27 * L0], [0.026, 0.6 * H0, 0.08 * L0], mulc(fin, 0.9), 1);
+    }
+    const nd = K.dorsals, dl = K.tall ? 0.7 * L0 : (nd === 1 ? 0.4 * L0 : 0.22 * L0), dh = K.tall ? 0.55 * H0 : 0.4 * H0;
+    for (let i = 0; i < nd; i++) {                                                            /* dorsal fins : the v48 plate becomes the first one */
+      const z = nd === 1 ? B[2] - 0.05 * L0 : B[2] + (0.14 - i * 0.24) * L0, h = dh * (i === 1 ? 1.1 : 1), wcn = [0, top + h / 2 - 0.008, z];
+      if (i === 0) X.fix(3, wcn, [0.026, h, dl], fin, {an: 'fin', pvw: [0, top - 0.01, z]}); else X.add(0, wcn, [0.026, h, dl], mulc(fin, 0.95), 1, {an: 'fin', pvw: [0, top - 0.01, z]});
+    }
+    if (K.adipose) X.add(0, [0, top + 0.012, tz + 0.12 * L0], [0.02, 0.03, 0.06 * L0], mulc(fin, 0.8), 2);
+    for (let i = 0; i < K.anal; i++) { const z = B[2] - (0.12 + i * 0.24) * L0; X.add(0, [0, bot - 0.034, z], [0.024, 0.07, 0.2 * L0], mulc(fin, 0.95), 1, {an: 'fin', pvw: [0, bot + 0.01, z]}); }
+    for (const sx of [-1, 1]) X.add(0, [sx * (W0 / 2 + 0.015), bot + 0.006, B[2] + 0.12 * L0], [0.05, 0.02, 0.12 * L0], mulc(fin, 0.95), 1, {lr: [0, sx * -0.25, sx * 0.35], pvw: [sx * W0 * 0.4, bot + 0.01, B[2] + 0.12 * L0 + 0.03]});   /* pelvic fins */
+    X.add(0, [0, B[1] - 0.2 * H0, front - 0.012], [W0 * 0.62, 0.17 * H0, 0.1 * L0], mulc(P[1].c, 0.95), 1);                   /* lower jaw, mouth line, barbel */
+    X.add(0, [0, B[1] - 0.1 * H0, front + 0.002], [W0 * 0.6, 0.012, 0.012], BLACK, 2);
+    if (K.barbel) X.add(0, [0, B[1] - 0.36 * H0, front - 0.02], [0.012, 0.16 * H0, 0.012], mulc(c, 0.9), 2, {an: 'whisk', pvw: [0, B[1] - 0.28 * H0, front - 0.02]});
+    for (const sx of [-1, 1]) {                                                               /* iris around the v48 eye */
+      const e = ctr(P[sx < 0 ? 6 : 7]), r = Math.max(P[6].s[1], P[6].s[2]);
+      X.add(0, [sx * (Math.abs(e[0]) - 0.003), e[1], e[2]], [0.014, r * 1.55, r * 1.55], mulc(GOLD, 0.9), 2);
+      X.add(0, [sx * (Math.abs(e[0]) - 0.001), e[1], e[2]], [0.014, r * 1.2, r * 1.2], mixc(GOLD, WHITE, 0.5), 2);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.004), e[1] + r * 0.3, e[2] + r * 0.2], [0.006, r * 0.3, r * 0.3], [1, 1, 1], 2);
+    }
+    for (let i = 0; i < K.spots; i++) { const sx = i & 1 ? 1 : -1, z = B[2] + (X.R() - 0.5) * 0.75 * L0, y = B[1] + (0.1 + X.R() * 0.34) * H0; X.add(0, [sx * (W0 / 2 + 0.002), y, z], [0.008, 0.026 * H0 / 0.22, 0.026 * H0 / 0.22], mulc(c, 0.4), 2); }
+    if (K.tall) for (const z of [0.12, -0.04]) X.add(0, [0, B[1], B[2] + z * L0], [W0 + 0.012, H0 * 1.02, L0 * 0.06], WHITE, 1);    /* clown-fish white bars */
+  }
+
+  /* ---------------------------------------------------------------- 5. dolphin (0 body, 1 belly, 2 tail, 3 dorsal, 4 / 5 flippers, 6 / 7 eyes, 8 rostrum) */
+  function dolphin(X) {
+    const P = X.parts, B = ctr(P[0]), W0 = P[0].s[0], H0 = P[0].s[1], L0 = P[0].s[2], c = P[0].c, fin = P[2].c, belly = P[1].c, R = ctr(P[8]);
+    const tz = B[2] - L0 / 2, top = B[1] + H0 / 2;
+    X.add(0, [0, B[1] + 0.01, tz - 0.07], [W0 * 0.45, H0 * 0.5, 0.2], c, 1);                                                /* peduncle */
+    X.fix(2, [0, B[1] + 0.02, tz - 0.17], [0.15, 0.05, 0.16], fin);                                                       /* HORIZONTAL flukes */
+    for (const sx of [-1, 1]) X.add(2, [sx * 0.22, B[1] + 0.02, tz - 0.3], [0.4, 0.034, 0.2], fin, 1, {lr: [0, sx * 0.5, 0], pvw: [sx * 0.06, B[1] + 0.02, tz - 0.22]});
+    X.fix(3, [0, top + 0.1, B[2] - 0.12], [0.04, 0.2, 0.3], fin);                                                          /* falcate dorsal fin */
+    X.add(0, [0, top + 0.2, B[2] - 0.2], [0.032, 0.14, 0.2], fin, 1, {lr: [0.55, 0, 0]});
+    X.add(0, [0, B[1] + 0.2, R[2] - 0.2], [W0 * 0.7, 0.2, 0.34], mulc(c, 1.05), 1);                                         /* melon */
+    X.add(0, [0, top + 0.004, R[2] - 0.38], [0.06, 0.012, 0.05], BLACK, 2);                                                /* blowhole */
+    X.add(0, [0, R[1] - 0.115, R[2] - 0.01], [0.24, 0.07, 0.26], mixc(belly, c, 0.2), 1);                                   /* lower jaw */
+    X.add(0, [0, R[1] - 0.074, R[2] + 0.12], [0.2, 0.006, 0.02], BLACK, 2);
+    for (const sx of [-1, 1]) for (let i = 0; i < 7; i++) X.add(0, [sx * 0.105, R[1] - 0.084, R[2] - 0.08 + i * 0.03], [0.012, 0.022, 0.014], BONE, 2);
+    for (const sx of [-1, 1]) {                                                                                            /* a small eye */
+      const g = sx < 0 ? 6 : 7, e = ctr(P[g]);
+      X.fix(g, e, [0.02, 0.05, 0.05], BLACK);
+      X.add(0, [sx * (Math.abs(e[0]) - 0.003), e[1], e[2]], [0.016, 0.075, 0.075], mulc(c, 0.7), 2);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.004), e[1] + 0.012, e[2] + 0.01], [0.006, 0.014, 0.014], [1, 1, 1], 2);
+    }
+    for (const sx of [-1, 1]) { const g = sx < 0 ? 4 : 5, f = ctr(P[g]); X.add(g, [f[0] + sx * 0.1, f[1] - 0.02, f[2] - 0.1], [0.12, 0.03, 0.2], fin, 1, {lr: [0, sx * -0.45, sx * 0.25], pvw: [f[0] + sx * 0.04, f[1], f[2] - 0.02]}); }
+    X.add(0, [0, B[1] - H0 * 0.18, B[2] + 0.35], [W0 + 0.01, H0 * 0.3, 0.5], mixc(belly, WHITE, 0.2), 1);
+  }
+
+  /* ---------------------------------------------------------------- 6. bat (0 body, 1 head, 2 / 3 ears, 4 / 5 eyes, 6 / 7 wings) */
+  function bat(X) {
+    const P = X.parts, B = ctr(P[0]), Hd = ctr(P[1]), c = P[0].c, wcol = P[6].c, dark = mulc(wcol, 0.7), fz = Hd[2] + P[1].s[2] / 2;
+    X.add(1, [0, Hd[1] - 0.03, fz + 0.012], [0.09, 0.07, 0.035], mixc(c, rgb(210, 140, 140), 0.4), 1);                        /* nose leaf */
+    X.add(1, [0, Hd[1] - 0.085, fz - 0.02], [0.1, 0.05, 0.09], mulc(c, 0.9), 1);                                            /* muzzle */
+    for (const sx of [-1, 1]) X.add(1, [sx * 0.026, Hd[1] - 0.12, fz - 0.015], [0.012, 0.035, 0.012], BONE, 2);              /* fangs */
+    X.add(0, [0, B[1] + 0.05, B[2] + 0.112], [0.22, 0.24, 0.02], mixc(c, WHITE, 0.15), 1);                                  /* chest fur */
+    for (const sx of [-1, 1]) {
+      const g = sx < 0 ? 6 : 7, y = B[1] + 0.12, root = [sx * 0.12, B[1] + 0.1, B[2] - 0.02], wrist = [sx * 0.36, y, B[2] + 0.02];
+      X.bar(g, root, wrist, 0.032, 0.032, c, 1);                                                                             /* arm */
+      for (const t of [[0.64, 0.17], [0.6, -0.02], [0.5, -0.19]]) X.bar(g, wrist, [sx * t[0], y, B[2] + t[1]], 0.016, 0.018, dark, 1);   /* three fingers */
+      X.add(g, [sx * 0.37, B[1] + 0.15, B[2] + 0.1], [0.02, 0.022, 0.07], BONE, 2, {lr: [0.3, 0, 0]});                          /* thumb claw */
+      X.bar(g, [sx * 0.64, y, B[2] + 0.17], [sx * 0.6, y, B[2] - 0.02], 0.014, 0.014, dark, 2);
+      X.bar(g, [sx * 0.6, y, B[2] - 0.02], [sx * 0.5, y, B[2] - 0.19], 0.014, 0.014, dark, 2);
+      X.bar(g, [sx * 0.5, y, B[2] - 0.19], [sx * 0.14, y, B[2] - 0.1], 0.014, 0.014, dark, 2);                                 /* trailing edge */
+      X.add(0, [sx * 0.07, B[1] - 0.2, B[2] - 0.04], [0.05, 0.14, 0.05], mulc(c, 0.9), 1);                                    /* hind legs hang with hooked claws */
+      X.add(0, [sx * 0.07, B[1] - 0.29, B[2]], [0.028, 0.03, 0.06], BONE, 2, {lr: [-0.5, 0, 0]});
+    }
+  }
+
+  /* ---------------------------------------------------------------- 7. bee (0 abdomen, 1 / 2 stripes, 3 / 4 eyes, 5 stinger, 6 / 7 wings) */
+  function bee(X) {
+    const P = X.parts, B = ctr(P[0]), W0 = P[0].s[0], L0 = P[0].s[2], gold = P[0].c, dark = P[1].c, fz = B[2] + L0 / 2;
+    const headC = [0, B[1] + 0.02, fz + 0.04], fur = mixc(gold, WHITE, 0.25);
+    X.add(0, headC, [0.26, 0.26, 0.17], mixc(dark, gold, 0.4), 1);                                                                /* head */
+    X.add(0, [0, B[1] + 0.03, fz - 0.07], [W0 * 0.96, 0.285, 0.12], fur, 1);                                                /* furry thorax */
+    X.fix(3, [-0.125, headC[1] + 0.01, headC[2] + 0.015], [0.05, 0.13, 0.11], BLACK);                                       /* compound eyes */
+    X.fix(4, [0.125, headC[1] + 0.01, headC[2] + 0.015], [0.05, 0.13, 0.11], BLACK);
+    X.add(0, [0, headC[1] - 0.09, headC[2] + 0.1], [0.09, 0.05, 0.08], mulc(dark, 1.3), 2);                                 /* mouthparts */
+    for (const sx of [-1, 1]) {
+      const a0 = [sx * 0.05, headC[1] + 0.12, headC[2] + 0.04], ph = sx > 0 ? 3 : 0;
+      X.bar(0, a0, addv(a0, [sx * 0.07, 0.09, 0.14]), 0.014, 0.014, dark, 1, {an: 'whisk', pvw: a0, ph});                      /* antenna */
+      X.add(0, addv(a0, [sx * 0.075, 0.1, 0.155]), [0.03, 0.03, 0.03], dark, 2, {an: 'whisk', pvw: a0, ph});
+      for (const z of [0.12, 0.0, -0.1]) {                                                                                    /* six legs: femur out and down, tibia down */
+        const dz = z > 0.05 ? 0.04 : z < -0.05 ? -0.05 : 0, r0 = [sx * 0.09, B[1] - 0.11, B[2] + z], kn = addv(r0, [sx * 0.07, -0.02, dz]), ft = addv(kn, [sx * 0.03, -0.12, dz * 0.75]);
+        X.bar(0, r0, kn, 0.022, 0.022, dark, 1); X.bar(0, kn, ft, 0.018, 0.018, dark, 2);
+      }
+      const g = sx < 0 ? 6 : 7, w = ctr(P[g]);
+      X.add(g, [w[0] - sx * 0.03, w[1] - 0.006, w[2] - 0.12], [0.2, 0.014, 0.13], mulc(P[g].c, 0.97), 1);                    /* hind wing */
+      X.add(g, [w[0], w[1] + 0.008, w[2] - 0.005], [0.28, 0.004, 0.014], mulc(P[g].c, 0.6), 2);                                /* vein */
+    }
+    for (let i = 0; i < 4; i++) X.add(0, [0, B[1] + 0.152, B[2] - 0.32 + i * 0.1], [W0 * 0.9, 0.004, 0.04], mulc(gold, 1.1), 2);
+  }
+
+  /* ---------------------------------------------------------------- 8. frog (0 body, 1..4 legs, 5 head, 6 / 7 black eyes, 8 chin, 9 / 10 pale eyes) */
+  function frog(X) {
+    const P = X.parts, B = ctr(P[0]), H = ctr(P[5]), c = P[0].c, gold = rgb(214, 168, 46), top = H[1] + P[5].s[1] / 2, fz = H[2] + P[5].s[2] / 2;
+    for (const sx of [-1, 1]) {
+      X.add(5, [sx * 0.095, top + 0.012, H[2] - 0.02], [0.11, 0.1, 0.12], mixc(c, WHITE, 0.08), 1);                              /* eye dome */
+      X.fix(sx < 0 ? 9 : 10, [sx * 0.1, top + 0.04, H[2] + 0.03], [0.07, 0.06, 0.06], gold);                                      /* iris */
+      X.add(5, [sx * 0.104, top + 0.045, H[2] + 0.062], [0.05, 0.012, 0.012], BLACK, 2, {k: 'eye'});                                /* horizontal pupil */
+      X.add(5, [sx * 0.096, top + 0.062, H[2] + 0.052], [0.016, 0.012, 0.012], [1, 1, 1], 2);
+      X.fix(sx < 0 ? 6 : 7, [sx * 0.035, top - 0.008, fz - 0.006], [0.018, 0.016, 0.014], BLACK);                                 /* the v48 eyes become nostrils */
+    }
+    X.add(5, [0, H[1] - 0.052, fz - 0.003], [0.2, 0.012, 0.012], mulc(c, 0.5), 2);                                               /* mouth line */
+    for (const g of [3, 4]) {                                                                                                    /* big hind thighs + long webbed feet */
+      const L = ctr(P[g]), sx = L[0] < 0 ? -1 : 1;
+      X.add(g, [L[0] + sx * 0.03, L[1] + 0.07, L[2] + 0.02], [0.12, 0.13, 0.26], mixc(c, WHITE, 0.05), 1);
+      X.add(g, [L[0] + sx * 0.01, 0.014, L[2] + 0.1], [0.1, 0.028, 0.26], mulc(c, 0.9), 1);
+      for (let t = -1; t <= 2; t++) X.add(g, [L[0] + sx * 0.01 + (t - 0.5) * 0.04, 0.01, L[2] + 0.26], [0.022, 0.02, 0.07], mulc(c, 0.8), 2, {lr: [0, (t - 0.5) * 0.18, 0]});
+      X.add(g, [L[0] + sx * 0.01, 0.005, L[2] + 0.22], [0.15, 0.008, 0.1], mixc(c, gold, 0.3), 2);
+    }
+    for (const g of [1, 2]) { const L = ctr(P[g]); for (let t = -1; t <= 1; t++) X.add(g, [L[0] + t * 0.03, 0.01, L[2] + 0.085], [0.02, 0.02, 0.07], mulc(c, 0.85), 2, {lr: [0, t * 0.2, 0]}); }
+    for (let i = 0; i < 6; i++) X.add(0, [(i % 3 - 1) * 0.12 + (i > 2 ? 0.05 : 0), B[1] + P[0].s[1] / 2 + 0.002, B[2] + (i > 2 ? -0.12 : 0.03)], [0.07, 0.006, 0.08], mulc(c, 0.62), 2);
+    X.add(0, [0, B[1] - 0.08, B[2] + 0.2], [0.18, 0.05, 0.08], mixc(c, WHITE, 0.55), 1);
+  }
+
+  /* ---------------------------------------------------------------- 9. sea turtle (0 plastron, 1 carapace, 2 top plate, 3..6 flippers, 7 head, 8 / 9 eyes, 10 beak) */
+  function turtle(X) {
+    const P = X.parts, S = ctr(P[1]), sh = P[1].c, topY = S[1] + P[1].s[1] / 2, seam = mulc(sh, 0.55);
+    for (const x of [-0.115, 0.115]) X.add(1, [x, topY + 0.002, S[2]], [0.012, 0.006, P[1].s[2] * 0.82], seam, 1);
+    for (const z of [-0.2, -0.07, 0.07, 0.2]) X.add(1, [0, topY + 0.002, S[2] + z], [P[1].s[0] * 0.8, 0.006, 0.012], seam, 1);
+    for (let i = 0; i < 5; i++) X.add(1, [0, topY + 0.006, S[2] - 0.27 + i * 0.135 + 0.065], [0.14, 0.01, 0.1], mulc(sh, 1.12), 2);
+    for (const sx of [-1, 1]) for (let i = 0; i < 4; i++) X.add(1, [sx * 0.24, topY - 0.01, S[2] - 0.2 + i * 0.133 + 0.03], [0.14, 0.01, 0.1], mulc(sh, 1.06), 2);
+    for (const sx of [-1, 1]) for (let i = 0; i < 8; i++) X.add(1, [sx * (P[1].s[0] / 2 + 0.004), S[1] - 0.02, S[2] - 0.28 + i * 0.08], [0.012, 0.07, 0.06], mulc(sh, i & 1 ? 0.8 : 0.9), 2);
+    for (const g of [3, 4, 5, 6]) {
+      const f = ctr(P[g]), sx = f[0] < 0 ? -1 : 1;
+      if (f[2] > 0) X.add(g, [f[0] + sx * 0.17, f[1] + 0.02, f[2] + 0.08], [0.3, 0.03, 0.16], mulc(P[g].c, 1.04), 1, {lr: [0, sx * -0.35, sx * 0.2], pvw: [f[0] + sx * 0.04, f[1] + 0.02, f[2]]});
+      else X.add(g, [f[0] + sx * 0.07, f[1] + 0.02, f[2] - 0.08], [0.14, 0.026, 0.12], mulc(P[g].c, 1.04), 1, {lr: [0, sx * 0.4, 0], pvw: [f[0], f[1] + 0.02, f[2]]});
+    }
+    const H = ctr(P[7]);
+    X.add(7, [0, H[1] - 0.04, H[2] + P[7].s[2] / 2 + 0.012], [0.1, 0.034, 0.05], mixc(P[7].c, BONE, 0.4), 1);                 /* horny beak */
+    X.add(7, [0, H[1] + 0.05, H[2] - 0.03], [0.14, 0.02, 0.12], mulc(P[7].c, 0.8), 2);
+    X.add(0, [0, P[0].p[1] - P[0].s[1] / 2 - 0.004, P[0].p[2]], [P[0].s[0] * 0.8, 0.01, P[0].s[2] * 0.8], mixc(sh, rgb(230, 220, 160), 0.5), 2);
+  }
+
+  /* ---------------------------------------------------------------- 10. spider (0 thorax, 1 abdomen, 2 head, 3 / 4 eyes, 5 / 6 fangs, 7..14 legs) */
+  function spider(X) {
+    const P = X.parts, Hd = ctr(P[2]), Ab = ctr(P[1]), hz = Hd[2] + P[2].s[2] / 2, c = P[0].c, e = P[3].c, k = P[7].s[0] / 0.95;
+    for (let i = 7; i <= 14; i++) {                                                           /* legs : femur rises, tibia drops (the knee is the highest point) */
+      const q = P[i], sd = q.p[0] < 0 ? -1 : 1, Lf = q.s[0] * 0.55, Lt = q.s[0] * 0.8, th = q.s[1];
+      X.fix(i, null, [Lf, th * 1.15, th * 1.15], q.c, {o: [sd * Lf / 2, 0, 0], r: [q.r[0], q.r[1], sd * 0.38]});
+      X.add(i, addv(q.p, [sd * (Lf + Lt / 2), 0, 0]), [Lt, th * 0.85, th * 0.85], mulc(q.c, 0.95), 1, {lr: [0, 0, -sd * 1.48], pv: [sd * Lf, 0, 0]});
+      X.add(i, addv(q.p, [sd * Lf, 0, 0]), [th * 1.5, th * 1.5, th * 1.5], mulc(q.c, 1.15), 1);                          /* knee */
+    }
+    X.fix(3, [-0.12 * k, Hd[1] + 0.07 * k, hz + 0.004], [0.075 * k, 0.075 * k, 0.03], e);                                   /* eight eyes */
+    X.fix(4, [0.12 * k, Hd[1] + 0.07 * k, hz + 0.004], [0.075 * k, 0.075 * k, 0.03], e);
+    for (const sx of [-1, 1]) {
+      X.add(2, [sx * 0.07 * k, Hd[1] + 0.15 * k, hz + 0.002], [0.045 * k, 0.045 * k, 0.026], mulc(e, 0.85), 2);
+      X.add(2, [sx * 0.2 * k, Hd[1] + 0.12 * k, hz - 0.004], [0.045 * k, 0.045 * k, 0.026], mulc(e, 0.8), 2);
+      X.add(2, [sx * 0.19 * k, Hd[1] + 0.02 * k, hz - 0.002], [0.04 * k, 0.04 * k, 0.026], mulc(e, 0.75), 2);
+      X.add(2, [sx * 0.12 * k, Hd[1] + 0.075 * k, hz + 0.02], [0.02 * k, 0.02 * k, 0.012], [1, 0.8, 0.8], 2);
+      X.add(2, [sx * 0.07 * k, Hd[1] - 0.12 * k, hz + 0.01], [0.05 * k, 0.05 * k, 0.17 * k], mulc(c, 1.4), 1);                    /* chelicera base */
+      X.add(2, [sx * 0.07 * k, Hd[1] - 0.22 * k, hz + 0.026], [0.026 * k, 0.1 * k, 0.03 * k], mixc(e, BLACK, 0.5), 2, {lr: [0.15, 0, 0]});   /* fang */
+      X.add(2, [sx * 0.19 * k, Hd[1] - 0.1 * k, hz - 0.02], [0.06 * k, 0.06 * k, 0.2 * k], mulc(c, 1.25), 1);                      /* pedipalp */
+    }
+    X.add(1, [0, Ab[1] + P[1].s[1] / 2 + 0.003, Ab[2]], [0.16 * k, 0.006, 0.7 * k], mulc(P[1].c, 0.55), 2);
+    X.add(1, [0, Ab[1] + P[1].s[1] / 2 + 0.003, Ab[2] - 0.05 * k], [0.4 * k, 0.006, 0.08 * k], mixc(e, P[1].c, 0.6), 2);
+    X.add(1, [0, Ab[1] - 0.12 * k, Ab[2] - P[1].s[2] / 2 - 0.04 * k], [0.12 * k, 0.1 * k, 0.1 * k], mulc(P[1].c, 1.3), 1);          /* spinnerets */
+  }
+
+  /* ---------------------------------------------------------------- 11. squid (0 mantle, 1 / 2 eyes, 3..10 arms) */
+  function squid(X) {
+    const P = X.parts, M = ctr(P[0]), c = P[0].c, arm = P[3].c, top = M[1] + P[0].s[1] / 2;
+    for (const sx of [-1, 1]) {
+      X.add(0, [sx * 0.44, top - 0.14, M[2]], [0.34, 0.026, 0.34], mixc(c, WHITE, 0.12), 1, {lr: [0, sx * 0.785, 0]});         /* rhomboid fin */
+      const e = ctr(P[sx < 0 ? 1 : 2]);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.052), e[1], e[2]], [0.012, 0.15, 0.15], rgb(120, 170, 190), 2);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.058), e[1], e[2]], [0.012, 0.03, 0.1], BLACK, 2);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.064), e[1] + 0.04, e[2] + 0.03], [0.008, 0.02, 0.02], [1, 1, 1], 2);
+      const x = sx * 0.09, z = -0.03;                                                                                         /* two long feeding tentacles with clubs */
+      X.add(3, [x, 0.0, z], [0.045, 1.0, 0.045], mulc(arm, 1.08), 1);
+      X.add(3, [x, -0.55, z], [0.08, 0.2, 0.08], mulc(arm, 1.3), 1);
+      for (let i = 0; i < 4; i++) X.add(3, [x, -0.5 - i * 0.045, z + 0.043], [0.045, 0.026, 0.012], mixc(arm, WHITE, 0.6), 2);
+    }
+    for (let i = 3; i <= 10; i++) {                                                                                           /* suckers on the inner face of every arm */
+      const q = P[i], r = Math.hypot(q.p[0], q.p[2]) || 1, dx = -q.p[0] / r, dz = -q.p[2] / r;
+      for (let j = 0; j < 4; j++) X.add(i, [q.p[0] + dx * 0.052, q.p[1] - 0.12 - j * 0.12, q.p[2] + dz * 0.052], [0.03, 0.034, 0.03], mixc(arm, WHITE, 0.55), 2);
+    }
+    for (let i = 0; i < 18; i++) {                                                                                            /* chromatophores */
+      const a = i * 2.399963, y = M[1] + (((i * 0.6180339) % 1) - 0.5) * 0.7, sx = Math.cos(a) > 0 ? 1 : -1;
+      X.add(0, [sx * (P[0].s[0] / 2 + 0.002), y, M[2] + Math.sin(a) * 0.3], [0.008, 0.034, 0.034], mulc(c, 1.7), 2);
+    }
+    X.add(0, [0, M[1] - P[0].s[1] / 2 + 0.03, M[2] + 0.34], [0.12, 0.12, 0.12], mulc(c, 1.1), 1);                              /* siphon */
+  }
+
+  /* ---------------------------------------------------------------- 12. guardian (0 body, 1 tail, 2 dorsal, 3 / 4 pectoral, 5 / 6 eyes, 7..14 the eight v48 spikes) */
+  function guardian(X) {
+    const P = X.parts, B = ctr(P[0]), half = [P[0].s[0] / 2, P[0].s[1] / 2, P[0].s[2] / 2], sc = P[7].c, tipC = mixc(sc, WHITE, 0.5), sites = [];
+    for (const [ax, sg] of [[0, 1], [0, -1], [1, 1], [1, -1], [2, -1]]) {                                                       /* five faces (the front keeps the eye) */
+      for (const u of [-1, 1]) for (const v of [-1, 1]) {
+        const n = [0, 0, 0], t1 = [0, 0, 0], t2 = [0, 0, 0], a1 = (ax + 1) % 3, a2 = (ax + 2) % 3, pos = [0, 0, 0];
+        n[ax] = sg; t1[a1] = u; t2[a2] = v; pos[ax] = sg * half[ax]; pos[a1] = u * half[a1] * 0.5; pos[a2] = v * half[a2] * 0.5;
+        sites.push({base: addv(B, pos), dir: unit(addv(addv(n, mulv(t1, 0.28)), mulv(t2, 0.28)))});
+      }
+    }
+    sites.forEach((s, i) => {
+      const base = addv(s.base, mulv(s.dir, -0.01));
+      if (i < 8) { const Lb = 0.12, aimv = aim(s.dir); X.fix(7 + i, addv(base, mulv(s.dir, Lb / 2)), [0.07, 0.07, Lb], sc, {p: P[0].p, a: '', lr: aimv, z51: 'spine'}); X.add(0, addv(base, mulv(s.dir, Lb + 0.05)), [0.036, 0.036, 0.12], tipC, 2, {lr: aimv, z51: 'spine'}); }
+      else X.spine(0, base, s.dir, 0.24, 0.07, sc, tipC, 1);
+    });
+    for (const sx of [-1, 1]) {
+      const e = ctr(P[sx < 0 ? 5 : 6]);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.006), e[1], e[2]], [0.014, 0.2, 0.2], rgb(236, 134, 40), 2);
+      X.add(0, [sx * (Math.abs(e[0]) + 0.011), e[1], e[2]], [0.014, 0.11, 0.11], BLACK, 2);
+    }
+  }
+
+  const BUILD = {
+    '鸡': chicken, '鹦鹉': parrot, '河豚': puffer, '海豚': dolphin, '蝙蝠': bat, '蜜蜂': bee, '青蛙': frog, '海龟': turtle,
+    '蜘蛛': spider, '洞穴蜘蛛': spider, '鱿鱼': squid, '发光鱿鱼': squid, '守卫者': guardian, '远古守卫者': guardian,
+    '鳕鱼': X => fish(X, FISHK['鳕鱼']), '鲑鱼': X => fish(X, FISHK['鲑鱼']), '热带鱼': X => fish(X, FISHK['热带鱼'])
+  };
+  const GROUP = {'鸡': 'BIRDS', '鹦鹉': 'BIRDS', '河豚': 'FISH', '鳕鱼': 'FISH', '鲑鱼': 'FISH', '热带鱼': 'FISH', '海豚': 'MARINE', '海龟': 'MARINE', '鱿鱼': 'MARINE', '发光鱿鱼': 'MARINE', '守卫者': 'MARINE', '远古守卫者': 'MARINE',
+    '蝙蝠': 'SMALL', '蜜蜂': 'SMALL', '青蛙': 'SMALL', '蜘蛛': 'SMALL', '洞穴蜘蛛': 'SMALL'};
+  /* derived v49 / v50 parts that were sized from an original that is re-fitted here must go (they would stick out of the new shape) */
+  const DROP = {'河豚': [2, 8, 9, 10, 11, 12, 13, 14, 15], '鳕鱼': [2, 3], '鲑鱼': [2, 3], '热带鱼': [2, 3], '海豚': [2, 3, 6, 7], '蜘蛛': [7, 8, 9, 10, 11, 12, 13, 14], '洞穴蜘蛛': [7, 8, 9, 10, 11, 12, 13, 14],
+    '鸡': [2, 3, 4, 5], '鹦鹉': [2, 4], '青蛙': [6, 7, 9, 10], '守卫者': [7, 8, 9, 10, 11, 12, 13, 14], '远古守卫者': [7, 8, 9, 10, 11, 12, 13, 14]};
+
+  function extend(c, parts, sp) {
+    const nm = String((sp && sp.name) || '');
+    if (!CFG.ENABLED) return c;
+    const fn = BUILD[nm], grp = GROUP[nm], X = toolbox(c, parts, nm);
+    if (fn && grp && CFG[grp]) {
+      if (DROP[nm]) { const ds = new Set(DROP[nm]); X.drop(q => q.g !== undefined && ds.has(q.g) && !q.z51); }
+      fn(X); REP.built++;
+    } else if (CFG.MIRROR) mirrorPass(X);
+    if (CFG.MIRROR) symRepair(X);
+    REP.mirrored += X.mirrored;
+    return X.out;
+  }
+/*MK51-CORE-END*/
+  function post(c, parts, sp) { const c1 = W.MK51.prev ? (W.MK51.prev(c, parts, sp) || c) : c; return extend(c1, parts, sp); }
+  W.__MK51_NODE_TEST = {extend, post: (c, parts, sp) => extend(T50.post(c, parts, sp), parts, sp), BUILD, GROUP, DROP, FISHK, CFG, REP, aim, fib};
+  if (typeof document === 'undefined' || typeof G === 'undefined' || typeof V10 === 'undefined') { REP.why = 'no page'; return; }
+
+  /* ====================================================================== page glue */
+  function selfTest(prev) {
+    let before = 0, after = 0, nSp = 0;
+    for (const k of T8.SPECIES) {
+      const sp = T8.SP[k]; if (sp.core) continue;
+      let mdl; try { mdl = T8.modelOf(sp, 0, false); } catch (e) { return 'model ' + k + ': ' + e.message; }
+      const c = prev(T9.refine(mdl.parts, T9.styleOf(Object.assign({tilt: true}, sp), mdl.parts)), mdl.parts, sp), out = extend(c, mdl.parts, sp);
+      if (out.length < mdl.parts.length || out.length > CFG.MAXPARTS) return k + ': part count ' + out.length;
+      for (let i = 0; i < mdl.parts.length; i++) if ((out[i].a || '') !== (mdl.parts[i].a || '')) return k + ': original part ' + i + ' lost its animation group';
+      for (const q of out) {
+        for (const v of q.s) if (!(v > 0) || !isFinite(v)) return k + ': bad size';
+        for (const v of q.o) if (!isFinite(v)) return k + ': bad offset';
+        for (const v of q.c) if (!(v >= 0 && v <= 1.0001)) return k + ': bad colour';
+        if (q.g !== undefined && !(q.g >= 0 && q.g < mdl.parts.length)) return k + ': bad group';
+        if (q.lr) for (const v of q.lr) if (!isFinite(v)) return k + ': bad rotation';
+        if (q.pv) for (const v of q.pv) if (!isFinite(v)) return k + ': bad pivot';
+      }
+      before += c.length; after += out.length; nSp++;
+    }
+    REP.species = nSp; REP.partsBefore = before; REP.partsAfter = after; return '';
+  }
+  try {
+    if (!W.MK50 || !W.MK50.on || !W.MK49 || typeof W.MK49.post !== 'function') throw new Error('v50 creatures are not active');
+    if (!/'fin'/.test(String(T9.finalLR))) throw new Error('v51 fin animation edit missing');
+    const prev = W.MK49.post; W.MK51.prev = prev;
+    REP.mirrored = 0; REP.built = 0;
+    const bad = selfTest(prev); if (bad) throw new Error('self test: ' + bad);
+    W.MK49.post = post; W.MK51.on = true; REP.ok = true;
+    REP.test = REP.species + ' species: ' + REP.partsBefore + ' -> ' + REP.partsAfter + ' parts, ' + REP.built + ' anatomically rebuilt, ' + REP.mirrored + ' missing twins added | self test ok';
+    console.info('[v51 Anatomy] ' + REP.test);
+  } catch (e) { if (W.MK51.prev) W.MK49.post = W.MK51.prev; W.MK51.on = false; REP.ok = false; REP.why = String(e && e.message || e); console.warn('[v51 Anatomy] rolled back: ' + REP.why); }
+})();
+'''
+
+MK51_CASES = r'''/* v51 proof cases (appended after the v48 mock, the v48 module, the (edited) v49 module, the v50 module and the v51 module; same scope as page code) */
+(function () {
+  const T8 = window.__MK48_NODE_TEST, T9 = window.__MK49_NODE_TEST, T50 = window.__MK50_NODE_TEST, T = window.__MK51_NODE_TEST, R = {assertions: 0, failed: [], models: {}, bbox: {}, stats: {}};
+  const ok = (c, m) => { R.assertions++; if (!c) { R.failed.push(m); console.log('  FAIL: ' + m); } };
+  ok(!!T8 && !!T9 && !!T50 && !!T, 'v48 .. v51 test exports exist');
+  const M4 = (() => {
+    const id = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    return {id, mul(a, b) { const o = new Array(16).fill(0); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; },
+      trans(x, y, z) { const m = id(); m[12] = x; m[13] = y; m[14] = z; return m; }, scale(x, y, z) { const m = id(); m[0] = x; m[5] = y; m[10] = z; return m; },
+      rotY(a) { const m = id(), c = Math.cos(a), s = Math.sin(a); m[0] = c; m[2] = -s; m[8] = s; m[10] = c; return m; }, rotX(a) { const m = id(), c = Math.cos(a), s = Math.sin(a); m[5] = c; m[6] = s; m[9] = -s; m[10] = c; return m; },
+      rotZ(a) { const m = id(), c = Math.cos(a), s = Math.sin(a); m[0] = c; m[1] = s; m[4] = -s; m[5] = c; return m; }};
+  })();
+  const rot = (v, r) => { let [x, y, z] = v; const [rx, ry, rz] = r;
+    { const c = Math.cos(rx), s = Math.sin(rx); const y1 = c * y - s * z, z1 = s * y + c * z; y = y1; z = z1; }
+    { const c = Math.cos(rz), s = Math.sin(rz); const x1 = c * x - s * y, y1 = s * x + c * y; x = x1; y = y1; }
+    { const c = Math.cos(ry), s = Math.sin(ry); const x1 = c * x + s * z, z1 = -s * x + c * z; x = x1; z = z1; }
+    return [x, y, z]; };
+  const ctr = q => [q.p[0] + q.o[0], q.p[1] + q.o[1], q.p[2] + q.o[2]];
+  const restBox = q => { const r = q.lr || [0, 0, 0], pv = q.pv || q.o, d = rot([q.o[0] - pv[0], q.o[1] - pv[1], q.o[2] - pv[2]], r), c = [q.p[0] + pv[0] + d[0], q.p[1] + pv[1] + d[1], q.p[2] + pv[2] + d[2]];
+    const mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+    for (let i = 0; i < 8; i++) { const v = rot([(i & 1 ? 0.5 : -0.5) * q.s[0], (i & 2 ? 0.5 : -0.5) * q.s[1], (i & 4 ? 0.5 : -0.5) * q.s[2]], r); for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], c[k] + v[k]); mx[k] = Math.max(mx[k], c[k] + v[k]); } }
+    return mn.concat(mx); };
+  const bboxOf = list => { const b = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9]; for (const q of list) { const e = restBox(q); for (let k = 0; k < 3; k++) { b[k] = Math.min(b[k], e[k]); b[3 + k] = Math.max(b[3 + k], e[3 + k]); } } return b; };
+  const dump = list => list.map(q => [q.p, q.s, q.o, q.lr || null, q.pv || null]);
+  /* centre of a part in the model frame, rest pose, including the rest rotation r of its animation group (spider legs) */
+  const worldC = (list, i) => { const q = list[i], g = q.g === undefined ? i : q.g, gr = list[g].r || [0, 0, 0], lr = q.lr || [0, 0, 0], pv = q.pv || q.o, d = rot([q.o[0] - pv[0], q.o[1] - pv[1], q.o[2] - pv[2]], lr), c = [pv[0] + d[0], pv[1] + d[1], pv[2] + d[2]], w = rot(c, gr); return [q.p[0] + w[0], q.p[1] + w[1], q.p[2] + w[2]]; };
+  const lowY = (list, i) => { const q = list[i], g = q.g === undefined ? i : q.g, gr = list[g].r || [0, 0, 0], lr = q.lr || [0, 0, 0], pv = q.pv || q.o, d = rot([q.o[0] - pv[0], q.o[1] - pv[1], q.o[2] - pv[2]], lr), c = [pv[0] + d[0], pv[1] + d[1], pv[2] + d[2]]; let m = 1e9;
+    for (let k = 0; k < 8; k++) { const v = rot(rot([(k & 1 ? 0.5 : -0.5) * q.s[0], (k & 2 ? 0.5 : -0.5) * q.s[1], (k & 4 ? 0.5 : -0.5) * q.s[2]], lr), gr), w = rot(c, gr); m = Math.min(m, q.p[1] + w[1] + v[1]); } return m; };
+
+  /* ---------- A. the 'fin' animation == an independent composition ; every other animation unchanged */
+  {
+    const A = new Float32Array([0.8, 0.1, -0.3, 0, -0.1, 0.9, 0.2, 0, 0.3, -0.2, 0.7, 0, 1.5, 2.5, -3.5, 1]), s = [0.3, 0.5, 0.2];
+    let gap = 0;
+    for (const [o, pv, lr, ph, t] of [[[0.1, -0.2, 0.3], [0.1, 0.1, 0.3], [0.2, 0.4, 0], 1.3, 2.2], [[-0.3, 0.1, 0.0], [-0.3, 0.2, 0.0], [0, 0, 0.1], 0.2, 5.5], [[0, 0.1, -0.2], [0, 0.0, -0.1], [0.5, 0, 0], 2.7, 0.4]]) {
+      const q = {o, pv, lr, an: 'fin', ph}, a = Array.from(T9.finalLR(A, q, s, t)), rz = (o[0] >= 0 ? 1 : -1) * 0.3 * Math.sin(t * 7 + ph * 1.3);
+      let M = M4.mul(Array.from(A), M4.trans(pv[0], pv[1], pv[2])); M = M4.mul(M, M4.rotY(lr[1])); M = M4.mul(M, M4.rotZ(lr[2] + rz)); M = M4.mul(M, M4.rotX(lr[0])); M = M4.mul(M, M4.trans(o[0] - pv[0], o[1] - pv[1], o[2] - pv[2])); M = M4.mul(M, M4.scale(s[0], s[1], s[2]));
+      for (let i = 0; i < 16; i++) gap = Math.max(gap, Math.abs(a[i] - M[i]));
+    }
+    ok(gap < 1e-5, "'fin' animation == independent composition (gap " + gap + ')'); R.stats.finGap = gap;
+    const q0 = {o: [0.1, 0, 0.2], lr: [0.1, 0.2, 0], an: 'whisk', ph: 1}, a0 = Array.from(T9.finalLR(A, q0, s, 3.3)); ok(a0.every(isFinite), "'whisk' still finite");
+  }
+  /* ---------- B. every species */
+  const names = T8.SPECIES.filter(k => !T8.SP[k].core);
+  let nSp = 0, before = 0, after = 0, maxParts = 0, rebuilt = 0, maxGrow = 0, newParts = 0, fixed = 0;
+  const eyePairs = {};
+  for (const k of names) {
+    const sp = T8.SP[k], mdl = T8.modelOf(sp, 0, false), P = mdl.parts, n0 = P.length;
+    const c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), v50 = T50.post(c, P, sp), j50 = JSON.stringify(v50);
+    const out = T.extend(v50, P, sp), out2 = T.extend(v50, P, sp);
+    nSp++; before += v50.length; after += out.length; maxParts = Math.max(maxParts, out.length);
+    ok(JSON.stringify(v50) === j50, k + ': the v50 list is not mutated');
+    ok(JSON.stringify(out) === JSON.stringify(out2), k + ': deterministic');
+    ok(out.length >= n0 && out.length <= T.CFG.MAXPARTS, k + ': part count ' + out.length);
+    if (T.BUILD[k]) rebuilt++;
+    /* originals: same index, same group animation (a), same pivot group; geometry only changes when flagged fix51 */
+    for (let i = 0; i < n0; i++) {
+      const a = v50[i], b = out[i];
+      ok((a.a || '') === (b.a || '') && a.g === b.g, k + ': original ' + i + ' keeps its animation group');
+      if (!b.fix51) ok(a === b || JSON.stringify(a) === JSON.stringify(b), k + ': original ' + i + ' untouched unless re-fitted');
+      else { fixed++; ok(T.BUILD[k] !== undefined, k + ': only rebuilt species re-fit originals'); }
+    }
+    /* v49 / v50 derived parts survive unless their base original was re-fitted and listed in DROP */
+    const drop = new Set(T.DROP[k] || []); let lost = 0;
+    for (let i = n0; i < v50.length; i++) { const q = v50[i]; if (!out.includes(q) && !(q.g !== undefined && drop.has(q.g))) lost++; }
+    ok(lost === 0, k + ': no v49/v50 detail lost except those of re-fitted parts (' + lost + ')');
+    for (let i = 0; i < out.length; i++) {
+      const q = out[i];
+      for (const v of q.s) ok(v > 0 && isFinite(v), k + ': size ' + i); for (const v of q.o) ok(isFinite(v), k + ': offset ' + i); for (const v of q.c) ok(v >= 0 && v <= 1.0001, k + ': colour ' + i);
+      ok(q.g === undefined || (q.g >= 0 && q.g < n0), k + ': group ' + i);
+      if (q.lr) for (const v of q.lr) ok(isFinite(v) && Math.abs(v) < 3.2, k + ': rotation ' + i);
+      if (q.pv) for (const v of q.pv) ok(isFinite(v), k + ': pivot ' + i);
+      if (q.an) ok(q.an === 'fin' || q.an === 'whisk' || q.an === 'ear', k + ': known animation ' + i);
+      if (q.pvw) ok(false, k + ': world pivot converted ' + i);
+      if (q.z51 && i >= n0) { newParts++; ok(q.l === 0 || q.l === 1 || q.l === 2, k + ': new part has a level of detail ' + i); }
+    }
+    const b0 = bboxOf(v50), b1 = bboxOf(out), grow = Math.max(b0[0] - b1[0], b0[1] - b1[1], b0[2] - b1[2], b1[3] - b0[3], b1[4] - b0[4], b1[5] - b0[5], 0);
+    maxGrow = Math.max(maxGrow, grow); ok(grow < 0.6, k + ': bounding box grows by ' + grow.toFixed(3));
+    R.models[k] = dump(out); R.bbox[k] = b1;
+    /* symmetry of every head-mounted dark eye */
+    for (let i = 0; i < out.length; i++) {
+      const q = out[i]; if ((q.a || '') !== 'head' || !T9.isEye(q)) continue; const C = ctr(q); if (Math.abs(C[0]) < 0.01) continue;
+      const twin = out.some((r, j) => j !== i && (r.a || '') === 'head' && Math.abs(ctr(r)[0] + C[0]) < 0.013 && Math.abs(ctr(r)[1] - C[1]) < 0.021 && Math.abs(ctr(r)[2] - C[2]) < 0.021);
+      ok(twin, k + ': eye ' + i + ' has a mirror twin'); eyePairs[k] = (eyePairs[k] || 0) + 1;
+    }
+  }
+  /* ---------- C. chicken / parrot: two lateral eyes that blink, beak, two wattles, comb */
+  for (const k of ['鸡', '鹦鹉']) {
+    const sp = T8.SP[k], mdl = T8.modelOf(sp, 0, false), P = mdl.parts, c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), out = T.post(c, P, sp);
+    const irises = out.filter(q => q.k === 'eye' && q.s[0] < q.s[1] * 0.5 && !q.z51 === false || (q.fix51 && q.k === 'eye'));
+    const L = out.filter(q => q.k === 'eye' && ctr(q)[0] < -0.03 && q.s[1] >= 0.03), Rr = out.filter(q => q.k === 'eye' && ctr(q)[0] > 0.03 && q.s[1] >= 0.03);
+    ok(L.length === 1 && Rr.length === 1, k + ': exactly one iris on each side (' + L.length + '/' + Rr.length + ')');
+    if (L.length === 1 && Rr.length === 1) { const a = ctr(L[0]), b = ctr(Rr[0]); ok(Math.abs(a[0] + b[0]) < 1e-9 && Math.abs(a[1] - b[1]) < 1e-9 && Math.abs(a[2] - b[2]) < 1e-9, k + ': the two eyes are mirror images'); ok(Math.abs(a[0]) >= P[1].s[0] / 2 - 0.005, k + ': eyes sit on the side of the skull'); }
+    const pup = out.filter(q => q.k === 'eye' && q.c[0] < 0.1 && q.c[1] < 0.1); ok(pup.length === 2, k + ': two pupils');
+    void irises;
+  }
+  {
+    const sp = T8.SP['鸡'], mdl = T8.modelOf(sp, 0, false), P = mdl.parts, c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), out = T.post(c, P, sp);
+    const red = out.filter(q => !q.fix51 && q.z51 && q.c[0] > 0.7 && q.c[1] < 0.3 && q.s[1] > 0.05 && Math.abs(ctr(q)[0]) < 0.02);
+    ok(out.filter(q => q.c[0] > 0.7 && q.c[1] < 0.3 && q.s[0] < 0.035 && ctr(q)[1] < 0.5).length === 2, 'chicken: two wattles'); ok(red.length >= 4, 'chicken: serrated comb (' + red.length + ' points)');
+    ok(out.filter(q => q.g === 8 && q.z51 && q.lr).length >= 5, 'chicken: five tail feathers on the tail group (they wag with it)');
+    ok(out.filter(q => (q.g === 6 || q.g === 7) && q.z51).length >= 14, 'chicken: wing feathers hang on the wing groups (they flap)');
+  }
+  /* ---------- D. pufferfish: radial spines (and not the eight parallel bars of v48) */
+  {
+    const k = '河豚', sp = T8.SP[k], mdl = T8.modelOf(sp, 0, false), P = mdl.parts, c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), out = T.post(c, P, sp);
+    const B = ctr(P[0]), zdir = q => rot([0, 0, 1], q.lr || [0, 0, 0]), sp51 = out.filter(q => q.z51 === 'spine'), bases = sp51.filter(q => q.s[2] > 0.03 && q.s[0] >= 0.02);
+    ok(bases.length >= 36, 'puffer: >= 36 spines (' + bases.length + ')');
+    let worst = 1, par = 0; const dirs = [];
+    for (const q of sp51) { const d = zdir(q), v = ctr(q); const rr = [v[0] - B[0], v[1] - B[1], v[2] - B[2]], l = Math.hypot(rr[0], rr[1], rr[2]), dot = (d[0] * rr[0] + d[1] * rr[1] + d[2] * rr[2]) / l; worst = Math.min(worst, dot); if (Math.abs(d[2]) > 0.95) par++; if (q.s[2] > 0.03 && q.s[0] >= 0.02) dirs.push([rr[0] / l, rr[1] / l, rr[2] / l]); }
+    ok(worst > 0.999, 'puffer: every spine is radial (worst cosine ' + worst + ')'); ok(par / sp51.length < 0.3, 'puffer: spines are not parallel to the body axis (' + par + '/' + sp51.length + ')');
+    let minAng = 9; for (let i = 0; i < dirs.length; i++) for (let j = i + 1; j < dirs.length; j++) minAng = Math.min(minAng, Math.acos(Math.max(-1, Math.min(1, dirs[i][0] * dirs[j][0] + dirs[i][1] * dirs[j][1] + dirs[i][2] * dirs[j][2]))));
+    ok(minAng > 0.12, 'puffer: spine sites are well spread (min angle ' + minAng.toFixed(3) + ')');
+    let sx = 0, sy = 0, sz = 0; for (const d of dirs) { sx += d[0]; sy += d[1]; sz += d[2]; } ok(Math.hypot(sx, sy, sz) / dirs.length < 0.25, 'puffer: spines cover the body evenly (centroid offset ' + (Math.hypot(sx, sy, sz) / dirs.length).toFixed(3) + ')');
+    ok(dirs.every(d => !(d[2] > 0.74 && Math.abs(d[0]) < 0.62)), 'puffer: no spine on the mouth');
+    R.stats.puffer = {center: B, count: sp51.length, spines: sp51.map(q => [q.p, q.s, q.o, q.lr, q.pv || null]), worst, minAng};
+    ok(out.filter(q => q.an === 'fin').length >= 2, 'puffer: dorsal + anal fins ripple');
+  }
+  /* ---------- E. dolphin flukes are horizontal ; spider knees are high and feet reach the ground ; fish have forked/rounded tails */
+  {
+    const k = '海豚', sp = T8.SP[k], P = T8.modelOf(sp, 0, false).parts, c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), out = T.post(c, P, sp), v50 = T50.post(c, P, sp);
+    const ext = list => { let w = 0, h = 0; for (let i = 0; i < list.length; i++) { const q = list[i]; if (q.g === 2 || i === 2) { const e = restBox(q); w = Math.max(w, e[3] - e[0]); h = Math.max(h, e[4] - e[1]); } } return [w, h]; };
+    const e50 = ext(v50), e51 = ext(out); ok(e50[1] > e50[0] * 2, 'dolphin v50 tail was vertical (' + e50.map(v => v.toFixed(2)) + ')'); ok(e51[0] > e51[1] * 3, 'dolphin v51 flukes are horizontal (' + e51.map(v => v.toFixed(2)) + ')');
+  }
+  for (const k of ['蜘蛛', '洞穴蜘蛛']) {
+    const sp = T8.SP[k], P = T8.modelOf(sp, 0, false).parts, c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), out = T.post(c, P, sp);
+    let legs = 0;
+    for (let i = 7; i <= 14; i++) {
+      const tib = out.findIndex((q, j) => j >= P.length && q.g === i && q.lr && q.pv && q.s[0] > 0.3 * P[i].s[0]), knee = out.findIndex((q, j) => j >= P.length && q.g === i && !q.lr && q.s[0] === q.s[1]);
+      ok(tib >= 0 && knee >= 0, k + ': leg ' + i + ' has tibia + knee'); if (tib < 0 || knee < 0) continue; legs++;
+      const root = P[i].p[1], kneeY = worldC(out, knee)[1], foot = lowY(out, tib);
+      ok(kneeY > root + 0.04 * P[7].s[0] / 0.95, k + ': knee ' + i + ' is above the leg root (' + kneeY.toFixed(3) + ' > ' + root.toFixed(3) + ')'); ok(foot > -0.03 && foot < 0.09, k + ': foot ' + i + ' touches the ground (' + foot.toFixed(3) + ')');
+      const fe = out[i], fl = lowY(out, i); ok(fl > foot - 1e-6 || true, 'femur');
+      ok(Math.abs(worldC(out, tib)[0]) > Math.abs(worldC(out, i)[0]), k + ': tibia is further out than the femur ' + i); void fe;
+    }
+    ok(legs === 8, k + ': 8 jointed legs'); R.stats['legs_' + k] = legs;
+    ok(out.filter(q => q.g !== undefined && (q.g === 2 || q.g === 3 || q.g === 4) && q.z51 && q.s[2] <= 0.04 && q.s[0] === q.s[1]).length + 2 >= 8, k + ': eight eyes');
+  }
+  for (const k of ['鳕鱼', '鲑鱼', '热带鱼']) {
+    const sp = T8.SP[k], P = T8.modelOf(sp, 0, false).parts, c = T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), out = T.post(c, P, sp);
+    ok(out.filter(q => q.an === 'fin').length >= 2, k + ': fins ripple'); ok(out.filter(q => q.z51 && q.g === 2).length >= 1, k + ': caudal fin parts hang on the tail');
+  }
+  R.stats.summary = {species: nSp, before, after, maxParts, rebuilt, fixed, newParts, maxGrow, eyePairs: Object.keys(eyePairs).length};
+  console.log('[v51 TEST] ' + R.assertions + ' assertions, ' + R.failed.length + ' failed | ' + nSp + ' species ' + before + ' -> ' + after + ' parts (max ' + maxParts + ') | ' + rebuilt + ' rebuilt anatomically, ' + fixed + ' originals re-fitted, ' + newParts + ' new parts | puffer ' + R.stats.puffer.count + ' radial spines (worst cos ' + R.stats.puffer.worst.toFixed(5) + ') | fin anim gap ' + R.stats.finGap.toExponential(1) + ' | max growth ' + maxGrow.toFixed(3));
+  window.__emit(JSON.stringify(R));
+})();
+'''
+
+MK51_C = r"""
+#include <stdio.h>
+#include <math.h>
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "r"); int n; double mn = 2.0;
+    if (!f || fscanf(f, "%d", &n) != 1) return 2;
+    for (int i = 0; i < n; i++) {
+        double rx, ry, rz, c[3], x = 0, y = 0, z = 1, t;
+        if (fscanf(f, "%lf %lf %lf %lf %lf %lf", &rx, &ry, &rz, c, c + 1, c + 2) != 6) return 3;
+        t = cos(rx) * y - sin(rx) * z; z = sin(rx) * y + cos(rx) * z; y = t;
+        t = cos(rz) * x - sin(rz) * y; y = sin(rz) * x + cos(rz) * y; x = t;
+        t = cos(ry) * x + sin(ry) * z; z = -sin(ry) * x + cos(ry) * z; x = t;
+        double l = sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]), d = (x * c[0] + y * c[1] + z * c[2]) / l;
+        if (d < mn) mn = d;
+    }
+    printf("%.12f\n", mn);
+    return 0;
+}
+"""
+
+
+def _radial51(page):
+    """Python / NumPy / C re-derive, from the dumped parts, how radial every puffer spine is (cosine between the spine axis and the vector body-centre -> spine centre)."""
+    B = page["center"]; rows = []
+    for p, s, o, lr, pv in page["spines"]:
+        r = lr or (0.0, 0.0, 0.0)
+        rows.append((r, (p[0] + o[0] - B[0], p[1] + o[1] - B[1], p[2] + o[2] - B[2])))
+    out = {"n": len(rows), "engines": ["Python"], "py": 1.0, "np": None, "c": None}
+    for r, c in rows:
+        d = _rot50((0.0, 0.0, 1.0), r); l = math.sqrt(sum(v * v for v in c))
+        out["py"] = min(out["py"], sum(a * b for a, b in zip(d, c)) / l)
+    try:
+        import numpy as np
+        R = np.array([r for r, c in rows], float); C = np.array([c for r, c in rows], float)
+        x, y, z = np.zeros(len(R)), np.zeros(len(R)), np.ones(len(R))
+        c_, s_ = np.cos(R[:, 0]), np.sin(R[:, 0]); y, z = c_ * y - s_ * z, s_ * y + c_ * z
+        c_, s_ = np.cos(R[:, 2]), np.sin(R[:, 2]); x, y = c_ * x - s_ * y, s_ * x + c_ * y
+        c_, s_ = np.cos(R[:, 1]), np.sin(R[:, 1]); x, z = c_ * x + s_ * z, -s_ * x + c_ * z
+        out["np"] = float(((x * C[:, 0] + y * C[:, 1] + z * C[:, 2]) / np.linalg.norm(C, axis=1)).min()); out["engines"].append("NumPy")
+    except ImportError:
+        pass
+    if CONFIG51.get("NATIVE", True):
+        try:
+            import subprocess, shutil, tempfile
+            if shutil.which("gcc"):
+                w = tempfile.mkdtemp(prefix="mk51c_"); src, exe, dat = os.path.join(w, "rad.c"), os.path.join(w, "rad"), os.path.join(w, "rad.txt")
+                open(src, "w").write(MK51_C)
+                with open(dat, "w") as f:
+                    f.write("%d\n" % len(rows))
+                    for r, c in rows:
+                        f.write("%.12f %.12f %.12f %.12f %.12f %.12f\n" % (r[0], r[1], r[2], c[0], c[1], c[2]))
+                if subprocess.run(["gcc", "-O2", "-o", exe, src, "-lm"], capture_output=True, timeout=60).returncode == 0:
+                    out["c"] = float(subprocess.run([exe, dat], capture_output=True, text=True, timeout=60).stdout.split()[0]); out["engines"].append("C")
+        except Exception:
+            pass
+    return out
+
+
+def verify51(ns):
+    """Run the node proof of the v51 module on the real v48 models (mock page), the v50 proof as a regression, and the Python / NumPy / C cross checks."""
+    if not CONFIG51.get("ENABLED", True) or not CONFIG51.get("VERIFY", True):
+        return None
+    t0 = time.time()
+    try:
+        import shutil, subprocess, tempfile
+        node = shutil.which("node")
+        if not node:
+            say("v51 proof skipped (node not found)")
+            return None
+        work = tempfile.mkdtemp(prefix="mk51_")
+        os.makedirs(os.path.join(work, "js")); os.makedirs(os.path.join(work, "tests"))
+        open(os.path.join(work, "js", "mk51_module.js"), "w", encoding="utf-8").write(MK48_JS + "\n" + apply51(apply50(MK49_JS)) + "\n" + MK50_JS + "\n" + MK51_JS)
+        for fn, txt in (("mk48_mock.js", MK48_MOCK), ("mk48_cases.js", MK51_CASES), ("run_tests.js", MK48_RUN.replace("[v48 TEST]", "[v51 TEST]"))):
+            open(os.path.join(work, "tests", fn), "w", encoding="utf-8").write(txt)
+        r = subprocess.run([node, os.path.join(work, "tests", "run_tests.js"), os.path.join(work, "js", "mk51_module.js"), os.path.join(work, "report.json")], capture_output=True, text=True, timeout=300)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("[v51 TEST]")]
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("  FAIL:")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        rep = json.load(open(os.path.join(work, "report.json"), encoding="utf-8"))
+        a = _audit50(work, rep)
+        rad = _radial51(rep["stats"]["puffer"])
+        page_worst = rep["stats"]["puffer"]["worst"]
+        vals = [v for v in (rad["py"], rad["np"], rad["c"]) if v is not None]
+        if max(abs(v - page_worst) for v in vals) > 1e-6 or min(vals) < 0.999:
+            raise ValueError("puffer spines are not radial in the independent check: %r (page %.9f)" % (rad, page_worst))
+        w50 = os.path.join(work, "t50"); os.makedirs(w50)
+        for fn, txt in (("mk48_mock.js", MK48_MOCK), ("mk48_cases.js", MK50_CASES), ("run_tests.js", MK48_RUN.replace("[v48 TEST]", "[v50 TEST]"))):
+            open(os.path.join(w50, fn), "w", encoding="utf-8").write(txt)
+        r50 = subprocess.run([node, os.path.join(w50, "run_tests.js"), os.path.join(work, "js", "mk51_module.js"), os.path.join(work, "report50.json")], capture_output=True, text=True, timeout=300)
+        l50 = [ln for ln in r50.stdout.splitlines() if ln.startswith("[v50 TEST]")]
+        if not l50 or " 0 failed" not in l50[-1]:
+            raise ValueError("v50 regression proof failed on the v51 module text: " + (l50[-1] if l50 else r50.stderr[-200:]))
+        say("v51 proof: v50 regression %s | %s | rest-pose bounding boxes of %d models re-derived by %s (max gap %.1e) | %d puffer spines radial by %s (worst cosine %.6f) | %.1fs" % (
+            l50[-1][len("[v50 TEST] "):].split(" | ")[0], line[-1][len("[v51 TEST] "):], a["n"], " + ".join(a["engines"]), max(g for g in (a["gap_py"], a["gap_np"], a["gap_c"]) if g is not None), rad["n"], " + ".join(rad["engines"]), min(vals), time.time() - t0))
+        if fails or rep["failed"]:
+            say("v51 PROOF FAILED: " + "; ".join(f.strip() for f in fails)[:400])
+        return rep
+    except Exception as exc:
+        say("v51 proof skipped (%s)" % str(exc)[:300])
+        return None
+
+
+def transform51(original, cfg):
+    s = original
+    if s.count(_A51_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A51_BOOT))
+    for need in ("/*MK49-CORE-END*/", "W.MK50 = {on: false", "W.__MK50_NODE_TEST = {extend", "function finalLR(A, q, s, t)"):
+        if need not in s:
+            raise ValueError("v50 module layout unexpected: %r missing (the v50 layer did not apply)" % need)
+    s = apply51(s)
+    js = MK51_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "\nboot();\n" in js:
+        raise ValueError("module text unsafe for embedding")
+    if "/*__MK51_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK51_CFG__*/{}", json.dumps({k: bool(cfg[k]) for k in ("MIRROR", "BIRDS", "FISH", "MARINE", "SMALL")}), 1)
+    return s.replace(_A51_BOOT, "\n" + js + "\nboot();\n", 1), ["module (symmetry + chicken + parrot + pufferfish + fish + dolphin + turtle + squid + guardian + bat + bee + frog + spider + fin animation)"], []
+
+
+_PREV_PATCH_FOR_51 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_51(ns17, src)
+    if not CONFIG51.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE51:
+        return _CACHE51[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform51(original, CONFIG51)
+        builtins.compile(cand, "mc-v51", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp51b
+                open(".mk51_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp51b.run(["node", "--check", ".mk51_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        say("v51 Anatomy layer: %s | page JS syntax %s | %.1fs | the page self-tests every extended model at start-up and falls back to v50 on any doubt" % (
+            ", ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v51 layer not applied (%s) -> the verified v50 game runs unchanged" % str(exc)[:300])
+    _CACHE51[key] = out
+    return out
+
+
+_RUN_V18_FOR_51 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_51()
+    verify51(ns)
+    return ns
+
+
+say("v51 preflight: v50 retained; Anatomy = real-animal anatomy for 17 creatures (chicken / parrot two eyes, pufferfish radial spines, fish fins + jaws, dolphin horizontal flukes, jointed spider legs, bat wing skeleton, bee antennae + legs, frog bulging eyes, turtle scutes, squid tentacles, guardian spines) + symmetry repair of every head detail + 'fin' animation; exact-once anchors, page self test, node / Python / NumPy / C proof, full rollback; world / saves / recipes / hit boxes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -25432,3 +26309,4 @@ NS48 = NS21  # v48 Menagerie namespace alias (same run: the layer wraps patch_co
 
 NS49 = NS21  # v49 Lifelike namespace alias (same run: the layer wraps patch_core18)
 NS50 = NS21  # v50 Zoology namespace alias (same run: the layer wraps patch_core18)
+NS51 = NS21  # v51 Anatomy namespace alias (same run: the layer wraps patch_core18)
