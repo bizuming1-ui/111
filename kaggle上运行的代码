@@ -27584,6 +27584,639 @@ def run_v18():
 say("v55 preflight: v54 retained; Seamless = ice above a water cell closes the surface corner (the v39 kernel only knew water above): no slit between ice and water at rafts, ice edges and hole rims; exact-once anchor, node / Python / NumPy / C proof over 614 656 neighbourhoods, page self test, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v56 "Aurora" (Iteration 5.7.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v55 cell above is UNCHANGED, byte for byte (world, saves, controls, multiplayer, recipes, tools, crops, stairs, water, ice, fireworks, icons, 77 creatures, every shader, every proof).
+#  v56 adds ONE rung to the F8 ladder that already exists (v27 Photon -> v28 Cinema):   F8 climbs  ECO > BALANCED > CINEMA > 3A.
+#  Press F8 once from the default rung (CINEMA) and the whole "3A" screen-space stack switches on; press it again and the ladder wraps to ECO as before.
+#    1 real SSAO + colour bounce   : the page already owns a scene DEPTH TEXTURE (v31 Aqua).  v56 reads it in the post shader: view-space position from depth, normal from depth, Alchemy-style ambient
+#                                    obscurance on a golden-angle disc with interleaved-gradient noise, depth range check, and the colour of the occluders bleeds into the crevice (SSDO-lite).
+#    2 camera motion blur          : per-pixel velocity from depth by re-projecting with  previousVP * inverse(VP)  (a 180-degree shutter, clamped, off while standing still).  Alt+F8 switches it off / on.
+#    3 lens                        : sun glow, anamorphic streak and four ghost rings, occluded by the real scene depth (a hill in front of the sun kills the flare).
+#    4 light budget                : 72-block / 4096 px PCSS sun shadow, 256 px atlas, POM, 16x anisotropy, stronger bloom on a discrete GPU; the iGPU guard of v27 keeps the cheap numbers on integrated graphics.
+#    5 smooth                      : an effect-tap governor (AO / blur taps fall 100 % -> 40 % before anything else gives way) sits under the v27 resolution governor; if the frame budget is still missed the
+#                                    v27 governor first drops the 3A look back to CINEMA (not to ECO), exactly like before.
+#  Proof   : the re-projection math (the page's own `mul4 / inv4 / persp4 / view4 / reproj4`, cut out of the generated page) runs in node, Python, NumPy (batched LAPACK inverse) and C (gcc) on 48 random camera
+#            pairs; each engine must re-project a world point from the current NDC into the previous NDC exactly where a direct projection puts it (max |delta| < 1e-6) and the engines must agree with each other.
+#            At start-up the page tests the same rules again (against its own M4), compiles nothing it cannot fall back from, and switches to v55 behaviour (MK56.on = false) on any doubt.
+#  Rollback: every hook is an exact-once anchor; the 3A post shader is a compile-time variant (#ifdef A56) - a driver that refuses it keeps the CINEMA rung (the toast says so).
+#  Switch  : CONFIG56["ENABLED"] = False -> exactly v55.   CONFIG56["AO"] / ["AO_STRENGTH"] / ["BOUNCE"] / ["MB"] / ["FLARE"] tune it.   env MK56_CONFIG='{"ENABLED":false}' does the same.
+#  Languages: Python (loader, anchors, proof) | NumPy / LAPACK (batched inverse) | C (twin) | JavaScript (page module, node proof) | GLSL ES 1.00 (SSAO, blur, flare) | the v18-v55 chain below stays as it is.
+# ======================================================================================================================
+CONFIG56 = {"ENABLED": True, "VERIFY": True, "AO": 1.15, "AO_STRENGTH": 1.0, "BOUNCE": 0.55, "MB": 0.5, "FLARE": 1.0,
+            "TAPS_DEDICATED": 14, "TAPS_IGPU": 8, "MB_TAPS_DEDICATED": 10, "MB_TAPS_IGPU": 6, "SEED": 5656}
+try:
+    CONFIG56.update(json.loads(os.environ.get("MK56_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE56 = {}
+_A56_BOOT = "\nboot();\n"
+
+# ---------------------------------------------------------------------------------- GLSL ES 1.00 : inserted into the post shader (compiled only with  #define A56 1)
+GLSL56_FUNCS = r'''#ifdef A56
+uniform sampler2D uDep56;
+uniform mat4 uA56R;
+uniform vec4 uA56p;
+uniform vec4 uA56a;
+uniform vec4 uA56m;
+uniform vec3 uA56s;
+#ifndef A56_AO_TAPS
+#define A56_AO_TAPS 8
+#endif
+#ifndef A56_MB_TAPS
+#define A56_MB_TAPS 6
+#endif
+float lin56(float d){ float z=d*2.0-1.0; return 2.0*uA56p.z*uA56p.w/(uA56p.w+uA56p.z-z*(uA56p.w-uA56p.z)); }
+vec3 pos56(vec2 q){ float z=lin56(texture2D(uDep56,q).r); return vec3((q*2.0-1.0)*uA56p.xy*z,z); }
+vec3 nrm56(vec2 q, vec3 Pc){
+  vec2 t=uTexel;
+  vec3 pl=pos56(q-vec2(t.x,0.0)), pr=pos56(q+vec2(t.x,0.0)), pd=pos56(q-vec2(0.0,t.y)), pu=pos56(q+vec2(0.0,t.y));
+  vec3 dx=(abs(pr.z-Pc.z)<abs(pl.z-Pc.z))?(pr-Pc):(Pc-pl);
+  vec3 dy=(abs(pu.z-Pc.z)<abs(pd.z-Pc.z))?(pu-Pc):(Pc-pd);
+  vec3 n=normalize(cross(dx,dy)+vec3(1e-7));
+  if(dot(n,Pc)>0.0) n=-n;
+  return n; }
+vec3 a56pre(vec3 col, vec2 uv, vec2 g){
+  if(uTile.z<0.999||uTile.w<0.999) return col;
+  float dC=texture2D(uDep56,uv).r;
+  float ign=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+  /* ---- camera motion blur: velocity = re-projection of this pixel into the previous frame ---- */
+  if(uA56m.x>0.0){
+    vec4 pc=uA56R*vec4(uv*2.0-1.0,dC*2.0-1.0,1.0);
+    if(pc.w>1e-4){
+      vec2 vel=((pc.xy/pc.w)*0.5+0.5-uv)*uA56m.x;
+      float lv=length(vel);
+      if(lv>0.035) { vel*=0.035/lv; lv=0.035; }
+      float px=lv/uTexel.y;
+      if(px>1.2){
+        vec3 acc=vec3(0.0);
+        for(int i=0;i<A56_MB_TAPS;i++){
+          if(float(i)>=uA56m.z) break;
+          float t=(float(i)+ign)/uA56m.z-0.5;
+          acc+=texture2D(uScene,uv+vel*t).rgb; }
+        col=mix(col,acc/uA56m.z,smoothstep(1.2,3.0,px));
+      } } }
+  /* ---- ambient obscurance + colour bounce from the real depth ---- */
+  if(uA56a.y>0.001 && dC<0.99999){
+    vec3 Pc=pos56(uv); vec3 N=nrm56(uv,Pc);
+    float R=uA56a.x;
+    float ruv=min(R/(2.0*uA56p.y*Pc.z),0.09);
+    if(ruv/uTexel.y>2.0){
+      float asp=uA56p.x/uA56p.y;
+      float occ=0.0; vec3 bnc=vec3(0.0); float bw=0.0; float used=0.0;
+      float ang0=ign*6.2831853;
+      for(int i=0;i<A56_AO_TAPS;i++){
+        if(float(i)>=uA56a.w*float(A56_AO_TAPS)) break;
+        float fi=float(i); float s=(fi+0.5)/float(A56_AO_TAPS);
+        float an=fi*2.3999632+ang0; float rr=ruv*(0.10+0.90*sqrt(s));
+        vec2 suv=uv+vec2(cos(an)/asp,sin(an))*rr;
+        used+=1.0;
+        if(suv.x<0.0||suv.x>1.0||suv.y<0.0||suv.y>1.0) continue;
+        vec3 v=pos56(suv)-Pc; float vv=dot(v,v);
+        float rg=1.0-smoothstep(R*0.9,R*1.8,abs(v.z));
+        float o=max(dot(v,N)-0.02,0.0)/(vv+0.02*R*R)*R*rg;
+        occ+=o;
+        if(o>0.0){ bnc+=texture2D(uScene,suv).rgb*o; bw+=o; }
+      }
+      float ao=1.0-clamp(occ/max(used,1.0)*2.0*uA56a.y,0.0,0.92);
+      ao=ao*ao*(1.5-0.5*ao);
+      float lm=dot(col,vec3(0.299,0.587,0.114));
+      ao=mix(ao,1.0,smoothstep(0.6,1.5,lm)*0.45);
+      vec3 bc=bnc/max(bw,1e-4);
+      vec3 tint=clamp(bc/(dot(bc,vec3(0.299,0.587,0.114))+0.04),vec3(0.5),vec3(1.8));
+      col*=mix(vec3(1.0),tint,clamp((1.0-ao)*uA56a.z,0.0,0.5))*ao;
+    } }
+  /* ---- lens: sun glow, anamorphic streak, ghosts - occluded by the scene depth ---- */
+  if(uA56m.y>0.0 && uA56s.z>0.01){
+    vec2 sq=clamp(uA56s.xy,vec2(0.02),vec2(0.98));
+    float vis=0.0;
+    for(int i=0;i<6;i++){ float a=float(i)*1.0471976; vis+=step(0.99999,texture2D(uDep56,sq+vec2(cos(a),sin(a))*0.012).r); }
+    vis/=6.0;
+    if(vis>0.0){
+      vec2 asv=vec2(uA56p.x/uA56p.y,1.0);
+      vec2 d=(uv-uA56s.xy)*asv; float r=length(d);
+      vec3 fl=vec3(1.0,0.84,0.58)*exp(-r*r*700.0)*0.30;
+      fl+=vec3(1.0,0.80,0.55)*exp(-abs(d.y)*110.0)*exp(-abs(d.x)*2.4)*0.14;
+      vec2 axis=vec2(0.5)-uA56s.xy;
+      for(int k=0;k<4;k++){
+        float fk=float(k); vec2 gp=uA56s.xy+axis*(0.45+fk*0.45);
+        float rk=0.035+0.022*fk+0.01*mod(fk,2.0); float dk=length((uv-gp)*asv);
+        float ring=exp(-pow((dk-rk)/(rk*0.35),2.0))*0.5+exp(-dk*dk/(rk*rk)*2.0)*0.22;
+        vec3 tk=mix(vec3(0.55,0.75,1.0),vec3(1.0,0.72,0.45),fract(fk*0.37+0.2));
+        fl+=tk*ring*(0.10-0.012*fk); }
+      col+=min(fl,vec3(2.0))*uA56m.y*uA56s.z*vis;
+    } }
+  return col; }
+#endif
+'''
+
+GLSL56_CALL = r'''#ifdef A56
+ col=a56pre(col,uv,g);
+#endif
+ '''
+
+# ---------------------------------------------------------------------------------- the page module (JavaScript)
+MK56_JS = r'''/* ---- 56_aurora.js : MineKaggle v56 "Aurora" : F8 = ECO > BALANCED > CINEMA > 3A (SSAO + colour bounce + motion blur + lens, scene-depth driven) ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const DATA = /*__DATA56__*/null;
+  const REP = {ok: false, why: '', test: '', features: []};
+  const MK = W.MK56 = {on: false, aaa: false, cur: false, live: false, mb: true, tapq: 1, err: 0, fails: 0, demotions: 0, frames: 0, P: null, prev: null, ema: 0.016, n: 0, report: REP};
+/*MK56-CORE-BEGIN*/
+  function mul4(a, b) { const o = new Float64Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; }
+  function inv4(m) {
+    const a = new Float64Array(32);
+    for (let r = 0; r < 4; r++) { for (let c = 0; c < 4; c++) a[r * 8 + c] = m[c * 4 + r]; a[r * 8 + 4 + r] = 1; }
+    for (let i = 0; i < 4; i++) {
+      let p = i, best = Math.abs(a[i * 8 + i]);
+      for (let r = i + 1; r < 4; r++) { const v = Math.abs(a[r * 8 + i]); if (v > best) { best = v; p = r; } }
+      if (best < 1e-300) return null;
+      if (p !== i) for (let c = 0; c < 8; c++) { const t = a[i * 8 + c]; a[i * 8 + c] = a[p * 8 + c]; a[p * 8 + c] = t; }
+      const d = 1 / a[i * 8 + i]; for (let c = 0; c < 8; c++) a[i * 8 + c] *= d;
+      for (let r = 0; r < 4; r++) { if (r === i) continue; const f = a[r * 8 + i]; if (f !== 0) for (let c = 0; c < 8; c++) a[r * 8 + c] -= f * a[i * 8 + c]; }
+    }
+    const o = new Float64Array(16); for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) o[c * 4 + r] = a[r * 8 + 4 + c];
+    return o;
+  }
+  function persp4(fov, asp, n, f) { const t = 1 / Math.tan(fov / 2), o = new Float64Array(16); o[0] = t / asp; o[5] = t; o[10] = (f + n) / (n - f); o[11] = -1; o[14] = 2 * f * n / (n - f); return o; }
+  function view4(e, f, r, u) { const m = new Float64Array(16); m[0] = r[0]; m[4] = r[1]; m[8] = r[2]; m[1] = u[0]; m[5] = u[1]; m[9] = u[2]; m[2] = -f[0]; m[6] = -f[1]; m[10] = -f[2]; m[15] = 1; m[12] = -(r[0] * e[0] + r[1] * e[1] + r[2] * e[2]); m[13] = -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2]); m[14] = f[0] * e[0] + f[1] * e[1] + f[2] * e[2]; return m; }
+  function reproj4(prev, cur) { const ic = inv4(cur); return ic ? mul4(prev, ic) : null; }
+  function ndcOf(m, p) { const x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14], w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15]; return [x / w, y / w, z / w, w]; }
+  function viaReproj(R, n) { const x = R[0] * n[0] + R[4] * n[1] + R[8] * n[2] + R[12], y = R[1] * n[0] + R[5] * n[1] + R[9] * n[2] + R[13], w = R[3] * n[0] + R[7] * n[1] + R[11] * n[2] + R[15]; return [x / w, y / w, w]; }
+/*MK56-CORE-END*/
+  const store = {get: k => { try { return W.localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { W.localStorage.setItem(k, v); } catch (e) { /* private mode */ } }};
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2600); } catch (e) { /* HUD not ready */ } };
+  MK.core = {mul4, inv4, persp4, view4, reproj4, ndcOf, viaReproj};
+
+  /* ---------------- hooks called by the exact-once anchors ---------------- */
+  const hasDepth = r => !!(r && r.postOn && r.scene && r.scene.dt && r.scene.fbW);
+  MK.fail = function (e, where) {
+    MK.err++; if (MK.err < 4) console.warn('[v56 Aurora] ' + (where || '') + ' error', e);
+    if (MK.err >= 3 && MK.on) {
+      MK.on = false; MK.aaa = false; MK.cur = false; REP.why = 'runtime errors -> v55 behaviour';
+      toast('⚠️ 3A 特效出错，已回到 Cinema 电影级', 3200);
+      try { setTimeout(() => { if (W.MK27 && MK27.api && MK27.api.setTier) MK27.api.setTier(2, true); }, 30); } catch (e2) { /* ignore */ }
+    }
+  };
+  /* F8 inside the ladder: Cinema -> 3A ; 3A -> (default: wraps to ECO) */
+  MK.f8 = function (P, apply, toastF, n) {
+    MK.P = P;
+    if (P.tier === 2 && !MK.aaa) {
+      if (!hasDepth(typeof G !== 'undefined' ? G.renderer : null)) { toast('此显卡没有深度纹理，3A 特效集不可用，保持 Cinema', 2600); return false; }
+      MK.aaa = true;
+      toast('🌟 切换到 3A 大作画质 …', 900);
+      setTimeout(() => { P.want = 2; apply(2, false); }, 30);
+      return true;
+    }
+    MK.aaa = false;
+    return false;
+  };
+  /* the quality record of the 3A rung (only rung 2 carries it) */
+  MK.q = function (q, t, r) {
+    if (!(MK.aaa && t === 2)) return q;
+    const ig = !!(MK.P && MK.P.igpu), o = Object.assign({}, q);
+    o.name = '3A 大作 · Aurora';
+    o.shE = ig ? 56 : 72; o.shRes = ig ? 2048 : 4096; o.cell = ig ? 128 : 256; o.pom = 1; o.bump = 1; o.hdr = true; o.aniso = 16; o.grade = 1; o.bev = 1;
+    o.sharp = Math.max(q.sharp || 0, ig ? 0.7 : 0.78);
+    o.scale = Math.max(q.min || 0.6, q.scale * (ig ? 0.9 : 0.95));
+    return o;
+  };
+  MK.defs = function () {
+    const ig = !!(MK.P && MK.P.igpu);
+    return '#define A56 1\n#define A56_AO_TAPS ' + (ig ? DATA.tapsIgpu : DATA.tapsHi) + '\n#define A56_MB_TAPS ' + (ig ? DATA.mbIgpu : DATA.mbHi) + '\n#ifdef P27_AO\n#undef P27_AO\n#define P27_AO 0.55\n#endif\n';
+  };
+  /* build the post program with the A56 variant; any compile failure leaves the CINEMA program in place */
+  MK.post = function (r, t, fn) {
+    MK.cur = !!(MK.aaa && t === 2 && hasDepth(r));
+    if (!MK.cur) return fn();
+    const own = Object.prototype.hasOwnProperty.call(r, 'prog'), orig = r.prog, defs = MK.defs();
+    r.prog = function (vs, fs, attrs, d) {
+      if (typeof fs === 'string' && fs.indexOf('A56_AO_TAPS') >= 0) { const p = orig.call(this, vs, fs, attrs, (d || '') + defs); p.a56 = true; return p; }
+      return orig.call(this, vs, fs, attrs, d);
+    };
+    try { return fn(); } finally { if (own) r.prog = orig; else delete r.prog; }
+  };
+  MK.applied = function (r, t, prog, apply, quiet) {
+    if (MK.aaa && t === 2) {
+      const ok = !!(prog && prog.a56 && r.pPost === prog);
+      MK.live = ok;
+      if (ok) { MK.prev = null; MK.tapq = 1; if (!quiet) setTimeout(() => toast('🌟 3A 大作画质 · SSAO + 色彩反弹 + 运动模糊' + (MK.mb ? '' : '(关)') + ' + 镜头光 + 4K 阴影\n(F8 下一档 · Alt+F8 运动模糊)', 3600), 60); }
+      else { MK.aaa = false; MK.fails++; toast('⚠️ 此显卡不接受 3A 后期着色器，保持 Cinema 电影级', 3200); setTimeout(() => apply(2, true), 40); }
+    } else MK.live = false;
+  };
+  MK.demote = function () { if (MK.aaa) { MK.aaa = false; MK.demotions++; MK.live = false; return true; } return false; };
+  MK.frameStart = function (r) {
+    const gl = r.gl; gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, r.dummy); gl.activeTexture(gl.TEXTURE0);   /* the depth texture never stays bound while the scene target is drawn */
+  };
+  MK.bind = function (r, gl, p, sc, vp, sp, sunI, fr, tile, bloom) {
+    if (!p.a56) return;
+    const U = p.u; if (!U.uA56a) return;
+    if (tile || !sc || !sc.dt || !MK.cur) { gl.uniform4f(U.uA56a, 1, 0, 0, 1); gl.uniform4f(U.uA56m, 0, 0, 1, 0); gl.uniform3f(U.uA56s, 0.5, 0.5, 0); return; }
+    const cam = fr.cam, asp = r.canvas.width / r.canvas.height, th = Math.tan(cam.fov / 2);
+    /* effect-tap governor: taps fall to 40 % before the v27 governor has to touch the resolution */
+    const dt = Math.min(0.1, fr.dt || 0.016); MK.ema += (dt - MK.ema) * 0.03; MK.n++;
+    if ((MK.n % 90) === 0 && MK.P) {
+      const budget = 1 / (MK.P.cap > 0 ? MK.P.cap : Math.min(120, r.hz || 60)), ig = !!MK.P.igpu;
+      if (MK.ema > budget * 1.18 && MK.tapq > 0.4) MK.tapq = Math.max(0.4, MK.tapq - 0.15);
+      else if (MK.ema < budget * 0.82 && MK.tapq < 1) MK.tapq = Math.min(1, MK.tapq + 0.05);
+      void ig;
+    }
+    const ig2 = !!(MK.P && MK.P.igpu), mbTaps = ig2 ? DATA.mbIgpu : DATA.mbHi;
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, sc.dt); gl.uniform1i(U.uDep56, 4); gl.activeTexture(gl.TEXTURE0);
+    gl.uniform4f(U.uA56p, th * asp, th, 0.06, 700);
+    gl.uniform4f(U.uA56a, DATA.ao, DATA.aoStrength, DATA.bounce, MK.tapq);
+    /* velocity: previous VP * inverse(current VP); a camera cut (teleport / respawn) re-seeds it */
+    let R = null; const cur = Float64Array.from(vp);
+    if (MK.prev && MK.mb) {
+      const j = Math.abs(cur[12] - MK.prev[12]) + Math.abs(cur[13] - MK.prev[13]) + Math.abs(cur[14] - MK.prev[14]);
+      if (j < 40) R = reproj4(MK.prev, cur);
+    }
+    MK.prev = cur;
+    if (!R) R = Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+    gl.uniformMatrix4fv(U.uA56R, false, Float32Array.from(R));
+    const mbOn = MK.mb && !fr.under ? DATA.mb : 0;
+    gl.uniform4f(U.uA56m, mbOn, fr.under ? 0 : DATA.flare, Math.max(3, Math.round(mbTaps * (0.5 + 0.5 * MK.tapq))), 0);
+    /* sun on screen (same formula as the ray pass) */
+    let ux = 0.5, uy = 0.5, st = 0;
+    const sx = cam.x + sp.sun[0] * 400, sy = cam.y + sp.sun[1] * 400, sz = cam.z + sp.sun[2] * 400;
+    const cx = vp[0] * sx + vp[4] * sy + vp[8] * sz + vp[12], cy = vp[1] * sx + vp[5] * sy + vp[9] * sz + vp[13], cw = vp[3] * sx + vp[7] * sy + vp[11] * sz + vp[15];
+    if (cw > 0.1) { const nx = cx / cw, ny = cy / cw; ux = nx * 0.5 + 0.5; uy = ny * 0.5 + 0.5; st = sunI * Math.max(0, Math.min(1, (1.7 - Math.max(Math.abs(nx), Math.abs(ny))) / 0.7)) * (1 - Math.min(1, sp.dusk) * 0.3); }
+    gl.uniform3f(U.uA56s, ux, uy, fr.under ? 0 : st);
+    if (bloom) { gl.uniform1f(U.uBloomI, 0.62); gl.uniform1f(U.uBloom2I, r.hdr ? 0.42 : 0.26); }
+    MK.frames++;
+  };
+
+  /* Alt+F8 : motion blur on / off (the F8 handler of v27 ignores Alt through one anchor) */
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F8' || !e.altKey || e.ctrlKey || e.shiftKey || !MK.on) return;
+    e.preventDefault(); e.stopPropagation();
+    MK.mb = !MK.mb; store.set('mk56.mb', MK.mb ? '1' : '0'); MK.prev = null;
+    toast(MK.mb ? '🎞 运动模糊：开（Alt+F8 关闭）' : '🎞 运动模糊：关（Alt+F8 开启）', 1800);
+  }, true);
+
+  function selfTest() {
+    if (!W.MK27 || !MK27.photon || !MK27.api) return 'the v27 F8 ladder is missing';
+    if (typeof M4 === 'undefined' || typeof QUALITY === 'undefined' || typeof FS_POST !== 'string' || typeof VS_POST !== 'string') return 'core symbols missing';
+    if (FS_POST.indexOf('A56_AO_TAPS') < 0 || FS_POST.indexOf('a56pre') < 0) return 'post shader carries no A56 code';
+    const near = (a, b, e) => Math.abs(a - b) <= e;
+    const fov = 1.1, asp = 16 / 9, e = [3.5, 40.25, -7.75], yaw = 0.7, pit = -0.25;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pit), sp = Math.sin(pit);
+    const f = [-sy * cp, sp, -cy * cp], r = [cy, 0, -sy], u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    const A = persp4(fov, asp, 0.06, 700), B = M4.persp(fov, asp, 0.06, 700);
+    for (let i = 0; i < 16; i++) if (!near(A[i], B[i], 1e-3 * Math.max(1, Math.abs(B[i])))) return 'persp4 differs from M4.persp at ' + i;
+    const V = view4(e, f, r, u), V2 = M4.view(e, f, r, u);
+    for (let i = 0; i < 16; i++) if (!near(V[i], V2[i], 1e-5)) return 'view4 differs from M4.view at ' + i;
+    const vp = mul4(A, V), vp2 = M4.mul(B, V2);
+    for (let i = 0; i < 16; i++) if (!near(vp[i], vp2[i], 1e-2 * Math.max(1, Math.abs(vp2[i])))) return 'mul4 differs from M4.mul at ' + i;
+    const iv = inv4(vp); if (!iv) return 'inverse failed';
+    const I = mul4(iv, vp); for (let c = 0; c < 4; c++) for (let q = 0; q < 4; q++) if (!near(I[c * 4 + q], c === q ? 1 : 0, 1e-8)) return 'inverse(VP) * VP is not the identity';
+    const R0 = reproj4(vp, vp); for (let c = 0; c < 4; c++) for (let q = 0; q < 4; q++) if (!near(R0[c * 4 + q], c === q ? 1 : 0, 1e-8)) return 'a still camera has a velocity';
+    const e2 = [e[0] + 0.3, e[1], e[2] - 0.2], V3 = view4(e2, f, r, u), vp3 = mul4(A, V3);
+    const X = [e[0] + f[0] * 12 + r[0] * 2, e[1] + f[1] * 12 + 1, e[2] + f[2] * 12 + r[2] * 2];
+    const n = ndcOf(vp, X), via = viaReproj(reproj4(vp3, vp), n), dir = ndcOf(vp3, X);
+    if (!near(via[0], dir[0], 1e-9) || !near(via[1], dir[1], 1e-9)) return 'a re-projected point misses the direct projection';
+    if (Math.abs(via[0] - n[0]) < 1e-6 && Math.abs(via[1] - n[1]) < 1e-6) return 'a moved camera produced no velocity';
+    return '';
+  }
+  try {
+    if (!DATA) throw new Error('no data');
+    MK.mb = store.get('mk56.mb') !== '0';
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    MK.on = true; REP.ok = true;
+    REP.features = ['F8 rung 3A (Cinema > 3A > ECO)', 'SSAO + colour bounce (depth texture)', 'camera motion blur (Alt+F8)', 'lens glow / streak / ghosts (depth occluded)', 'effect-tap governor'];
+    console.info('[v56 Aurora] F8 = ECO > BALANCED > CINEMA > 3A | ' + REP.features.join(' | ') + ' | self test ok');
+    setTimeout(() => toast('🌟 按 F8 开启 3A 大作画质（SSAO · 色彩反弹 · 运动模糊 · 镜头光 · 4K 阴影） · Alt+F8 运动模糊', 5200), 9000);
+  } catch (e) { MK.on = false; REP.why = String(e && e.message || e); console.warn('[v56 Aurora] self test failed -> v55 behaviour: ' + REP.why); }
+})();
+'''
+
+# ---------------------------------------------------------------------------------- exact-once anchors (each text must occur exactly once in the v55 page)
+_ANCH56 = [
+    ("post shader: A56 functions before main()",
+     "void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;",
+     GLSL56_FUNCS + "void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;"),
+    ("post shader: A56 call before the ray / bloom add",
+     "if(uRays>0.5) col+=texture2D(uRaysT,g).rgb;",
+     "\n" + GLSL56_CALL + "if(uRays>0.5) col+=texture2D(uRaysT,g).rgb;"),
+    ("renderer: bind the A56 uniforms after the post uniforms",
+     "gl.uniform1f(P.uGrade, this.grade); gl.uniform1f(P.uNight, sp.night); gl.uniform1f(P.uSharp, this.sharp);",
+     "gl.uniform1f(P.uGrade, this.grade); gl.uniform1f(P.uNight, sp.night); gl.uniform1f(P.uSharp, this.sharp);\n"
+     "    if (window.MK56 && MK56.on) { try { MK56.bind(this, gl, p, sc, vp, sp, sunI, fr, tile, bloom); } catch (e56) { MK56.fail(e56, 'bind'); } }"),
+    ("renderer: depth texture unit is clean at the start of a frame",
+     "const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize();",
+     "if (window.MK56 && MK56.on) { try { MK56.frameStart(this); } catch (e56) { MK56.fail(e56, 'frame'); } }\n    const gl = this.gl, w = this.w, cam = fr.cam; if (!tile) { this.resize();"),
+    ("v27 F8: Alt+F8 is not a rung change",
+     "if (e.code !== 'F8' || e.ctrlKey || typeof G === 'undefined' || !G.renderer || !P.ready) return;",
+     "if (e.code !== 'F8' || e.ctrlKey || (e.altKey && window.MK56 && MK56.on) || typeof G === 'undefined' || !G.renderer || !P.ready) return;"),
+    ("v27 F8: Cinema -> 3A",
+     "const next = (P.tier + 1) % tiers.length;",
+     "if (window.MK56 && MK56.on && MK56.f8(P, apply, toast, tiers.length)) return;\n        const next = (P.tier + 1) % tiers.length;"),
+    ("v27 apply: 3A quality record",
+     "const q = mkQ(t, pct);",
+     "const q = (window.MK56 && MK56.on) ? MK56.q(mkQ(t, pct), t, r) : mkQ(t, pct);"),
+    ("v27 postFor: separate cache key for the 3A variant",
+     "if (progs[tr.key]) return progs[tr.key];",
+     "const pk56 = tr.key + ((window.MK56 && MK56.on && MK56.cur) ? '+a56' : ''); if (progs[pk56]) return progs[pk56];"),
+    ("v27 postFor: store under that key",
+     "return progs[tr.key] = pr28 || r.prog(POST_VS, POST_FS, ['aP'], d); }",
+     "return progs[pk56] = pr28 || r.prog(POST_VS, POST_FS, ['aP'], d); }"),
+    ("v27 apply: build the post program through the 3A wrapper",
+     "prog = postFor(r, t);",
+     "prog = (window.MK56 && MK56.on) ? MK56.post(r, t, () => postFor(r, t)) : postFor(r, t);"),
+    ("v27 apply: tell Aurora which program is live",
+     "store.set('mk27.tier', tiers[t].key);",
+     "store.set('mk27.tier', tiers[t].key);\n          if (window.MK56 && MK56.on) { try { MK56.applied(r, t, prog, apply, quiet); } catch (e56) { MK56.fail(e56, 'applied'); } }"),
+    ("v27 governor: 3A steps down to CINEMA first",
+     "const t = P.tier - 1; toast('\U0001F6E1",
+     "const t = (window.MK56 && MK56.on && MK56.demote()) ? P.tier : P.tier - 1; toast('\U0001F6E1"),
+]
+
+
+def transform56(s, cfg):
+    parts = []
+    for name, a, b in _ANCH56:
+        if s.count(a) != 1:
+            raise ValueError("v56 anchor '%s' found %d times (need exactly 1)" % (name, s.count(a)))
+    for name, a, b in _ANCH56:
+        s = s.replace(a, b, 1)
+        parts.append(name)
+    if s.count(_A56_BOOT) != 1:
+        raise ValueError("boot anchor found %d times" % s.count(_A56_BOOT))
+    data = {"ao": float(cfg.get("AO", 1.15)), "aoStrength": float(cfg.get("AO_STRENGTH", 1.0)), "bounce": float(cfg.get("BOUNCE", 0.55)),
+            "mb": float(cfg.get("MB", 0.5)), "flare": float(cfg.get("FLARE", 1.0)),
+            "tapsHi": int(cfg.get("TAPS_DEDICATED", 14)), "tapsIgpu": int(cfg.get("TAPS_IGPU", 8)),
+            "mbHi": int(cfg.get("MB_TAPS_DEDICATED", 10)), "mbIgpu": int(cfg.get("MB_TAPS_IGPU", 6))}
+    js = MK56_JS.replace("/*__DATA56__*/null", json.dumps(data, separators=(",", ":")), 1)
+    return s.replace(_A56_BOOT, "\n" + js + "\nboot();\n", 1), parts
+
+
+_PREV_PATCH_FOR_56 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_56(ns17, src)
+    if not CONFIG56.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE56:
+        return _CACHE56[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts = transform56(original, CONFIG56)
+        builtins.compile(cand, "mc-v56", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v56 Aurora layer: %d exact-once anchors | F8 = ECO > BALANCED > CINEMA > 3A (SSAO + colour bounce + motion blur + lens + 4K shadow) | page JS syntax %s | %.1fs | the page self-tests at start-up and falls back to v55 on any doubt" % (
+            len(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v56 layer not applied (%s) -> the verified v55 game runs unchanged" % str(exc)[:300])
+    _CACHE56[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- proof: node (the page's own math) == Python == NumPy == C
+def _cases56(n, seed):
+    s = [seed & 0xFFFFFFFF]
+
+    def rnd():
+        s[0] = (s[0] * 1664525 + 1013904223) & 0xFFFFFFFF
+        return s[0] / 4294967296.0
+
+    def basis(yaw, pit):
+        cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pit), math.sin(pit)
+        f = [-sy * cp, sp, -cy * cp]
+        r = [cy, 0.0, -sy]
+        u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]]
+        return f, r, u
+
+    cases = []
+    while len(cases) < n:
+        fov, asp = 0.9 + rnd() * 0.9, 1.2 + rnd() * 1.0
+        yaw, pit = rnd() * 6.283, (rnd() - 0.5) * 2.0
+        e = [rnd() * 200 - 100, rnd() * 80 + 10, rnd() * 200 - 100]
+        yaw2, pit2 = yaw + (rnd() - 0.5) * 0.25, pit + (rnd() - 0.5) * 0.12
+        e2 = [e[0] + (rnd() - 0.5) * 3, e[1] + (rnd() - 0.5) * 2, e[2] + (rnd() - 0.5) * 3]
+        f, r, u = basis(yaw, pit)
+        d = 3 + rnd() * 60
+        a, b = (rnd() - 0.5) * d * 0.8, (rnd() - 0.5) * d * 0.6
+        x = [e[i] + f[i] * d + r[i] * a + u[i] * b for i in range(3)]
+        cases.append([fov, asp, yaw, pit, e[0], e[1], e[2], yaw2, pit2, e2[0], e2[1], e2[2], x[0], x[1], x[2]])
+    return cases, basis
+
+
+def _py_inv56(m):
+    a = [[m[c * 4 + r] for c in range(4)] + [1.0 if r == k else 0.0 for k in range(4)] for r in range(4)]
+    for i in range(4):
+        p = max(range(i, 4), key=lambda r: abs(a[r][i]))
+        a[i], a[p] = a[p], a[i]
+        d = 1.0 / a[i][i]
+        a[i] = [v * d for v in a[i]]
+        for r in range(4):
+            if r != i:
+                f = a[r][i]
+                a[r] = [a[r][c] - f * a[i][c] for c in range(8)]
+    return [a[r][4 + c] for c in range(4) for r in range(4)]
+
+
+def _py_mul56(a, b):
+    return [sum(a[k * 4 + r] * b[c * 4 + k] for k in range(4)) for c in range(4) for r in range(4)]
+
+
+def _py_vp56(fov, asp, yaw, pit, e, basis):
+    t = 1.0 / math.tan(fov / 2.0)
+    n, fa = 0.06, 700.0
+    P = [0.0] * 16
+    P[0], P[5], P[10], P[11], P[14] = t / asp, t, (fa + n) / (n - fa), -1.0, 2 * fa * n / (n - fa)
+    f, r, u = basis(yaw, pit)
+    V = [0.0] * 16
+    V[0], V[4], V[8], V[1], V[5], V[9], V[2], V[6], V[10], V[15] = r[0], r[1], r[2], u[0], u[1], u[2], -f[0], -f[1], -f[2], 1.0
+    V[12] = -(r[0] * e[0] + r[1] * e[1] + r[2] * e[2])
+    V[13] = -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2])
+    V[14] = f[0] * e[0] + f[1] * e[1] + f[2] * e[2]
+    return _py_mul56(P, V)
+
+
+def _py_ndc56(m, p):
+    x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]
+    y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]
+    z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]
+    w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15]
+    return x / w, y / w, z / w, w
+
+
+def _py_case56(c, basis):
+    cur = _py_vp56(c[0], c[1], c[2], c[3], c[4:7], basis)
+    prv = _py_vp56(c[0], c[1], c[7], c[8], c[9:12], basis)
+    X = c[12:15]
+    nc, npv = _py_ndc56(cur, X), _py_ndc56(prv, X)
+    R = _py_mul56(prv, _py_inv56(cur))
+    x = R[0] * nc[0] + R[4] * nc[1] + R[8] * nc[2] + R[12]
+    y = R[1] * nc[0] + R[5] * nc[1] + R[9] * nc[2] + R[13]
+    w = R[3] * nc[0] + R[7] * nc[1] + R[11] * nc[2] + R[15]
+    return (x / w, y / w), (npv[0], npv[1]), (nc[3], npv[3], nc[0], nc[1])
+
+
+C56_SOURCE = r'''/* reproj56.c : the v56 re-projection twin.  stdin: n, then n x 15 doubles.  stdout: n lines  via_x via_y  */
+#include <stdio.h>
+#include <math.h>
+static void mul(const double*a,const double*b,double*o){for(int c=0;c<4;c++)for(int r=0;r<4;r++){double s=0;for(int k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}}
+static int inv(const double*m,double*o){double a[4][8];for(int r=0;r<4;r++){for(int c=0;c<4;c++)a[r][c]=m[c*4+r];for(int c=0;c<4;c++)a[r][4+c]=(r==c);}
+ for(int i=0;i<4;i++){int p=i;double best=fabs(a[i][i]);for(int r=i+1;r<4;r++){double v=fabs(a[r][i]);if(v>best){best=v;p=r;}}
+  if(best<1e-300)return 0;if(p!=i)for(int c=0;c<8;c++){double t=a[i][c];a[i][c]=a[p][c];a[p][c]=t;}
+  double d=1.0/a[i][i];for(int c=0;c<8;c++)a[i][c]*=d;
+  for(int r=0;r<4;r++){if(r==i)continue;double f=a[r][i];if(f!=0.0)for(int c=0;c<8;c++)a[r][c]-=f*a[i][c];}}
+ for(int r=0;r<4;r++)for(int c=0;c<4;c++)o[c*4+r]=a[r][4+c];return 1;}
+static void vp(double fov,double asp,double yaw,double pit,const double*e,double*o){
+ double t=1.0/tan(fov/2.0),n=0.06,fa=700.0,P[16]={0},V[16]={0};
+ P[0]=t/asp;P[5]=t;P[10]=(fa+n)/(n-fa);P[11]=-1.0;P[14]=2*fa*n/(n-fa);
+ double cy=cos(yaw),sy=sin(yaw),cp=cos(pit),sp=sin(pit);
+ double f[3]={-sy*cp,sp,-cy*cp},r[3]={cy,0.0,-sy};
+ double u[3]={r[1]*f[2]-r[2]*f[1],r[2]*f[0]-r[0]*f[2],r[0]*f[1]-r[1]*f[0]};
+ V[0]=r[0];V[4]=r[1];V[8]=r[2];V[1]=u[0];V[5]=u[1];V[9]=u[2];V[2]=-f[0];V[6]=-f[1];V[10]=-f[2];V[15]=1.0;
+ V[12]=-(r[0]*e[0]+r[1]*e[1]+r[2]*e[2]);V[13]=-(u[0]*e[0]+u[1]*e[1]+u[2]*e[2]);V[14]=f[0]*e[0]+f[1]*e[1]+f[2]*e[2];
+ mul(P,V,o);}
+static void ndc(const double*m,const double*p,double*o){
+ double x=m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],y=m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],z=m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14],w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];
+ o[0]=x/w;o[1]=y/w;o[2]=z/w;o[3]=w;}
+int main(void){int n;if(scanf("%d",&n)!=1)return 1;
+ for(int i=0;i<n;i++){double c[15];for(int k=0;k<15;k++)if(scanf("%lf",&c[k])!=1)return 1;
+  double cur[16],prv[16],ic[16],R[16],nc[4],e1[3]={c[4],c[5],c[6]},e2[3]={c[9],c[10],c[11]},X[3]={c[12],c[13],c[14]};
+  vp(c[0],c[1],c[2],c[3],e1,cur);vp(c[0],c[1],c[7],c[8],e2,prv);
+  if(!inv(cur,ic))return 2;mul(prv,ic,R);ndc(cur,X,nc);
+  double x=R[0]*nc[0]+R[4]*nc[1]+R[8]*nc[2]+R[12],y=R[1]*nc[0]+R[5]*nc[1]+R[9]*nc[2]+R[13],w=R[3]*nc[0]+R[7]*nc[1]+R[11]*nc[2]+R[15];
+  printf("%.15g %.15g\n",x/w,y/w);}
+ return 0;}
+'''
+
+
+NODE56 = r"""const fs=require('fs');const src=fs.readFileSync(process.argv[2],'utf8');
+const a=src.indexOf('/*MK56-CORE-BEGIN*/'),b=src.indexOf('/*MK56-CORE-END*/');
+const K=new Function(src.slice(a,b)+';return {mul4,inv4,persp4,view4,reproj4,ndcOf,viaReproj};')();
+const cases=JSON.parse(fs.readFileSync(0,'utf8'));const out=[];
+for(const c of cases){const [fov,asp,yaw,pit,ex,ey,ez,yaw2,pit2,e2x,e2y,e2z,X0,X1,X2]=c;
+ const bas=(yw,pt)=>{const cy=Math.cos(yw),sy=Math.sin(yw),cp=Math.cos(pt),sp=Math.sin(pt);const f=[-sy*cp,sp,-cy*cp],r=[cy,0,-sy];const u=[r[1]*f[2]-r[2]*f[1],r[2]*f[0]-r[0]*f[2],r[0]*f[1]-r[1]*f[0]];return [f,r,u];};
+ const vp=(yw,pt,e)=>{const [f,r,u]=bas(yw,pt);return K.mul4(K.persp4(fov,asp,0.06,700),K.view4(e,f,r,u));};
+ const cur=vp(yaw,pit,[ex,ey,ez]),prv=vp(yaw2,pit2,[e2x,e2y,e2z]),X=[X0,X1,X2];
+ const v=K.viaReproj(K.reproj4(prv,cur),K.ndcOf(cur,X));out.push([v[0],v[1]]);}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def verify56(ns):
+    """v56 proof: the re-projection used by the motion blur, node (the page's own text) == Python == NumPy == C == direct projection."""
+    if not (CONFIG56.get("ENABLED", True) and CONFIG56.get("VERIFY", True)):
+        return
+    try:
+        import subprocess, shutil, tempfile
+        t0 = time.time()
+        cases, basis = _cases56(48, int(CONFIG56.get("SEED", 5656)))
+        ref, keep = {}, []
+        res_py, direct = [], []
+        for c in cases:
+            via, dr, meta = _py_case56(c, basis)
+            if meta[0] > 0.1 and meta[1] > 0.1 and abs(meta[2]) < 1.5 and abs(meta[3]) < 1.5:
+                keep.append(c)
+                res_py.append(via)
+                direct.append(dr)
+        if len(keep) < 16:
+            raise ValueError("only %d usable camera pairs" % len(keep))
+        worst = max(max(abs(v[0] - d[0]), abs(v[1] - d[1])) for v, d in zip(res_py, direct))
+        engines = {"Python": res_py}
+        moved = sum(1 for v, c in zip(res_py, keep) if abs(v[0] - _py_ndc56(_py_vp56(c[0], c[1], c[2], c[3], c[4:7], basis), c[12:15])[0]) > 1e-6)
+        try:
+            import numpy as np
+            K = np.array(keep, dtype=np.float64)
+
+            def npvp(yaw, pit, e, fov, asp):
+                cy, sy, cp, sp = np.cos(yaw), np.sin(yaw), np.cos(pit), np.sin(pit)
+                f = np.stack([-sy * cp, sp, -cy * cp], 1)
+                r = np.stack([cy, np.zeros_like(cy), -sy], 1)
+                u = np.cross(r, f)
+                n_ = len(yaw)
+                t = 1.0 / np.tan(fov / 2.0)
+                P = np.zeros((n_, 4, 4))
+                P[:, 0, 0], P[:, 1, 1], P[:, 2, 2], P[:, 3, 2], P[:, 2, 3] = t / asp, t, (700 + 0.06) / (0.06 - 700), -1.0, 2 * 700 * 0.06 / (0.06 - 700)
+                V = np.zeros((n_, 4, 4))
+                V[:, 0, :3], V[:, 1, :3], V[:, 2, :3] = r, u, -f
+                V[:, 0, 3], V[:, 1, 3], V[:, 2, 3] = -(r * e).sum(1), -(u * e).sum(1), (f * e).sum(1)
+                V[:, 3, 3] = 1.0
+                return P @ V
+            cur = npvp(K[:, 2], K[:, 3], K[:, 4:7], K[:, 0], K[:, 1])
+            prv = npvp(K[:, 7], K[:, 8], K[:, 9:12], K[:, 0], K[:, 1])
+            X = np.concatenate([K[:, 12:15], np.ones((len(K), 1))], 1)
+            nc = np.einsum("nij,nj->ni", cur, X)
+            nc = nc / nc[:, 3:4]
+            R = prv @ np.linalg.inv(cur)
+            q = np.einsum("nij,nj->ni", R, np.concatenate([nc[:, :3], np.ones((len(K), 1))], 1))
+            engines["NumPy"] = [(a / w, b / w) for a, b, w in zip(q[:, 0], q[:, 1], q[:, 3])]
+        except Exception:
+            pass
+        out_dir = tempfile.mkdtemp(prefix="mk56_")
+        page = ns.get("_MK56_PAGE") if isinstance(ns, dict) else None
+        js_path = os.path.join(out_dir, "core56.js")
+        with open(js_path, "w", encoding="utf-8") as fh:
+            fh.write(MK56_JS)
+        node = shutil.which("node") or shutil.which("nodejs")
+        if node:
+            chk = os.path.join(out_dir, "check56.js")
+            with open(chk, "w", encoding="utf-8") as fh:
+                fh.write(NODE56)
+            r = subprocess.run([node, chk, js_path], input=json.dumps(keep), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+            if r.returncode == 0:
+                engines["node"] = [tuple(v) for v in json.loads(r.stdout)]
+            else:
+                say("v56 proof: node twin failed (%s)" % r.stderr.strip()[:160])
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc:
+            cp_ = os.path.join(out_dir, "reproj56.c")
+            with open(cp_, "w") as fh:
+                fh.write(C56_SOURCE)
+            exe = os.path.join(out_dir, "reproj56")
+            if subprocess.run([cc, "-O2", "-o", exe, cp_, "-lm"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60).returncode == 0:
+                inp = "%d\n" % len(keep) + "\n".join(" ".join("%.17g" % v for v in c) for c in keep) + "\n"
+                r = subprocess.run([exe], input=inp, stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
+                if r.returncode == 0:
+                    engines["C"] = [tuple(float(x) for x in ln.split()) for ln in r.stdout.strip().splitlines()]
+        ok, gap = True, 0.0
+        for name, vals in engines.items():
+            if len(vals) != len(keep):
+                ok = False
+                continue
+            for v, d in zip(vals, direct):
+                gap = max(gap, abs(v[0] - d[0]), abs(v[1] - d[1]))
+        ok = ok and gap < 1e-6 and moved >= len(keep) // 2
+        say("v56 proof: motion-blur re-projection (previousVP * inverse(VP)) on %d camera pairs | %s | max |delta| to the direct projection %.2e (limit 1e-6) | %d pairs really moved | %.1fs" % (
+            len(keep), (" == ".join(engines.keys()) + " agree") if ok else "engines: " + ", ".join(engines.keys()) + " DISAGREE", gap, moved, time.time() - t0))
+        try:
+            shutil.rmtree(out_dir, ignore_errors=True)
+        except Exception:
+            pass
+    except Exception as exc:
+        say("v56 proof skipped (%s)" % str(exc)[:200])
+
+
+say("v56 preflight: v55 retained; Aurora = F8 rung 3A (SSAO + colour bounce from the scene depth, camera motion blur, depth-occluded lens flare, 4K PCSS shadow, effect-tap governor); exact-once anchors, node / Python / NumPy / C proof, page self test, full rollback; world / saves / recipes / controls untouched")
+
+_RUN_V18_FOR_56 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_56()
+    verify56(ns)
+    return ns
+
+
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -27624,3 +28257,5 @@ NS53 = NS21  # v53 Prism namespace alias (same run: the layer wraps run_v18 and 
 NS54 = NS21  # v54 Summit namespace alias (same run: the layer wraps patch_core18 and run_v18)
 
 NS55 = NS21  # v55 Seamless namespace alias (same run: the layer wraps patch_core18 and run_v18)
+
+NS56 = NS21  # v56 Aurora namespace alias (same run: the layer wraps patch_core18 and run_v18)
