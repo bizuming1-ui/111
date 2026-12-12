@@ -1,3 +1,4 @@
+# MineKaggle v46 "Crown" - complete cell (v45 + Crown firework show: 120-block comet ascent, 19 s seeded show of ~30 000 stars; complete Minecraft item library with icons; NumPy-optional v42/v43 chain; the v45 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v45 "Nonet" - complete cell (v44 + nine-firework mega burst, water + lava -> stone with steam and smoke, GPU particle pools; the v44 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v44 "Meridian" - complete cell (v43 + one-sheet water: vertices that coincide at rest share one motion class, so the sea no longer tears open between different heights, at skirts, at banks and at chunk borders; the v43 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v43 "Glacier" - complete cell (v42 + water seals against ice, ice rendered as translucent fractured ice; the v42 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -19947,7 +19948,7 @@ def patch_core18(ns17, src):
             except Exception:
                 pass
             raise ValueError("patched JavaScript failed node --check " + detail)
-        a = audit42(int(CONFIG42["AUDIT_SEED"]), int(CONFIG42["AUDIT_FIELDS"]), bool(CONFIG42.get("NATIVE", True))) if CONFIG42.get("VERIFY", True) else None
+        a = _opt_audit(audit42, int(CONFIG42["AUDIT_SEED"]), int(CONFIG42["AUDIT_FIELDS"]), bool(CONFIG42.get("NATIVE", True))) if CONFIG42.get("VERIFY", True) else None
         if a is not None and (a["py_np_gap"] > 1e-9 or (a["c"] is not None and a["c"] > 1e-9)):
             raise ValueError("seam audit twins disagree (py/np %.3g, c %s)" % (a["py_np_gap"], a["c"]))
         say("v42 Keystone layer: %s%s | page JS syntax %s | seam audit on %d random water fields: %d stacked interfaces, old rule leaves %d mismatched vertices -> new rule 0; "
@@ -20277,7 +20278,7 @@ def patch_core18(ns17, src):
     out = original
     try:
         t0 = time.time()
-        a = audit43(int(CONFIG43["AUDIT_SEED"]), int(CONFIG43["AUDIT_FIELDS"]), bool(CONFIG43.get("NATIVE", True)), CONFIG43) if CONFIG43.get("VERIFY", True) else None
+        a = _opt_audit(audit43, int(CONFIG43["AUDIT_SEED"]), int(CONFIG43["AUDIT_FIELDS"]), bool(CONFIG43.get("NATIVE", True)), CONFIG43) if CONFIG43.get("VERIFY", True) else None
         r = a["r"] if a else _ref43(CONFIG43)
         if a is not None:
             if a["gap_np"] > 1e-12 or (a["c"] is not None and a["c"] > 1e-12) or (a["js"] is not None and a["js"] > 1e-12):
@@ -21351,7 +21352,7 @@ def patch_core18(ns17, src):
             except Exception:
                 pass
             raise ValueError("patched JavaScript failed node --check " + detail)
-        a = audit45(CONFIG45, MK45_JS) if CONFIG45.get("VERIFY", True) else None
+        a = _opt_audit(audit45, CONFIG45, MK45_JS) if CONFIG45.get("VERIFY", True) else None
         pl = (a or {}).get("plan") or {}
         g = (a or {}).get("gram") or {}
         say("v45 Nonet layer: %s%s | page JS syntax %s | core twins (%s): %d random water/lava/fire grids settled identically (%d lava -> %s, %d fires out), Fibonacci shell hashes equal on %d sizes, drag law within %.1e | "
@@ -21371,6 +21372,651 @@ def patch_core18(ns17, src):
 
 say("v45 preflight: v44 retained; Nonet = nine fireworks craft ONE nine-shell mega firework, water + lava / fire -> stone with steam and smoke, GPU particle pools; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v46 "Crown" (Iteration 4.7.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v45 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, water, Nonet, Meridian ...).
+#  v46 adds three things, each behind exact-once anchors, a page-side self test and a full rollback:
+#    1 Crown firework : the nine-star firework now rises ~120 blocks on a twisting two-colour comet ribbon and opens as a ~19 s show of ~30 000 stars (radius ~75 blocks, ~150 across):
+#                       6-7 nested core layers (strobe pistil, colour-shifting, crackle / palm, comet ring, comet or spiral shell, golden willow crown), 8 satellite shells drawn from
+#                       10 types (ring, heart, star, crossette, strobe, spiral, palm, saturn, double ring, flower), echoes, a golden curtain, one of 4 finales and a grand finale.
+#                       Seed -> palette (8) x core style (4) x finale (4) x satellite order (10!) x tilt x timing: no two launches alike.  New particle kinds run on the v45 GPU pool:
+#                       colour shift, strobe, comet trail, crackle pop.  Spawn slices under a per-frame budget (no hitch), even thinning by fps, size follows distance.
+#    2 Item library   : every Minecraft item the game still lacked (netherite tools, 5 armour sets + turtle shell, materials, foods, potions, buckets, minecarts, discs, sherds, templates,
+#                       banner patterns, goat horns, ~80 spawn eggs ...) with its own 16x16 icon, stack size and food value; the creative palette now lists item ids up to 4095.
+#    3 Robustness     : v42 / v43 no longer abort when NumPy is missing (their audits are optional), so v44 / v45 / v46 are applied in every environment; the creative palette and
+#                       the icon warm-up no longer stop at id 2047 (the v45 firework, id 4090, was invisible in the creative list).
+#  Proof     : the seed -> show header (PRNG mulberry32, Fisher-Yates permutation, FNV-1a) is re-derived by Python, C (gcc), Rust (rustc) and node and must agree on 64 seeds; node plans 200 shows
+#              and checks distinctness, reach, duration, star budget; NumPy (BLAS Gram matrix) measures the star-sphere spacing.  The PAGE re-runs its own invariants on 24 shows before it enables anything.
+#  Switch    : CONFIG46["ENABLED"] = False -> exactly v45.   CONFIG46["SHOW"] / ["ITEMS"] switch the parts.   CONFIG46["HEIGHT"] (blocks), ["SCALE"] (size), ["SEED"] (fixed show).
+#              env MK46_CONFIG='{"HEIGHT":150,"SCALE":1.2}' does the same.
+# ======================================================================================================================
+CONFIG46 = {"ENABLED": True, "SHOW": True, "ITEMS": True, "VERIFY": True, "NATIVE": True, "HEIGHT": 120, "SCALE": 1.0, "SEED": 0, "ITEM_BASE": 2100, "BUDGET": 9000, "ASCENT": 3.8}
+try:
+    CONFIG46.update(json.loads(os.environ.get("MK46_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE46 = {}
+
+
+def _opt_audit(fn, *args):
+    """v42 / v43 proofs need NumPy; without it they are skipped (the layer itself does not need NumPy) instead of dropping the whole chain."""
+    try:
+        return fn(*args)
+    except ImportError as exc:
+        say("%s skipped (%s): the layer is applied without its NumPy proof" % (getattr(fn, "__name__", "audit"), exc))
+        return None
+
+
+_A46_BOOT = "\nboot();\n"
+_E46_PAL = ("for (let id = 256; id < 2048; id++) if (ITEMS[id]) ids.push(id);", "for (let id = 256; id < 4096; id++) if (ITEMS[id]) ids.push(id);", 2)
+_E46_PAINT = ("const m = f > 0.5 ? 0 : (0.5 - f) * 0.9; vb[o + 4] = P.r[i] * (1 - 0.15 * m) + 0.1 * m; vb[o + 5] = P.g[i] * (1 - m) + 0.1 * m; vb[o + 6] = P.b[i] * (1 - m) * 0.9;",
+              "if (P.kind[i] >= 3 && window.MK46 && window.MK46.on) { al = window.MK46.paint(P, i, f, age, vb, o, al); } else { const m = f > 0.5 ? 0 : (0.5 - f) * 0.9; vb[o + 4] = P.r[i] * (1 - 0.15 * m) + 0.1 * m; vb[o + 5] = P.g[i] * (1 - m) + 0.1 * m; vb[o + 6] = P.b[i] * (1 - m) * 0.9; }", 1)
+_E46_DIE = ("if (l <= 0) { if (kind[i] === 2) splitBurst(i); P.kill(i); continue; } life[i] = l;",
+            "if (l <= 0) { if (kind[i] === 2) splitBurst(i); else if (kind[i] === 6 && W.MK46 && W.MK46.on) W.MK46.die(P, i); P.kill(i); continue; } life[i] = l;", 1)
+_E46_TRAIL = ("if (kind[i] === 1 && rndFx() < P.p1[i] * dt * lod) {", "if ((kind[i] === 1 || kind[i] === 5) && rndFx() < P.p1[i] * dt * lod) {", 1)
+_E46_CEIL = ("if (((i + frame) & 3) === 0 && w) {", "if (((i + frame) & 3) === 0 && w && y[i] < (W.MK46 ? W.MK46.ceilY : 1e9)) {", 1)
+
+MK46_JS = r'''/* ---- 46_crown.js : MineKaggle v46 "Crown" ----
+   1  Crown firework : the nine-star firework (v45) now climbs ~120 blocks on a twisting comet ribbon and opens as a ~19 second SHOW:
+                      six nested core layers (strobe pistil / colour-shifting / crackle or palm / ring / comet / golden willow crown), eight different satellite shells
+                      (ring, heart, star, crossette, strobe, spiral, palm, saturn, double ring, flower - shuffled by the seed), an echo of re-blooms, a golden curtain, one of four
+                      finales and a white-gold grand finale.  Every launch draws its own palette, core style, satellite order, tilt, timing -> no two shows alike.
+   2  Smooth       : bursts are spawned in slices under a per-frame budget (no hitch), thinned evenly by the frame rate, star size follows the distance so far shells stay bright.
+   3  Library      : every Minecraft item the game still lacked (armour sets, netherite tools, materials, foods, potions, spawn eggs, discs, sherds, templates, buckets ...)
+                     is registered with its own icon, stack size, food value; the creative palette now lists ids up to 4095 (the v45 mega firework was hidden above 2047).
+   Everything is behind a page self test; any doubt -> the page keeps the exact v45 behaviour. */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({SHOW: true, ITEMS: true, HEIGHT: 120, SCALE: 1, SEED: 0, ITEM_BASE: 2100, BUDGET: 9000, ASCENT: 3.8}, /*__MK46_CFG__*/{});
+  const REP = {ok: false, why: '', features: [], items: 0, itemsSkipped: 0, shows: 0, stars: 0, pops: 0, test: '', maxPending: 0, lib: ''};
+  W.MK46 = {on: false, report: REP, cfg: CFG, ceilY: 1e9};
+
+/*MK46-CORE-BEGIN*/
+  const TAU = 6.283185307179586, GA = 2.399963229728653, REACH = 0.62;
+  function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  function fnv(vals) { let h = 0x811c9dc5; for (const v of vals) { h ^= v & 255; h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+  function fibDir(i, n) { const y = 1 - (i + 0.5) * 2 / n, r = Math.sqrt(Math.max(0, 1 - y * y)), th = i * GA; return [Math.cos(th) * r, y, Math.sin(th) * r]; }
+  function reach(v, k, T) { return k > 0 ? v / k * (1 - Math.exp(-k * T)) : v * T; }
+  function speedFor(R, k, T) { return k > 0 ? R * k / (1 - Math.exp(-k * T)) : R / T; }
+  function hsv(h, s, v) { h = ((h % 1) + 1) % 1; const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s); return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6]; }
+  function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function unit(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+  function basis(n) { const a = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0], u = unit(cross(n, a)); return [u, cross(n, u)]; }
+  /* the part of a show that is a pure function of the seed (twinned in Python / C / Rust): scheme, core style, finale, satellite order, yaw, tilt, jitter */
+  function showHeader(seed) {
+    const r = mulberry32(seed >>> 0);
+    const scheme = Math.floor(r() * 8), core = Math.floor(r() * 4), fin = Math.floor(r() * 4), perm = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    for (let i = 9; i > 0; i--) { const j = Math.floor(r() * (i + 1)), t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+    return {seed: seed >>> 0, scheme, core, fin, perm, yaw: Math.floor(r() * 6283), tilt: Math.floor(r() * 1000), jit: Math.floor(r() * 1000)};
+  }
+  function headerBytes(h) { return [h.scheme, h.core, h.fin].concat(h.perm, [h.yaw & 255, h.yaw >> 8, h.tilt & 255, h.tilt >> 8, h.jit & 255, h.jit >> 8]); }
+  function headerHash(h) { return fnv(headerBytes(h)); }
+  const SCHEMES = [
+    {n: 'Aurora', c: [[0.2, 1, 0.9], [1, 0.3, 0.9], [0.55, 0.4, 1], [0.4, 1, 0.6], [0.9, 1, 1]]},
+    {n: 'Sunset', c: [[1, 0.2, 0.15], [1, 0.55, 0.1], [1, 0.82, 0.25], [1, 0.4, 0.55], [1, 0.7, 0.3]]},
+    {n: 'Emerald', c: [[0.1, 1, 0.45], [0.7, 1, 0.2], [1, 0.85, 0.3], [0.1, 0.9, 0.8], [0.9, 1, 0.9]]},
+    {n: 'Sapphire', c: [[0.2, 0.45, 1], [0.6, 0.9, 1], [0.9, 0.95, 1], [0.5, 0.4, 1], [0.2, 0.9, 1]]},
+    {n: 'Royal', c: [[0.6, 0.2, 1], [1, 0.8, 0.25], [1, 0.3, 0.8], [0.75, 0.65, 1], [1, 0.4, 0.6]]},
+    {n: 'Peach', c: [[1, 0.5, 0.7], [1, 0.72, 0.5], [1, 0.95, 0.8], [1, 0.45, 0.4], [0.78, 0.6, 1]]},
+    {n: 'Rainbow', rainbow: true},
+    {n: 'IceFire', c: [[1, 0.25, 0.1], [0.2, 0.6, 1], [1, 0.7, 0.2], [0.4, 0.95, 1], [1, 0.95, 0.9]]}
+  ];
+  const clamp01 = v => v < 0.04 ? 0.04 : v > 1 ? 1 : v;
+  function makePalette(h) {
+    const r = mulberry32((h.seed ^ 0x9E3779B9) >>> 0), S = SCHEMES[h.scheme]; let c;
+    if (S.rainbow) { const h0 = r(); c = [0, 1, 2, 3, 4].map(i => hsv(h0 + i * 0.2, 0.85, 1)); }
+    else c = S.c.map(x => x.map(v => clamp01(v + (r() - 0.5) * 0.12)));
+    const o = h.jit % 5, L = []; for (let i = 0; i < 5; i++) L.push(c[(i + o) % 5]);
+    return {name: S.n, A: L[0], B: L[1], C: L[2], D: L[3], E: L[4], W: [1, 0.96, 0.85], G: [1, 0.78, 0.3], list: L};
+  }
+  /* layer: mode sphere | ring | heart | star | spiral | palm | flower ; kind 0 plain, 1 willow trail, 3 colour shift (p1 turns), 4 strobe, 5 comet trail (p1 rate), 6 crackle pop */
+  function Ly(mode, n, R, life, k, g, size, col, o) { return Object.assign({mode, n, R, life, k, g, size, col, col2: null, kind: 0, p1: 0, normal: [0, 1, 0], arms: 0}, o || {}); }
+  function tiltNormal(a, yaw) { return [Math.sin(a) * Math.cos(yaw), Math.cos(a), Math.sin(a) * Math.sin(yaw)]; }
+  const SAT = ['ring', 'heart', 'star', 'crossette', 'strobe', 'spiral', 'palm', 'saturn', 'double', 'flower'];
+  function satLayers(type, P, rnd, S, i) {
+    const A = P.list[i % 5], B = P.list[(i + 2) % 5], N = tiltNormal(0.5 + rnd() * 0.9, rnd() * TAU), N2 = unit(cross(N, [0.3, 1, 0.2]));
+    switch (type) {
+      case 'ring': return [Ly('ring', 260, 14 * S, 2.4, 1.6, 3.5, 0.3, A, {normal: N}), Ly('ring', 180, 10 * S, 2.2, 1.6, 3.5, 0.28, B, {normal: N2}), Ly('sphere', 80, 5 * S, 1.6, 1.8, 3.2, 0.3, P.W, {kind: 4})];
+      case 'heart': return [Ly('heart', 340, 17 * S, 2.6, 1.5, 3.2, 0.32, A, {normal: N}), Ly('sphere', 70, 6 * S, 1.7, 1.8, 3.2, 0.3, P.W, {kind: 4})];
+      case 'star': return [Ly('star', 320, 18 * S, 2.6, 1.5, 3.2, 0.32, A, {normal: N}), Ly('ring', 120, 7 * S, 2.0, 1.7, 3.2, 0.28, B, {normal: N})];
+      case 'crossette': return [Ly('sphere', 170, 14 * S, 1.8, 1.5, 3.6, 0.3, A, {kind: 6}), Ly('sphere', 90, 8 * S, 1.8, 1.6, 3.4, 0.26, P.W, {kind: 4})];
+      case 'strobe': return [Ly('sphere', 320, 15 * S, 2.8, 1.4, 3.0, 0.3, P.W, {kind: 4}), Ly('sphere', 130, 9 * S, 2.4, 1.6, 3.2, 0.3, A, {kind: 3, p1: 0.2})];
+      case 'spiral': return [Ly('spiral', 380, 18 * S, 2.8, 1.45, 3.0, 0.3, A, {normal: N, arms: 4, col2: B}), Ly('sphere', 70, 6 * S, 1.7, 1.8, 3.2, 0.3, P.W)];
+      case 'palm': return [Ly('palm', 260, 17 * S, 2.8, 1.35, 3.4, 0.32, A, {arms: 9, kind: 5, p1: 5}), Ly('sphere', 70, 5 * S, 1.6, 1.8, 3.2, 0.3, P.W)];
+      case 'saturn': return [Ly('sphere', 240, 9 * S, 2.4, 1.6, 3.4, 0.3, A, {kind: 3, p1: 0.15}), Ly('ring', 280, 17 * S, 2.6, 1.5, 3.4, 0.3, B, {normal: N})];
+      case 'double': return [Ly('ring', 250, 15 * S, 2.4, 1.6, 3.4, 0.3, A, {normal: N}), Ly('ring', 250, 15 * S, 2.4, 1.6, 3.4, 0.3, B, {normal: N2}), Ly('sphere', 60, 4 * S, 1.5, 1.8, 3.2, 0.3, P.W, {kind: 4})];
+      default: return [Ly('flower', 360, 18 * S, 2.7, 1.5, 3.2, 0.32, A, {normal: N, arms: 6}), Ly('sphere', 80, 6 * S, 1.7, 1.8, 3.2, 0.3, P.W, {kind: 4})];
+    }
+  }
+  /* the whole show as plain data */
+  function planShow(h, S) {
+    S = S || 1; const P = makePalette(h), rnd = mulberry32((Math.imul(h.seed, 2654435761) ^ 0x51ED270B) >>> 0), yaw = h.yaw / 1000, ringN = tiltNormal(0.35 + h.tilt / 1000 * 0.9, yaw);
+    const shells = []; const sh = (name, at, off, layers) => shells.push({name, at, off, layers});
+    const core = [
+      Ly('sphere', 380, 9 * S, 2.2, 1.9, 2.6, 0.34, P.W, {kind: 4}),
+      Ly('sphere', 1200, 19 * S, 2.8, 1.7, 3.6, 0.34, P.A, {kind: 3, p1: 0.18 + 0.12 * rnd(), col2: P.B}),
+      h.core === 3 ? Ly('palm', 1500, 31 * S, 3.4, 1.5, 4.0, 0.32, P.B, {arms: 8 + Math.floor(rnd() * 5), kind: 5, p1: 4}) : Ly('sphere', 2000, 31 * S, 3.4, 1.55, 4.2, 0.32, P.B, {kind: rnd() < 0.5 ? 6 : 0}),
+      Ly('ring', 1000, 40 * S, 3.2, 1.5, 3.4, 0.3, P.C, {normal: ringN, kind: 5, p1: 5}),
+      h.core === 2 ? Ly('spiral', 2800, 52 * S, 3.8, 1.45, 4.2, 0.3, P.D, {normal: tiltNormal(0.2 + rnd() * 0.5, rnd() * TAU), arms: 3 + Math.floor(rnd() * 3), col2: P.E}) : Ly('sphere', 2800, 52 * S, 3.8, 1.45, 4.4, 0.3, P.D, {kind: 5, p1: 4, col2: P.E}),
+      Ly('sphere', 1500, 70 * S, 8.0, 0.95, 1.9, 0.34, P.G, {kind: 1, p1: 7})
+    ];
+    if (h.core === 1) core.push(Ly('ring', 900, 36 * S, 3.2, 1.5, 3.4, 0.3, P.E, {normal: unit(cross(ringN, [0.4, 1, 0.3])), kind: 5, p1: 5}));
+    sh('core', 0, [0, 0, 0], core);
+    for (let i = 0; i < 8; i++) {
+      const az = yaw + i * TAU / 8 + (rnd() - 0.5) * 0.2, rr = (34 + rnd() * 12) * S, dy = (rnd() - 0.5) * 28 * S;
+      sh('sat' + i, 1.1 + i * 0.26 + rnd() * 0.1, [Math.cos(az) * rr, dy, Math.sin(az) * rr], satLayers(SAT[h.perm[i]], P, rnd, S, i));
+    }
+    const ne = 3 + Math.floor(rnd() * 3);
+    for (let j = 0; j < ne; j++) { const az = rnd() * TAU, rr = rnd() * 12 * S; sh('echo' + j, 4.4 + j * 0.42 + rnd() * 0.15, [Math.cos(az) * rr, (rnd() - 0.4) * 14 * S, Math.sin(az) * rr],
+      [Ly('sphere', 700, 24 * S, 3.0, 1.55, 3.6, 0.32, P.list[j % 5], {kind: 3, p1: 0.25, col2: P.list[(j + 1) % 5]}), Ly('sphere', 160, 10 * S, 2.2, 1.7, 3.0, 0.3, P.W, {kind: 4})]); }
+    for (let j = 0; j < 12; j++) { const az = rnd() * TAU, rr = (6 + rnd() * 40) * S; sh('rain' + j, 4.6 + j * 0.28 + rnd() * 0.1, [Math.cos(az) * rr, (rnd() * 16 - 4) * S, Math.sin(az) * rr], [Ly('sphere', 140, 7 * S, 4.2, 1.1, 3.0, 0.26, P.G, {kind: 4})]); }
+    const f0 = 8.8;
+    if (h.fin === 0) { for (let j = 0; j < 12; j++) { const az = yaw + j * TAU / 12; sh('fin' + j, f0 + j * 0.2, [Math.cos(az) * 48 * S, (j % 2 ? 6 : -4) * S, Math.sin(az) * 48 * S], [Ly('sphere', 600, 22 * S, 3.2, 1.5, 3.8, 0.32, P.list[j % 5], {kind: j % 3 === 0 ? 5 : 0, p1: 4, col2: P.W})]); } }
+    else if (h.fin === 1) {
+      for (let j = 0; j < 2; j++) sh('finwillow' + j, f0 + j * 0.5, [(j ? 1 : -1) * 28 * S, 8 * S, 0], [Ly('sphere', 1400, 46 * S, 7.0, 1.0, 2.0, 0.34, P.G, {kind: 1, p1: 7}), Ly('sphere', 500, 24 * S, 3.0, 1.5, 3.4, 0.3, P.list[j], {kind: 3, p1: 0.2})]);
+      for (let j = 0; j < 14; j++) { const az = rnd() * TAU, rr = (5 + rnd() * 44) * S; sh('finrain' + j, f0 + 0.6 + j * 0.2, [Math.cos(az) * rr, (rnd() * 12) * S, Math.sin(az) * rr], [Ly('sphere', 160, 7 * S, 4.4, 1.1, 3.2, 0.26, P.G, {kind: 4})]); }
+    } else if (h.fin === 2) {
+      for (let t = 0; t < 3; t++) for (let j = 0; j < 4; j++) { const az = yaw + j * TAU / 4 + t * 0.4; sh('fincas' + t + j, f0 + t * 0.9 + j * 0.12, [Math.cos(az) * 40 * S, (20 - t * 20) * S, Math.sin(az) * 40 * S], [Ly('ring', 420, 22 * S, 3.0, 1.5, 3.4, 0.3, P.list[(t + j) % 5], {normal: tiltNormal(0.4 + t * 0.4, az), kind: 5, p1: 4}), Ly('sphere', 90, 8 * S, 2.0, 1.7, 3.2, 0.3, P.W, {kind: 4})]); }
+    } else {
+      for (let j = 0; j < 7; j++) { const az = yaw + j * TAU / 6, rr = j === 6 ? 0 : 36 * S; sh('finbq' + j, f0 + j * 0.22, [Math.cos(az) * rr, j === 6 ? 14 * S : 0, Math.sin(az) * rr], [Ly('palm', 520, 24 * S, 3.4, 1.4, 3.6, 0.32, P.list[j % 5], {arms: 10, kind: 5, p1: 5}), Ly('sphere', 120, 9 * S, 2.2, 1.6, 3.2, 0.3, P.W, {kind: 4})]); }
+    }
+    sh('grand', 13.0, [0, 0, 0], [Ly('sphere', 3600, 64 * S, 6.0, 1.2, 3.6, 0.34, P.W, {kind: 5, p1: 5, col2: P.G}), Ly('sphere', 1500, 40 * S, 3.4, 1.5, 3.8, 0.32, P.A, {kind: 3, p1: 0.3, col2: P.B}), Ly('sphere', 300, 14 * S, 2.4, 1.7, 3.2, 0.34, P.W, {kind: 4})]);
+    return summarize({header: h, palette: P, shells, scale: S});
+  }
+  function layerSpeed(L) { return speedFor(L.R, L.k, REACH * L.life); }
+  function summarize(plan) {
+    let stars = 0, outer = 0, dur = 0, layers = 0, minGap = 1e9; const sig = [];
+    for (const sh of plan.shells) {
+      for (const L of sh.layers) {
+        stars += L.n; layers++; const far = Math.hypot(sh.off[0], sh.off[1], sh.off[2]) + reach(layerSpeed(L), L.k, L.life); if (far > outer) outer = far; if (sh.at + L.life > dur) dur = sh.at + L.life;
+        sig.push(L.mode.charCodeAt(0), L.kind, Math.round(L.R), Math.round(L.col[0] * 255), Math.round(L.col[1] * 255), Math.round(L.col[2] * 255));
+      }
+      sig.push(Math.round(sh.at * 100) & 255, Math.round(sh.off[0]) & 255, Math.round(sh.off[1]) & 255, Math.round(sh.off[2]) & 255);
+    }
+    const c = plan.shells[0].layers; for (let i = 1; i < 6; i++) minGap = Math.min(minGap, c[i].R / c[i - 1].R);
+    plan.stats = {shells: plan.shells.length, layers, stars, outer, duration: dur, minGap, sig: fnv(sig)}; return plan;
+  }
+  /* direction of star i of n for a layer: [dx, dy, dz, speed factor] */
+  function starDir(L, i, n, fr, rnd) {
+    const u = fr[0], v = fr[1], nn = L.normal; let a, b, c, sf = 1;
+    switch (L.mode) {
+      case 'ring': { const t = i / n * TAU; a = Math.cos(t); b = 0; c = Math.sin(t); break; }
+      case 'heart': { const t = i / n * TAU, o = (i & 1) ? 0.55 : 1, hx = 16 * Math.pow(Math.sin(t), 3), hy = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t); a = hx / 18 * o; b = 0; c = (hy + 2) / 18 * o; break; }
+      case 'star': { const e = i / n * 10, k = Math.floor(e), f = e - k, r0 = (k & 1) ? 0.42 : 1, r1 = (k & 1) ? 1 : 0.42, a0 = k * TAU / 10, a1 = (k + 1) * TAU / 10; a = Math.cos(a0) * r0 * (1 - f) + Math.cos(a1) * r1 * f; b = 0; c = Math.sin(a0) * r0 * (1 - f) + Math.sin(a1) * r1 * f; break; }
+      case 'spiral': { const m = Math.max(1, L.arms), arm = i % m, q = Math.floor(i / m) / Math.max(1, n / m), t = arm * TAU / m + q * TAU * 1.25, r = 0.18 + 0.82 * q; a = Math.cos(t) * r; b = (rnd() - 0.5) * 0.06; c = Math.sin(t) * r; break; }
+      case 'flower': { const t = i / n * TAU, r = Math.max(0.05, Math.abs(Math.cos(L.arms * t / 2))); a = Math.cos(t) * r; b = 0; c = Math.sin(t) * r; break; }
+      case 'palm': { const m = Math.max(1, L.arms), arm = i % m, q = (Math.floor(i / m) + 0.5) / Math.max(1, n / m), az = arm * TAU / m + Math.atan2(u[2], u[0]) + (rnd() - 0.5) * 0.05, el = 0.55 + 0.25 * Math.sin(arm * 1.7), ce = Math.cos(el); return [Math.cos(az) * ce, Math.sin(el), Math.sin(az) * ce, 0.3 + 0.7 * q]; }
+      default: { const d = fibDir(i, n); a = d[0]; b = d[1]; c = d[2]; return [u[0] * a + nn[0] * b + v[0] * c, u[1] * a + nn[1] * b + v[1] * c, u[2] * a + nn[2] * b + v[2] * c, 1]; }
+    }
+    /* planar modes: (a, b, c) = components along (u, normal, v); the length is the speed factor */
+    const len = Math.hypot(a, b, c) || 1e-6; sf = Math.min(1, len); a /= len; b /= len; c /= len;
+    return [u[0] * a + nn[0] * b + v[0] * c, u[1] * a + nn[1] * b + v[1] * c, u[2] * a + nn[2] * b + v[2] * c, sf];
+  }
+  function starColor(L, i, n, d, rainbow) {
+    if (rainbow) return hsv(Math.atan2(d[2], d[0]) / TAU + 0.15 * d[1], 0.85, 1);
+    if (!L.col2) return L.col; const t = Math.max(0, Math.min(1, d[1] * 0.5 + 0.5)); return [L.col[0] * t + L.col2[0] * (1 - t), L.col[1] * t + L.col2[1] * (1 - t), L.col[2] * t + L.col2[2] * (1 - t)];
+  }
+  /* ballistic ascent: y(t) = v0 t - g t^2 / 2, apogee H at T */
+  function ascent(H, T) { const v0 = 2 * H / T; return {v0, g: v0 / T, T}; }
+  const MK46CORE = {mulberry32, fnv, fibDir, reach, speedFor, hsv, basis, showHeader, headerBytes, headerHash, makePalette, planShow, starDir, starColor, ascent, layerSpeed, SCHEMES, SAT, REACH, TAU};
+/*MK46-CORE-END*/
+  W.MK46.core = MK46CORE;
+  if (typeof W.__MK46_NODE_TEST === 'object' && W.__MK46_NODE_TEST) { W.__MK46_NODE_TEST.core = MK46CORE; return; }
+
+  /* ====================================================================== pools of v45 (shared) */
+  const M45 = W.MK45, hasFx = !!(M45 && M45.on && M45.pools && M45.batch && M45.ensure && M45.rocket);
+  const PA = hasFx ? M45.pools.add : null, PS = hasFx ? M45.pools.smoke : null, batch = hasFx ? M45.batch : null;
+  let now = 0, events = [], jobs = [], pending = 0, fxRng = mulberry32(CFG.SEED || ((Math.random() * 4294967296) >>> 0));
+  const rfx = () => fxRng();
+  const dist3 = (x, y, z) => { const p = G.player; return p ? Math.hypot(x - p.x, y - p.y, z - p.z) : 60; };
+  function sound(name, vol) { try { G.sfx(name, vol); } catch (e) { /* audio is optional */ } }
+  function crackle(vol) { try { if (typeof noise === 'function' && AUDIO.ctx) noise(0.05 + Math.random() * 0.05, 5200, 2800, vol, 'highpass', 1); } catch (e) { /* optional */ } }
+  function fpsLod() { const f = G.fps || 60; return f >= 50 ? 1 : f >= 35 ? 0.75 : f >= 25 ? 0.55 : 0.4; }
+  const at = (t, fn) => { const e = {t: now + t, fn}; let i = events.length; while (i > 0 && events[i - 1].t > e.t) i--; events.splice(i, 0, e); };
+  function emit(x, y, z, vx, vy, vz, life, s0, s1, c, a, k, g, kind, p1) { return PA.add(x - batch.x, y, z - batch.z, vx, vy, vz, life, s0, s1, c[0], c[1], c[2], a, k, g, kind, p1); }
+  function smoke(x, y, z, vx, vy, vz, life, s0, s1, a) { if (PS.free() < 8) return; PS.add(x - batch.x, y, z - batch.z, vx, vy, vz, life, s0, s1, 0.92, 0.93, 0.96, a, 0.3, -0.1, 0, 1); }
+
+  /* one layer of one shell, spawned in slices: job = {L, cx, cy, cz, n, i, rnd, fr, sc, t0, v, rainbow} */
+  function startLayer(L, cx, cy, cz, seed, sc, lod, rainbow) {
+    const n = Math.max(8, Math.round(L.n * lod)), room = PA.cap - PA.n - 512; if (room <= 8) { REP.dropped = (REP.dropped | 0) + n; return; }
+    const m = Math.min(n, room); jobs.push({L, cx, cy, cz, n: m, i: 0, rnd: mulberry32(seed >>> 0), fr: basis(L.normal), sc, t0: now, v: layerSpeed(L), rainbow}); pending += m;
+    if (pending > REP.maxPending) REP.maxPending = pending;
+  }
+  function runJobs(budget) {
+    while (budget > 0 && jobs.length) {
+      const j = jobs[0], L = j.L, lag = Math.min(0.12, Math.max(0, now - j.t0)), cnt = Math.min(budget, j.n - j.i), size = L.size * j.sc;
+      for (let q = 0; q < cnt; q++, j.i++) {
+        const d = starDir(L, j.i, j.n, j.fr, j.rnd), s = j.v * d[3] * (1 - 0.04 * j.rnd()), c = starColor(L, j.i, j.n, d, j.rainbow);
+        const vx = d[0] * s + (j.rnd() - 0.5) * 0.3, vy = d[1] * s + (j.rnd() - 0.5) * 0.3, vz = d[2] * s + (j.rnd() - 0.5) * 0.3, life = L.life * (0.92 + j.rnd() * 0.16);
+        emit(j.cx + vx * lag, j.cy + vy * lag, j.cz + vz * lag, vx, vy, vz, life - lag, size, size * 0.4, c, 1, L.k, L.g, L.kind, L.p1); REP.stars++;
+      }
+      budget -= cnt; pending -= cnt; if (j.i >= j.n) jobs.shift();
+    }
+  }
+  function tick(dt) {
+    if (!(dt > 0)) return; if (dt > 0.1) dt = 0.1; now += dt;
+    const p = G.player; W.MK46.ceilY = (p ? p.y : 0) + 70;
+    while (events.length && events[0].t <= now) { const e = events.shift(); try { e.fn(); } catch (err) { console.warn('[v46 Crown] event', err); } }
+    if (jobs.length) runJobs(Math.max(2500, Math.round(CFG.BUDGET * fpsLod())));
+  }
+  function fireShell(sh, plan, x, y, z, i, vol, lod) {
+    const P = plan.palette, h = plan.header, cx = x + sh.off[0], cy = y + sh.off[1], cz = z + sh.off[2], d = dist3(cx, cy, cz), sc = Math.max(1, Math.min(3.2, d / 50)), rainbow = h.scheme === 6 && sh.name === 'core';
+    emit(cx, cy, cz, 0, 0, 0, 0.3, 7 * sc, 14 * sc, P.W, 1, 0, 0, 0, 0);                                         /* white-hot flash */
+    emit(cx, cy, cz, 0, 0, 0, 1.4, 20 * sc, 40 * sc, P.list[i % 5], 0.1, 0, 0, 0, 0);                              /* soft coloured bloom of the sky */
+    sound('explode', vol * (sh.name === 'core' || sh.name === 'grand' ? 1 : 0.5));
+    sh.layers.forEach((L, li) => startLayer(L, cx, cy, cz, (h.seed + i * 131 + li * 7919) >>> 0, sc, lod, rainbow && li > 0 && li < 5));
+    if (sh.name === 'core' || sh.name === 'grand') for (let q = 0; q < 26; q++) { const a = rfx() * TAU, r = (6 + rfx() * 30) * plan.scale; smoke(cx + Math.cos(a) * r, cy + (rfx() - 0.5) * 14, cz + Math.sin(a) * r, (rfx() - 0.5) * 1.2, -0.2 + rfx() * 0.6, (rfx() - 0.5) * 1.2, 5 + rfx() * 3, 2.5, 9 + rfx() * 6, 0.18); }
+  }
+  function show(x, y, z, seed) {
+    if (!W.MK46.on || !hasFx || !CFG.SHOW) return false;
+    seed = ((seed || CFG.SEED || (Math.random() * 4294967296)) >>> 0); M45.ensure(); REP.shows++;
+    const plan = planShow(showHeader(seed), CFG.SCALE), lod = fpsLod(), vol = Math.max(0.2, Math.min(1, 1.25 - dist3(x, y, z) / 260));
+    W.MK46.last = plan.stats; W.MK46.lastPlan = {scheme: plan.palette.name, core: plan.header.core, fin: plan.header.fin, seed};
+    plan.shells.forEach((sh, i) => at(sh.at, () => fireShell(sh, plan, x, y, z, i, vol, lod)));
+    for (let j = 0; j < 40; j++) at(1.6 + j * 0.31 + rfx() * 0.2, () => crackle(0.16 * vol));
+    for (let j = 0; j < 6; j++) at(2.5 + j * 2.2, () => { for (let q = 0; q < 18; q++) { const a = rfx() * TAU, r = (6 + rfx() * 60) * CFG.SCALE; smoke(x + Math.cos(a) * r, y + 8 - rfx() * 22, z + Math.sin(a) * r, (rfx() - 0.5) * 0.8, rfx() * 0.3, (rfx() - 0.5) * 0.8, 7 + rfx() * 4, 4, 14 + rfx() * 8, 0.12); } });
+    return true;
+  }
+  W.MK46.show = show; W.MK46.plan = (seed, S) => planShow(showHeader(seed >>> 0), S || CFG.SCALE);
+  W.MK46.demo = function (seed) { const p = G.player; if (!p) return false; return show(p.x, p.y + CFG.HEIGHT, p.z, seed); };
+  W.MK46.stats = () => ({events: events.length, jobs: jobs.length, pending, clock: now, pa: PA ? PA.n : 0, ps: PS ? PS.n : 0});
+  /* the patched fillA / stepAdd of v45 call these for particle kinds >= 3 */
+  const K = 0.5773502691896258;
+  W.MK46.paint = function (P, i, f, age, vb, o, al) {
+    const kd = P.kind[i]; let r = P.r[i], g = P.g[i], b = P.b[i];
+    if (kd === 3) { const th = P.p1[i] * (1 - f) * TAU, c = Math.cos(th), s = Math.sin(th), q = (1 - c) / 3; const r2 = r * (c + q) + g * (q - K * s) + b * (q + K * s), g2 = r * (q + K * s) + g * (c + q) + b * (q - K * s), b2 = r * (q - K * s) + g * (q + K * s) + b * (c + q); r = Math.max(0, Math.min(1.2, r2)); g = Math.max(0, Math.min(1.2, g2)); b = Math.max(0, Math.min(1.2, b2)); }
+    else if (kd === 4) { const on = Math.sin(P.life[i] * (34 + P.ph[i] * 4) + P.ph[i] * 9) > 0.15; al *= on ? 1.3 : 0.08; if (on) { r = r * 0.7 + 0.3; g = g * 0.7 + 0.3; b = b * 0.7 + 0.3; } vb[o + 4] = r; vb[o + 5] = g; vb[o + 6] = b; return al; }
+    const m = f > 0.5 ? 0 : (0.5 - f) * 0.9; vb[o + 4] = r * (1 - 0.15 * m) + 0.1 * m; vb[o + 5] = g * (1 - m) + 0.1 * m; vb[o + 6] = b * (1 - m) * 0.9; return al;
+  };
+  W.MK46.die = function (P, i) {
+    if (P.kind[i] !== 6 || !PA) return; const m = PA.allow(5, 512), x = P.x[i] + batch.x, y = P.y[i], z = P.z[i] + batch.z;
+    for (let j = 0; j < m; j++) { const d = fibDir(j, m), s = 3 + rfx() * 3; emit(x, y, z, P.vx[i] * 0.2 + d[0] * s, P.vy[i] * 0.2 + d[1] * s, P.vz[i] * 0.2 + d[2] * s, 0.45 + rfx() * 0.3, 0.2, 0.05, [1, 0.92, 0.7], 1, 2.0, 2.5, 0, 0); } REP.pops++;
+  };
+
+  /* ====================================================================== the Crown rocket */
+  function installRocket() {
+    const orig = M45.rocket; let Cls = null;
+    M45.rocket = function (Rocket, x, y, z, seed) {
+      if (!W.MK46.on || !CFG.SHOW) return orig.call(M45, Rocket, x, y, z, seed);
+      if (!Cls) Cls = class CrownRocket extends Rocket {
+        constructor(a, b, c, sd) {
+          super(a, b, c); const asc = ascent(CFG.HEIGHT, CFG.ASCENT); this.mega = true; this.crown = true; this.seed = (sd || CFG.SEED || (Math.random() * 4294967296)) >>> 0;
+          this.vx *= 0.1; this.vz *= 0.1; this.vy = asc.v0; this.gr = asc.g; this.T = asc.T; this.h = 0.7; this.fuse = asc.T * 2; this.ph = rfx() * TAU; this.sm = 0; this.pal = makePalette(showHeader(this.seed)); this.t0 = true;
+        }
+        update(dt) { if (dt > 0.1) dt = 0.1; let rem = dt; while (rem > 1e-6 && !this.dead) { const h = Math.min(rem, 0.016); rem -= h; this.sub(h); } }
+        sub(h) {
+          this.life += h; this.vy -= this.gr * h; this.x += this.vx * h; this.y += this.vy * h; this.z += this.vz * h; this.ph += 34 * h; this.sm += h;
+          if (this.t0) { this.t0 = false; M45.ensure(); emit(this.x, this.y, this.z, 0, 0, 0, 0.4, 5, 9, [1, 0.8, 0.45], 1, 0, 0, 0, 0); for (let q = 0; q < 18; q++) { const a = rfx() * TAU; smoke(this.x + Math.cos(a) * 0.6, this.y - 0.3, this.z + Math.sin(a) * 0.6, Math.cos(a) * 1.4, 0.3 + rfx(), Math.sin(a) * 1.4, 3 + rfx() * 2, 1.2, 5, 0.4); } }
+          const fade = Math.max(0.35, 1 - this.life / (this.T * 1.3));
+          for (let j = 0; j < 2; j++) { const a = this.ph + j * Math.PI, c = this.pal.list[j]; emit(this.x + Math.cos(a) * 0.42, this.y - 0.35, this.z + Math.sin(a) * 0.42, Math.cos(a) * 0.6, -1.2, Math.sin(a) * 0.6, 0.9 * fade + 0.3, 0.3, 0.05, c, 1, 1.4, 0.8, 0, 0); }
+          emit(this.x + (rfx() - 0.5) * 0.3, this.y - 0.3, this.z + (rfx() - 0.5) * 0.3, (rfx() - 0.5) * 1.6, -3 + rfx() * 1.5, (rfx() - 0.5) * 1.6, 0.4 + rfx() * 0.4, 0.2, 0.04, [1, 0.8 + rfx() * 0.15, 0.4], 1, 2.2, 3, 0, 0);
+          if (this.sm > 0.06) { this.sm = 0; smoke(this.x, this.y - 0.5, this.z, (rfx() - 0.5) * 0.5, -0.2, (rfx() - 0.5) * 0.5, 2.2 + rfx(), 0.5, 2.6, 0.3); }
+          if (this.life >= this.T * 0.985 || G.world.solid(Math.floor(this.x), Math.floor(this.y + 0.5), Math.floor(this.z))) { this.dead = true; this.burst(); }
+        }
+        burst() { if (!show(this.x, this.y, this.z, this.seed) && typeof M45.megaBurst === 'function') M45.megaBurst(this.x, this.y, this.z, this.seed); }
+      };
+      return new Cls(x, y, z, seed);
+    };
+  }
+
+  /* ====================================================================== item library */
+  const ART = {
+    pick: ['..11111....', '.1lll11d...', '1l...w.1d..', '1....w..1d.', '.....w...1.', '....w......', '...w.......', '..w........', '.w.........'],
+    axe: ['...111....', '..1ll11...', '..1l11d...', '..11dd.w..', '....w.w...', '.....w....', '....w.....', '...w......', '..w.......'],
+    shovel: ['.....11...', '....1ll1..', '....111d..', '.....dd...', '....w.....', '...w......', '..w.......', '.w........'],
+    sword: ['.........11', '........1l1.', '.......1l1..', '......1l1...', '.....1l1....', '.w..1l1.....', '..www.......', '..w.w.......', '.w..........'],
+    helmet: ['.11111111.', '1lllllll1d', '1l1111111d', '1l11..11dd', '1d1....1dd', '1d......dd'],
+    chest: ['11.1111.11', '1l1l11l1ld', '1l111111ld', '.d111111d.', '..111111d.', '..111111d.', '..dddddd..'],
+    legs: ['11111111', '1l1111dd', '1l1111dd', '1l1..1dd', '1l1..1dd', '1l1..1dd', 'dd....dd'],
+    boots: ['........', '.11..11.', '.1l..1l.', '.11..11.', '.11..11.', '1111.1111', 'dddd.dddd'],
+    potion: ['...ww...', '...ii...', '..i11i..', '.i1111i.', '.i1ll1i.', '.i1111i.', '..iiii..'],
+    disc: ['..kkkk..', '.kkkkkk.', 'kk1111kk', 'kk1ss1kk', 'kk1111kk', '.kkkkkk.', '..kkkk..'],
+    spawn: ['..1111..', '.11l111.', '1l112111', '11111111', '1211l112', '.111111.', '..1111..'],
+    map: ['dddddddd', 'd11l1112', 'd1l21111', 'd11111l1', 'd2111111', 'dddddddd'],
+    horn: ['..11111...', '.1lll111..', '1l...d11..', '1d....11..', '.1....11..', '..1..11...'],
+    trident: ['1.1.1.', '1.1.1.', '111111', '..w...', '..w...', '..w...', '..w...'],
+    mace: ['.1111.', '1l11d1', '1ddd11', '.1111.', '..w...', '..w...', '..w...', '..w...'],
+    template: ['dddddddd', 'd1l11l1d', 'd1....1d', 'd1.22.1d', 'd1....1d', 'd1l11l1d', 'dddddddd'],
+    sherd: ['..1111..', '.11l111.', '11l1111d', '1111d11d', '111dd11d', '.11111d.', '..dddd..'],
+    spyglass: ['....11...', '...1l1...', '..1l1d...', '.w11d....', 'w.w......'],
+    brush: ['.....11..', '....1l1..', '...1l1...', '..wl1....', '.w.w.....', 'w........'],
+    saddle: ['.dddddd.', 'd111111d', 'd1ll11ld', '1dd11dd1', '1.d11d.1', '..d..d..'],
+    tag: ['.....s...', '....sss..', '..ddddd..', '.d1l111d.', '.d11l11d.', '.ddddddd.'],
+    totem: ['.1111.', '1l11d1', '1y11y1', '.1111.', '..11..', '.1111.', '1.11.1'],
+    elytra: ['11....11', '1l1..1l1', '1ll11ll1', '.1l11l1.', '..1..1..', '..d..d..']
+  };
+  const PAL = {w: [150, 108, 60], k: [38, 38, 44], i: [214, 214, 220], s: [240, 240, 240], y: [250, 210, 60]};
+  const sh255 = (c, k) => [Math.max(0, Math.min(255, Math.round(c[0] * k))), Math.max(0, Math.min(255, Math.round(c[1] * k))), Math.max(0, Math.min(255, Math.round(c[2] * k)))];
+  function drawArt(px, sp) {
+    const rows = ART[sp[3]]; if (!rows) return false; const c1 = sp[1], c2 = sp[2] || sp[1], pal = {'1': c1, '2': c2, l: sh255(c1, 1.3), d: sh255(c1, 0.62)};
+    const h = rows.length, w = rows.reduce((m, r) => Math.max(m, r.length), 0), x0 = (16 - w) >> 1, y0 = (16 - h) >> 1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < rows[y].length; x++) { const ch = rows[y][x]; if (ch === '.') continue; const c = pal[ch] || PAL[ch]; if (c) px(x0 + x, y0 + y, c); }
+    return true;
+  }
+  /* entry = name, art (an ART key above, or a v22 shape: dust gem ball dye egg bone string feather paper book leather bread cookie brickit pot bucket hook rod cart hoe cake ...), colour, options */
+  const LIB = [];
+  const L = (art, rgb, names, o) => { for (const n of names.split(',')) LIB.push({name: n, art, rgb, o: o || {}}); };
+  const hue = s => { let h = 7; for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) >>> 0; return h; };
+  function buildLibrary() {
+    LIB.length = 0;
+    L('brickit', [80, 70, 78], '下界合金锭'); L('brickit', [112, 80, 70], '下界合金碎片'); L('brickit', [214, 120, 80], '铜锭'); L('ball', [214, 150, 120], '粗铜'); L('ball', [200, 160, 130], '粗铁'); L('ball', [250, 210, 80], '粗金');
+    L('gem', [165, 110, 230], '紫水晶碎片'); L('gem', [20, 200, 80], '绿宝石'); L('gem', [235, 230, 220], '下界石英'); L('gem', [110, 200, 190], '海晶石碎片'); L('dust', [150, 220, 200], '海晶石晶体');
+    L('dust', [250, 210, 110], '荧石粉'); L('dust', [255, 200, 60], '烈焰粉'); L('dust', [200, 40, 30], '红石粉'); L('ball', [20, 120, 100], '末影珍珠'); L('ball', [30, 170, 120], '末影之眼');
+    L('ball', [200, 90, 20], '岩浆膏'); L('ball', [110, 200, 90], '黏液球'); L('gem', [240, 240, 255], '下界之星'); L('egg', [150, 100, 170], '潜影壳'); L('leather', [200, 200, 170], '幻翼膜');
+    L('ball', [170, 130, 90], '兔子脚'); L('leather', [190, 160, 120], '兔子皮'); L('ball', [90, 90, 90], '火焰弹'); L('ball', [160, 30, 50], '蜘蛛眼'); L('ball', [150, 60, 60], '发酵蛛眼');
+    L('ball', [250, 200, 60], '闪烁的西瓜片', {food: 4}); L('egg', [80, 170, 90], '海龟鳞甲'); L('egg', [160, 110, 90], '犰狳鳞甲'); L('bone', [255, 170, 30], '烈焰棒'); L('bone', [140, 180, 230], '旋风棒');
+    L('ball', [170, 200, 240], '风弹'); L('pot', [90, 120, 70], '不祥之瓶'); L('hook', [200, 170, 60], '试炼钥匙'); L('hook', [60, 110, 120], '不祥试炼钥匙'); L('ball', [235, 240, 250], '恶魂之泪');
+    L('egg', [230, 200, 170], '鹦鹉螺壳'); L('ball', [30, 140, 160], '海洋之心'); L('dye', [20, 20, 28], '墨囊'); L('dye', [30, 150, 160], '发光墨囊'); L('ball', [250, 200, 80], '龙息'); L('dust', [240, 240, 120], '荧光粉');
+    L('elytra', [120, 120, 145], '鞘翅'); L('totem', [235, 200, 60], '不死图腾'); L('saddle', [140, 90, 50], '鞍'); L('tag', [214, 214, 220], '命名牌'); L('spyglass', [190, 120, 60], '望远镜'); L('brush', [200, 170, 110], '刷子');
+    L('map', [210, 190, 140], '地图,空白地图'); L('book', [150, 60, 170], '附魔书'); L('book', [110, 80, 50], '书与笔'); L('book', [90, 60, 40], '成书'); L('pot', [120, 220, 80], '附魔之瓶'); L('ball', [255, 120, 255], '烟花之星');
+    L('mace', [150, 150, 170], '重锤'); L('trident', [60, 190, 170], '三叉戟'); L('hook', [190, 190, 210], '追溯指针');
+    const nc = [74, 66, 72]; L('pick', nc, '下界合金镐'); L('axe', nc, '下界合金斧'); L('shovel', nc, '下界合金锹'); L('sword', nc, '下界合金剑'); L('hoe', nc, '下界合金锄');
+    for (const hh of [['锁链', [170, 175, 185]], ['铁', [220, 220, 225]], ['金', [250, 210, 70]], ['钻石', [80, 230, 220]], ['下界合金', [74, 66, 72]], ['皮革', [160, 100, 60]]]) {
+      const lea = hh[0] === '皮革'; L('helmet', hh[1], lea ? '皮革帽子' : hh[0] + '头盔'); L('chest', hh[1], lea ? '皮革外套' : hh[0] + '胸甲'); L('legs', hh[1], lea ? '皮革裤子' : hh[0] + '护腿'); L('boots', hh[1], lea ? '皮革靴子' : hh[0] + '靴子');
+    }
+    L('helmet', [80, 170, 90], '海龟壳'); L('saddle', [210, 210, 215], '铁马铠'); L('saddle', [250, 210, 70], '金马铠'); L('saddle', [80, 230, 220], '钻石马铠'); L('saddle', [160, 100, 60], '皮革马铠');
+    L('ball', [250, 180, 60], '金胡萝卜', {food: 6}); L('ball', [90, 160, 60], '毒马铃薯', {food: 2}); L('ball', [200, 140, 60], '烤马铃薯', {food: 5}); L('ball', [190, 40, 60], '甜浆果', {food: 2}); L('ball', [250, 190, 60], '发光浆果', {food: 2});
+    L('bread', [90, 120, 60], '干海带', {food: 1}); L('ball', [250, 190, 40], '蜜瓜片', {food: 2}); L('cake', [220, 150, 60], '南瓜派', {food: 8}); L('pot', [170, 90, 70], '兔肉煲', {food: 10, stack: 1}); L('pot', [170, 120, 90], '蘑菇煲', {food: 6, stack: 1});
+    L('pot', [150, 40, 70], '甜菜汤', {food: 6, stack: 1}); L('pot', [160, 150, 70], '可疑的炖菜', {food: 6, stack: 1}); L('ball', [150, 180, 190], '生鳕鱼', {food: 2}); L('ball', [210, 90, 80], '生鲑鱼', {food: 2}); L('ball', [250, 150, 60], '热带鱼', {food: 1});
+    L('ball', [210, 200, 120], '河豚', {food: 1}); L('ball', [190, 140, 90], '熟鳕鱼', {food: 5}); L('ball', [210, 120, 90], '熟鲑鱼', {food: 6}); L('ball', [200, 110, 100], '生羊肉', {food: 2}); L('ball', [150, 80, 50], '熟羊肉', {food: 6});
+    L('ball', [200, 130, 120], '生兔肉', {food: 3}); L('ball', [170, 100, 60], '熟兔肉', {food: 5}); L('ball', [230, 170, 150], '生鸡肉', {food: 2}); L('ball', [200, 140, 70], '熟鸡肉', {food: 6}); L('ball', [190, 60, 60], '生牛肉', {food: 3}); L('ball', [140, 80, 50], '牛排', {food: 8});
+    L('pot', [240, 170, 40], '蜂蜜瓶', {food: 6}); L('ball', [170, 100, 200], '紫颂果', {food: 4}); L('ball', [140, 80, 170], '爆裂紫颂果'); L('ball', [250, 210, 120], '甜菜根', {food: 1}); L('ball', [230, 140, 40], '胡萝卜', {food: 3}); L('ball', [210, 180, 110], '马铃薯', {food: 1}); L('ball', [220, 60, 60], '西瓜片', {food: 2});
+    L('rod', [150, 100, 60], '胡萝卜钓竿'); L('rod', [60, 160, 140], '诡异菌钓竿'); L('potion', [120, 160, 255], '水瓶');
+    for (const p of [['粗制的药水', [120, 110, 120]], ['平凡的药水', [160, 150, 170]], ['浓稠的药水', [150, 140, 160]], ['神奇的药水', [170, 120, 220]], ['治疗药水', [230, 60, 90]], ['迅捷药水', [120, 200, 230]], ['力量药水', [180, 60, 50]], ['再生药水', [230, 120, 170]],
+      ['夜视药水', [60, 80, 200]], ['隐身药水', [190, 200, 220]], ['跳跃药水', [90, 220, 120]], ['抗火药水', [240, 150, 40]], ['水肺药水', [60, 120, 210]], ['剧毒药水', [90, 170, 60]], ['缓慢药水', [110, 130, 160]], ['虚弱药水', [120, 130, 120]], ['缓降药水', [220, 230, 240]], ['喷溅药水', [200, 120, 255]], ['滞留药水', [140, 255, 200]]]) L('potion', p[1], p[0], {stack: 1});
+    for (const b of ['细雪桶', '鳕鱼桶', '鲑鱼桶', '热带鱼桶', '河豚桶', '蝾螈桶', '蝌蚪桶']) L('bucket', [170 + (hue(b) & 63), 190, 220], b, {stack: 1});
+    for (const m of [['运输矿车', [150, 100, 60]], ['动力矿车', [120, 120, 130]], ['TNT矿车', [210, 60, 50]], ['漏斗矿车', [90, 90, 100]]]) L('cart', m[1], m[0], {stack: 1});
+    for (const d of ['13', 'cat', 'blocks', 'chirp', 'far', 'mall', 'mellohi', 'stal', 'strad', 'ward', '11', 'wait', 'otherside', '5', 'pigstep', 'relic', 'creator', 'precipice']) L('disc', [90 + (hue(d) % 140), 90 + (hue(d + 'a') % 140), 90 + (hue(d + 'b') % 140)], '音乐唱片·' + d, {stack: 1});
+    for (const s of '弓箭手,举臂,刀刃,酿造者,灼烧,危险,探险家,涡流,挚友,风暴,爱心,心碎,嚎叫,矿工,哀悼者,丰饶,珍宝,麦捆,庇护,头颅,嗅探,垂钓者,刮擦'.split(',')) L('sherd', [170, 90, 60], s + '陶片');
+    L('template', [60, 110, 100], '下界合金升级锻造模板');
+    for (const s of '哨兵,猪鼻,荒野,海岸,沙丘,眼眸,沉默,潮汐,肋骨,恼鬼,使命,脊柱,引路,塑造,宿主,凝视,锋芒,刚毅'.split(',')) L('template', [60 + (hue(s) % 80), 110, 100 + (hue(s) % 60)], s + '盔甲纹饰');
+    for (const b of '苦力怕,头颅,花朵,事物,猪鼻,地球,砖块,锯齿边框'.split(',')) L('paper', [230 + (hue(b) % 20), 230, 220], b + '旗帜图案');
+    for (const g of '呼唤,渴望,感受,吟唱,寻找,梦想,祈求,生存'.split(',')) L('horn', [225, 215, 190], '山羊角·' + g, {stack: 1});
+    for (const m of '苦力怕,骷髅,僵尸,蜘蛛,洞穴蜘蛛,末影人,史莱姆,女巫,恶魂,烈焰人,岩浆怪,僵尸猪灵,猪灵,猪灵蛮兵,疣猪兽,僵尸疣猪兽,炽足兽,凋灵骷髅,末影螨,潜影贝,守卫者,远古守卫者,幻翼,溺尸,尸壳,流浪者,掠夺者,唤魔者,卫道士,劫掠兽,恼鬼,蠹虫,监守者,骆驼,猪,牛,羊,鸡,马,驴,骡,骷髅马,僵尸马,猫,狼,鹦鹉,豹猫,狐狸,熊猫,北极熊,蜜蜂,兔子,海龟,海豚,鱿鱼,发光鱿鱼,鳕鱼,鲑鱼,热带鱼,河豚,蝾螈,山羊,青蛙,蝌蚪,悦灵,嗅探兽,哞菇,村民,流浪商人,铁傀儡,雪傀儡,羊驼,商贩羊驼,蝙蝠,沼骸,旋风人,犰狳'.split(',')) {
+      const h1 = hue(m), h2 = hue(m + '#'); L('spawn', hsv((h1 % 360) / 360, 0.55, 0.85).map(v => Math.round(v * 255)), m + '刷怪蛋', {c2: hsv((h2 % 360) / 360, 0.7, 0.95).map(v => Math.round(v * 255))});
+    }
+  }
+  const GEAR = /^(pick|axe|shovel|sword|helmet|chest|legs|boots|mace|trident|elytra|saddle)$/;
+  function registerLibrary() {
+    if (typeof defItem !== 'function' || typeof ITEMS === 'undefined' || !W.MK22 || !W.MK22.icons || typeof BL === 'undefined') throw new Error('item system missing');
+    buildLibrary(); const have = new Set(); for (const b of BL) if (b && b.name) have.add(b.name); for (const k in ITEMS) if (ITEMS[k] && ITEMS[k].name) have.add(ITEMS[k].name);
+    const undo = [], M = W.MK22, seen = new Set(); let id = CFG.ITEM_BASE, add = 0, skip = 0;
+    try {
+      for (let q = 0; q < LIB.length; q++) {
+        const e = LIB[q]; if (seen.has(e.name)) throw new Error('duplicate library name ' + e.name); seen.add(e.name);
+        if (have.has(e.name)) { skip++; continue; }
+        while (id < 4000 && ITEMS[id]) id++; if (id >= 4000) throw new Error('no free item id');
+        const o = {}; if (e.o.food) o.food = e.o.food; if (e.o.fuel) o.fuel = e.o.fuel; defItem(id, e.name, o);
+        M.icons[id] = ART[e.art] ? ['m46', e.rgb, e.o.c2 || e.rgb, e.art] : [e.art, e.rgb, e.o.c2 || e.rgb]; M.stacks[id] = e.o.stack || (GEAR.test(e.art) ? 1 : 64);
+        const idd = id; undo.push(() => { delete ITEMS[idd]; delete M.icons[idd]; delete M.stacks[idd]; }); id++; add++;
+      }
+      const ic0 = M.icon; if (!M.__m46) { M.icon = function (i, px) { const sp = M.icons[i]; if (sp && sp[0] === 'm46') return drawArt(px, sp); return ic0.call(this, i, px); }; M.__m46 = true; undo.push(() => { M.icon = ic0; M.__m46 = false; }); }
+      for (let q = 0; q < 6; q++) { const nm = LIB[q * 37 % LIB.length].name; let ok = false; for (const k in ITEMS) if (ITEMS[k] && ITEMS[k].name === nm) ok = true; if (!ok) throw new Error('library readback ' + nm); }
+    } catch (err) { for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e2) { /* keep unwinding */ } } throw err; }
+    REP.items = add; REP.itemsSkipped = skip; REP.lib = LIB.length + ' entries, ' + add + ' new, ' + skip + ' already in the game';
+  }
+
+  /* ====================================================================== self test (pure core) */
+  function selfTest() {
+    const seen = new Set(); let minOuter = 1e9, maxStars = 0, minDur = 1e9;
+    for (let s = 1; s <= 24; s++) {
+      const a = planShow(showHeader(s * 7919), 1), b = planShow(showHeader(s * 7919), 1), st = a.stats;
+      if (st.sig !== b.stats.sig) return 'plan not deterministic for seed ' + s; seen.add(st.sig);
+      if (st.outer < minOuter) minOuter = st.outer; if (st.stars > maxStars) maxStars = st.stars; if (st.duration < minDur) minDur = st.duration;
+      if (st.minGap < 1.25) return 'core layers too close: ' + st.minGap.toFixed(2); if (st.shells < 26) return 'too few shells ' + st.shells;
+      for (const sh of a.shells) for (const Lr of sh.layers) { const fr = basis(Lr.normal), r = mulberry32(5); for (let i = 0; i < Math.min(Lr.n, 12); i++) { const d = starDir(Lr, i, Lr.n, fr, r), l = Math.hypot(d[0], d[1], d[2]); if (!(Math.abs(l - 1) < 1e-6) || !(d[3] > 0 && d[3] <= 1.0001)) return 'bad direction ' + Lr.mode; } }
+    }
+    if (seen.size < 23) return 'shows are not distinct: ' + seen.size + ' / 24';
+    if (minOuter < 60) return 'show too small: ' + minOuter.toFixed(1); if (minDur < 18) return 'show too short: ' + minDur.toFixed(1); if (maxStars > 60000) return 'too many stars: ' + maxStars;
+    const asc = ascent(120, 3.8); if (Math.abs(asc.v0 * asc.T - 0.5 * asc.g * asc.T * asc.T - 120) > 1e-9) return 'ascent law';
+    if (Math.abs(reach(speedFor(52, 1.45, 2.4), 1.45, 2.4) - 52) > 1e-9) return 'drag inverse';
+    if (headerHash(showHeader(12345)) !== headerHash(showHeader(12345))) return 'header hash unstable';
+    return '';
+  }
+  try {
+    const bad = selfTest(); REP.test = bad || 'ok'; if (bad) throw new Error(bad);
+    if (CFG.ITEMS) { try { registerLibrary(); REP.features.push('item-library'); } catch (e) { REP.lib = 'off: ' + e.message; console.warn('[v46 Crown] item library off: ' + e.message); } }
+    if (CFG.SHOW) {
+      if (!hasFx) { REP.show = 'off: v45 pools not active'; }
+      else {
+        const u0 = batch.update; batch.update = function (dt) { u0.call(this, dt); try { tick(dt); } catch (e) { console.warn('[v46 Crown] tick', e); } };
+        installRocket(); REP.features.push('crown-firework');
+      }
+    }
+    W.MK46.on = true; REP.ok = true;
+    console.info('[v46 Crown] ' + REP.features.join(' + ') + ' | library: ' + REP.lib + ' | self test ok');
+  } catch (e) { W.MK46.on = false; REP.why = String(e && e.message || e); console.warn('[v46 Crown] rolled back: ' + REP.why); }
+})();
+'''
+
+
+def _mb32_py(a):
+    st = [a & 0xFFFFFFFF]
+    M = 0xFFFFFFFF
+
+    def nxt():
+        st[0] = (st[0] + 0x6D2B79F5) & M
+        a_ = st[0]
+        t = ((a_ ^ (a_ >> 15)) * (1 | a_)) & M
+        t = ((t + (((t ^ (t >> 7)) * (61 | t)) & M)) & M) ^ t
+        return (t ^ (t >> 14)) & M
+    return nxt
+
+
+def _hdr_hash_py(seed):
+    r = _mb32_py(seed)
+    scheme = (r() * 8) >> 32
+    core = (r() * 4) >> 32
+    fin = (r() * 4) >> 32
+    perm = list(range(10))
+    for i in range(9, 0, -1):
+        j = (r() * (i + 1)) >> 32
+        perm[i], perm[j] = perm[j], perm[i]
+    yaw = (r() * 6283) >> 32
+    tilt = (r() * 1000) >> 32
+    jit = (r() * 1000) >> 32
+    vals = [scheme, core, fin] + perm + [yaw & 255, yaw >> 8, tilt & 255, tilt >> 8, jit & 255, jit >> 8]
+    h = 0x811C9DC5
+    for v in vals:
+        h ^= v & 255
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+_C46 = r'''#include <stdio.h>
+#include <stdint.h>
+static uint32_t st;
+static uint32_t nx(void){ st += 0x6D2B79F5u; uint32_t a = st; uint32_t t = (a ^ (a >> 15)) * (1u | a); t = (t + ((t ^ (t >> 7)) * (61u | t))) ^ t; return t ^ (t >> 14); }
+static uint32_t pick(uint32_t n){ return (uint32_t)(((uint64_t)nx() * n) >> 32); }
+int main(void){
+  for (uint32_t i = 0; i < 64; i++) {
+    uint32_t seed = i * 2654435761u + 12345u; st = seed;
+    uint32_t scheme = pick(8), core = pick(4), fin = pick(4); uint32_t perm[10]; for (int k = 0; k < 10; k++) perm[k] = k;
+    for (int k = 9; k > 0; k--) { uint32_t j = pick(k + 1); uint32_t t = perm[k]; perm[k] = perm[j]; perm[j] = t; }
+    uint32_t yaw = pick(6283), tilt = pick(1000), jit = pick(1000);
+    uint32_t v[25]; int n = 0; v[n++] = scheme; v[n++] = core; v[n++] = fin; for (int k = 0; k < 10; k++) v[n++] = perm[k];
+    v[n++] = yaw & 255; v[n++] = yaw >> 8; v[n++] = tilt & 255; v[n++] = tilt >> 8; v[n++] = jit & 255; v[n++] = jit >> 8;
+    uint32_t h = 0x811c9dc5u; for (int k = 0; k < n; k++) { h ^= v[k] & 255u; h *= 16777619u; }
+    printf("%u ", h);
+  }
+  printf("\n"); return 0; }
+'''
+
+_R46 = r'''struct R { st: u32 }
+impl R {
+    fn nx(&mut self) -> u32 { self.st = self.st.wrapping_add(0x6D2B79F5); let a = self.st; let mut t = (a ^ (a >> 15)).wrapping_mul(1 | a); t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t; t ^ (t >> 14) }
+    fn pick(&mut self, n: u32) -> u32 { (((self.nx() as u64) * (n as u64)) >> 32) as u32 }
+}
+fn main() {
+    let mut out = String::new();
+    for i in 0u32..64 {
+        let seed = i.wrapping_mul(2654435761).wrapping_add(12345); let mut r = R { st: seed };
+        let scheme = r.pick(8); let core = r.pick(4); let fin = r.pick(4); let mut perm = [0u32; 10]; for k in 0..10 { perm[k] = k as u32; }
+        for k in (1..10).rev() { let j = r.pick(k as u32 + 1) as usize; perm.swap(k, j); }
+        let yaw = r.pick(6283); let tilt = r.pick(1000); let jit = r.pick(1000);
+        let mut v: Vec<u32> = vec![scheme, core, fin]; v.extend_from_slice(&perm); v.extend_from_slice(&[yaw & 255, yaw >> 8, tilt & 255, tilt >> 8, jit & 255, jit >> 8]);
+        let mut h: u32 = 0x811c9dc5; for x in v { h ^= x & 255; h = h.wrapping_mul(16777619); }
+        out.push_str(&format!("{} ", h));
+    }
+    println!("{}", out);
+}
+'''
+
+_NODE46 = r'''const vm = require('vm'), fs = require('fs'); const src = fs.readFileSync(process.argv[2], 'utf8'); const win = {__MK46_NODE_TEST: {}};
+vm.runInContext(src, vm.createContext({window: win, console, Math})); const C = win.__MK46_NODE_TEST.core; const hashes = [];
+for (let i = 0; i < 64; i++) { const s = (Math.imul(i, 2654435761) + 12345) >>> 0; hashes.push(C.headerHash(C.showHeader(s))); }
+const sigs = new Set(); let minO = 1e9, minD = 1e9, maxS = 0, minS = 1e9, maxO = 0; const N = 200;
+for (let i = 1; i <= N; i++) { const st = C.planShow(C.showHeader(i * 2654435761 >>> 0), 1).stats; sigs.add(st.sig); minO = Math.min(minO, st.outer); maxO = Math.max(maxO, st.outer); minD = Math.min(minD, st.duration); maxS = Math.max(maxS, st.stars); minS = Math.min(minS, st.stars); }
+console.log(JSON.stringify({hashes, distinct: sigs.size, n: N, minOuter: minO, maxOuter: maxO, minDur: minD, maxStars: maxS, minStars: minS}));
+'''
+
+
+def audit46(cfg, js):
+    import subprocess
+    import shutil
+    res = {"engines": ["Python"], "node": False}
+    t0 = time.time()
+    py = [_hdr_hash_py((i * 2654435761 + 12345) & 0xFFFFFFFF) for i in range(64)]
+    res["hashes"] = py
+    work = ".mk46_audit"
+    os.makedirs(work, exist_ok=True)
+    core = js[js.index("/*MK46-CORE-BEGIN*/"):js.index("/*MK46-CORE-END*/")]
+    if shutil.which("node"):
+        open(os.path.join(work, "mod.js"), "w", encoding="utf-8").write(js.replace("/*__MK46_CFG__*/{}", "{}"))
+        open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(_NODE46)
+        p = subprocess.run(["node", os.path.join(work, "run.js"), os.path.join(work, "mod.js")], capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            raise ValueError("node audit failed: " + p.stderr[:300])
+        nd = json.loads(p.stdout.strip().splitlines()[-1])
+        if nd["hashes"] != py:
+            raise ValueError("show header: node != Python")
+        res.update(node=True, distinct=nd["distinct"], n=nd["n"], minOuter=nd["minOuter"], maxOuter=nd["maxOuter"], minDur=nd["minDur"], maxStars=nd["maxStars"], minStars=nd["minStars"])
+        res["engines"].append("node")
+        if nd["distinct"] < nd["n"] * 0.98 or nd["minOuter"] < 60 or nd["minDur"] < 18 or nd["maxStars"] > 60000:
+            raise ValueError("show plan out of bounds %s" % nd)
+    if cfg.get("NATIVE", True):
+        if shutil.which("gcc"):
+            try:
+                open(os.path.join(work, "t.c"), "w").write(_C46)
+                subprocess.run(["gcc", "-O2", "-o", os.path.join(work, "t_c"), os.path.join(work, "t.c")], check=True, capture_output=True, timeout=60)
+                out = subprocess.run([os.path.join(work, "t_c")], capture_output=True, text=True, timeout=30).stdout.split()
+                if [int(v) for v in out] != py:
+                    raise ValueError("show header: C != Python")
+                res["engines"].append("C")
+            except subprocess.CalledProcessError as exc:
+                say("v46 C twin skipped (%s)" % str(exc)[:120])
+        rc = shutil.which("rustc") or (os.path.expanduser("~/.cargo/bin/rustc") if os.path.exists(os.path.expanduser("~/.cargo/bin/rustc")) else None)
+        if rc:
+            try:
+                open(os.path.join(work, "t.rs"), "w").write(_R46)
+                subprocess.run([rc, "-O", "-o", os.path.join(work, "t_rs"), os.path.join(work, "t.rs")], check=True, capture_output=True, timeout=120)
+                out = subprocess.run([os.path.join(work, "t_rs")], capture_output=True, text=True, timeout=30).stdout.split()
+                if [int(v) for v in out] != py:
+                    raise ValueError("show header: Rust != Python")
+                res["engines"].append("Rust")
+            except subprocess.CalledProcessError as exc:
+                say("v46 Rust twin skipped (%s)" % str(exc)[:120])
+    try:
+        import numpy as np
+        n = 1000
+        i = np.arange(n) + 0.5
+        y = 1 - i * 2 / n
+        r = np.sqrt(np.maximum(0, 1 - y * y))
+        th = i * 2.399963229728653
+        P = np.stack([np.cos(th) * r, y, np.sin(th) * r], 1)
+        G = P @ P.T
+        np.fill_diagonal(G, -1)
+        dmin = float(np.sqrt(max(0.0, 2 - 2 * G.max())))
+        res["gram"] = dmin / ((4 * np.pi / n) ** 0.5)
+        res["engines"].append("NumPy/BLAS")
+    except Exception:
+        res["gram"] = None
+    res["secs"] = time.time() - t0
+    return res
+
+
+def transform46(original, cfg):
+    s = original
+    parts, edits = [], []
+    if s.count(_A46_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A46_BOOT))
+    fx = "MK45" in s and "MK45.pools" in s
+    for name, e in (("palette", _E46_PAL),):
+        if s.count(e[0]) == e[2]:
+            s = s.replace(e[0], e[1])
+            parts.append("creative palette ids < 4096")
+        else:
+            edits.append("%s anchor x%d skipped" % (name, s.count(e[0])))
+    if cfg.get("SHOW", True) and fx:
+        ok = all(s.count(e[0]) == e[2] for e in (_E46_PAINT, _E46_DIE, _E46_TRAIL, _E46_CEIL))
+        if ok:
+            for e in (_E46_PAINT, _E46_DIE, _E46_TRAIL, _E46_CEIL):
+                s = s.replace(e[0], e[1], 1)
+            parts.append("particle kinds (colour shift, strobe, comet trail, crackle) + ceiling skip")
+        else:
+            cfg = dict(cfg, SHOW=False)
+            edits.append("v45 particle anchors changed: Crown show off")
+    elif cfg.get("SHOW", True):
+        cfg = dict(cfg, SHOW=False)
+        edits.append("v45 Nonet pools not in the page: Crown show off")
+    js = MK46_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js:
+        raise ValueError("module text unsafe for embedding")
+    conf = {k: cfg[k] for k in ("SHOW", "ITEMS", "HEIGHT", "SCALE", "SEED", "ITEM_BASE", "BUDGET", "ASCENT")}
+    if "/*__MK46_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK46_CFG__*/{}", json.dumps(conf), 1)
+    s = s.replace(_A46_BOOT, "\n" + js + "\nboot();\n", 1)
+    parts.append("module")
+    return s, parts, edits
+
+
+_PREV_PATCH_FOR_46 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_46(ns17, src)
+    if not CONFIG46.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE46:
+        return _CACHE46[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform46(original, CONFIG46)
+        builtins.compile(cand, "mc-v46", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp46
+                open(".mk46_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp46.run(["node", "--check", ".mk46_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        a = audit46(CONFIG46, MK46_JS) if CONFIG46.get("VERIFY", True) else None
+        a = a or {}
+        say("v46 Crown layer: %s%s | page JS syntax %s | seed -> show header on 64 seeds: %s agree | %s distinct shows of %s, reach %.0f-%.0f blocks (%.0f across), >= %.0f s, %s-%s stars | star-sphere spacing %s of ideal (BLAS Gram) | "
+            "rocket apogee %d blocks | %.1fs | the page self-tests the plan and the item library at start-up and rolls back on any doubt" % (
+                ", ".join(parts) or "no part applied", (" [" + "; ".join(edits) + "]") if edits else "", {True: "OK", False: "FAILED", None: "not checked"}[syntax],
+                " == ".join(a.get("engines", ["not run"])), a.get("distinct", "-"), a.get("n", "-"), a.get("minOuter", 0.0), a.get("maxOuter", 0.0), 2 * a.get("maxOuter", 0.0), a.get("minDur", 0.0),
+                a.get("minStars", "-"), a.get("maxStars", "-"), ("%.2f" % a["gram"]) if a.get("gram") else "n/a (no NumPy)", CONFIG46["HEIGHT"], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v46 layer not applied (%s) -> the verified v45 game runs unchanged" % str(exc)[:300])
+    _CACHE46[key] = out
+    return out
+
+
+say("v46 preflight: v45 retained; Crown = ~120-block comet ascent + 19 s seeded fireworks show (palette x core x finale x satellites), complete Minecraft item library with icons, NumPy-optional v42 / v43 chain; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
 
 
 
@@ -21400,3 +22046,4 @@ NS42 = NS21  # v42 Keystone namespace alias (same run: the layer wraps patch_cor
 NS43 = NS21  # v43 Glacier namespace alias
 NS44 = NS21  # v44 Meridian namespace alias (same run: the layer wraps patch_core18)
 NS45 = NS21  # v45 Nonet namespace alias (same run: the layer wraps patch_core18)
+NS46 = NS21  # v46 Crown namespace alias (same run: the layer wraps patch_core18)
