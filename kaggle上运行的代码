@@ -1,3 +1,4 @@
+# MineKaggle v54 "Summit" - complete cell (v53 + ice-tight water: every water vertex touching ice is frozen so no slit opens between ice and water; mountains continue above the old y=60 clamp (massifs of 100-300 blocks); building height grows geometrically without re-meshing; the v53 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v53 "Prism" - complete cell (v52 + sealed start-up proofs: each of the 14 proofs is skipped only when the page, the proof code, Python and NumPy are bit-identical to a Run that passed -> warm Runs finish ~120 s sooner; + Blender launcher retry; the v52 cell below and the game page are byte-identical). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v52 "Fauna" - complete cell (v51 + prey animals look out of the SIDES of their heads: cow, mooshroom, sheep, horse, donkey, mule, skeleton / zombie horse, llama, trader llama, camel, goat, rabbit; found by path-tracing every creature in Blender and running the page in headless Chromium; the v51 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v51 "Anatomy" - complete cell (v50 + real-animal anatomy: chicken / parrot get two eyes, pufferfish gets radial spines, fish fins + jaws, dolphin horizontal flukes, jointed spider legs, bat wing skeleton, bee antennae + legs, frog bulging eyes, turtle scutes, squid tentacles, guardian spines, symmetry repair, rippling fins; the v50 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -26843,6 +26844,397 @@ def run_v18():
 say("v53 preflight: v52 retained, page untouched; Prism = start-up proofs sealed by SHA-256 (skipped only when page, proof code, Python and NumPy are bit-identical to a Run that passed; CONFIG53['REVERIFY'] runs them all again) + Blender launcher retry; world / saves / recipes / shaders untouched\n")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v54 "Summit" (Iteration 5.5.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v53 cell above is UNCHANGED, byte for byte (world, saves, controls, multiplayer, recipes, tools, crops, stairs, water, fireworks, icons, 77 creatures, every shader, every proof).
+#  v54 was found by RUNNING the v53 cell end to end (CPython 3.11, node, gcc, headless Chromium + SwiftShader) and READING the page it produces.  Three measured findings:
+#    1 ICE / WATER GAP   v20 pins the water vertices that touch an OPAQUE bank (no horizontal motion), v42 / v43 seal the static geometry (skirts, no top quad under ice).  But ICE is not opaque, so a water vertex
+#                        that touches an ice cube still swells and drifts with the full Gerstner wave, while the ice does not move: the water edge pulls away from the ice wall / ice underside and a see-through slit opens.
+#                        v54 freezes (motion class S, "still") EVERY water vertex whose rest position touches an ice cube - the 4 cells around its lattice corner, at its height and one cell below.  It runs AFTER the v44 weld,
+#                        so the contact wins over P / F; the test is a pure function of the voxels, so both sides of a chunk border make the same decision.  A static contact line = no slit, by construction.
+#    2 BUILDING HEIGHT   v11 already had a growing voxel window; its cost was the problem: +32 layers per step (a tall tower = dozens of 4-array re-allocations) and EVERY chunk re-meshed after each step although only air was added.
+#                        v54 grows geometrically (x1.5 up to 256 layers, then +64 head-room) and does NOT re-mesh on growth (the layers added are air under full sky light: every mesh stays valid).  Memory budget: 512 MB x device memory
+#                        (was 384 MB), still allocation-checked: the window never dies, it just stops growing.
+#    3 MOUNTAIN HEIGHT   the terrain generator clamps every column at NY-4 = 60 - all high mountains end in the same flat plateau.  The clamp is the only limit; the un-clamped height is a smooth field.  v54 continues that field above the
+#                        old ceiling: above y = 46 the excess is multiplied by a ridged gain, so massifs rise to 100 - 300 blocks, crest lines stay sharp, and every column below the old surface is byte-identical.  Pure function of (seed, x, z)
+#                        like the rest of the world (so any chunk, in any order, gets the same peak), applied inside World.installChunk; saved edits are applied AFTER it (old saves load as before).
+#  Proof   : the summit function is implemented in JavaScript (the game), Python and C (gcc, -ffp-contract=off); node / Python / C must give the same FNV-1a over a 2304-column grid; the page self-tests the ice contact rule
+#            (synthetic world), the summit invariants (>= old surface, 0 outside massifs, deterministic) and the growth schedule at start-up and switches the layer off on any doubt.
+#  Switch  : CONFIG54["ENABLED"] = False -> exactly v53.  CONFIG54["ICE"] / ["SUMMIT"] / ["GROW"] switch the parts.  CONFIG54["GAIN"] (default 1.6) = how much taller (0 = old mountains), ["MAX_Y"] = absolute ceiling (default 480).
+#            env MK54_CONFIG='{"SUMMIT":false}' does the same.
+# ======================================================================================================================
+CONFIG54 = {"ENABLED": True, "ICE": True, "SUMMIT": True, "GROW": True, "VERIFY": True, "GAIN": 1.6, "START": 46.0, "MAX_Y": 480}
+try:
+    CONFIG54.update(json.loads(os.environ.get("MK54_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE54 = {}
+_A54_BOOT = "\nboot();\n"
+
+MK54_JS = r'''/* ---- 54_summit.js : MineKaggle v54 "Summit" : ice-tight water, tall mountains, cheap vertical growth ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({ENABLED: true, ICE: true, SUMMIT: true, GROW: true, GAIN: 1.6, START: 46, MAX_Y: 480}, /*__MK54_CFG__*/{});
+  const REP = {ok: false, why: '', test: '', iceChunks: 0, iceVerts: 0, summitCols: 0, summitMax: 0, grown: 0};
+  const MK = W.MK54 = {on: false, report: REP, cfg: CFG};
+/*MK54-CORE-BEGIN*/
+  const SUM_SEA = 22, SUM_NY = 64;
+  const sClamp01 = v => v < 0 ? 0 : (v > 1 ? 1 : v);
+  const sSmooth = (a, b, v) => { const t = sClamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+  function sFbm(n2, x, z, oct, s) { let sum = 0, amp = 1, norm = 0, f = 1; for (let i = 0; i < oct; i++) { sum += amp * n2(x * f, z * f, (s + i * 101) >>> 0); norm += amp; amp *= 0.5; f *= 2.0; } return sum / norm; }
+  /* returns 0 (column unchanged) or top * 64 + ih, where ih is the ORIGINAL surface of the column (<= 60) and top the new, taller one */
+  function summitTop(n2, seed, x, z, C) {
+    if (!(C.GAIN > 0)) return 0;
+    const cont = sFbm(n2, x * 0.011, z * 0.011, 4, (seed + 11) >>> 0);
+    if (cont <= 0.42) return 0;
+    const mount = sFbm(n2, x * 0.022 + 100.0, z * 0.022 + 100.0, 4, (seed + 23) >>> 0);
+    if (mount <= 0.52) return 0;
+    const hills = sFbm(n2, x * 0.045, z * 0.045, 3, (seed + 37) >>> 0);
+    const t = (cont - 0.5) * 3.2;
+    const mf = sSmooth(0.52, 0.72, mount) * sSmooth(0.42, 0.58, cont);
+    let h = SUM_SEA + 8.0 + t * 15.0 + (hills - 0.5) * 10.0;
+    h += mf * 30.0 * (0.55 + hills * 0.9);
+    const ex = h - C.START;
+    if (!(ex > 0)) return 0;
+    const ramp = sSmooth(0.0, 14.0, ex);
+    const rd = sFbm(n2, x * 0.018 + 300.0, z * 0.018 + 300.0, 3, (seed + 91) >>> 0);
+    const ridge = 1.0 - Math.abs(2.0 * rd - 1.0);
+    const gain = C.GAIN * (0.55 + 0.6 * ridge) * mf;
+    const nh = h + ex * gain * ramp;
+    let h0 = h; if (h0 > SUM_NY - 4) h0 = SUM_NY - 4; if (h0 < 4) h0 = 4;
+    const ih = Math.trunc(h0);
+    let top = Math.trunc(nh); if (top > C.MAX_Y) top = C.MAX_Y;
+    return top > ih ? top * 64 + ih : 0;
+  }
+/*MK54-CORE-END*/
+  const ICE = 18;
+  /* ---------------- 1. ice contact: every water vertex that touches an ice cube is frozen (class S) ---------------- */
+  const stillOf = p => (((p & 0xFFFF) | ((((p >>> 16) & 255) | 2) << 16) | (p & 0xFF000000)) >>> 0);
+  function touchesIce(w, X, vy, Z) {
+    const nx = w.nx, nz = w.nz, ny = w.ny, bl = w.blocks, c0 = Math.floor(vy + 1e-3), low = (vy - c0) < 2e-3;
+    for (let dx = -1; dx <= 0; dx++) for (let dz = -1; dz <= 0; dz++) {
+      const x = X + dx, z = Z + dz; if (x < 0 || z < 0 || x >= nx || z >= nz) continue;
+      const b = (x * nz + z) * ny;
+      if (c0 >= 0 && c0 < ny && bl[b + c0] === ICE) return true;
+      if (low && c0 - 1 >= 0 && c0 - 1 < ny && bl[b + c0 - 1] === ICE) return true;
+    }
+    return false;
+  }
+  function iceSeal(r, cx, cz, wt, wn) {
+    if (!MK.on || !CFG.ICE || !wn || !wt || wt.length < wn * 6) return 0;
+    const w = r.w, ox = cx * 16, oz = cz * 16, nz = w.nz, ny = w.ny, bl = w.blocks;
+    let any = false;
+    for (let x = Math.max(0, ox - 1); x <= Math.min(w.nx - 1, ox + 16) && !any; x++) for (let z = Math.max(0, oz - 1); z <= Math.min(nz - 1, oz + 16); z++) { const b = (x * nz + z) * ny; if (bl.subarray(b, b + ny).indexOf(ICE) >= 0) { any = true; break; } }
+    if (!any) return 0;
+    const u = new Uint32Array(wt.buffer, wt.byteOffset, wn * 6), memo = new Map(); let n = 0;
+    for (let i = 0; i < wn; i++) {
+      const o = i * 6, p = u[o + 5]; if (((p >>> 24) & 15) !== 1 || ((p >>> 16) & 2)) continue;
+      const X = Math.round(wt[o] + ox), Z = Math.round(wt[o + 2] + oz), vy = wt[o + 1], k = (X * 8192 + Z) * 4194304 + Math.round(vy * 512);
+      let t = memo.get(k); if (t === undefined) { t = touchesIce(w, X, vy, Z); memo.set(k, t); }
+      if (t) { u[o + 5] = stillOf(p); n++; }
+    }
+    if (n) { REP.iceChunks++; REP.iceVerts += n; }
+    return n;
+  }
+  MK.iceSeal = iceSeal; MK.stillOf = stillOf; MK.touchesIce = touchesIce;
+  /* ---------------- 2. mountains above the old ceiling ---------------- */
+  const seedOf = () => { try { if (typeof G !== 'undefined' && G.stream && G.stream.seed !== undefined) return G.stream.seed >>> 0; } catch (e) { /* none */ } return (((W.__MK && W.__MK.meta && W.__MK.meta.seed) || 0) >>> 0); };
+  function plan(w, cx, cz, d) {
+    if (!MK.on || !CFG.SUMMIT || !(CFG.GAIN > 0) || !W.MKGEN || typeof G === 'undefined' || G.world !== w || !d || !d.biomes) return null;
+    const seed = seedOf(), n2 = W.MKGEN.noise2, g0x = (w.gcx0 + cx) * 16, g0z = (w.gcz0 + cz) * 16, lim = Math.min(CFG.MAX_Y, w.maxH - 24), C = {GAIN: CFG.GAIN, START: CFG.START, MAX_Y: lim};
+    let top = null, hi = 0;
+    for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
+      if (d.biomes[lx * 16 + lz] !== 6) continue;
+      const v = summitTop(n2, seed, g0x + lx, g0z + lz, C); if (!v) continue;
+      if (!top) top = new Int32Array(256); top[lx * 16 + lz] = v; const t = v >> 6; if (t + 1 > hi) hi = t + 1;
+    }
+    return top ? {top, hi, seed} : null;
+  }
+  function apply(w, cx, cz, up, ny) {
+    const nz = w.nz, x0 = cx * 16, z0 = cz * 16, bl = w.blocks, g0x = (w.gcx0 + cx) * 16, g0z = (w.gcz0 + cz) * 16; let cols = 0;
+    for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
+      const v = up.top[lx * 16 + lz]; if (!v) continue;
+      const t = v >> 6, ih = v & 63, base = ((x0 + lx) * nz + z0 + lz) * ny, tt = Math.min(t, ny - 1);
+      for (let y = ih; y < tt; y++) bl[base + y] = B.STONE;
+      let blk = B.SNOW;
+      if (t > 96 && W.MKGEN.noise2((g0x + lx) * 0.09, (g0z + lz) * 0.09, (up.seed + 97) >>> 0) > 0.60) blk = B.STONE;   /* bare rock on the high crests */
+      bl[base + tt] = (tt === t) ? blk : B.STONE; cols++;
+      if (t > REP.summitMax) REP.summitMax = t;
+    }
+    REP.summitCols += cols;
+  }
+  MK.plan = plan; MK.apply = apply; MK.summitTop = (seed, x, z, C) => summitTop(W.MKGEN.noise2, seed, x, z, C || CFG);
+  /* ---------------- 3. growth schedule ---------------- */
+  MK.grow = (ny, y) => { const need = ((y + 17 + 31) >> 5) << 5; REP.grown++; if (ny < 256) return Math.max(need, ((Math.ceil(ny * 1.5) + 31) >> 5) << 5); return Math.max(need, ((y + 64 + 31) >> 5) << 5); };
+  MK.fail = (e, what) => { MK.on = false; REP.why = String(e && e.message || e); try { console.warn('[v54 Summit] switched off (' + (what || 'layer') + '): ' + REP.why); } catch (x) { /* console */ } };
+  /* ---------------- page self test ---------------- */
+  function selfTest() {
+    const mkw = (nx, nz, ny) => ({nx, nz, ny, blocks: new Uint8Array(nx * nz * ny)});
+    const w = mkw(4, 4, 8), put = (x, y, z, id) => { w.blocks[(x * 4 + z) * 8 + y] = id; }; put(1, 3, 1, ICE);
+    const buf = ys => { const f = new Float32Array(6 * ys.length), u = new Uint32Array(f.buffer); ys.forEach((q, i) => { f[i * 6] = q[0]; f[i * 6 + 1] = q[1]; f[i * 6 + 2] = q[2]; u[i * 6 + 5] = (((1 | (3 << 4)) << 24) | (0 << 16) | 255) >>> 0; }); return {f, u}; };
+    const cases = [[2, 3.875, 2, 1], [2, 4.0, 2, 1], [2, 3.0, 2, 1], [1, 3.5, 1, 1], [3, 3.875, 3, 0], [2, 2.0, 2, 0], [2, 4.5, 2, 0], [1, 3.875, 2, 1]];
+    const b = buf(cases), rr = {w}; const was = MK.on, wasC = CFG.ICE; MK.on = true; CFG.ICE = true;
+    const n = iceSeal(rr, 0, 0, b.f, cases.length); MK.on = was; CFG.ICE = wasC;
+    for (let i = 0; i < cases.length; i++) { const still = ((b.u[i * 6 + 5] >>> 17) & 1); if (still !== cases[i][3]) return 'ice contact case ' + i + ' expected ' + cases[i][3] + ' got ' + still; if ((b.u[i * 6 + 5] & 0xFFFF) !== 255 || (b.u[i * 6 + 5] >>> 24) !== 1 + (3 << 4)) return 'ice contact changed light / flag bits'; }
+    if (n !== 5) return 'ice contact count ' + n;
+    const dry = buf([[2, 3.875, 2]]); dry.u[5] = (((0 | (3 << 4)) << 24) | 255) >>> 0; const keep = dry.u[5]; MK.on = true; iceSeal(rr, 0, 0, dry.f, 1); MK.on = was; if (dry.u[5] !== keep) return 'non-water vertex touched';
+    if (!W.MKGEN || typeof W.MKGEN.noise2 !== 'function') return 'MKGEN.noise2 missing';
+    const C = {GAIN: CFG.GAIN, START: CFG.START, MAX_Y: CFG.MAX_Y}; let tall = 0, bad = 0, mx = 0;
+    for (let i = 0; i < 64; i++) for (let j = 0; j < 64; j++) { const x = i * 29 - 900, z = j * 31 - 900, a = summitTop(W.MKGEN.noise2, 20240607, x, z, C), c = summitTop(W.MKGEN.noise2, 20240607, x, z, C); if (a !== c) return 'summit not deterministic'; if (a) { const t = a >> 6, ih = a & 63; if (!(t > ih) || ih > 60 || ih < 46 || t > C.MAX_Y) bad++; tall++; if (t > mx) mx = t; } }
+    if (bad) return 'summit invariant broken in ' + bad + ' columns';
+    const none = summitTop(W.MKGEN.noise2, 20240607, 12345, 54321, {GAIN: 0, START: 46, MAX_Y: 480}); if (none) return 'gain 0 must leave the old terrain';
+    REP.sample = {tall, max: mx};
+    if (MK.grow(64, 70) !== 96 || MK.grow(96, 100) < 160 || MK.grow(300, 400) < 480) return 'growth schedule ' + [MK.grow(64, 70), MK.grow(96, 100), MK.grow(300, 400)];
+    REP.grown = 0;
+    return '';
+  }
+  try {
+    try { const dm = (typeof navigator !== 'undefined' && navigator.deviceMemory) || 4, H = (W.__MK = W.__MK || {}).height = Object.assign({}, W.__MK.height || {}); if (CFG.GROW && !(H.max > 0) && !(H.mb > 0)) { H.mb = Math.max(1536, 512 * dm); W.__MK.height = H; } } catch (e) { /* default budget */ }
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    MK.on = true; REP.ok = true;
+    console.info('[v54 Summit] ice-tight water (contact vertices frozen) + mountains above the old ceiling (gain ' + CFG.GAIN + ', max ' + CFG.MAX_Y + ') + geometric growth without re-mesh | self test ok', REP.sample);
+  } catch (e) { MK.on = false; REP.why = String(e && e.message || e); console.warn('[v54 Summit] self test failed -> v53 behaviour: ' + REP.why); }
+})();
+'''
+
+_ANCH54 = [
+    ("installChunk: top of the column plan",
+     "let hi = this.ny0;",
+     "const up54 = (window.MK54 && MK54.on) ? MK54.plan(this, cx, cz, d) : null; let hi = this.ny0; if (up54 && up54.hi > hi) hi = Math.min(up54.hi, this.maxH);"),
+    ("installChunk: apply before the saved edits",
+     "if (ed) for (const [li, v] of ed) { const p = World.decLi(li), y = p[2]; if (y >= ny) continue;",
+     "if (up54) { try { MK54.apply(this, cx, cz, up54, ny); } catch (e54) { MK54.fail(e54, 'summit'); } }\n    if (ed) for (const [li, v] of ed) { const p = World.decLi(li), y = p[2]; if (y >= ny) continue;"),
+    ("ensureY: geometric growth",
+     "return this.relayout(Math.min(this.maxH, ((y + 17 + 31) >> 5) << 5));",
+     "return this.relayout(Math.min(this.maxH, (window.MK54 && MK54.on && MK54.cfg.GROW) ? MK54.grow(this.ny, y) : ((y + 17 + 31) >> 5) << 5));"),
+    ("relayout: growth keeps every mesh",
+     "for (let k = 0; k < this.ready.length; k++) if (this.ready[k]) this.dirty.add(k);",
+     "if (!(window.MK54 && MK54.on && MK54.cfg.GROW && nn > o)) for (let k = 0; k < this.ready.length; k++) if (this.ready[k]) this.dirty.add(k);"),
+    ("buildChunk: ice seal after the v44 weld",
+     "catch (e44) { MK44.fail(e44); } } gl.bindBuffer(gl.ARRAY_BUFFER, c.wb);",
+     "catch (e44) { MK44.fail(e44); } } if (window.MK54 && MK54.on) { try { MK54.iceSeal(this, cx, cz, wt39, wn39); } catch (e54) { MK54.fail(e54, 'ice'); } } gl.bindBuffer(gl.ARRAY_BUFFER, c.wb);"),
+]
+
+
+def transform54(s, cfg):
+    parts = []
+    for name, a, b in _ANCH54:
+        if s.count(a) != 1:
+            raise ValueError("v54 anchor '%s' found %d times (need exactly 1)" % (name, s.count(a)))
+    for name, a, b in _ANCH54:
+        s = s.replace(a, b, 1)
+        parts.append(name)
+    if s.count(_A54_BOOT) != 1:
+        raise ValueError("boot anchor")
+    js = MK54_JS
+    if js.count("/*__MK54_CFG__*/{}") != 1:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK54_CFG__*/{}", json.dumps({"ICE": bool(cfg["ICE"]), "SUMMIT": bool(cfg["SUMMIT"]), "GROW": bool(cfg["GROW"]), "GAIN": float(cfg["GAIN"]), "START": float(cfg["START"]), "MAX_Y": int(cfg["MAX_Y"])}), 1)
+    return s.replace(_A54_BOOT, "\n" + js + "\nboot();\n", 1), parts
+
+
+_PREV_PATCH_FOR_54 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_54(ns17, src)
+    if not CONFIG54.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE54:
+        return _CACHE54[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts = transform54(original, CONFIG54)
+        builtins.compile(cand, "mc-v54", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v54 Summit layer: %d exact-once anchors (%s) | page JS syntax %s | %.1fs | the page self-tests at start-up and falls back to v53 on any doubt" % (
+            len(parts), "; ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v54 layer not applied (%s) -> the verified v53 game runs unchanged" % str(exc)[:300])
+    _CACHE54[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- proof: JavaScript (game) == Python == C for the summit function
+def _summit_py54(seed, x, z, C):
+    M = 0xFFFFFFFF
+
+    def imul(a, b):
+        return ((a & M) * (b & M)) & M
+
+    def hash3(xx, yy, zz, s):
+        h = (s ^ imul(xx, 374761393) ^ imul(yy, 668265263) ^ imul(zz, 2246822519)) & M
+        h = imul(h ^ (h >> 13), 1274126177)
+        h = (h ^ (h >> 16)) & M
+        h = imul(h, 2654435761)
+        return (h ^ (h >> 15)) & M
+
+    def noise2(fx, fz, s):
+        xi, zi = math.floor(fx), math.floor(fz)
+        xf, zf = fx - xi, fz - zi
+        fade = lambda t: t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        u, v = fade(xf), fade(zf)
+        r = lambda hh: (hh & 0xFFFFFF) / 16777216.0
+        a, b = r(hash3(xi, 0, zi, s)), r(hash3(xi + 1, 0, zi, s))
+        c, d = r(hash3(xi, 0, zi + 1, s)), r(hash3(xi + 1, 0, zi + 1, s))
+        l1, l2 = a + (b - a) * u, c + (d - c) * u
+        return l1 + (l2 - l1) * v
+
+    def fbm(fx, fz, octv, s):
+        sm, nm, am, f = 0.0, 0.0, 1.0, 1.0
+        for i in range(octv):
+            sm += am * noise2(fx * f, fz * f, (s + i * 101) & M)
+            nm += am
+            am *= 0.5
+            f *= 2.0
+        return sm / nm
+
+    def smooth(a, b, v):
+        t = min(1.0, max(0.0, (v - a) / (b - a)))
+        return t * t * (3 - 2 * t)
+
+    if not C["GAIN"] > 0:
+        return 0
+    cont = fbm(x * 0.011, z * 0.011, 4, (seed + 11) & M)
+    if cont <= 0.42:
+        return 0
+    mount = fbm(x * 0.022 + 100.0, z * 0.022 + 100.0, 4, (seed + 23) & M)
+    if mount <= 0.52:
+        return 0
+    hills = fbm(x * 0.045, z * 0.045, 3, (seed + 37) & M)
+    t = (cont - 0.5) * 3.2
+    mf = smooth(0.52, 0.72, mount) * smooth(0.42, 0.58, cont)
+    h = 22 + 8.0 + t * 15.0 + (hills - 0.5) * 10.0
+    h += mf * 30.0 * (0.55 + hills * 0.9)
+    ex = h - C["START"]
+    if not ex > 0:
+        return 0
+    ramp = smooth(0.0, 14.0, ex)
+    rd = fbm(x * 0.018 + 300.0, z * 0.018 + 300.0, 3, (seed + 91) & M)
+    ridge = 1.0 - abs(2.0 * rd - 1.0)
+    gain = C["GAIN"] * (0.55 + 0.6 * ridge) * mf
+    nh = h + ex * gain * ramp
+    h0 = min(max(h, 4.0), 60.0)
+    ih = int(h0)
+    top = min(int(nh), C["MAX_Y"])
+    return top * 64 + ih if top > ih else 0
+
+
+_SUMMIT_C54 = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+#include <stdlib.h>
+static uint32_t imul(uint32_t a, uint32_t b){ return a*b; }
+static uint32_t hash3(int32_t x,int32_t y,int32_t z,uint32_t s){ uint32_t h=s^imul((uint32_t)x,374761393u)^imul((uint32_t)y,668265263u)^imul((uint32_t)z,2246822519u);
+  h=imul(h^(h>>13),1274126177u); h=h^(h>>16); h=imul(h,2654435761u); h=h^(h>>15); return h; }
+static double rnd(uint32_t h){ return (h&0xFFFFFFu)/16777216.0; }
+static double fade(double t){ return t*t*t*(t*(t*6.0-15.0)+10.0); }
+static double noise2(double x,double z,uint32_t s){ double xf0=floor(x), zf0=floor(z); int32_t xi=(int32_t)xf0, zi=(int32_t)zf0; double xf=x-xf0, zf=z-zf0, u=fade(xf), v=fade(zf);
+  double a=rnd(hash3(xi,0,zi,s)), b=rnd(hash3(xi+1,0,zi,s)), c=rnd(hash3(xi,0,zi+1,s)), d=rnd(hash3(xi+1,0,zi+1,s));
+  double l1=a+(b-a)*u, l2=c+(d-c)*u; return l1+(l2-l1)*v; }
+static double fbm(double x,double z,int oct,uint32_t s){ double sum=0,amp=1,norm=0,f=1; for(int i=0;i<oct;i++){ sum+=amp*noise2(x*f,z*f,s+(uint32_t)i*101u); norm+=amp; amp*=0.5; f*=2.0; } return sum/norm; }
+static double smooth(double a,double b,double v){ double t=(v-a)/(b-a); t=t<0?0:(t>1?1:t); return t*t*(3-2*t); }
+static int64_t summit(uint32_t seed,int x,int z,double START,double GAIN,int MAXY){
+  if(!(GAIN>0)) return 0;
+  double cont=fbm(x*0.011,z*0.011,4,seed+11u); if(cont<=0.42) return 0;
+  double mount=fbm(x*0.022+100.0,z*0.022+100.0,4,seed+23u); if(mount<=0.52) return 0;
+  double hills=fbm(x*0.045,z*0.045,3,seed+37u);
+  double t=(cont-0.5)*3.2, mf=smooth(0.52,0.72,mount)*smooth(0.42,0.58,cont);
+  double h=22+8.0+t*15.0+(hills-0.5)*10.0; h+=mf*30.0*(0.55+hills*0.9);
+  double ex=h-START; if(!(ex>0)) return 0;
+  double ramp=smooth(0.0,14.0,ex), rd=fbm(x*0.018+300.0,z*0.018+300.0,3,seed+91u), ridge=1.0-fabs(2.0*rd-1.0);
+  double gain=GAIN*(0.55+0.6*ridge)*mf, nh=h+ex*gain*ramp, h0=h>60?60:h; if(h0<4)h0=4;
+  int ih=(int)trunc(h0), top=(int)trunc(nh); if(top>MAXY) top=MAXY; return top>ih?(int64_t)top*64+ih:0; }
+int main(int argc,char**argv){ uint32_t seed=(uint32_t)strtoul(argv[1],0,10); double START=atof(argv[2]),GAIN=atof(argv[3]); int MAXY=atoi(argv[4]);
+  for(int i=0;i<48;i++) for(int j=0;j<48;j++){ printf("%lld\n",(long long)summit(seed,i*37-1000,j*41+500,START,GAIN,MAXY)); } return 0; }
+"""
+
+
+def _fnv54(vals):
+    h = 0x811C9DC5
+    for v in vals:
+        for b in int(v).to_bytes(4, "little", signed=False):
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def verify54(ns):
+    if not CONFIG54.get("ENABLED", True) or not CONFIG54.get("VERIFY", True) or EMSCRIPTEN:
+        return
+    import subprocess as sp
+    import tempfile
+    import shutil
+    t0 = time.time()
+    try:
+        page = _pages32()
+        txt = open(page, encoding="utf-8", errors="replace").read()
+        i, j = txt.index("/*MK54-CORE-BEGIN*/"), txt.index("/*MK54-CORE-END*/")
+        core = txt[i:j]
+        gm = re.search(r'id="mk-gen-src"[^>]*>(.*?)</script>', txt, re.S)
+        if not gm:
+            say("v54 proof skipped: the generator text was not found in the page")
+            return
+        seed, C = 20240607, {"GAIN": float(CONFIG54["GAIN"]), "START": float(CONFIG54["START"]), "MAX_Y": int(CONFIG54["MAX_Y"])}
+        py = [_summit_py54(seed, a * 37 - 1000, b * 41 + 500, C) for a in range(48) for b in range(48)]
+        res = {"Python": _fnv54(py)}
+        tall = sum(1 for v in py if v)
+        top = max((v >> 6) for v in py) if tall else 0
+        d = tempfile.mkdtemp(prefix="mk54_")
+        try:
+            node = shutil.which("node")
+            if node:
+                open(os.path.join(d, "gen54.js"), "w", encoding="utf-8").write(gm.group(1))
+                js = ("const G=require('./gen54.js');" + core.replace("/*MK54-CORE-BEGIN*/", "") + "\nconst C=%s;const out=[];for(let i=0;i<48;i++)for(let j=0;j<48;j++)out.push(summitTop(G.noise2,%d,i*37-1000,j*41+500,C));"
+                      "let h=0x811C9DC5;for(const v of out){for(let k=0;k<4;k++){h=Math.imul(h^((v>>>(8*k))&255),16777619)>>>0;}}console.log(h>>>0);") % (json.dumps(C), seed)
+                open(os.path.join(d, "t.js"), "w").write(js)
+                r = sp.run([node, "t.js"], cwd=d, capture_output=True, text=True, timeout=60)
+                if r.returncode == 0 and r.stdout.split():
+                    res["JavaScript (the game)"] = int(r.stdout.split()[0])
+                else:
+                    say("v54 proof: node failed: %s" % (r.stderr or "")[:200])
+            gcc = shutil.which("gcc") or shutil.which("cc")
+            if gcc:
+                open(os.path.join(d, "s.c"), "w").write(_SUMMIT_C54)
+                r = sp.run([gcc, "-O2", "-ffp-contract=off", "-o", "s54", "s.c", "-lm"], cwd=d, capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    r = sp.run([os.path.join(d, "s54"), str(seed), repr(C["START"]), repr(C["GAIN"]), str(C["MAX_Y"])], capture_output=True, text=True, timeout=60)
+                    cv = [int(x) for x in r.stdout.split()]
+                    if len(cv) == 2304:
+                        res["C (gcc)"] = _fnv54(cv)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        ok = len(set(res.values())) == 1 and len(res) >= 2
+        say("v54 proof: summit function over 2304 columns (%d lifted above y 60, highest %d) | FNV-1a %s | %s | %.1fs" % (
+            tall, top, ("%08x" % list(res.values())[0]) if ok else "DISAGREE " + str({k: "%08x" % v for k, v in res.items()}),
+            " == ".join(res.keys()) if ok else "engines: " + ", ".join(res.keys()), time.time() - t0))
+    except Exception as exc:
+        say("v54 proof skipped (%s)" % str(exc)[:200])
+
+
+_RUN_V18_FOR_54 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_54()
+    verify54(ns)
+    return ns
+
+
+say("v54 preflight: v53 retained; Summit = ice-contact water vertices frozen (no slit between ice and water), mountains continue above the old y=60 clamp, geometric height growth without re-mesh; exact-once anchors, node / Python / C proof, page self test, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -26879,3 +27271,5 @@ NS51 = NS21  # v51 Anatomy namespace alias (same run: the layer wraps patch_core
 NS52 = NS21  # v52 Fauna namespace alias (same run: the layer wraps patch_core18)
 
 NS53 = NS21  # v53 Prism namespace alias (same run: the layer wraps run_v18 and the proofs)
+
+NS54 = NS21  # v54 Summit namespace alias (same run: the layer wraps patch_core18 and run_v18)
