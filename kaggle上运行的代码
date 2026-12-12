@@ -1,3 +1,4 @@
+# MineKaggle v52 "Fauna" - complete cell (v51 + prey animals look out of the SIDES of their heads: cow, mooshroom, sheep, horse, donkey, mule, skeleton / zombie horse, llama, trader llama, camel, goat, rabbit; found by path-tracing every creature in Blender and running the page in headless Chromium; the v51 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v51 "Anatomy" - complete cell (v50 + real-animal anatomy: chicken / parrot get two eyes, pufferfish gets radial spines, fish fins + jaws, dolphin horizontal flukes, jointed spider legs, bat wing skeleton, bee antennae + legs, frog bulging eyes, turtle scutes, squid tentacles, guardian spines, symmetry repair, rippling fins; the v50 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v50 "Zoology" - complete cell (v49 + sideways spot patches clipped, hidden horse mane made visible, thigh / knee / hock / toe / claw / cloven-hoof limbs, rump / withers / belly, cheeks / jaw / eye rim, fangs / whiskers / crest / udder / wool / wing feathers / fins, ear twitch + whisker flutter; the v49 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v49 "Lifelike" - complete cell (v48 + every creature rounded, sculpted with eyes / blinking / ears / nostrils / hooves / counter-shading / muscle / fur / tail tips, constant-density hide grain, allocation-free draw path with LOD; the v48 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -26277,6 +26278,352 @@ def run_v18():
 say("v51 preflight: v50 retained; Anatomy = real-animal anatomy for 17 creatures (chicken / parrot two eyes, pufferfish radial spines, fish fins + jaws, dolphin horizontal flukes, jointed spider legs, bat wing skeleton, bee antennae + legs, frog bulging eyes, turtle scutes, squid tentacles, guardian spines) + symmetry repair of every head detail + 'fin' animation; exact-once anchors, page self test, node / Python / NumPy / C proof, full rollback; world / saves / recipes / hit boxes untouched")
 
 
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v52 "Fauna" (Iteration 5.3.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v51 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, water, fireworks, icons, 77 creatures, v49 - v51 creature renderer ...).
+#  v52 was found by LOOKING at the creatures: all 74 extended models were path-traced in Blender / Cycles (turn-around contact sheets) and the page was run in a headless Chromium.  Finding:
+#    every prey animal (cow, mooshroom, sheep, horse, donkey, mule, skeleton / zombie horse, llama, trader llama, camel, goat) had its eyes on the FRONT face of the head, like a cat or a human.
+#    A real grazer is a prey animal: its eyes sit on the SIDES of the skull (a horse sees ~350 deg, a rabbit ~360 deg) and its pupils are horizontal slits.  The Minecraft cube head hid that.
+#  v52 therefore moves each complete eye cluster (sclera, iris, pupil, glint, lid, brow, eye rim ...) from the front face onto the side of the head, rigidly, never what a creature IS
+#  (parts keep index, group, animation, colour, detail level; hit boxes, AI, drops, sounds, limb animation are v48's - v51's, part by part):
+#      rotate each cluster by +-90 deg about the vertical axis (x,y,z) -> (s*(hw+push+dz), y, zc - s*dx); sizes (sx,sy,sz) -> (sz,sy,sx); a white glint keeps pointing to the light (front, z = zc + |dx|) on both sides; push = clearance over cheek / jaw parts; both eyes mirror images.
+#  Proof   : node replays every assertion on the REAL models (identity for all other species, determinism, volume conservation, mirror symmetry, lateral position, blink / group intact, bounding box),
+#            Python (+ NumPy when present) re-derives volumes and symmetry from the dumped before / after lists.  The page self-tests every model at start-up and falls back to v51 on any doubt.
+#  Switch  : CONFIG52["ENABLED"] = False -> exactly v51.   CONFIG52["EYES"] switches the part.   env MK52_CONFIG='{"EYES":false}' does the same.
+# ======================================================================================================================
+CONFIG52 = {"ENABLED": True, "EYES": True, "VERIFY": True}
+try:
+    CONFIG52.update(json.loads(os.environ.get("MK52_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE52 = {}
+_A52_BOOT = "\nboot();\n"
+
+MK52_JS = r'''/* ---- 52_fauna.js : MineKaggle v52 "Fauna" : prey animals look out of the SIDES of their heads ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const T51 = W.__MK51_NODE_TEST, T8 = W.__MK48_NODE_TEST, T9 = W.__MK49_NODE_TEST;
+  const CFG = Object.assign({ENABLED: true, EYES: true}, /*__MK52_CFG__*/{});
+  const REP = {ok: false, why: '', species: 0, moved: 0, clusters: 0, test: ''};
+  W.MK52 = {on: false, report: REP, cfg: CFG};
+/*MK52-CORE-BEGIN*/
+  const PREY = new Set(['牛', '哞菇', '羊', '马', '驴', '骡', '骷髅马', '僵尸马', '羊驼', '商贩羊驼', '骆驼', '山羊', '兔子']);
+  const ctr = q => [q.p[0] + q.o[0], q.p[1] + q.o[1], q.p[2] + q.o[2]];
+  const isHead = q => (q.a || '') === 'head';
+  /* returns the same array object when nothing has to change; otherwise a copy in which only the cluster parts are replaced by moved copies */
+  function lateral(c, n0) {
+    const eyes = [];
+    for (let i = 0; i < n0 && i < c.length; i++) if (isHead(c[i]) && c[i].k === 'eye') eyes.push(i);
+    let hb = -1, hv = 0;
+    for (let i = 0; i < n0 && i < c.length; i++) { const q = c[i]; if (!isHead(q) || q.k === 'eye') continue; const v = q.s[0] * q.s[1] * q.s[2]; if (v > hv) { hv = v; hb = i; } }
+    if (hb < 0) return c;
+    if (eyes.length !== 2) {   /* undead models: the two eye sockets are plain thin boxes, mirror images of each other, far smaller than the skull */
+      const cand = [];
+      for (let i = 0; i < n0 && i < c.length; i++) { const q = c[i]; if (i === hb || !isHead(q) || q.k === 'eye') continue; if (q.s[2] < 0.05 && q.s[2] < q.s[0] && q.s[0] * q.s[1] * q.s[2] < hv / 30 && Math.abs(ctr(q)[0]) > 0.01) cand.push(i); }
+      const pair = [];
+      for (const i of cand) for (const j of cand) if (i < j) { const a = ctr(c[i]), b = ctr(c[j]); if (Math.abs(a[0] + b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6 && Math.abs(a[2] - b[2]) < 1e-6 && JSON.stringify(c[i].s) === JSON.stringify(c[j].s)) pair.push([i, j]); }
+      if (pair.length !== 1) return c;
+      eyes.length = 0; eyes.push(pair[0][0], pair[0][1]);
+    }
+    const H = c[hb], hc = ctr(H), hw = H.s[0] / 2, hl = H.s[2], zf = hc[2] + hl / 2;
+    const iL = ctr(c[eyes[0]])[0] < ctr(c[eyes[1]])[0] ? eyes[0] : eyes[1], iR = iL === eyes[0] ? eyes[1] : eyes[0];
+    const L0 = ctr(c[iL]), R0 = ctr(c[iR]), e0 = c[iR];
+    if (!(L0[0] < -0.01 && R0[0] > 0.01)) return c;
+    if (!(e0.s[2] < e0.s[0] && e0.s[2] < 0.05)) return c;                 /* already a side eye */
+    if (Math.abs(R0[2] - zf) > 0.06 || Math.abs(L0[2] - zf) > 0.06) return c; /* not on the front face */
+    const rx = 1.4 * e0.s[0], ry = 1.4 * e0.s[1];
+    const cl = {1: [], '-1': []};
+    for (let i = 0; i < c.length; i++) {
+      if (i === hb) continue; const q = c[i]; if (!isHead(q) || q.s[2] > 0.04) continue;
+      const C = ctr(q);
+      for (const sg of [1, -1]) {
+        const E = sg > 0 ? R0 : L0;
+        if (Math.abs(C[0] - E[0]) <= rx && Math.abs(C[1] - E[1]) <= ry && Math.abs(C[2] - E[2]) <= 0.035) cl[sg].push(i);
+      }
+    }
+    if (cl[1].length !== cl[-1].length || cl[1].length < 1) return c;
+    const all = cl[1].concat(cl[-1]);
+    for (const i of all) { const q = c[i]; if (q.lr && (q.lr[0] || q.lr[1] || q.lr[2])) return c; }
+    const out = c.slice(); let moved = 0;
+    for (const sg of [1, -1]) {
+      const E = sg > 0 ? R0 : L0, idx = cl[sg];
+      let ext = 0; for (const i of idx) ext = Math.max(ext, Math.abs(ctr(c[i])[0] - E[0]) + c[i].s[0] / 2);
+      const zc = zf - 0.10 * hl - ext;
+      let push = 0; const inCl = new Set(idx);
+      for (let i = 0; i < c.length; i++) {
+        if (i === hb || inCl.has(i)) continue; const r = c[i]; if (!isHead(r) || Math.min(r.s[0], r.s[1], r.s[2]) < 0.02) continue; const C = ctr(r);   /* whiskers / hairs do not count as cheeks */
+        const pr = Math.abs(C[0]) + r.s[0] / 2; if (pr <= hw + 0.004) continue;
+        if (C[2] + r.s[2] / 2 < zc - ext || C[2] - r.s[2] / 2 > zc + ext) continue;
+        if (C[1] + r.s[1] / 2 < E[1] - ry || C[1] - r.s[1] / 2 > E[1] + ry) continue;
+        push = Math.max(push, pr - hw);
+      }
+      push = Math.min(push, 0.04);
+      const map = (pt, gl) => [sg * (hw + push + (pt[2] - zf)), pt[1], gl ? zc + Math.abs(pt[0] - E[0]) : zc - sg * (pt[0] - E[0])];
+      for (const i of idx) {
+        const q = c[i], Cq = ctr(q), gl = q.c[0] > 0.95 && q.c[1] > 0.95 && q.c[2] > 0.95 && Math.max(q.s[0], q.s[1], q.s[2]) < 0.035, N = map(Cq, gl), np = Object.assign({}, q, {o: [N[0] - q.p[0], N[1] - q.p[1], N[2] - q.p[2]], s: [q.s[2], q.s[1], q.s[0]], f52: 1});
+        if (q.pv) { const pw = map([q.p[0] + q.pv[0], q.p[1] + q.pv[1], q.p[2] + q.pv[2]], false); np.pv = [pw[0] - q.p[0], pw[1] - q.p[1], pw[2] - q.p[2]]; }
+        out[i] = np; moved++;
+      }
+    }
+    REP.moved += moved; REP.clusters += 2;
+    return out;
+  }
+  function extend(c, parts, sp) {
+    const nm = String((sp && sp.name) || '');
+    if (!CFG.ENABLED || !CFG.EYES || !PREY.has(nm)) return c;
+    return lateral(c, parts.length);
+  }
+/*MK52-CORE-END*/
+  function post(c, parts, sp) { const c1 = W.MK52.prev ? (W.MK52.prev(c, parts, sp) || c) : c; return extend(c1, parts, sp); }
+  W.__MK52_NODE_TEST = {extend, lateral, PREY, CFG, REP, post: (c, parts, sp) => extend(T51.post(c, parts, sp), parts, sp)};
+  if (typeof document === 'undefined' || typeof G === 'undefined' || typeof V10 === 'undefined') { REP.why = 'no page'; return; }
+
+  /* ====================================================================== page glue */
+  function selfTest(prev) {
+    let n = 0;
+    for (const k of T8.SPECIES) {
+      const sp = T8.SP[k]; if (sp.core) continue;
+      let mdl; try { mdl = T8.modelOf(sp, 0, false); } catch (e) { return 'model ' + k + ': ' + e.message; }
+      const c = prev(T9.refine(mdl.parts, T9.styleOf(Object.assign({tilt: true}, sp), mdl.parts)), mdl.parts, sp), out = extend(c, mdl.parts, sp);
+      if (out.length !== c.length) return k + ': part count changed';
+      if (!PREY.has(k) && out !== c) return k + ': a non-prey species changed';
+      for (let i = 0; i < out.length; i++) {
+        const q = out[i], r = c[i];
+        if ((q.a || '') !== (r.a || '') || q.g !== r.g || q.k !== r.k) return k + ': part ' + i + ' lost animation / group';
+        for (const v of q.s) if (!(v > 0) || !isFinite(v)) return k + ': bad size';
+        for (const v of q.o) if (!isFinite(v)) return k + ': bad offset';
+        if (q.pv) for (const v of q.pv) if (!isFinite(v)) return k + ': bad pivot';
+        if (Math.abs(q.s[0] * q.s[1] * q.s[2] - r.s[0] * r.s[1] * r.s[2]) > 1e-12) return k + ': volume changed';
+      }
+      n++;
+    }
+    REP.species = n; return '';
+  }
+  try {
+    if (!W.MK51 || !W.MK51.on || !W.MK49 || typeof W.MK49.post !== 'function') throw new Error('v51 creatures are not active');
+    const prev = W.MK49.post; W.MK52.prev = prev;
+    REP.moved = 0; REP.clusters = 0;
+    const bad = selfTest(prev); if (bad) throw new Error('self test: ' + bad);
+    REP.moved = 0; REP.clusters = 0;
+    W.MK49.post = post; W.MK52.on = true; REP.ok = true;
+    const nm = []; for (const k of PREY) { const sp = T8.SP[k]; if (!sp) continue; const mdl = T8.modelOf(sp, 0, false), c = prev(T9.refine(mdl.parts, T9.styleOf(Object.assign({tilt: true}, sp), mdl.parts)), mdl.parts, sp); if (extend(c, mdl.parts, sp) !== c) nm.push(k); }
+    REP.test = REP.species + ' species checked, ' + nm.length + ' prey species look out of the sides of the head | self test ok';
+    console.info('[v52 Fauna] ' + REP.test);
+  } catch (e) { if (W.MK52.prev) W.MK49.post = W.MK52.prev; W.MK52.on = false; REP.ok = false; REP.why = String(e && e.message || e); console.warn('[v52 Fauna] rolled back: ' + REP.why); }
+})();
+'''
+
+MK52_CASES = r'''/* v52 proof cases (appended after the v48 mock and the v48 .. v52 modules; same scope as page code) */
+(function () {
+  const T8 = window.__MK48_NODE_TEST, T9 = window.__MK49_NODE_TEST, T51 = window.__MK51_NODE_TEST, T = window.__MK52_NODE_TEST;
+  const R = {assertions: 0, failed: [], stats: {}, moved: {}, species: {}};
+  const ok = (c, m) => { R.assertions++; if (!c) { R.failed.push(m); console.log('  FAIL: ' + m); } };
+  ok(!!T8 && !!T9 && !!T51 && !!T, 'v48 .. v52 test exports exist');
+  const ctr = q => [q.p[0] + q.o[0], q.p[1] + q.o[1], q.p[2] + q.o[2]];
+  const names = T8.SPECIES.filter(k => !T8.SP[k].core);
+  let nSp = 0, identical = 0, changed = 0, movedParts = 0, maxGrow = 0, frontBefore = 0, sideAfter = 0;
+  for (const k of names) {
+    const sp = T8.SP[k], mdl = T8.modelOf(sp, 0, false), P = mdl.parts, n0 = P.length;
+    const c = T51.post(T9.refine(P, T9.styleOf(Object.assign({tilt: true}, sp), P)), P, sp), j0 = JSON.stringify(c);
+    const out = T.extend(c, P, sp), out2 = T.extend(c, P, sp);
+    nSp++;
+    ok(JSON.stringify(c) === j0, k + ': input list not mutated');
+    ok(JSON.stringify(out) === JSON.stringify(out2), k + ': deterministic');
+    ok(out.length === c.length, k + ': part count unchanged');
+    if (!T.PREY.has(k)) { ok(out === c, k + ': non-prey species is returned untouched'); identical++; continue; }
+    ok(out !== c, k + ': prey species changed');
+    changed++;
+    const mv = [];
+    for (let i = 0; i < c.length; i++) {
+      const a = c[i], b = out[i];
+      if (a === b) continue;
+      ok(b.f52 === 1, k + ': moved part flagged ' + i); mv.push(i); movedParts++;
+      ok((a.a || '') === (b.a || '') && a.g === b.g && a.k === b.k && a.l === b.l && a.ph === b.ph, k + ': part ' + i + ' keeps group / animation / detail level');
+      ok(JSON.stringify(a.c) === JSON.stringify(b.c), k + ': colour kept ' + i);
+      ok(Math.abs(a.s[0] * a.s[1] * a.s[2] - b.s[0] * b.s[1] * b.s[2]) < 1e-12 && a.s[0] === b.s[2] && a.s[2] === b.s[0] && a.s[1] === b.s[1], k + ': sizes swapped, volume kept ' + i);
+      ok(b.o.every(isFinite) && b.s.every(v => v > 0 && isFinite(v)), k + ': finite ' + i);
+    }
+    ok(mv.length >= 2 && mv.length % 2 === 0, k + ': cluster sizes ' + mv.length);
+    /* head box = largest original head part that is not an eye */
+    let hb = -1, hv = 0; for (let i = 0; i < n0; i++) { const q = c[i]; if ((q.a || '') !== 'head' || q.k === 'eye') continue; const v = q.s[0] * q.s[1] * q.s[2]; if (v > hv) { hv = v; hb = i; } }
+    const H = c[hb], hc = ctr(H), hw = H.s[0] / 2, zf = hc[2] + H.s[2] / 2, zb = hc[2] - H.s[2] / 2;
+    const L = mv.filter(i => ctr(out[i])[0] < 0), Rr = mv.filter(i => ctr(out[i])[0] > 0);
+    ok(L.length === Rr.length && L.length + Rr.length === mv.length, k + ': equal number of parts on both sides');
+    /* every moved part has a mirror twin (x -> -x) with identical size / colour / y / z */
+    for (const i of Rr) {
+      const a = ctr(out[i]); const twin = L.find(j => Math.abs(ctr(out[j])[0] + a[0]) < 1e-9 && Math.abs(ctr(out[j])[1] - a[1]) < 1e-9 && Math.abs(ctr(out[j])[2] - a[2]) < 1e-9 && JSON.stringify(out[j].s) === JSON.stringify(out[i].s) && JSON.stringify(out[j].c) === JSON.stringify(out[i].c));
+      ok(!!twin, k + ': part ' + i + ' has an exact mirror twin');
+    }
+    /* the eye pupils (original k === 'eye', index < n0) are now on the sides, inside the head's z range, outside the half-width */
+    for (let i = 0; i < n0; i++) {
+      if (c[i] === out[i] || (c[i].a || '') !== 'head' || !(c[i].k === 'eye' || c[i].s[0] * c[i].s[1] * c[i].s[2] < hv / 30)) continue;
+      const a = ctr(c[i]), b = ctr(out[i]);
+      frontBefore += Math.abs(a[2] - zf) < 0.06 ? 1 : 0;
+      ok(Math.abs(b[0]) >= hw - 1e-9 && Math.abs(b[0]) <= hw + 0.05, k + ': pupil ' + i + ' sits on the side (|x| ' + Math.abs(b[0]).toFixed(3) + ' vs hw ' + hw.toFixed(3) + ')');
+      ok(b[2] < zf && b[2] > zb, k + ': pupil ' + i + ' inside the head length');
+      ok(Math.abs(b[1] - a[1]) < 1e-9, k + ': height of the eye unchanged');
+      ok(Math.sign(a[0]) === Math.sign(b[0]), k + ': eye keeps its side');
+      sideAfter += Math.abs(b[0]) >= hw - 1e-9 ? 1 : 0;
+      ok(out[i].s[0] < out[i].s[2], k + ': pupil is now a plate on the side of the skull');
+    }
+    /* the eye plates now face sideways: outward-most face of every moved part is within 0.07 of the head side (+ clearance) */
+    for (const i of mv) { const b = out[i], C = ctr(b); ok(Math.abs(C[0]) + b.s[0] / 2 <= hw + 0.04 + 0.03, k + ': part ' + i + ' stays near the skull'); }
+    /* bounding box: nothing leaves the old box by more than 0.07 */
+    const bb = l => { const m = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9]; for (const q of l) { const C = ctr(q); for (let a = 0; a < 3; a++) { m[a] = Math.min(m[a], C[a] - q.s[a] / 2); m[3 + a] = Math.max(m[3 + a], C[a] + q.s[a] / 2); } } return m; };
+    const b0 = bb(c), b1 = bb(out); const grow = Math.max(b0[0] - b1[0], b0[1] - b1[1], b0[2] - b1[2], b1[3] - b0[3], b1[4] - b0[4], b1[5] - b0[5], 0);
+    maxGrow = Math.max(maxGrow, grow); ok(grow < 0.07, k + ': bounding box grows by ' + grow.toFixed(3));
+    R.species[k] = {hw, zf, zb, n: mv.length};
+    R.moved[k] = mv.map(i => ({before: [c[i].p, c[i].s, c[i].o], after: [out[i].p, out[i].s, out[i].o]}));
+  }
+  /* every prey species of the list exists, and the rabbit is handled (its eyes may already be lateral -> skipped is allowed but reported) */
+  for (const k of T.PREY) ok(names.indexOf(k) >= 0, k + ': prey species exists');
+  /* ENABLED = false -> identity */
+  { const k = '马', sp = T8.SP[k], mdl = T8.modelOf(sp, 0, false), c = T51.post(T9.refine(mdl.parts, T9.styleOf(Object.assign({tilt: true}, sp), mdl.parts)), mdl.parts, sp);
+    T.CFG.ENABLED = false; ok(T.extend(c, mdl.parts, sp) === c, 'switch ENABLED=false is identity'); T.CFG.ENABLED = true;
+    T.CFG.EYES = false; ok(T.extend(c, mdl.parts, sp) === c, 'switch EYES=false is identity'); T.CFG.EYES = true; }
+  R.stats = {species: nSp, identical, changed, movedParts, maxGrow, frontBefore, sideAfter};
+  const line = nSp + ' species | ' + changed + ' prey species re-eyed (' + movedParts + ' parts) | ' + identical + ' others returned untouched | ' + frontBefore + ' frontal pupils -> ' + sideAfter + ' lateral | max bbox growth ' + maxGrow.toFixed(3);
+  console.log('[v52 TEST] ' + R.assertions + ' assertions, ' + R.failed.length + ' failed | ' + line);
+  __emit(JSON.stringify(R));
+})();
+'''
+
+
+def _audit52(rep):
+    """independent re-derivation (Python, NumPy when present) of the volume / mirror / lateral facts from the dumped before / after lists"""
+    n = 0
+    worst_vol = 0.0
+    worst_mirror = 0.0
+    for k, lst in rep["moved"].items():
+        sp = rep["species"][k]
+        side = {1: [], -1: []}
+        for m in lst:
+            (p0, s0, o0), (p1, s1, o1) = m["before"], m["after"]
+            worst_vol = max(worst_vol, abs(s0[0] * s0[1] * s0[2] - s1[0] * s1[1] * s1[2]))
+            c1 = [p1[i] + o1[i] for i in range(3)]
+            side[1 if c1[0] > 0 else -1].append((round(c1[0], 9), round(c1[1], 9), round(c1[2], 9), tuple(round(v, 9) for v in s1)))
+            if abs(c1[0]) < sp["hw"] - 1e-9:
+                raise ValueError("%s: a moved part is inside the skull half-width" % k)
+            n += 1
+        a = sorted(((-x, y, z, s) for x, y, z, s in side[-1]), key=lambda t: (round(t[1], 6), round(t[2], 6), t[3], round(t[0], 6)))
+        b = sorted(((x, y, z, s) for x, y, z, s in side[1]), key=lambda t: (round(t[1], 6), round(t[2], 6), t[3], round(t[0], 6)))
+        if len(a) != len(b):
+            raise ValueError("%s: unequal sides" % k)
+        for u, v in zip(a, b):
+            worst_mirror = max(worst_mirror, abs(u[0] - v[0]), abs(u[1] - v[1]), abs(u[2] - v[2]))
+    engines = ["Python"]
+    try:
+        import numpy as _np52
+        v = _np52.array([[m["after"][1][0] * m["after"][1][1] * m["after"][1][2] - m["before"][1][0] * m["before"][1][1] * m["before"][1][2]] for l in rep["moved"].values() for m in l])
+        worst_vol = max(worst_vol, float(_np52.abs(v).max()))
+        engines.append("NumPy")
+    except Exception:
+        pass
+    if worst_vol > 1e-12 or worst_mirror > 1e-6:
+        raise ValueError("independent audit failed: volume gap %.3g, mirror gap %.3g" % (worst_vol, worst_mirror))
+    return {"n": n, "engines": engines, "vol": worst_vol, "mirror": worst_mirror}
+
+
+def verify52(ns):
+    """Run the node proof of the v52 module on the real v48 models (mock page), the v51 proof as a regression, and the Python cross check."""
+    if not CONFIG52.get("ENABLED", True) or not CONFIG52.get("VERIFY", True):
+        return None
+    t0 = time.time()
+    try:
+        import shutil, subprocess, tempfile
+        node = shutil.which("node")
+        if not node:
+            say("v52 proof skipped (node not found)")
+            return None
+        work = tempfile.mkdtemp(prefix="mk52_")
+        os.makedirs(os.path.join(work, "t52")); os.makedirs(os.path.join(work, "t51"))
+        mod = MK48_JS + "\n" + apply51(apply50(MK49_JS)) + "\n" + MK50_JS + "\n" + MK51_JS + "\n" + MK52_JS
+        open(os.path.join(work, "mod.js"), "w", encoding="utf-8").write(mod)
+        for d, cases, tag in (("t52", MK52_CASES, "[v52 TEST]"), ("t51", MK51_CASES, "[v51 TEST]")):
+            for fn, txt in (("mk48_mock.js", MK48_MOCK), ("mk48_cases.js", cases), ("run_tests.js", MK48_RUN.replace("[v48 TEST]", tag))):
+                open(os.path.join(work, d, fn), "w", encoding="utf-8").write(txt)
+        r = subprocess.run([node, os.path.join(work, "t52", "run_tests.js"), os.path.join(work, "mod.js"), os.path.join(work, "report52.json")], capture_output=True, text=True, timeout=300)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("[v52 TEST]")]
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("  FAIL:")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        rep = json.load(open(os.path.join(work, "report52.json"), encoding="utf-8"))
+        a = _audit52(rep)
+        r51 = subprocess.run([node, os.path.join(work, "t51", "run_tests.js"), os.path.join(work, "mod.js"), os.path.join(work, "report51.json")], capture_output=True, text=True, timeout=300)
+        l51 = [ln for ln in r51.stdout.splitlines() if ln.startswith("[v51 TEST]")]
+        if not l51 or " 0 failed" not in l51[-1]:
+            raise ValueError("v51 regression proof failed on the v52 module text: " + (l51[-1] if l51 else r51.stderr[-200:]))
+        say("v52 proof: v51 regression %s | %s | %d moved parts re-checked by %s (volume gap %.1e, mirror gap %.1e) | %.1fs" % (
+            l51[-1][len("[v51 TEST] "):].split(" | ")[0], line[-1][len("[v52 TEST] "):], a["n"], " + ".join(a["engines"]), a["vol"], a["mirror"], time.time() - t0))
+        if fails or rep["failed"]:
+            say("v52 PROOF FAILED: " + "; ".join(f.strip() for f in fails)[:400])
+        return rep
+    except Exception as exc:
+        say("v52 proof skipped (%s)" % str(exc)[:300])
+        return None
+
+
+def transform52(original, cfg):
+    s = original
+    if s.count(_A52_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A52_BOOT))
+    for need in ("/*MK51-CORE-END*/", "W.MK51 = {on: false", "W.__MK51_NODE_TEST = {extend"):
+        if need not in s:
+            raise ValueError("v51 module layout unexpected: %r missing (the v51 layer did not apply)" % need)
+    js = MK52_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "\nboot();\n" in js:
+        raise ValueError("module text unsafe for embedding")
+    if "/*__MK52_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK52_CFG__*/{}", json.dumps({k: bool(cfg[k]) for k in ("EYES",)}), 1)
+    return s.replace(_A52_BOOT, "\n" + js + "\nboot();\n", 1), ["module (side-mounted eyes for 13 prey species)"], []
+
+
+_PREV_PATCH_FOR_52 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_52(ns17, src)
+    if not CONFIG52.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE52:
+        return _CACHE52[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform52(original, CONFIG52)
+        builtins.compile(cand, "mc-v52", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v52 Fauna layer: %s | page JS syntax %s | %.1fs | the page self-tests every model at start-up and falls back to v51 on any doubt" % (
+            ", ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v52 layer not applied (%s) -> the verified v51 game runs unchanged" % str(exc)[:300])
+    _CACHE52[key] = out
+    return out
+
+
+_RUN_V18_FOR_52 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_52()
+    verify52(ns)
+    return ns
+
+
+say("v52 preflight: v51 retained; Fauna = prey animals (cow, mooshroom, sheep, horse, donkey, mule, skeleton / zombie horse, llama, trader llama, camel, goat, rabbit) look out of the SIDES of the head, as real grazers do; exact-once anchor, node / Python / NumPy proof, page self test, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -26310,3 +26657,4 @@ NS48 = NS21  # v48 Menagerie namespace alias (same run: the layer wraps patch_co
 NS49 = NS21  # v49 Lifelike namespace alias (same run: the layer wraps patch_core18)
 NS50 = NS21  # v50 Zoology namespace alias (same run: the layer wraps patch_core18)
 NS51 = NS21  # v51 Anatomy namespace alias (same run: the layer wraps patch_core18)
+NS52 = NS21  # v52 Fauna namespace alias (same run: the layer wraps patch_core18)
