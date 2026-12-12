@@ -1,3 +1,4 @@
+# MineKaggle v45 "Nonet" - complete cell (v44 + nine-firework mega burst, water + lava -> stone with steam and smoke, GPU particle pools; the v44 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v44 "Meridian" - complete cell (v43 + one-sheet water: vertices that coincide at rest share one motion class, so the sea no longer tears open between different heights, at skirts, at banks and at chunk borders; the v43 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v43 "Glacier" - complete cell (v42 + water seals against ice, ice rendered as translucent fractured ice; the v42 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v42 "Keystone" - complete cell (v41 + live tick chain: bow / crossbow / shield / compass / fire; seamless waterfalls; six-shell fireworks). Paste ALL of it into one Kaggle cell and run.
@@ -20555,6 +20556,824 @@ def patch_core18(ns17, src):
 say("v44 preflight: v43 retained; Meridian = every water vertex that coincides with another at rest moves like it (levels, banks, skirts, chunk borders) - the sea no longer tears open between different heights; exact-once anchors, Python / NumPy / C / node audit, page self test, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v45 "Nonet" (Iteration 4.6.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v44 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, Wake, Abyss, Lumen, Reef, Keystone, Glacier, Meridian).
+#  v45 adds three things, each behind exact-once anchors, a page-side self test and a full rollback:
+#    1 Nonet firework : 3 x 3 grid of nine fireworks -> ONE mega firework ("九星烟花").  It climbs ~35 blocks and opens as NINE layered shells: a triple-layer core (pistil / inner / outer sphere) + a golden willow crown,
+#                       four tilted double-ring shells, four crossette shells whose stars split again - a sphere about 60 blocks across, staggered over 1.4 s, ~12 000 glowing stars, 1 draw call (GPU point sprites).
+#    2 Steam & stone  : water + lava -> STONE (CONFIG45["RESULT"]: stone | cobble | obsidian | minecraft).  Water that falls onto lava, flows into it, is poured next to it, or lava poured next to water all react (the v44 core only handled
+#                       sideways flow, and made cobble).  Fire next to water goes out.  Each reaction hisses, throws embers, flashes, and leaves a drifting plume of white steam and dark smoke.
+#    3 GPU pools      : typed-array particle pools (allocated once, zero garbage), additive glow + soft smoke, one program, adaptive level of detail (fps governed), whole bursts are thinned evenly instead of being cut
+#                       off (the old 1500-particle cap silently deleted the tail of a shell and left lopsided bursts).
+#  Proof     : the pure core of the page module (Fibonacci shells, drag law, shell plan, reaction rule) is re-derived by Python, NumPy (BLAS Gram blocks), C and Rust and by node (agree to the last bit of an FNV hash / 1e-9);
+#              a differential test settles random 3-D water / lava / fire grids in all of them; a Gram-matrix sweep (memory = CONFIG45["MEM_GB"]) measures the real nearest-neighbour spacing of the star sphere.
+#              The PAGE re-runs its own invariants (nine shells, radius, layering, rule table) before it enables anything, and the recipe is audited against all older recipes (shadowed = 0).
+#  Switch    : CONFIG45["ENABLED"] = False -> exactly v44.   CONFIG45["MEGA"] / ["FLUID"] / ["FX"] switch the parts.   env MK45_CONFIG='{"RESULT":"obsidian"}' does the same.
+# ======================================================================================================================
+CONFIG45 = {"ENABLED": True, "MEGA": True, "FLUID": True, "FX": True, "FIRE": True, "RESULT": "stone", "VERIFY": True, "NATIVE": True, "MEM_GB": 0.5,
+            "POOL": 131072, "SMOKE_POOL": 49152, "MEM_MB": 0, "SCALE": 1.0, "SEED": 0, "AUDIT_SEED": 4545, "AUDIT_GRIDS": 48}
+try:
+    CONFIG45.update(json.loads(os.environ.get("MK45_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE45 = {}
+
+_A45_BOOT = "\nboot();\n"
+_E45_FLOW = ("else if (nb === B.LAVA) { this.set(nx, y, nz, nb === B.LAVA ? B.COBBLE : nb); }",
+             "else if (nb === B.LAVA) { if (!(window.MK45 && MK45.lava && MK45.lava(this, nx, y, nz))) this.set(nx, y, nz, B.COBBLE); }")
+_E45_CAP = ("const putSpark = sp => { if (G.parts.length < 1500) G.parts.push(sp); };",
+            "const putSpark = sp => { if (G.parts.length < (window.MK45 && MK45.cap ? MK45.cap() : 1500)) G.parts.push(sp); };")
+_E45_USE = ("if (held === ID.firework && ed) {",
+            "if (window.MK45 && MK45.isMega && MK45.isMega(held) && ed) { const d = lookDir(p); G.tnts.push(MK45.rocket(Rocket, p.x + d[0] * 0.8, p.eye() - 0.2 + d[1] * 0.8, p.z + d[2] * 0.8)); take(held, 1); G.invChanged(); G.sfx('fuse', 0.5); HUD.swing(); return true; } "
+            "if (held === ID.firework && ed) {")
+
+MK45_JS = r'''/* ---- 45_nonet.js : MineKaggle v45 "Nonet" ----
+   1  Nonet firework : nine ordinary fireworks, crafted in a 3 x 3 grid, give ONE mega firework.  It climbs ~35 blocks and opens as nine layered shells
+                      (a triple-layer core, four ring shells, four crossette shells, a willow crown) - a sphere ~60 blocks across - drawn by ONE GPU point-sprite batch.
+   2  Steam & stone : water meets lava (or fire) -> the lava turns to stone (rule configurable), with a hiss, embers, a flash, stone dust and a drifting plume of steam / smoke.
+   3  GPU pools     : pre-allocated typed-array particle pools (no per-particle objects, no GC), one draw call, adaptive level of detail.
+   Everything is behind a page self test; any doubt -> the page keeps the exact v44 behaviour. */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({RESULT: 'stone', FLUID: true, MEGA: true, FX: true, FIRE: true, POOL: 131072, SMOKE_POOL: 49152, MEM_MB: 0, SCALE: 1, SEED: 0,
+    ITEM_NAME: '九星烟花', CAP_BASE: 1500, CAP_MAX: 2600}, /*__MK45_CFG__*/{});
+  const REP = {ok: false, why: '', item: 0, recipe: 0, reactions: 0, converted: 0, extinguished: 0, bursts: 0, dropped: 0, thinned: 0, gpu: null, test: '', features: [], bytes: 0};
+  W.MK45 = {on: false, report: REP, cfg: CFG};
+
+/*MK45-CORE-BEGIN*/
+  const TAU = 6.283185307179586, GA = 2.399963229728653;
+  function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  /* even Fibonacci sphere: direction i of n */
+  function fibDir(i, n) { const y = 1 - (i + 0.5) * 2 / n, r = Math.sqrt(Math.max(0, 1 - y * y)), th = i * GA; return [Math.cos(th) * r, y, Math.sin(th) * r]; }
+  /* drag-only radial travel  x(t) = v / k (1 - e^{-k t});  speedFor() is its inverse (so a layer of radius R really reaches R at time T) */
+  function reach(v, k, T) { return k > 0 ? v / k * (1 - Math.exp(-k * T)) : v * T; }
+  function speedFor(R, k, T) { return k > 0 ? R * k / (1 - Math.exp(-k * T)) : R / T; }
+  function hsv(h, s, v) { h = ((h % 1) + 1) % 1; const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s); return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6]; }
+  function theme(h) {
+    const S = [], T = []; for (let j = 0; j < 4; j++) { S.push(hsv(h + j * 0.25 + 0.1, 0.85, 1)); T.push(hsv(h + j * 0.25 + 0.6, 0.7, 1)); }
+    return {W: [1, 0.96, 0.85], A: hsv(h, 0.8, 1), B: hsv(h + 0.33, 0.75, 1), G: [1, 0.78, 0.3], S, T};
+  }
+  /* The nine shells.  at = seconds after the burst, off = [horizontal distance, dy, azimuth] of the shell centre, R = radius (blocks) reached at 0.62 x life.
+     col: W white-gold, A / B theme colours, G gold, S / T = per-satellite colour.  mode: sphere | ring | willow | split | pistil. */
+  const RING = az => ({off: [13, 5, az], layers: [{mode: 'ring', n: 220, R: 13, life: 2.4, k: 1.6, g: 3.5, size: 0.3, col: 'S'}, {mode: 'ring', n: 160, R: 9.5, life: 2.2, k: 1.6, g: 3.5, size: 0.28, col: 'T', tilt: 1}, {mode: 'sphere', n: 60, R: 5, life: 1.6, k: 1.8, g: 3.2, size: 0.3, col: 'W'}]});
+  const CROSS = az => ({off: [17, -3, az], layers: [{mode: 'split', n: 150, R: 12, life: 1.4, k: 1.5, g: 3.6, size: 0.3, col: 'S', split: {n: 7, R: 4.2, life: 1.3}}, {mode: 'ring', n: 90, R: 8, life: 1.8, k: 1.6, g: 3.4, size: 0.26, col: 'W', tilt: 2}]});
+  const PLAN = {
+    reachFrac: 0.62,
+    shells: [
+      {name: 'core', at: 0.00, off: [0, 0, 0], layers: [
+        {mode: 'pistil', n: 420, R: 6.5, life: 1.6, k: 1.9, g: 3.0, size: 0.34, col: 'W'},
+        {mode: 'sphere', n: 900, R: 13.0, life: 2.4, k: 1.7, g: 4.0, size: 0.34, col: 'A'},
+        {mode: 'sphere', n: 1500, R: 20.5, life: 3.0, k: 1.6, g: 4.5, size: 0.32, col: 'B'},
+        {mode: 'willow', n: 700, R: 27.0, life: 5.0, k: 1.1, g: 2.2, size: 0.36, col: 'G', trail: 6}]},
+      Object.assign({name: 'ring0', at: 0.40}, RING(0.785)), Object.assign({name: 'ring1', at: 0.54}, RING(2.356)),
+      Object.assign({name: 'ring2', at: 0.68}, RING(3.927)), Object.assign({name: 'ring3', at: 0.82}, RING(5.498)),
+      Object.assign({name: 'cross0', at: 1.05}, CROSS(0)), Object.assign({name: 'cross1', at: 1.17}, CROSS(1.571)),
+      Object.assign({name: 'cross2', at: 1.29}, CROSS(3.142)), Object.assign({name: 'cross3', at: 1.41}, CROSS(4.712))
+    ]
+  };
+  function planSummary() {
+    const out = {shells: PLAN.shells.length, sparks: 0, children: 0, layers: 0, outer: 0, minGap: 1e9, maxAt: 0, ats: [], radii: []};
+    for (const sh of PLAN.shells) {
+      out.ats.push(sh.at); if (sh.at > out.maxAt) out.maxAt = sh.at;
+      for (const L of sh.layers) {
+        out.layers++; out.sparks += L.n; if (L.split) out.children += L.n * L.split.n;
+        const T = PLAN.reachFrac * L.life, v = speedFor(L.R, L.k, T), far = Math.hypot(sh.off[0], sh.off[1]) + reach(v, L.k, L.life);
+        if (far > out.outer) out.outer = far;
+      }
+    }
+    for (const L of PLAN.shells[0].layers) out.radii.push(L.R);
+    for (let i = 1; i < out.radii.length; i++) out.minGap = Math.min(out.minGap, out.radii[i] / out.radii[i - 1]);
+    return out;
+  }
+  /* an orthonormal frame (u, v) around the unit normal n */
+  function basis(n) {
+    const a = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    let u = [n[1] * a[2] - n[2] * a[1], n[2] * a[0] - n[0] * a[2], n[0] * a[1] - n[1] * a[0]]; const l = Math.hypot(u[0], u[1], u[2]) || 1; u = [u[0] / l, u[1] / l, u[2] / l];
+    return [u, [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]]];
+  }
+  /* ---- water meets lava / fire.  cells: 0 air 1 stone 2 lava 3 water source 4 flowing water 5 fire 6 cobble 7 obsidian ---- */
+  const C_AIR = 0, C_STONE = 1, C_LAVA = 2, C_WATER = 3, C_FLOW = 4, C_FIRE = 5, C_COBBLE = 6, C_OBS = 7;
+  function lavaResult(rule, touchesSource) {
+    if (rule === 'cobble') return C_COBBLE; if (rule === 'obsidian') return C_OBS;
+    if (rule === 'minecraft') return touchesSource ? C_OBS : C_COBBLE; return C_STONE;
+  }
+  /* one sweep over a grid (x-major, then z, then y);  the products (stone / obsidian / cobble / air) are neither water, lava nor fire, so one sweep is the fixed point */
+  function settle(cells, nx, ny, nz, rule, fire) {
+    const out = cells.slice(), D = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]; let lava = 0, fires = 0;
+    for (let x = 0; x < nx; x++) for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) {
+      const i = (x * nz + z) * ny + y, c = cells[i]; if (c !== C_LAVA && !(fire && c === C_FIRE)) continue;
+      let any = false, src = false;
+      for (const d of D) { const a = x + d[0], b = y + d[1], e = z + d[2]; if (a < 0 || b < 0 || e < 0 || a >= nx || b >= ny || e >= nz) continue; const q = cells[(a * nz + e) * ny + b]; if (q === C_WATER) { any = true; src = true; } else if (q === C_FLOW) any = true; }
+      if (!any) continue;
+      if (c === C_LAVA) { out[i] = lavaResult(rule, src); lava++; } else { out[i] = C_AIR; fires++; }
+    }
+    return {cells: out, lava, fires};
+  }
+  function fnv(vals) { let h = 0x811c9dc5; for (const v of vals) { h ^= v & 255; h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+  function dirHash(n) { const v = []; for (let i = 0; i < n; i++) { const d = fibDir(i, n); for (let j = 0; j < 3; j++) { const q = Math.round(d[j] * 100000); v.push(q & 255, (q >> 8) & 255, (q >> 16) & 255); } } return fnv(v); }
+  function minSep(n) { let best = 4; for (let i = 0; i < n; i++) { const a = fibDir(i, n); for (let j = i + 1; j < Math.min(n, i + 60); j++) { const b = fibDir(j, n), d = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2; if (d < best) best = d; } } return Math.sqrt(best); }
+  const MK45CORE = {mulberry32, fibDir, reach, speedFor, hsv, theme, PLAN, planSummary, basis, settle, lavaResult, fnv, dirHash, minSep, GA, TAU, C: {C_AIR, C_STONE, C_LAVA, C_WATER, C_FLOW, C_FIRE, C_COBBLE, C_OBS}};
+/*MK45-CORE-END*/
+  W.MK45.core = MK45CORE;
+
+  /* ====================================================================== particle pools (structure of arrays, allocated once) */
+  const FPP = 8;
+  class Pool {
+    constructor(cap, additive) {
+      this.cap = cap; this.n = 0; this.additive = additive;
+      const F = () => new Float32Array(cap);
+      this.x = F(); this.y = F(); this.z = F(); this.vx = F(); this.vy = F(); this.vz = F(); this.life = F(); this.l0 = F(); this.s0 = F(); this.s1 = F();
+      this.r = F(); this.g = F(); this.b = F(); this.a = F(); this.k = F(); this.gr = F(); this.ph = F(); this.p1 = F(); this.kind = new Uint8Array(cap);
+      this.vb = new Float32Array(cap * FPP);
+      this.bytes = cap * (18 * 4 + 1 + FPP * 4);
+    }
+    free() { return this.cap - this.n; }
+    /* how many of n particles may be spawned now: whole bursts are thinned uniformly (a shell stays round) instead of being cut off */
+    allow(n, reserve) { const f = this.cap - this.n - (reserve || 0); if (f >= n) return n; REP.thinned++; return Math.max(0, f); }
+    add(x, y, z, vx, vy, vz, life, s0, s1, r, g, b, a, k, gr, kind, p1) {
+      if (this.n >= this.cap) { REP.dropped++; return false; }
+      const i = this.n++;
+      this.x[i] = x; this.y[i] = y; this.z[i] = z; this.vx[i] = vx; this.vy[i] = vy; this.vz[i] = vz; this.life[i] = life; this.l0[i] = life; this.s0[i] = s0; this.s1[i] = s1;
+      this.r[i] = r; this.g[i] = g; this.b[i] = b; this.a[i] = a; this.k[i] = k; this.gr[i] = gr; this.kind[i] = kind | 0; this.p1[i] = p1 || 0; this.ph[i] = rndFx() * 6.2832;
+      return true;
+    }
+    kill(i) { const l = --this.n; if (i !== l) { this.x[i] = this.x[l]; this.y[i] = this.y[l]; this.z[i] = this.z[l]; this.vx[i] = this.vx[l]; this.vy[i] = this.vy[l]; this.vz[i] = this.vz[l]; this.life[i] = this.life[l]; this.l0[i] = this.l0[l]; this.s0[i] = this.s0[l]; this.s1[i] = this.s1[l]; this.r[i] = this.r[l]; this.g[i] = this.g[l]; this.b[i] = this.b[l]; this.a[i] = this.a[l]; this.k[i] = this.k[l]; this.gr[i] = this.gr[l]; this.ph[i] = this.ph[l]; this.p1[i] = this.p1[l]; this.kind[i] = this.kind[l]; } }
+    clear() { this.n = 0; }
+  }
+  let fxRng = mulberry32(CFG.SEED || ((Math.random() * 4294967296) >>> 0));
+  function rndFx() { return fxRng(); }
+  const mem = CFG.MEM_MB > 0 ? Math.floor(CFG.MEM_MB * 1048576 / 104) : 0;
+  const capA = mem ? Math.max(8192, Math.floor(mem * 0.75)) : Math.max(4096, CFG.POOL | 0), capS = mem ? Math.max(4096, Math.floor(mem * 0.25)) : Math.max(2048, CFG.SMOKE_POOL | 0);
+  const PA = new Pool(capA, true), PS = new Pool(capS, false);
+  REP.bytes = PA.bytes + PS.bytes;
+  let clock = 0, frame = 0, events = [], emitters = [], lod = 1;
+  const at = (t, fn) => { const e = {t: clock + t, fn}; let i = events.length; while (i > 0 && events[i - 1].t > e.t) i--; events.splice(i, 0, e); };
+
+  /* ====================================================================== the batch object that lives in G.parts */
+  const batch = {
+    x: 0, y: 0, z: 0, dead: false, s: 0, c: [1, 1, 1], life: 1e9, isMK45: true,
+    update(dt) { step(dt); },
+    draw(r) { try { drawBatch(r); } catch (e) { gpu.ok = false; gpu.why = String(e && e.message || e); console.warn('[v45 Nonet] GPU batch disabled: ' + gpu.why); } }
+  };
+  function ensure() { const P = G.parts; if (!P) return; if (P[P.length - 1] !== batch && P.indexOf(batch) < 0) P.push(batch); }
+  function emitA(x, y, z, vx, vy, vz, life, s0, s1, c, a, k, gr, kind, p1) { return PA.add(x - batch.x, y, z - batch.z, vx, vy, vz, life, s0, s1, c[0], c[1], c[2], a, k, gr, kind, p1); }
+
+  function step(dt) {
+    if (dt > 0.1) dt = 0.1; if (dt <= 0) return;
+    clock += dt; frame++;
+    const fps = G.fps || 60; if (W.MK45.lodLock) lod = W.MK45.lodLock; else lod += ((fps < 30 ? 0.3 : fps < 45 ? 0.6 : 1) - lod) * Math.min(1, dt * 1.5);
+    while (events.length && events[0].t <= clock) { const e = events.shift(); try { e.fn(); } catch (err) { console.warn('[v45 Nonet] event', err); } }
+    for (let i = emitters.length - 1; i >= 0; i--) {
+      const e = emitters[i]; e.t -= dt; if (e.t <= 0) { emitters.splice(i, 1); continue; }
+      e.acc += dt * e.rate * lod; while (e.acc >= 1) { e.acc -= 1; puff(e.x + (rndFx() - 0.5) * 0.8, e.y + 0.4, e.z + (rndFx() - 0.5) * 0.8, 0.8 + rndFx() * 0.5); }
+    }
+    stepAdd(dt); stepSmoke(dt);
+  }
+  function stepAdd(dt) {
+    const P = PA, w = G.world; const x = P.x, y = P.y, z = P.z, vx = P.vx, vy = P.vy, vz = P.vz, life = P.life, k = P.k, gr = P.gr, kind = P.kind, bx = batch.x, bz = batch.z;
+    for (let i = P.n - 1; i >= 0; i--) {
+      const l = life[i] - dt; if (l <= 0) { if (kind[i] === 2) splitBurst(i); P.kill(i); continue; } life[i] = l;
+      const kd = k[i] * dt, d = kd < 0.3 ? 1 - kd + 0.5 * kd * kd : Math.exp(-kd);
+      vx[i] *= d; vz[i] *= d; vy[i] = vy[i] * d - gr[i] * dt;
+      x[i] += vx[i] * dt; y[i] += vy[i] * dt; z[i] += vz[i] * dt;
+      if (kind[i] === 1 && rndFx() < P.p1[i] * dt * lod) { const q = rndFx(); PA.add(x[i], y[i], z[i], vx[i] * 0.05 + (rndFx() - 0.5) * 0.7, (rndFx() - 0.5) * 0.5, vz[i] * 0.05 + (rndFx() - 0.5) * 0.7, 0.45 + q * 0.6, P.s0[i] * 0.55, 0.05, P.r[i], P.g[i], P.b[i], 0.9, 2.2, 1.2, 0, 0); }
+      if (((i + frame) & 3) === 0 && w) { try { if (w.solid(Math.floor(x[i] + bx), Math.floor(y[i]), Math.floor(z[i] + bz))) { if (life[i] > 0.1) life[i] = 0.1; vx[i] = vy[i] = vz[i] = 0; } } catch (e) { /* world not ready */ } }
+    }
+  }
+  function stepSmoke(dt) {
+    const P = PS; const x = P.x, y = P.y, z = P.z, vx = P.vx, vy = P.vy, vz = P.vz, life = P.life, k = P.k, gr = P.gr, ph = P.ph;
+    for (let i = P.n - 1; i >= 0; i--) {
+      const l = life[i] - dt; if (l <= 0) { P.kill(i); continue; } life[i] = l;
+      const kd = k[i] * dt, d = 1 - kd + 0.5 * kd * kd, age = P.l0[i] - l;
+      vx[i] = vx[i] * d + Math.sin(age * 1.7 + ph[i]) * 0.55 * dt; vz[i] = vz[i] * d + Math.cos(age * 1.3 + ph[i] * 1.7) * 0.55 * dt; vy[i] = vy[i] * d - gr[i] * dt;
+      x[i] += vx[i] * dt; y[i] += vy[i] * dt; z[i] += vz[i] * dt;
+    }
+  }
+  function splitBurst(i) {
+    const P = PA, n = Math.max(3, Math.round(7 * lod)), sp = 6.2; const x = P.x[i] + batch.x, y = P.y[i], z = P.z[i] + batch.z;
+    const c = [Math.min(1, P.r[i] * 0.6 + 0.45), Math.min(1, P.g[i] * 0.6 + 0.45), Math.min(1, P.b[i] * 0.6 + 0.45)];
+    const m = PA.allow(n, 64), vx0 = P.vx[i] * 0.2, vy0 = P.vy[i] * 0.2, vz0 = P.vz[i] * 0.2;
+    for (let j = 0; j < m; j++) { const d = fibDir(j, m), s = sp * (0.8 + rndFx() * 0.4); emitA(x, y, z, vx0 + d[0] * s, vy0 + d[1] * s, vz0 + d[2] * s, 0.9 + rndFx() * 0.5, 0.2, 0.06, c, 1, 1.9, 3.4, 0, 0); }
+  }
+
+  /* ====================================================================== GL: one program, two modes (additive glow / soft alpha smoke) */
+  const gpu = {tried: false, ok: null, why: '', prog: null, vbA: null, vbS: null, u: null, maxPt: 64};
+  const VS = 'attribute vec4 aP; attribute vec4 aC; uniform mat4 uVP; uniform float uScale, uMax; uniform vec3 uOff; varying vec4 vC;\n' +
+    'void main(){ vec4 p=uVP*vec4(aP.xyz+uOff,1.0); gl_Position=p; gl_PointSize=clamp(aP.w*uScale/max(p.w,0.05),1.0,uMax); vC=aC; }';
+  const FS = 'precision mediump float; varying vec4 vC; uniform float uMode; uniform vec3 uLight;\n' +
+    'void main(){ vec2 d=gl_PointCoord*2.0-1.0; float r2=dot(d,d); if(r2>1.0) discard;\n' +
+    ' if(uMode<0.5){ float a=exp(-r2*4.2)*vC.a; float core=pow(1.0-r2,5.0)*0.55*vC.a; gl_FragColor=vec4(vC.rgb*a*1.7+vec3(core),a); }\n' +
+    ' else { float q=1.0-sqrt(r2); float a=q*q*(3.0-2.0*q)*vC.a; gl_FragColor=vec4(vC.rgb*uLight,a); } }';
+  function initGL(r) {
+    gpu.tried = true; const gl = r.gl;
+    const mk = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(o)); return o; };
+    const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, FS));
+    gl.bindAttribLocation(p, 0, 'aP'); gl.bindAttribLocation(p, 1, 'aC'); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(p));
+    gpu.prog = p; gpu.u = {}; for (const n of ['uVP', 'uScale', 'uMax', 'uOff', 'uMode', 'uLight']) gpu.u[n] = gl.getUniformLocation(p, n);
+    gpu.vbA = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbA); gl.bufferData(gl.ARRAY_BUFFER, PA.vb.byteLength, gl.DYNAMIC_DRAW);
+    gpu.vbS = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbS); gl.bufferData(gl.ARRAY_BUFFER, PS.vb.byteLength, gl.DYNAMIC_DRAW);
+    const rg = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE); gpu.maxPt = Math.min(256, rg && rg[1] ? rg[1] : 64);
+    gpu.ok = true; REP.gpu = {maxPoint: gpu.maxPt, bytes: REP.bytes};
+  }
+  function fillA(P, t) {
+    const vb = P.vb, n = P.n; let o = 0;
+    for (let i = 0; i < n; i++, o += FPP) {
+      const l0 = P.l0[i], age = l0 - P.life[i], f = P.life[i] / l0;
+      let al, s;
+      if (t === 0) { /* glow: bright start, twinkle and cool at the end */
+        const tw = f < 0.45 ? (Math.sin(P.life[i] * 47 + P.ph[i]) > 0.3 ? 0.45 : 1) : 1;
+        al = P.a[i] * Math.min(1, age * 22) * Math.pow(f, 0.65) * tw; s = P.s0[i] + (P.s1[i] - P.s0[i]) * (1 - Math.sqrt(f));
+        const m = f > 0.5 ? 0 : (0.5 - f) * 0.9; vb[o + 4] = P.r[i] * (1 - 0.15 * m) + 0.1 * m; vb[o + 5] = P.g[i] * (1 - m) + 0.1 * m; vb[o + 6] = P.b[i] * (1 - m) * 0.9;
+      } else { /* smoke: fade in, fade out, grows, cools to grey */
+        const a = age / l0; al = P.a[i] * Math.min(1, a * 7) * Math.pow(f, 1.15); s = P.s0[i] + (P.s1[i] - P.s0[i]) * Math.sqrt(a);
+        const c = Math.min(1, a * 1.6), q = P.p1[i]; vb[o + 4] = P.r[i] * (1 - c) + 0.78 * c * q + P.r[i] * c * (1 - q); vb[o + 5] = P.g[i] * (1 - c) + 0.8 * c * q + P.g[i] * c * (1 - q); vb[o + 6] = P.b[i] * (1 - c) + 0.84 * c * q + P.b[i] * c * (1 - q);
+      }
+      vb[o] = P.x[i]; vb[o + 1] = P.y[i]; vb[o + 2] = P.z[i]; vb[o + 3] = s; vb[o + 7] = al;
+    }
+    return n;
+  }
+  function drawBatch(r) {
+    if (gpu.ok === false) return; if (!gpu.tried) initGL(r); if (!gpu.ok) return;
+    if (!PA.n && !PS.n) return; const vp = r.vpNow; if (!vp) return;
+    const gl = r.gl, fov = (r.lastFr && r.lastFr.cam && r.lastFr.cam.fov) || 1.2, ih = r.ih || gl.drawingBufferHeight, U = gpu.u;
+    const blend0 = gl.isEnabled(gl.BLEND), dm0 = gl.getParameter(gl.DEPTH_WRITEMASK);
+    gl.useProgram(gpu.prog); gl.uniformMatrix4fv(U.uVP, false, vp); gl.uniform1f(U.uScale, ih * 0.5 / Math.tan(fov / 2)); gl.uniform1f(U.uMax, gpu.maxPt); gl.uniform3f(U.uOff, batch.x, 0, batch.z);
+    gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
+    gl.enable(gl.BLEND); gl.depthMask(false);
+    if (PS.n) {
+      const n = fillA(PS, 1), pl = G.player, L = pl ? r.lightAt(pl.x, pl.y + 1, pl.z) : [1, 1, 1];
+      gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbS); gl.bufferSubData(gl.ARRAY_BUFFER, 0, PS.vb.subarray(0, n * FPP));
+      gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+      gl.uniform1f(U.uMode, 1); gl.uniform3f(U.uLight, Math.min(1, L[0] * 0.9 + 0.1), Math.min(1, L[1] * 0.9 + 0.1), Math.min(1, L[2] * 0.9 + 0.1)); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.drawArrays(gl.POINTS, 0, n);
+    }
+    if (PA.n) {
+      const n = fillA(PA, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbA); gl.bufferSubData(gl.ARRAY_BUFFER, 0, PA.vb.subarray(0, n * FPP));
+      gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+      gl.uniform1f(U.uMode, 0); gl.blendFunc(gl.ONE, gl.ONE); gl.drawArrays(gl.POINTS, 0, n);
+    }
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); if (!blend0) gl.disable(gl.BLEND); gl.depthMask(!!dm0);
+    gl.useProgram(r.ent); gl.bindBuffer(gl.ARRAY_BUFFER, r.cubeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  }
+
+  /* ====================================================================== effects */
+  const NEAR = 120;
+  const near = (x, z) => { const p = G.player; return !p || Math.hypot(x - p.x, z - p.z) < NEAR; };
+  const dist3 = (x, y, z) => { const p = G.player; return p ? Math.hypot(x - p.x, y - p.y, z - p.z) : 0; };
+  function sound(name, vol) { try { G.sfx(name, vol); } catch (e) { /* audio is optional */ } }
+  function crackle(vol) { try { if (typeof noise === 'function' && AUDIO.ctx) noise(0.05 + Math.random() * 0.05, 5200, 2800, vol, 'highpass', 1); } catch (e) { /* optional */ } }
+  function hiss(vol) { try { if (typeof noise === 'function' && AUDIO.ctx) noise(0.7, 6800, 1500, vol, 'highpass', 0.8); } catch (e) { /* optional */ } }
+  function puff(x, y, z, k) { /* one steam / smoke puff: white steam (70 %) or dark ash smoke (30 %) */
+    if (PS.free() < 8) return; const dark = rndFx() < 0.3, a = rndFx() * 6.2832, sp = 0.15 + rndFx() * 0.55;
+    const c = dark ? [0.2 + rndFx() * 0.08, 0.2, 0.22] : [0.95, 0.96, 0.98];
+    PS.add(x - batch.x, y, z - batch.z, Math.cos(a) * sp, 1.2 + rndFx() * 1.5, Math.sin(a) * sp, (2.2 + rndFx() * 2.0) * k, 0.8 + rndFx() * 0.6, 2.6 + rndFx() * 1.6, c[0], c[1], c[2], dark ? 0.55 : 0.5, 0.35, -0.12, 0, dark ? 0.55 : 1);
+  }
+  function sizzle(x, y, z, scale) { /* stage 1: contact - embers, steam and a hiss */
+    if (!CFG.FX || !near(x, z)) return; ensure();
+    const k = scale * lod, nS = Math.round(10 * k), nE = Math.round(8 * k);
+    for (let i = 0; i < nS; i++) puff(x + 0.5 + (rndFx() - 0.5) * 0.9, y + 0.6 + rndFx() * 0.5, z + 0.5 + (rndFx() - 0.5) * 0.9, 1);
+    const m = PA.allow(nE, 256);
+    for (let i = 0; i < m; i++) { const a = rndFx() * 6.2832, sp = 0.8 + rndFx() * 1.8; emitA(x + 0.5, y + 1.05, z + 0.5, Math.cos(a) * sp, 2 + rndFx() * 3, Math.sin(a) * sp, 0.6 + rndFx() * 0.9, 0.16, 0.05, [1, 0.55 + rndFx() * 0.25, 0.12], 1, 0.7, 9, 0, 0); }
+  }
+  function finish(x, y, z, scale) { /* stage 2: the lava has set - flash, dust and a rising plume */
+    if (!CFG.FX || !near(x, z)) return; ensure();
+    const k = scale * lod, nS = Math.round(18 * k);
+    emitA(x + 0.5, y + 0.6, z + 0.5, 0, 0, 0, 0.22, 3.2, 4.4, [1, 0.62, 0.2], 0.9, 0, 0, 0, 0);
+    for (let i = 0; i < nS; i++) puff(x + 0.5 + (rndFx() - 0.5) * 1.1, y + 0.7 + rndFx() * 0.6, z + 0.5 + (rndFx() - 0.5) * 1.1, 1.15);
+    if (emitters.length < 96) emitters.push({x: x + 0.5, y: y + 1, z: z + 0.5, t: 1.4 + rndFx() * 1.6, acc: 0, rate: 7});
+    try { for (let i = 0; i < Math.round(8 * k); i++) G.particle(x + 0.5, y + 0.8, z + 0.5, [0.5, 0.5, 0.52], 0.8); } catch (e) { /* core particles are optional */ }
+  }
+
+  /* ====================================================================== mega burst */
+  const lodBurst = () => Math.max(0.35, lod) * (CFG.SCALE || 1);
+  function spawnLayer(cx, cy, cz, L, th, idx, rnd, normal) {
+    const T = PLAN.reachFrac * L.life, v = speedFor(L.R, L.k, T), n = PA.allow(Math.max(8, Math.round(L.n * lodBurst())), 256), c = L.col === 'S' ? th.S[idx % 4] : L.col === 'T' ? th.T[idx % 4] : th[L.col], kind = L.mode === 'willow' ? 1 : L.mode === 'split' ? 2 : 0;
+    let bs = null; if (L.mode === 'ring') { const nn = L.tilt === 1 ? [normal[2], 0.35, -normal[0]] : L.tilt === 2 ? [0, 1, 0] : normal, l = Math.hypot(nn[0], nn[1], nn[2]); bs = basis([nn[0] / l, nn[1] / l, nn[2] / l]); }
+    for (let i = 0; i < n; i++) {
+      let d; if (bs) { const t = i / n * TAU + (rnd() - 0.5) * 0.02, ct = Math.cos(t), st = Math.sin(t); d = [bs[0][0] * ct + bs[1][0] * st, bs[0][1] * ct + bs[1][1] * st, bs[0][2] * ct + bs[1][2] * st]; } else d = fibDir(i, n);
+      const s = v * (1 - 0.05 * rnd()), jx = (rnd() - 0.5) * 0.25, jy = (rnd() - 0.5) * 0.25, jz = (rnd() - 0.5) * 0.25;
+      emitA(cx, cy, cz, d[0] * s + jx, d[1] * s + jy, d[2] * s + jz, L.life * (0.92 + rnd() * 0.16), L.size, L.size * 0.4, c, 1, L.k, L.g, kind, L.trail || 0);
+    }
+    return n;
+  }
+  function megaBurst(x, y, z, seed) {
+    ensure(); REP.bursts++;
+    const rnd = mulberry32(seed || ((Math.random() * 4294967296) >>> 0)), th = theme(rnd()), yaw = rnd() * TAU;
+    const dB = dist3(x, y, z), vol = Math.max(0.15, Math.min(1, 1.2 - dB / 170));
+    emitA(x, y, z, 0, 0, 0, 0.35, 11, 22, [1, 0.95, 0.8], 1, 0, 0, 0, 0);                   /* white-hot flash of the first shell */
+    PLAN.shells.forEach((sh, i) => {
+      at(sh.at, () => {
+        const az = sh.off[2] + yaw, cx = x + Math.cos(az) * sh.off[0], cy = y + sh.off[1], cz = z + Math.sin(az) * sh.off[0];
+        const nrm = i === 0 ? [0, 1, 0] : [Math.cos(az), 0.25, Math.sin(az)];
+        emitA(cx, cy, cz, 0, 0, 0, 0.22, 5, 9, th.W, 1, 0, 0, 0, 0);
+        sound('explode', vol * (i === 0 ? 1 : 0.55));
+        for (const L of sh.layers) spawnLayer(cx, cy, cz, L, th, i, rnd, nrm);
+      });
+    });
+    for (let j = 0; j < 14; j++) at(1.6 + j * 0.23 + rnd() * 0.15, () => crackle(0.16 * vol));    /* the crackle of the falling glitter */
+    for (let j = 0; j < 3; j++) at(2.0 + j * 0.9, () => { for (let q = 0; q < 24; q++) { const a = rnd() * TAU, r2 = 3 + rnd() * 24; puff(x + Math.cos(a) * r2, y + 4 - rnd() * 6, z + Math.sin(a) * r2, 1.8); } });
+  }
+
+  /* ====================================================================== water meets lava / fire */
+  const FL = {on: false, q: new Map(), err: 0, clock: 0, heat: 0, lastHiss: -9, fire: 0};
+  const NB = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  const key = (x, y, z) => ((x + 524288) * 1048576 + (z + 524288)) * 4096 + (y & 4095);
+  function fireId() { if (FL.fire) return FL.fire; try { if (W.MK23 && W.MK23.ids && W.MK23.ids.FIRE) return (FL.fire = W.MK23.ids.FIRE); for (let i = 1; i < 256; i++) if (BL[i] && BL[i].name === '火') return (FL.fire = i); } catch (e) { /* no fire block */ } return 0; }
+  function waterNb(w, x, y, z) { let any = 0; for (let i = 0; i < 6; i++) { const id = w.get(x + NB[i][0], y + NB[i][1], z + NB[i][2]); if (id === B.WATER) return 2; if (id === B.FLOW) any = 1; } return any; }
+  function enqueue(w, x, y, z, kind) {
+    const k = key(x, y, z); if (FL.q.has(k) || FL.q.size > 6000) return; REP.reactions++;
+    FL.q.set(k, {x, y, z, kind, t: FL.clock + 0.12 + rndFx() * 0.3});
+    FL.heat = Math.min(60, FL.heat + 1); const sc = Math.max(0.15, Math.min(1, 6 / (1 + FL.heat)));
+    sizzle(x, y, z, sc);
+    if (FL.clock - FL.lastHiss > 0.25) { FL.lastHiss = FL.clock; const d = dist3(x, y, z); hiss(Math.max(0.03, 0.4 - d / 220)); }
+  }
+  FL.scan = function (w, x, y, z) {
+    const id = w.get(x, y, z);
+    if (id === B.LAVA) { if (waterNb(w, x, y, z)) enqueue(w, x, y, z, 0); }
+    else if (CFG.FIRE && id && id === fireId()) { if (waterNb(w, x, y, z)) enqueue(w, x, y, z, 1); }
+  };
+  FL.touch = function (w, x, y, z) { FL.scan(w, x, y, z); for (let i = 0; i < 6; i++) FL.scan(w, x + NB[i][0], y + NB[i][1], z + NB[i][2]); };
+  FL.resultId = function (touchesSource) { const c = lavaResult(CFG.RESULT, touchesSource); return c === C_OBS ? B.OBSIDIAN : c === C_COBBLE ? B.COBBLE : B.STONE; };
+  FL.run = function (w, dt) {
+    FL.clock += dt; FL.heat = Math.max(0, FL.heat - dt * 14); if (!FL.q.size) return;
+    let budget = 64;
+    for (const [k, e] of FL.q) {
+      if (e.t > FL.clock) continue; if (typeof w.isReady === 'function' && !w.isReady(e.x, e.z)) { e.t = FL.clock + 0.5; continue; }   /* chunk still streaming in: try again later */
+      if (budget-- <= 0) break; FL.q.delete(k);
+      const id = w.get(e.x, e.y, e.z), wn = waterNb(w, e.x, e.y, e.z);
+      if (!wn) continue;
+      if (e.kind === 0 && id === B.LAVA) { if (w.set(e.x, e.y, e.z, FL.resultId(wn === 2))) { REP.converted++; finish(e.x, e.y, e.z, Math.max(0.2, Math.min(1, 6 / (1 + FL.heat)))); sound('dig_stone', 0.12); } }
+      else if (e.kind === 1 && id === fireId()) { if (w.set(e.x, e.y, e.z, 0)) { REP.extinguished++; sizzle(e.x, e.y, e.z, 0.7); } }
+    }
+  };
+  /* called from the patched flow(): water that touches lava reacts (replaces the old "cobble" line) */
+  W.MK45.lava = function (w, x, y, z) { if (!FL.on) return false; enqueue(w, x, y, z, 0); return true; };
+
+  /* ====================================================================== item + recipe */
+  function registerItem() {
+    if (typeof defItem !== 'function' || !W.MK22 || typeof ITEMS === 'undefined' || typeof shaped !== 'function') throw new Error('item system missing');
+    let fw = 0; for (const k in ITEMS) if (ITEMS[k] && ITEMS[k].name === '烟花火箭') { fw = +k; break; }
+    if (!fw) throw new Error('firework item not found');
+    let id = 4090; while (id > 3500 && ITEMS[id]) id--; if (ITEMS[id]) throw new Error('no free item id');
+    defItem(id, CFG.ITEM_NAME, {}); W.MK22.icons[id] = ['rocket', [255, 196, 64], [255, 255, 255]]; W.MK22.stacks[id] = 16;
+    const nRec = RECIPES.length, wasSafe = RX.safe, wasReport = RX.report;
+    try {
+      shaped(['FFF', 'FFF', 'FFF'], {F: fw}, id, 1); RX.n = -1; rxBuild();
+      const rep = recipeAudit(), bad = rep.shadowed.filter(i => i >= nRec);
+      if (!rep.ok || bad.length) throw new Error('recipe audit ' + JSON.stringify({ok: rep.ok, shadowed: bad.length}));
+      RX.report = rep; RX.safe = true; W.MK_RECIPE_REPORT = rep;
+    } catch (e) {
+      RECIPES.length = nRec; RX.safe = wasSafe; RX.report = wasReport; RX.n = -1; try { rxBuild(); } catch (e2) { RX.safe = false; } W.MK_RECIPE_REPORT = wasReport;
+      delete ITEMS[id]; delete W.MK22.icons[id]; delete W.MK22.stacks[id]; throw e;
+    }
+    REP.item = id; REP.recipe = 1; REP.fireworkItem = fw;
+  }
+  W.MK45.isMega = held => REP.item !== 0 && held === REP.item;
+  W.MK45.cap = () => { const f = G.fps || 60; return f > 50 ? CFG.CAP_MAX : f > 35 ? Math.round((CFG.CAP_MAX + CFG.CAP_BASE) / 2) : CFG.CAP_BASE; };
+  let MegaClass = null;
+  W.MK45.rocket = function (Rocket, x, y, z, seed) {
+    if (!MegaClass) {
+      MegaClass = class MegaRocket extends Rocket {
+        constructor(a, b, c, sd) { super(a, b, c); this.mega = true; this.vx *= 0.15; this.vz *= 0.15; this.vy = 17.5; this.fuse = 2.05; this.h = 0.7; this.seed = sd || 0; this.acc = 0; }
+        update(dt) {
+          this.life += dt; this.vy -= 1.0 * dt; this.x += this.vx * dt; this.y += this.vy * dt; this.z += this.vz * dt;
+          this.acc += dt; while (this.acc > 0.012) { this.acc -= 0.012; const j = () => (Math.random() - 0.5) * 1.6; if (W.MK45.on && CFG.FX) { ensure(); emitA(this.x, this.y - 0.4, this.z, j(), -4 + Math.random() * 2, j(), 0.5 + Math.random() * 0.5, 0.2, 0.05, Math.random() < 0.6 ? [1, 0.72, 0.25] : [1, 0.95, 0.8], 1, 2.4, 2.5, 0, 0); if (Math.random() < 0.25) puff(this.x, this.y - 0.5, this.z, 0.6); } }
+          if (this.life > this.fuse || G.world.solid(Math.floor(this.x), Math.floor(this.y + 0.5), Math.floor(this.z))) { this.dead = true; this.burst(); }
+        }
+        burst() { if (CFG.MEGA && W.MK45.on && gpu.ok !== false) megaBurst(this.x, this.y, this.z, this.seed); else super.burst(); }
+      };
+    }
+    return new MegaClass(x, y, z, seed);
+  };
+
+  /* ====================================================================== self test (pure core) */
+  function selfTest() {
+    const S = planSummary();
+    if (S.shells !== 9) return 'plan has ' + S.shells + ' shells';
+    if (S.outer < 28) return 'burst too small: ' + S.outer.toFixed(1);
+    if (S.minGap < 1.3) return 'core layers not separated: gap ' + S.minGap.toFixed(2);
+    for (let i = 1; i < S.ats.length; i++) if (S.ats[i] < S.ats[i - 1]) return 'shells out of order';
+    const R = 20.5, k = 1.6, T = 1.86; if (Math.abs(reach(speedFor(R, k, T), k, T) - R) > 1e-9) return 'drag inverse';
+    if (minSep(400) < 0.08) return 'fibonacci sphere uneven';
+    if (dirHash(64) !== dirHash(64)) return 'hash unstable';
+    const g = new Array(27).fill(C_STONE); g[13] = C_LAVA; g[12] = C_WATER;
+    const b = settle(g, 3, 3, 3, 'stone', true); if (b.cells[13] !== C_STONE || b.lava !== 1) return 'lava + water -> stone failed';
+    if (settle(g, 3, 3, 3, 'minecraft', true).cells[13] !== C_OBS) return 'minecraft rule';
+    const h = new Array(27).fill(C_AIR); h[13] = C_FIRE; h[14] = C_FLOW; if (settle(h, 3, 3, 3, 'stone', true).cells[13] !== C_AIR) return 'fire + water failed';
+    const lone = new Array(27).fill(C_STONE); lone[13] = C_LAVA; if (settle(lone, 3, 3, 3, 'stone', true).cells[13] !== C_LAVA) return 'lone lava changed';
+    return '';
+  }
+
+  try {
+    const bad = selfTest(); REP.test = bad || 'ok'; if (bad) throw new Error(bad);
+    if (CFG.MEGA) { try { registerItem(); REP.features.push('nonet-firework'); } catch (e) { CFG.MEGA = false; REP.mega = 'off: ' + e.message; console.warn('[v45 Nonet] mega firework off: ' + e.message); } }
+    if (CFG.FLUID && typeof World === 'function') {
+      const set0 = World.prototype.set, fl0 = World.prototype.flow, wu0 = World.prototype.update; fireId();
+      World.prototype.set = function (x, y, z, id, meta) {
+        const r = set0.call(this, x, y, z, id, meta);
+        if (r && FL.on && this === G.world && (id === B.LAVA || id === B.WATER || id === B.FLOW || (id && id === FL.fire))) { try { FL.touch(this, x, y, z); } catch (e) { FL.err++; } }
+        return r;
+      };
+      World.prototype.flow = function (x, y, z, id) {
+        const r = fl0.call(this, x, y, z, id);
+        if (FL.on && this === G.world) { try { FL.touch(this, x, y, z); } catch (e) { FL.err++; } }
+        return r;
+      };
+      World.prototype.update = function (dt) {
+        wu0.call(this, dt);
+        if (FL.on && this === G.world && G.player && !G.paused) { try { FL.run(this, dt); } catch (e) { FL.err++; if (FL.err > 50) FL.on = false; } ensure(); }
+      };
+      FL.on = true; REP.features.push('water-lava-stone', 'steam-smoke', 'gpu-particles');
+      W.MK45.FL = FL;
+    }
+    W.MK45.pools = {add: PA, smoke: PS}; W.MK45.step = step; W.MK45.megaBurst = megaBurst; W.MK45.ensure = ensure; W.MK45.batch = batch; W.MK45.gpu = gpu; W.MK45.stats = () => ({add: PA.n, smoke: PS.n, events: events.length, emitters: emitters.length, queue: FL.q.size, lod, clock});
+    W.MK45.reset = () => { PA.clear(); PS.clear(); events.length = 0; emitters.length = 0; FL.q.clear(); }; W.MK45.seed = s => { fxRng = mulberry32(s); };
+    W.MK45.on = true; REP.ok = true;
+    console.info('[v45 Nonet] ' + REP.features.join(' + ') + ' | pools ' + (REP.bytes / 1048576).toFixed(1) + ' MB (' + capA + ' glow + ' + capS + ' smoke) | lava rule: ' + CFG.RESULT + (REP.item ? ' | item ' + REP.item : '') + ' | self test ok');
+  } catch (e) { W.MK45.on = false; FL.on = false; REP.why = String(e && e.message || e); console.warn('[v45 Nonet] rolled back: ' + REP.why); }
+})();
+'''
+
+
+def _core45(js):
+    a = js.index("/*MK45-CORE-BEGIN*/")
+    b = js.index("/*MK45-CORE-END*/")
+    return js[a:b]
+
+
+def _fnv45(vals):
+    h = 0x811C9DC5
+    for v in vals:
+        h ^= v & 255
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _jsround(x):
+    import math
+    return int(math.floor(x + 0.5))
+
+
+def _dirs_py(n):
+    import math
+    ga = 2.399963229728653
+    out = []
+    for i in range(n):
+        y = 1 - (i + 0.5) * 2 / n
+        r = math.sqrt(max(0.0, 1 - y * y))
+        th = i * ga
+        out.append((math.cos(th) * r, y, math.sin(th) * r))
+    return out
+
+
+def _dirhash_vals(dirs):
+    v = []
+    for d in dirs:
+        for j in range(3):
+            q = _jsround(d[j] * 100000)
+            v += [q & 255, (q >> 8) & 255, (q >> 16) & 255]
+    return v
+
+
+def _settle_py(cells, nx, ny, nz, rule, fire):
+    out = list(cells)
+    lava = fires = 0
+    D = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+    for x in range(nx):
+        for z in range(nz):
+            for y in range(ny):
+                i = (x * nz + z) * ny + y
+                c = cells[i]
+                if c != 2 and not (fire and c == 5):
+                    continue
+                anyw = src = False
+                for d in D:
+                    a, b, e = x + d[0], y + d[1], z + d[2]
+                    if a < 0 or b < 0 or e < 0 or a >= nx or b >= ny or e >= nz:
+                        continue
+                    q = cells[(a * nz + e) * ny + b]
+                    if q == 3:
+                        anyw = src = True
+                    elif q == 4:
+                        anyw = True
+                if not anyw:
+                    continue
+                if c == 2:
+                    out[i] = 6 if rule == "cobble" else 7 if rule == "obsidian" else (7 if src else 6) if rule == "minecraft" else 1
+                    lava += 1
+                else:
+                    out[i] = 0
+                    fires += 1
+    return out, lava, fires
+
+
+def _settle_np(np, cells, nx, ny, nz, rule, fire):
+    g = np.asarray(cells, dtype=np.int64).reshape(nx, nz, ny)
+    wsrc, wflow = (g == 3), (g == 4)
+    pad = lambda m: np.pad(m, 1)
+    ps, pf = pad(wsrc), pad(wflow)
+    sh = lambda p, dx, dz, dy: p[1 + dx:1 + dx + nx, 1 + dz:1 + dz + nz, 1 + dy:1 + dy + ny]
+    srcn = np.zeros_like(wsrc)
+    anyn = np.zeros_like(wsrc)
+    for dx, dz, dy in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)):
+        srcn |= sh(ps, dx, dz, dy)
+        anyn |= sh(ps, dx, dz, dy) | sh(pf, dx, dz, dy)
+    lavam = (g == 2) & anyn
+    firem = ((g == 5) & anyn) if fire else np.zeros_like(lavam)
+    out = g.copy()
+    if rule == "cobble":
+        out[lavam] = 6
+    elif rule == "obsidian":
+        out[lavam] = 7
+    elif rule == "minecraft":
+        out[lavam & srcn] = 7
+        out[lavam & ~srcn] = 6
+    else:
+        out[lavam] = 1
+    out[firem] = 0
+    return out.reshape(-1).tolist(), int(lavam.sum()), int(firem.sum())
+
+
+_C45 = r'''#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+static unsigned fnv(const unsigned char*b,int n){unsigned h=0x811c9dc5u;for(int i=0;i<n;i++){h^=b[i];h*=16777619u;}return h;}
+static int jr(double x){return (int)floor(x+0.5);}
+int main(void){
+  int nd;if(scanf("%d",&nd)!=1)return 1;
+  for(int t=0;t<nd;t++){int n;scanf("%d",&n);unsigned char*b=malloc(n*9);int m=0;const double ga=2.399963229728653;
+    for(int i=0;i<n;i++){double y=1-(i+0.5)*2/n,r=sqrt(fmax(0,1-y*y)),th=i*ga,d[3]={cos(th)*r,y,sin(th)*r};
+      for(int j=0;j<3;j++){int q=jr(d[j]*100000);b[m++]=q&255;b[m++]=(q>>8)&255;b[m++]=(q>>16)&255;}}
+    printf("D %u\n",fnv(b,m));free(b);}
+  int ng;scanf("%d",&ng);
+  for(int t=0;t<ng;t++){int nx,ny,nz,rule,fire;scanf("%d %d %d %d %d",&nx,&ny,&nz,&rule,&fire);int N=nx*ny*nz;unsigned char*c=malloc(N),*o=malloc(N);
+    for(int i=0;i<N;i++){int v;scanf("%d",&v);c[i]=v;o[i]=v;}int lava=0,fires=0;
+    int D[6][3]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+    for(int x=0;x<nx;x++)for(int z=0;z<nz;z++)for(int y=0;y<ny;y++){int i=(x*nz+z)*ny+y,cc=c[i];if(cc!=2&&!(fire&&cc==5))continue;int any=0,src=0;
+      for(int k=0;k<6;k++){int a=x+D[k][0],b2=y+D[k][1],e=z+D[k][2];if(a<0||b2<0||e<0||a>=nx||b2>=ny||e>=nz)continue;int q=c[(a*nz+e)*ny+b2];if(q==3){any=1;src=1;}else if(q==4)any=1;}
+      if(!any)continue;if(cc==2){o[i]=rule==1?6:rule==2?7:rule==3?(src?7:6):1;lava++;}else{o[i]=0;fires++;}}
+    printf("S %u %d %d\n",fnv(o,N),lava,fires);free(c);free(o);}
+  return 0;}
+'''
+
+_R45 = r'''use std::io::{self,Read};
+fn fnv(b:&[u8])->u32{let mut h:u32=0x811c9dc5;for &x in b{h^=x as u32;h=h.wrapping_mul(16777619);}h}
+fn main(){let mut s=String::new();io::stdin().read_to_string(&mut s).unwrap();let mut it=s.split_whitespace().map(|x|x.parse::<i64>().unwrap());
+ let nd=it.next().unwrap();for _ in 0..nd{let n=it.next().unwrap();let mut b:Vec<u8>=Vec::new();let ga=2.399963229728653f64;
+  for i in 0..n{let y=1.0-(i as f64+0.5)*2.0/(n as f64);let r=(1.0-y*y).max(0.0).sqrt();let th=i as f64*ga;let d=[th.cos()*r,y,th.sin()*r];
+   for j in 0..3{let q=(d[j]*100000.0+0.5).floor() as i64;b.push((q&255) as u8);b.push(((q>>8)&255) as u8);b.push(((q>>16)&255) as u8);}}
+  println!("D {}",fnv(&b));}
+ let ng=it.next().unwrap();
+ for _ in 0..ng{let nx=it.next().unwrap() as usize;let ny=it.next().unwrap() as usize;let nz=it.next().unwrap() as usize;let rule=it.next().unwrap();let fire=it.next().unwrap();
+  let n=nx*ny*nz;let c:Vec<u8>=(0..n).map(|_|it.next().unwrap() as u8).collect();let mut o=c.clone();let (mut lava,mut fires)=(0,0);
+  let dd:[[i64;3];6]=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+  for x in 0..nx{for z in 0..nz{for y in 0..ny{let i=(x*nz+z)*ny+y;let cc=c[i];if cc!=2&&!(fire==1&&cc==5){continue;}
+   let (mut any,mut src)=(false,false);
+   for d in dd.iter(){let a=x as i64+d[0];let b=y as i64+d[1];let e=z as i64+d[2];if a<0||b<0||e<0||a>=nx as i64||b>=ny as i64||e>=nz as i64{continue;}
+    let q=c[((a as usize)*nz+(e as usize))*ny+(b as usize)];if q==3{any=true;src=true;}else if q==4{any=true;}}
+   if !any{continue;}
+   if cc==2{o[i]=match rule{1=>6,2=>7,3=>if src{7}else{6},_=>1};lava+=1;}else{o[i]=0;fires+=1;}}}}
+  println!("S {} {} {}",fnv(&o),lava,fires);}}
+'''
+
+
+def audit45(cfg, js):
+    """Python == NumPy == C == Rust == node on the pure core: Fibonacci shells, drag law, shell plan, water/lava/fire rule; BLAS Gram sweep for the star spacing."""
+    import math, shutil, subprocess, tempfile
+    import numpy as np
+    t0 = time.time()
+    rng = np.random.RandomState(int(cfg["AUDIT_SEED"]))
+    rules = ["stone", "cobble", "obsidian", "minecraft"]
+    ns = [1, 7, 64, 500, 2048]
+    grids = []
+    for gi in range(int(cfg["AUDIT_GRIDS"])):
+        nx, ny, nz = int(rng.randint(3, 10)), int(rng.randint(3, 9)), int(rng.randint(3, 10))
+        p = rng.dirichlet(np.ones(6) * 2)
+        cells = rng.choice(6, size=nx * ny * nz, p=p).tolist()      # 0 air 1 stone 2 lava 3 water 4 flow 5 fire
+        grids.append((nx, ny, nz, rules[gi % 4], bool(gi % 5), cells))
+    res = {"dirs": {}, "grids": len(grids), "lava": 0, "fires": 0, "engines": ["Python", "NumPy"], "node": None, "c": None, "rust": None, "gram": None}
+    # --- Python reference + NumPy
+    py_d = {n: _fnv45(_dirhash_vals(_dirs_py(n))) for n in ns}
+    res["dirs"] = py_d
+    ref = []
+    for (nx, ny, nz, rule, fire, cells) in grids:
+        o, lv, fr = _settle_py(cells, nx, ny, nz, rule, fire)
+        o2, lv2, fr2 = _settle_np(np, cells, nx, ny, nz, rule, fire)
+        if o != o2 or lv != lv2 or fr != fr2:
+            raise ValueError("NumPy twin disagrees with the Python reference on a %dx%dx%d grid (%s)" % (nx, ny, nz, rule))
+        ref.append((_fnv45(o), lv, fr))
+        res["lava"] += lv
+        res["fires"] += fr
+    # invariants: no lava cell may touch water after the sweep; only lava / fire cells ever change
+    for (nx, ny, nz, rule, fire, cells), (h, lv, fr) in zip(grids[:8], ref[:8]):
+        o, _, _ = _settle_py(cells, nx, ny, nz, rule, fire)
+        o3, _, _ = _settle_py(o, nx, ny, nz, rule, fire)
+        if o3 != o:
+            raise ValueError("settle is not a fixed point after one sweep")
+        for a, b in zip(cells, o):
+            if a != b and a not in (2, 5):
+                raise ValueError("a cell that is neither lava nor fire changed")
+    # drag law: RK4 of dv/dt = -k v against the closed form used by the page
+    worst = 0.0
+    for R, k, T in ((6.5, 1.9, 0.99), (13, 1.7, 1.49), (20.5, 1.6, 1.86), (27, 1.1, 3.1), (12, 1.5, 0.87)):
+        v = R * k / (1 - math.exp(-k * T))
+        x, vv, h = 0.0, v, 1e-4
+        for _ in range(int(round(T / h))):
+            def f(s):
+                return -k * s
+            k1 = f(vv); k2 = f(vv + 0.5 * h * k1); k3 = f(vv + 0.5 * h * k2); k4 = f(vv + h * k3)
+            v1 = vv + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+            x += h * 0.5 * (vv + v1)                          # trapezoid on the RK4 velocity: error O(h^2) = 1e-8
+            vv = v1
+        worst = max(worst, abs(x - R) / R)
+    if worst > 1e-3:
+        raise ValueError("drag law mismatch %.3g" % worst)
+    res["drag_err"] = worst
+    # --- node: the page's own core
+    node = shutil.which("node") if not EMSCRIPTEN else None
+    inp = {"ns": ns, "grids": [{"nx": g[0], "ny": g[1], "nz": g[2], "rule": g[3], "fire": g[4], "cells": g[5]} for g in grids]}
+    if node:
+        d = tempfile.mkdtemp(prefix="mk45_")
+        script = ("(function(){\n" + _core45(js) + "\nconst inp=JSON.parse(require('fs').readFileSync(process.argv[2],'utf8'));\n"
+                  "const out={dirs:inp.ns.map(n=>dirHash(n)),sep:minSep(500),plan:planSummary(),grids:inp.grids.map(g=>{const r=settle(g.cells,g.nx,g.ny,g.nz,g.rule,g.fire);return [fnv(r.cells),r.lava,r.fires];}),"
+                  "reach:[[20.5,1.6,1.86],[27,1.1,3.1]].map(a=>{const v=speedFor(a[0],a[1],a[2]);return [v,reach(v,a[1],a[2])];})};\n"
+                  "console.log(JSON.stringify(out));})();\n")
+        open(os.path.join(d, "core.js"), "w", encoding="utf-8").write(script)
+        open(os.path.join(d, "in.json"), "w").write(json.dumps(inp))
+        r = subprocess.run([node, os.path.join(d, "core.js"), os.path.join(d, "in.json")], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise ValueError("node core failed: " + r.stderr[:300])
+        o = json.loads(r.stdout.strip().splitlines()[-1])
+        if o["dirs"] != [py_d[n] for n in ns]:
+            raise ValueError("node Fibonacci hash differs from Python: %s vs %s" % (o["dirs"], [py_d[n] for n in ns]))
+        for i, (h, lv, fr) in enumerate(ref):
+            if o["grids"][i] != [h, lv, fr]:
+                raise ValueError("node settle differs from Python on grid %d" % i)
+        pl = o["plan"]
+        if pl["shells"] != 9 or pl["outer"] < 28 or pl["minGap"] < 1.3:
+            raise ValueError("shell plan invariants failed: %s" % pl)
+        res["node"] = True
+        res["plan"] = pl
+        res["sep500"] = o["sep"]
+        # JS windowed spacing == Python windowed spacing
+        dd = np.array(_dirs_py(500))
+        best = 4.0
+        for i in range(500):
+            for j in range(i + 1, min(500, i + 60)):
+                best = min(best, float(((dd[i] - dd[j]) ** 2).sum()))
+        if abs(math.sqrt(best) - o["sep"]) > 1e-9:
+            raise ValueError("spacing differs between node and Python")
+        # --- native twins (C, Rust) over the same stdin protocol
+        feed = [str(len(ns))] + [str(n) for n in ns] + [str(len(grids))]
+        for (nx, ny, nz, rule, fire, cells) in grids:
+            feed.append("%d %d %d %d %d" % (nx, ny, nz, rules.index(rule), 1 if fire else 0))
+            feed.append(" ".join(map(str, cells)))
+        feed = "\n".join(feed) + "\n"
+        want = ["D %d" % py_d[n] for n in ns] + ["S %d %d %d" % tuple(t) for t in ref]
+        if cfg.get("NATIVE", True):
+            for name, tool, src_text, ext in (("c", shutil.which("gcc"), _C45, ".c"), ("rust", shutil.which("rustc"), _R45, ".rs")):
+                if not tool:
+                    continue
+                try:
+                    sp = os.path.join(d, "t" + ext)
+                    exe = os.path.join(d, "t_" + name)
+                    open(sp, "w").write(src_text)
+                    cmd = [tool, "-O2", "-o", exe, sp] + (["-lm"] if name == "c" else [])
+                    subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+                    out = subprocess.run([exe], input=feed, capture_output=True, text=True, timeout=60).stdout.strip().splitlines()
+                    if out != want:
+                        bad = [i for i, (a, b) in enumerate(zip(out, want)) if a != b][:3]
+                        raise ValueError("%s twin disagrees at %s" % (name, bad))
+                    res[name] = True
+                    res["engines"].append("C" if name == "c" else "Rust")
+                except subprocess.CalledProcessError as exc:
+                    res[name] = None
+                    say("v45 %s twin not built (%s)" % (name, (exc.stderr or b"")[:120]))
+    # --- BLAS Gram sweep: real nearest-neighbour spacing of an N-star Fibonacci sphere, block size from the memory budget
+    mem = float(cfg.get("MEM_GB", 0.5)) * 1e9
+    N = int(max(4000, min(120000, mem / 12500)))
+    X = np.array(_dirs_py(N)) if N <= 20000 else None
+    if X is None:
+        i = np.arange(N, dtype=np.float64)
+        y = 1 - (i + 0.5) * 2 / N
+        r = np.sqrt(np.maximum(0.0, 1 - y * y))
+        th = i * 2.399963229728653
+        X = np.stack([np.cos(th) * r, y, np.sin(th) * r], axis=1)
+    B = int(max(256, min(N, mem / (16.0 * N))))
+    best = -2.0
+    for a in range(0, N, B):
+        G = X[a:a + B] @ X.T
+        G[np.arange(G.shape[0]), a + np.arange(G.shape[0])] = -2.0
+        best = max(best, float(G.max()))
+    sep = math.sqrt(max(0.0, 2 - 2 * best))
+    ideal = math.sqrt(4 * math.pi / N)
+    res["gram"] = {"N": N, "block": B, "mb": round(B * N * 8 / 1e6), "ratio": sep / ideal}
+    if sep / ideal < 0.7:
+        raise ValueError("star sphere is uneven: spacing %.3f of ideal" % (sep / ideal))
+    try:
+        import polars as pl_
+        df = pl_.DataFrame({"n": [N], "sep_over_ideal": [sep / ideal]})
+        res["polars"] = float(df["sep_over_ideal"][0])
+        res["engines"].append("Polars")
+    except Exception:
+        res["polars"] = None
+    res["secs"] = time.time() - t0
+    return res
+
+
+def transform45(original, cfg):
+    s = original
+    parts, edits = [], []
+    if "MK44" not in s or "MK42W" not in s:
+        raise ValueError("the v44 Meridian layer is not in the page (nothing to build on)")
+    if s.count(_A45_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A45_BOOT))
+    anchors_ok = {"flow": s.count(_E45_FLOW[0]) == 1, "cap": s.count(_E45_CAP[0]) == 1, "use": s.count(_E45_USE[0]) == 1}
+    if cfg.get("FLUID", True):
+        if anchors_ok["flow"]:
+            s = s.replace(_E45_FLOW[0], _E45_FLOW[1], 1)
+            parts.append("water + lava reaction (flow anchor)")
+        else:
+            edits.append("flow anchor x%d skipped" % original.count(_E45_FLOW[0]))
+    if cfg.get("FX", True) or cfg.get("MEGA", True):
+        if anchors_ok["cap"]:
+            s = s.replace(_E45_CAP[0], _E45_CAP[1], 1)
+            parts.append("adaptive spark cap")
+        else:
+            edits.append("cap anchor x%d skipped" % original.count(_E45_CAP[0]))
+    if cfg.get("MEGA", True):
+        if anchors_ok["use"]:
+            s = s.replace(_E45_USE[0], _E45_USE[1], 1)
+            parts.append("Nonet firework (use anchor)")
+        else:
+            edits.append("use anchor x%d skipped" % original.count(_E45_USE[0]))
+    js = MK45_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js:
+        raise ValueError("module text unsafe for embedding")
+    conf = {k: cfg[k] for k in ("RESULT", "FLUID", "MEGA", "FX", "FIRE", "POOL", "SMOKE_POOL", "MEM_MB", "SCALE", "SEED")}
+    if "/*__MK45_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK45_CFG__*/{}", json.dumps(conf), 1)
+    s = s.replace(_A45_BOOT, "\n" + js + "\nboot();\n", 1)
+    parts.append("module")
+    return s, parts, edits
+
+
+_PREV_PATCH_FOR_45 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_45(ns17, src)
+    if not CONFIG45.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE45:
+        return _CACHE45[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform45(original, CONFIG45)
+        builtins.compile(cand, "mc-v45", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp45
+                open(".mk45_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp45.run(["node", "--check", ".mk45_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        a = audit45(CONFIG45, MK45_JS) if CONFIG45.get("VERIFY", True) else None
+        pl = (a or {}).get("plan") or {}
+        g = (a or {}).get("gram") or {}
+        say("v45 Nonet layer: %s%s | page JS syntax %s | core twins (%s): %d random water/lava/fire grids settled identically (%d lava -> %s, %d fires out), Fibonacci shell hashes equal on %d sizes, drag law within %.1e | "
+            "shell plan: %s shells, %s stars + %s crossette children, reach %.1f blocks (%.0f across), core layers x%.2f apart | Gram sweep (BLAS) N=%s stars, %s MB blocks, spacing %.2f of ideal | %.1fs | "
+            "the page self-tests its core and the recipe audit at start-up and rolls back on any doubt" % (
+                ", ".join(parts) or "no part applied", (" [" + "; ".join(edits) + "]") if edits else "", {True: "OK", False: "FAILED", None: "not checked"}[syntax],
+                " == ".join((a or {}).get("engines", ["not run"])) + (" == node" if (a or {}).get("node") else ""), (a or {}).get("grids", 0), (a or {}).get("lava", 0), CONFIG45["RESULT"],
+                (a or {}).get("fires", 0), len((a or {}).get("dirs", {})), (a or {}).get("drag_err", 0.0),
+                pl.get("shells", "?"), pl.get("sparks", "?"), pl.get("children", "?"), pl.get("outer", 0.0), pl.get("outer", 0.0) * 2, pl.get("minGap", 0.0),
+                g.get("N", "-"), g.get("mb", "-"), g.get("ratio", 0.0), time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v45 layer not applied (%s) -> the verified v44 game runs unchanged" % str(exc)[:300])
+    _CACHE45[key] = out
+    return out
+
+
+say("v45 preflight: v44 retained; Nonet = nine fireworks craft ONE nine-shell mega firework, water + lava / fire -> stone with steam and smoke, GPU particle pools; exact-once anchors, page self test, full rollback; world / saves / recipes untouched")
+
+
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -20580,3 +21399,4 @@ NS41 = NS21  # v41 Reef namespace alias (same run: the layer wraps patch_core18)
 NS42 = NS21  # v42 Keystone namespace alias (same run: the layer wraps patch_core18)
 NS43 = NS21  # v43 Glacier namespace alias
 NS44 = NS21  # v44 Meridian namespace alias (same run: the layer wraps patch_core18)
+NS45 = NS21  # v45 Nonet namespace alias (same run: the layer wraps patch_core18)
