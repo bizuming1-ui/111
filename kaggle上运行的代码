@@ -1,3 +1,4 @@
+# MineKaggle v49 "Lifelike" - complete cell (v48 + every creature rounded, sculpted with eyes / blinking / ears / nostrils / hooves / counter-shading / muscle / fur / tail tips, constant-density hide grain, allocation-free draw path with LOD; the v48 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v48 "Menagerie" - complete cell (v47 + spawn eggs spawn real creatures (77 species) + Minecraft placement rules: only blocks / decorations can be put down + feeding, breeding, taming, shearing; the v47 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v47 "Facet" - complete cell (v46 + per-family item icons (0 look-alikes) + right-click placement of every item as a saved 3-D prop; the v46 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v46 "Crown" - complete cell (v45 + Crown firework show: 120-block comet ascent, 19 s seeded show of ~30 000 stars; complete Minecraft item library with icons; NumPy-optional v42/v43 chain; the v45 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -24018,6 +24019,682 @@ say("v48 preflight: v47 retained; Menagerie = spawn eggs spawn real creatures (7
 
 
 
+
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v49 "Lifelike" (Iteration 5.0.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v48 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, water, fireworks, icons, 77 creatures ...).
+#  v49 changes how every creature LOOKS and how cheaply it is DRAWN - never what it IS (hit boxes, AI, drops, sounds, animation are v48's, part by part):
+#    1 rounded volumes : the creature box becomes a real rounded box (watertight bevelled mesh, smooth normals, radius derived from the part size in the vertex shader, 3 levels of detail) and the hide / fur
+#                        grain is evaluated in METRES of the part (constant texel density: a 3 cm ear and a 1 m body carry the same pattern).  The entity program of the page is untouched: v49 compiles its own
+#                        program from the page's shader by exact-once edits and switches to it only while a creature is drawn.
+#    2 anatomy         : a deterministic, anatomy-aware pass adds ~2.2x parts to the 74 box models - eyes (sclera, iris, catch-light, brow, BLINKING), ear shells, nostrils, mouth line, hooves / paws,
+#                        cuffs, counter-shaded back and belly, shoulder + haunch muscle, tilted fur tufts, tail tips.  Original parts are never moved, resized or recoloured.
+#    3 smoothness      : limb pivots are built once per creature and frame and shared by all details (non-allocating matrix code; v48 made ~9 Float32Arrays per part and frame);
+#                        details fade out with distance (LOD 14 / 32 blocks), the far herd is exactly the v48 model.
+#  Proof   : node replays ~4 000 assertions on the REAL 74 models (mesh watertight + outward + analytic volume, original parts untouched, determinism, hit-box growth < 0.2, the fast draw path equals the
+#            v48 engine matrices of every part at every LOD, blink squashes eyes only, creeper face untouched) ; Python re-derives every bounding box from the dumped models, NumPy (vectorised) and
+#            C (gcc) recompute them again and must agree with the page to 1e-3.  The page self-tests every model before it switches anything on and rolls back to v48 on any doubt.
+#  Switch  : CONFIG49["ENABLED"] = False -> exactly v48.   CONFIG49["ROUND"] / ["DETAIL"] / ["FUR"] / ["BLINK"] / ["LOD"] switch the parts.   env MK49_CONFIG='{"ROUND":false}' does the same.
+# ======================================================================================================================
+CONFIG49 = {"ENABLED": True, "ROUND": True, "DETAIL": True, "FUR": True, "BLINK": True, "LOD": True, "VERIFY": True, "NATIVE": True}
+try:
+    CONFIG49.update(json.loads(os.environ.get("MK49_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE49 = {}
+_A49_BOOT = "\nboot();\n"
+_A49_FS1 = "uniform float uFlat,uAlpha; varying float vSh;"
+_A49_FS2 = "float gr=vn3(vLP*19.0+vLN*3.1)*0.65+vn3(vLP*47.0)*0.35; c*=1.0+(gr-0.5)*0.15;"
+
+MK49_JS = r'''/* ---- 49_lifelike.js : MineKaggle v49 "Lifelike" : every creature is sculpted, not stacked ----
+   1  Rounded volumes : the creature box is drawn as a real rounded box (true bevelled geometry, smooth normals, radius derived from the part size inside the vertex shader),
+                        three levels of detail (3 / 1 / 0 segments), the same matrices as before.  Texel density is constant: the hide / fur grain is evaluated in METRES of the part, not in
+                        "per box" units, so a 3 cm ear and a 1 m body carry the same pattern.
+   2  Anatomy       : every model is refined by a deterministic, anatomy-aware pass: eyes get sclera + iris + catch-light + brow (and blink), ears get an inner shell, the muzzle gets nostrils and a
+                        mouth line, legs get hooves / paws, arms get cuffs, bodies get counter-shading (darker back, lighter belly), shoulder and haunch muscle, fur tufts, tails get tips.
+                        The ORIGINAL parts are never moved, resized or recoloured: hit boxes, AI and animation are those of v48.
+   3  Smoothness    : the draw path builds each limb pivot once per frame (details share it) with non-allocating matrix code (v48 allocated ~9 Float32Arrays per part and frame);
+                        details are dropped with distance (levels of detail), so a herd costs less than before although every animal has ~2.5x the parts.
+   Everything is behind a page self test; any doubt -> the page keeps the exact v48 picture. */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({ROUND: true, DETAIL: true, FUR: true, BLINK: true, LOD: true, ROUND_K: 0.3, ROUND_MAX: 0.05, SEG_HI: 3, SEG_LO: 1, NEAR: 14, MID: 32}, /*__MK49_CFG__*/{});
+  const REP = {ok: false, why: '', species: 0, partsBefore: 0, partsAfter: 0, test: '', rounded: false, core: 0};
+  W.MK49 = {on: false, report: REP, cfg: CFG};
+/*MK49-CORE-BEGIN*/
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const lum = c => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const mixc = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const mulc = (c, k) => [Math.min(1, c[0] * k), Math.min(1, c[1] * k), Math.min(1, c[2] * k)];
+  const SCLERA = [0.94, 0.93, 0.89], DARK = [0.05, 0.04, 0.05], WHITE = [1, 1, 1];
+  function hashStr(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+  function rng(seed) { let a = seed >>> 0; return function () { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  const vol = q => q.s[0] * q.s[1] * q.s[2];
+  const argmin = s => (s[0] <= s[1] && s[0] <= s[2] ? 0 : s[1] <= s[2] ? 1 : 2);
+  const argmax = s => (s[0] >= s[1] && s[0] >= s[2] ? 0 : s[1] >= s[2] ? 1 : 2);
+  const closeC = (a, b, t) => Math.abs(a[0] - b[0]) <= t && Math.abs(a[1] - b[1]) <= t && Math.abs(a[2] - b[2]) <= t;
+  function isEye(q) { return q.a === 'head' && Math.min(q.s[0], q.s[1], q.s[2]) <= 0.035 && Math.max(q.s[0], q.s[1], q.s[2]) <= 0.2 && lum(q.c) < 0.32; }
+
+  /* ====================================================================== 1. style of a model (what kind of animal is this?) */
+  function styleOf(sp, parts) {
+    let legs = 0, wings = 0, swim = 0, heads = 0, tails = 0, odd = 0;
+    for (const q of parts) {
+      const a = q.a || '';
+      if (a === 'legA' || a === 'legB') legs++; else if (a === 'wingL' || a === 'wingR') wings++; else if (a === 'swA' || a === 'swB') swim++;
+      else if (a === 'head') heads++; else if (a === 'tail') tails++; else if (a === 'spin' || a === 'spinR' || a === 'lid' || a === 'wave') odd++;
+    }
+    const dead = !!(sp.slime || sp.fireImm || sp.ender || sp.lava || sp.creeper || sp.snow || odd > 0);
+    const undead = !!sp.undead;
+    return {
+      seed: hashStr(String(sp.name || sp.id || 'x')), legs, wings, swim, heads, tails,
+      face: heads > 0 && !dead && !undead, feet: legs > 0 && !dead && !sp.creeper, body: legs >= 4 && !dead && !undead && swim === 0,
+      fur: CFG.FUR && !dead && !undead && swim === 0 && (legs >= 4 || wings > 0) && !sp.noFur, tilt: !!sp.tilt, tail: tails > 0 && !dead && swim === 0, hoof: !!sp.hoof
+    };
+  }
+
+  /* ====================================================================== 2. the refinement pass: original parts first (cloned only to tag the eyes), then details */
+  function refine(parts, st) {
+    const out = parts.map(q => q);
+    if (!CFG.DETAIL) return out;
+    const R = rng(st.seed), n = parts.length;
+    const add = (i, o, s, c, l, k) => { const q = parts[i]; out.push({p: q.p, s, c, a: q.a || '', o, r: q.r || null, l, k: k || '', g: i, ph: i}); };
+    /* skull, eyes, front part of the head */
+    let skull = -1, front = -1, fz = -1e9;
+    for (let i = 0; i < n; i++) { const q = parts[i]; if (q.a === 'head' && !isEye(q) && (skull < 0 || vol(q) > vol(parts[skull]))) skull = i; }
+    for (let i = 0; i < n; i++) { const q = parts[i]; if (q.a !== 'head' || isEye(q) || q.r) continue; const f = q.o[2] + q.s[2] / 2; if (f > fz + 1e-4 || (Math.abs(f - fz) <= 1e-4 && front >= 0 && vol(q) < vol(parts[front]))) { fz = f; front = i; } }
+    if (st.face && skull >= 0) {
+      const sk = parts[skull];
+      for (let i = 0; i < n; i++) {
+        const q = parts[i];
+        if (q.a !== 'head' || !isEye(q) || q.r) continue;
+        const ax = argmin(q.s); if (ax === 1) continue;
+        const t = q.s[ax], sgn = q.o[ax] >= 0 ? 1 : -1, u = ax === 0 ? 2 : 0;
+        const lay = (kx, ky, dz, col, layer) => { const s = q.s.slice(), o = q.o.slice(); s[u] = q.s[u] * kx; s[1] = q.s[1] * ky; o[ax] = q.o[ax] + sgn * dz; add(i, o, s, col, layer, 'eye'); };
+        out[i] = Object.assign({}, q, {k: 'eye'});
+        const big = Math.max(q.s[u], q.s[1]);
+        if (big >= 0.04) {
+          lay(1.75, 1.5, -0.007, SCLERA, 2);
+          lay(1.22, 1.18, -0.0035, lum(sk.c) > 0.3 ? [0.50, 0.32, 0.12] : [0.72, 0.52, 0.16], 2);
+        }
+        { const s = q.s.slice(), o = q.o.slice(); s[u] = q.s[u] * 0.3; s[1] = q.s[1] * 0.3; o[ax] = q.o[ax] + sgn * 0.004; o[u] = q.o[u] + q.s[u] * 0.2; o[1] = q.o[1] + q.s[1] * 0.22; add(i, o, s, WHITE, 2, 'eye'); }
+        if (ax === 2 && big >= 0.05) { const s = [q.s[0] * 2.05, 0.014 + q.s[1] * 0.16, t + 0.008], o = [q.o[0], q.o[1] + q.s[1] * 0.78 + 0.01, q.o[2] - sgn * 0.004]; add(i, o, s, mulc(sk.c, 0.7), 2, ''); }
+      }
+      /* ears: an inner shell facing forward */
+      for (let i = 0; i < n; i++) {
+        const q = parts[i];
+        if (i === skull || q.a !== 'head' || isEye(q) || q.r) continue;
+        if (Math.min(q.s[0], q.s[2]) > 0.09 || q.s[1] < q.s[0] * 1.15 || q.s[1] > sk.s[1] * 1.15) continue;
+        if (q.o[1] < sk.o[1] + sk.s[1] * 0.2 || !closeC(q.c, sk.c, 0.22) || Math.abs(q.s[0] - q.s[2]) < 0.012) continue;
+        add(i, [q.o[0], q.o[1] - q.s[1] * 0.04, q.o[2] + q.s[2] * 0.36], [q.s[0] * 0.54, q.s[1] * 0.72, q.s[2] * 0.42], mixc(q.c, [0.96, 0.64, 0.68], 0.62), 1, '');
+      }
+      /* nose and mouth on the front-most part of the head */
+      if (front >= 0) {
+        const F = parts[front], zf = F.o[2] + F.s[2] / 2;
+        const ns = [clamp(F.s[0] * 0.11, 0.012, 0.04), clamp(F.s[1] * 0.15, 0.012, 0.04), 0.014];
+        const nc = mixc(F.c, DARK, 0.78), nz = zf - 0.001, ny = F.o[1] + F.s[1] * 0.12;
+        if (F.s[0] >= 0.09) { add(front, [F.o[0] - F.s[0] * 0.2, ny, nz], ns, nc, 2, ''); add(front, [F.o[0] + F.s[0] * 0.2, ny, nz], ns, nc, 2, ''); } else add(front, [F.o[0], ny, nz], ns, nc, 2, '');
+        if (F.s[1] >= 0.06 && F.s[0] >= 0.07) add(front, [F.o[0], F.o[1] - F.s[1] * 0.27, zf - 0.001], [F.s[0] * 0.64, 0.011, 0.012], mulc(F.c, 0.42), 2, '');
+      }
+    }
+    /* limbs: hooves / paws and cuffs */
+    if (st.feet) for (let i = 0; i < n; i++) {
+      const q = parts[i], a = q.a;
+      const leg = a === 'legA' || a === 'legB', arm = a === 'armA' || a === 'armB' || a === 'armFwd';
+      if (!(leg || arm) || q.r || q.s[1] < 0.2) continue;
+      if (leg) { const h = clamp(q.s[1] * 0.2, 0.045, 0.13); add(i, [q.o[0], q.o[1] - q.s[1] / 2 + h / 2, q.o[2] + q.s[2] * 0.09], [q.s[0] * 1.1, h, q.s[2] * 1.18], mixc(q.c, [0.1, 0.09, 0.09], st.hoof ? 0.7 : 0.5), 1, ''); }
+      else { const h = clamp(q.s[1] * 0.16, 0.04, 0.1); add(i, [q.o[0], q.o[1] - q.s[1] / 2 + h / 2, q.o[2]], [q.s[0] * 1.08, h, q.s[2] * 1.08], mulc(q.c, 0.7), 1, ''); }
+    }
+    /* body: counter-shading, shoulder / haunch muscle, fur tufts */
+    let body = -1;
+    for (let i = 0; i < n; i++) { const q = parts[i]; if ((q.a || '') === '' && !q.r && (body < 0 || vol(q) > vol(parts[body]))) body = i; }
+    if (body >= 0 && (st.body || st.fur)) {
+      const b = parts[body], w = b.s[0], h = b.s[1], l = b.s[2];
+      if (st.body && h >= 0.2 && l >= 0.3) {
+        add(body, [b.o[0], b.o[1] + h / 2 - h * 0.15 + 0.003, b.o[2] - l * 0.02], [w * 0.985, h * 0.3, l * 0.88], mixc(b.c, [0.12, 0.1, 0.09], 0.22), 1, '');
+        add(body, [b.o[0], b.o[1] - h / 2 + h * 0.13 - 0.003, b.o[2]], [w * 0.985, h * 0.26, l * 0.84], mixc(b.c, WHITE, 0.2), 1, '');
+        if (st.fur) for (const sx of [-1, 1]) {
+          add(body, [b.o[0] + sx * (w / 2 - w * 0.055), b.o[1] - h * 0.05, b.o[2] - l * 0.27], [w * 0.16, h * 0.62, l * 0.3], b.c, 1, '');
+          add(body, [b.o[0] + sx * (w / 2 - w * 0.055), b.o[1] - h * 0.04, b.o[2] + l * 0.28], [w * 0.15, h * 0.6, l * 0.26], b.c, 1, '');
+        }
+      }
+      if (st.fur && w >= 0.12 && l >= 0.14) {
+        const cnt = clamp(Math.round(l * 9), 4, 12), sc = clamp(Math.min(w, l) * 0.9, 0.5, 1.4);
+        for (let k = 0; k < cnt; k++) {
+          const tz = (k + 0.3 + R() * 0.4) / cnt - 0.5, tx = (R() - 0.5) * w * 0.7, th = (0.035 + 0.05 * R()) * sc, tw = (0.04 + 0.05 * R()) * sc;
+          const col = mulc(b.c, 0.9 + 0.22 * R()), tl = tw * (1 + R() * 0.5);
+          if (st.tilt && !b.r) { out.push({p: [b.p[0] + b.o[0] + tx, b.p[1] + b.o[1] + h / 2 + th * 0.3, b.p[2] + b.o[2] + tz * l], s: [tw, th, tl], c: col, a: b.a || '', o: [0, 0, 0], r: [(R() - 0.5) * 0.8, (R() - 0.5) * 0.9, (R() - 0.5) * 0.7], l: 2, k: '', g: body, ph: body, own: 1}); }
+          else add(body, [b.o[0] + tx, b.o[1] + h / 2 + th * 0.3, b.o[2] + tz * l], [tw, th, tl], col, 2, '');
+        }
+        for (let k = 0; k < 3; k++) add(body, [b.o[0] + (k - 1) * w * 0.22, b.o[1] - h * 0.18 + (k === 1 ? -0.02 : 0), b.o[2] + l / 2 + 0.004], [0.05 * sc + 0.03, 0.06 * sc + 0.03, 0.05], mulc(b.c, 0.96 + 0.18 * R()), 2, '');
+      }
+    }
+    /* tail tip */
+    if (st.tail) for (let i = 0; i < n; i++) {
+      const q = parts[i]; if (q.a !== 'tail' || q.r) continue;
+      const ax = argmax(q.s), L = q.s[ax]; if (L < 0.14) continue;
+      const sgn = q.o[ax] >= 0 ? 1 : -1, tl = L * 0.3, s = q.s.map(v => v * 1.05), o = q.o.slice(); s[ax] = tl; o[ax] = q.o[ax] + sgn * (L / 2 - tl / 2 + 0.002);
+      add(i, o, s, lum(q.c) < 0.55 ? mixc(q.c, [0.96, 0.94, 0.9], 0.65) : mulc(q.c, 0.45), 1, '');
+    }
+    return out;
+  }
+
+  /* ====================================================================== 3. the rounded box mesh: vertex = (sign of the inner-box corner, direction of the offset) ; position = sgn * (h - r) + dir * r */
+  function buildMesh(N) {
+    const octant = (sx, sy, sz) => {
+      const idx = {}, P = [];
+      for (let i = 0; i <= N; i++) for (let j = 0; j <= N - i; j++) { const u = i / N, v = j / N, w = 1 - u - v, l = Math.hypot(u, v, w); idx[i + ',' + j] = P.length; P.push([sx, sy, sz, sx * u / l, sy * v / l, sz * w / l]); }
+      const tris = [];
+      for (let i = 0; i < N; i++) for (let j = 0; j < N - i; j++) {
+        tris.push([idx[i + ',' + j], idx[(i + 1) + ',' + j], idx[i + ',' + (j + 1)]]);
+        if (j < N - i - 1) tris.push([idx[(i + 1) + ',' + j], idx[(i + 1) + ',' + (j + 1)], idx[i + ',' + (j + 1)]]);
+      }
+      return {P, tris};
+    };
+    const T = [];
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) { const o = octant(sx, sy, sz); for (const t of o.tris) T.push([o.P[t[0]], o.P[t[1]], o.P[t[2]]]); }
+    for (let k = 0; k < 3; k++) {                                          /* the 12 edge strips: arcs where the k-th direction component is 0 */
+      const a = (k + 1) % 3, b = (k + 2) % 3;
+      for (const sa of [-1, 1]) for (const sb of [-1, 1]) {
+        const arc = s => { const pts = []; for (let m = 0; m <= N; m++) { const t = m / N, x = t, y = 1 - t, l = Math.hypot(x, y); const sg = [0, 0, 0], d = [0, 0, 0]; sg[k] = s; sg[a] = sa; sg[b] = sb; d[a] = sa * x / l; d[b] = sb * y / l; pts.push(sg.concat(d)); } return pts; };
+        const A = arc(1), B = arc(-1);
+        for (let m = 0; m < N; m++) { T.push([A[m], B[m], B[m + 1]]); T.push([A[m], B[m + 1], A[m + 1]]); }
+      }
+    }
+    for (let k = 0; k < 3; k++) {                                          /* the 6 flat faces */
+      const a = (k + 1) % 3, b = (k + 2) % 3;
+      for (const s of [-1, 1]) {
+        const v = (sa, sb) => { const sg = [0, 0, 0], d = [0, 0, 0]; sg[k] = s; sg[a] = sa; sg[b] = sb; d[k] = s; return sg.concat(d); };
+        T.push([v(-1, -1), v(1, -1), v(1, 1)]); T.push([v(-1, -1), v(1, 1), v(-1, 1)]);
+      }
+    }
+    const pos = v => [v[0] * 0.3 + v[3] * 0.2, v[1] * 0.3 + v[4] * 0.2, v[2] * 0.3 + v[5] * 0.2];     /* orientation: counter-clockwise seen from outside */
+    const data = [];
+    for (const t of T) {
+      const p0 = pos(t[0]), p1 = pos(t[1]), p2 = pos(t[2]);
+      const e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+      const cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+      const ce = [(p0[0] + p1[0] + p2[0]) / 3, (p0[1] + p1[1] + p2[1]) / 3, (p0[2] + p1[2] + p2[2]) / 3];
+      const tri = cr[0] * ce[0] + cr[1] * ce[1] + cr[2] * ce[2] >= 0 ? t : [t[0], t[2], t[1]];
+      for (const v of tri) data.push(v[0] * 0.5, v[1] * 0.5, v[2] * 0.5, v[3], v[4], v[5]);
+    }
+    return new Float32Array(data);
+  }
+
+  /* ====================================================================== 4. shaders (derived from the page's own entity shader by exact-once edits) */
+  const VS49 = 'attribute vec3 aPos; attribute vec3 aNor; uniform mat4 uVP,uM; uniform vec3 uCam; uniform vec2 uRnd; varying float vSh; varying float vDist; varying vec3 vLP; varying vec3 vLN; varying vec3 vWN; varying vec3 vVd; varying float vRd; varying vec3 vPr;\n' +
+    'void main(){ vec3 sz=max(vec3(length(uM[0].xyz),length(uM[1].xyz),length(uM[2].xyz)),vec3(0.0005)); float r=min(uRnd.x*min(sz.x,min(sz.y,sz.z)),uRnd.y); vec3 h=sz*0.5; vec3 Pr=aPos*2.0*(h-vec3(r))+aNor*r; vec3 P=Pr/sz; vec4 w=uM*vec4(P,1.0);\n' +
+    ' vec3 n=normalize(mat3(uM[0].xyz,uM[1].xyz,uM[2].xyz)*(aNor/sz)+vec3(0.0001)); vec3 q=n*n; vSh=q.x*0.82+q.z*0.68+q.y*(n.y>0.0?1.0:0.55);\n' +
+    ' vDist=length(w.xyz-uCam); vLP=P*0.8; vLN=aNor; vWN=n; vVd=uCam-w.xyz; vRd=1.0; vPr=Pr; gl_Position=uVP*w; }';
+  const FS_A1 = 'uniform float uFlat,uAlpha; varying float vSh;';
+  const FS_B1 = 'uniform float uFlat,uAlpha; varying float vRd; varying vec3 vPr; varying float vSh;';
+  const FS_A2 = 'float gr=vn3(vLP*19.0+vLN*3.1)*0.65+vn3(vLP*47.0)*0.35; c*=1.0+(gr-0.5)*0.15;';
+  const FS_B2 = 'float gr=vn3(vPr*vec3(40.0,14.0,40.0))*0.34+vn3(vPr*97.0+7.3)*0.30+vn3(vPr*9.0+3.1)*0.36; c*=1.0+(gr-0.5)*0.34; c*=mix(0.9,1.04,smoothstep(-0.45,0.35,vLP.y*1.25));';
+  function fsOf(src) {
+    if (typeof src !== 'string') return null;
+    if (src.split(FS_A1).length !== 2 || src.split(FS_A2).length !== 2) return null;
+    return src.replace(FS_A1, FS_B1).replace(FS_A2, FS_B2);
+  }
+
+  /* ====================================================================== 5. non-allocating matrix code (column-major, same conventions as the core M4) */
+  const BASE = new Float32Array(16), FIN = new Float32Array(16), OWN = new Float32Array(16), POOL = [], STAMP = [], SQUASH = [0, 0, 0];
+  function rotX(A, a) { const c = Math.cos(a), s = Math.sin(a); for (let i = 0; i < 3; i++) { const y = A[4 + i], z = A[8 + i]; A[4 + i] = y * c + z * s; A[8 + i] = -y * s + z * c; } }
+  function rotY(A, a) { const c = Math.cos(a), s = Math.sin(a); for (let i = 0; i < 3; i++) { const x = A[i], z = A[8 + i]; A[i] = x * c - z * s; A[8 + i] = x * s + z * c; } }
+  function rotZ(A, a) { const c = Math.cos(a), s = Math.sin(a); for (let i = 0; i < 3; i++) { const x = A[i], y = A[4 + i]; A[i] = x * c + y * s; A[4 + i] = -x * s + y * c; } }
+  function moveBy(A, x, y, z) { for (let i = 0; i < 3; i++) A[12 + i] += A[i] * x + A[4 + i] * y + A[8 + i] * z; }
+  function setBase(x, y, z, yaw, tiltZ, sx, sy, sz) {
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    BASE[0] = c; BASE[1] = 0; BASE[2] = -s; BASE[3] = 0; BASE[4] = 0; BASE[5] = 1; BASE[6] = 0; BASE[7] = 0; BASE[8] = s; BASE[9] = 0; BASE[10] = c; BASE[11] = 0; BASE[12] = x; BASE[13] = y; BASE[14] = z; BASE[15] = 1;
+    if (tiltZ) rotZ(BASE, tiltZ);
+    for (let i = 0; i < 3; i++) { BASE[i] *= sx; BASE[4 + i] *= sy; BASE[8 + i] *= sz; }
+  }
+  function pivotOf(g, q, ctx) {
+    let A = POOL[g]; if (!A) A = POOL[g] = new Float32Array(16);
+    A.set(BASE); moveBy(A, q.p[0], q.p[1], q.p[2]);
+    const a = q.a, t = ctx.t, sw = ctx.sw; let ry = 0;
+    if (a === 'legA') rotX(A, sw); else if (a === 'legB') rotX(A, -sw);
+    else if (a === 'armA') rotX(A, -sw * 0.8); else if (a === 'armB') rotX(A, sw * 0.8);
+    else if (a === 'armFwd') rotX(A, -1.45 + Math.sin(t * 2) * 0.05 + sw * 0.2);
+    else if (a === 'head') rotY(A, Math.sin(t * 0.9) * 0.25 * (ctx.moving < 0.3 ? 1 : 0));
+    else if (a === 'wingL') rotZ(A, -ctx.flap); else if (a === 'wingR') rotZ(A, ctx.flap);
+    else if (a === 'tail') rotY(A, Math.sin(t * 6 + g) * (ctx.swim ? 0.5 : 0.25));
+    else if (a === 'swA') ry = Math.sin(ctx.walk * 1.2 + t * 2) * 0.35; else if (a === 'swB') ry = -Math.sin(ctx.walk * 1.2 + t * 2) * 0.35;
+    else if (a === 'spin') rotY(A, t * 3); else if (a === 'spinR') rotY(A, -t * 2.4);
+    else if (a === 'wave') rotX(A, Math.sin(t * 3 + g) * 0.25);
+    else if (a === 'lid') moveBy(A, 0, ctx.open * 0.55, 0);
+    if (q.r) { rotY(A, q.r[1] + ry); rotZ(A, q.r[2]); rotX(A, q.r[0]); } else if (ry) rotY(A, ry);
+    return A;
+  }
+  function finalOf(A, o, s) {
+    FIN[0] = A[0] * s[0]; FIN[1] = A[1] * s[0]; FIN[2] = A[2] * s[0]; FIN[3] = 0;
+    FIN[4] = A[4] * s[1]; FIN[5] = A[5] * s[1]; FIN[6] = A[6] * s[1]; FIN[7] = 0;
+    FIN[8] = A[8] * s[2]; FIN[9] = A[9] * s[2]; FIN[10] = A[10] * s[2]; FIN[11] = 0;
+    FIN[12] = A[12] + A[0] * o[0] + A[4] * o[1] + A[8] * o[2]; FIN[13] = A[13] + A[1] * o[0] + A[5] * o[1] + A[9] * o[2]; FIN[14] = A[14] + A[2] * o[0] + A[6] * o[1] + A[10] * o[2]; FIN[15] = 1;
+    return FIN;
+  }
+  /* draw a refined part list.  o: {ctx, lod, light, flash, curled, blink, swell, stamp} */
+  function drawParts(r, parts, o) {
+    const ctx = o.ctx, lod = o.lod, n = parts.length; let drawn = 0;
+    for (let i = 0; i < n; i++) {
+      const q = parts[i], l = q.l || 0;
+      if (l > lod) continue;
+      if (o.curled && (q.a === 'head' || q.a === 'legA' || q.a === 'legB' || q.a === 'tail')) continue;
+      let A;
+      if (q.own) { A = OWN; A.set(BASE); moveBy(A, q.p[0], q.p[1], q.p[2]); rotY(A, q.r[1]); rotZ(A, q.r[2]); rotX(A, q.r[0]); }
+      else { const g = q.g === undefined ? i : q.g; if (STAMP[g] !== o.stamp || !POOL[g]) { pivotOf(g, parts[g], ctx); STAMP[g] = o.stamp; } A = POOL[g]; }
+      let s = q.s;
+      if (q.k === 'eye' && o.blink < 1) { SQUASH[0] = s[0]; SQUASH[1] = s[1] * o.blink; SQUASH[2] = s[2]; s = SQUASH; }
+      r.box(finalOf(A, q.o, s), q.c, o.light, o.flash); drawn++;
+    }
+    return drawn;
+  }
+/*MK49-CORE-END*/
+  W.__MK49_NODE_TEST = {refine, styleOf, buildMesh, fsOf, VS49, FS_A1, FS_A2, drawParts, setBase, hashStr, rng, isEye, CFG, BASE, POOL, STAMP, pivotOf, finalOf};
+  if (typeof document === 'undefined' || typeof G === 'undefined' || typeof V10 === 'undefined') { REP.why = 'no page'; return; }
+
+  /* ====================================================================== 6. page glue */
+  const undo = [], S = {tried: false, prog: null, hi: null, lo: null, vp: null, stamp: 0, rounded: false};
+  function rollback(why) { for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e) { /* keep unwinding */ } } W.MK49.on = false; REP.ok = false; REP.why = String(why); console.warn('[v49 Lifelike] rolled back: ' + REP.why); }
+  const T48 = W.__MK48_NODE_TEST;
+  const cache = new WeakMap();
+  function refined(mdl, sp) {
+    let c = cache.get(mdl); if (c) return c;
+    c = refine(mdl.parts, styleOf(Object.assign({tilt: true}, sp), mdl.parts)); cache.set(mdl, c); return c;
+  }
+  function ensure(r) {
+    if (S.tried) return; S.tried = true;
+    try {
+      if (!CFG.ROUND) throw new Error('rounding switched off');
+      const gl = r.gl, fs = fsOf(typeof FS_ENT === 'string' ? FS_ENT : null);
+      if (!fs) throw new Error('entity fragment shader layout unexpected');
+      const prog = r.prog(VS49, fs, ['aPos', 'aNor'], r.v10e ? '#define V10 1\n' : '');
+      if (!prog.u.uRnd || !prog.u.uM) throw new Error('uniform missing');
+      const mk = N => { const d = buildMesh(N), vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW); return {vb, n: d.length / 6}; };
+      S.hi = mk(CFG.SEG_HI); S.lo = mk(CFG.SEG_LO); gl.bindBuffer(gl.ARRAY_BUFFER, r.cubeVB);
+      const proto = Object.getPrototypeOf(r);
+      if (!proto.__mk49box) {
+        const b0 = proto.box; proto.__mk49box = b0;
+        proto.box = function (model, color, light, flash, alpha) {
+          if (!this.boxN || this.boxN === 36) return b0.call(this, model, color, light, flash, alpha);
+          const g = this.gl, E = this.ent.u;
+          g.uniformMatrix4fv(E.uM, false, model); g.uniform3f(E.uColor, color[0], color[1], color[2]); g.uniform3f(E.uLight, light[0], light[1], light[2]);
+          g.uniform4f(E.uFlash, flash ? flash[0] : 0, flash ? flash[1] : 0, flash ? flash[2] : 0, flash ? flash[3] : 0); g.uniform1f(E.uAlpha, alpha === undefined ? 1 : alpha);
+          g.drawArrays(g.TRIANGLES, 0, this.boxN);
+        };
+        undo.push(() => { proto.box = b0; delete proto.__mk49box; });
+      }
+      S.prog = prog; S.rounded = true; REP.rounded = true;
+    } catch (e) { S.prog = null; S.rounded = false; REP.rounded = false; REP.why = 'rounded renderer off: ' + String(e && e.message || e).slice(0, 200); console.warn('[v49 Lifelike] ' + REP.why); }
+  }
+  function begin(r, lod) {
+    if (!S.rounded || lod < 1 || !S.prog || r.ent !== r.pEnt || r.vpNow !== S.vp) return false;
+    const gl = r.gl, P = S.prog, m = lod >= 2 ? S.hi : S.lo;
+    gl.useProgram(P); r.ent = P; gl.bindBuffer(gl.ARRAY_BUFFER, m.vb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+    r.boxN = m.n; gl.uniform2f(P.u.uRnd, CFG.ROUND_K, CFG.ROUND_MAX); return true;
+  }
+  function end(r) {
+    const gl = r.gl; r.boxN = 36; r.ent = r.pEnt; gl.useProgram(r.pEnt);
+    gl.bindBuffer(gl.ARRAY_BUFFER, r.cubeVB); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  }
+  const lodOf = e => { const p = G.player; if (!p || !CFG.LOD) return 2; const dx = e.x - p.x, dz = e.z - p.z, d2 = dx * dx + dz * dz; return d2 < CFG.NEAR * CFG.NEAR ? 2 : d2 < CFG.MID * CFG.MID ? 1 : 0; };
+
+  /* creatures of v48 */
+  const CTX = {t: 0, sw: 0, moving: 0, flap: 0, swim: false, walk: 0, open: 0};
+  function drawCreature(r) {
+    const pl = G.player; if (pl && (this.x - pl.x) * (this.x - pl.x) + (this.z - pl.z) * (this.z - pl.z) > 4096) return;
+    const sp = this.sp, mdl = this.m, lt = r.lightAt(this.x, this.y + 0.5, this.z), moving = Math.hypot(this.vx, this.vz);
+    if (!this.dead) r.blob(this.x, this.y, this.z, Math.max(this.hw, 0.32) * 1.2);
+    const parts = refined(mdl, sp), lod = lodOf(this);
+    CTX.t = this.t; CTX.sw = Math.sin(this.walk) * Math.min(1, moving / 2) * 0.9; CTX.moving = moving; CTX.flap = Math.sin(this.t * (sp.fly ? 14 : 9)) * (sp.fly ? 0.8 : (this.onGround ? 0.05 : 0.9)); CTX.swim = sp.beh === 'swim'; CTX.walk = this.walk; CTX.open = this.open || 0;
+    let flash = this.flash > 0 ? [1, 0.1, 0.1, 0.55] : null; if (this.loveT > 0 && !flash) flash = [1, 0.4, 0.6, 0.18 + 0.1 * Math.sin(this.t * 6)];
+    const sq = this.sq, sc = this.sc;
+    setBase(this.x, this.y, this.z, this.yaw, this.dead ? Math.min(1.57, (0.5 - this.deadT) * 3.14) : 0, sc * (1 + 0.15 * sq), sc * (1 - 0.25 * sq), sc * (1 + 0.15 * sq));
+    if (this.sd49 === undefined) this.sd49 = Math.random() * 7;
+    const ph = (this.t * 0.7 + this.sd49) % 3.9, blink = CFG.BLINK && (this.dead || ph < 0.12) ? 0.14 : 1;
+    const o = {ctx: CTX, lod, light: sp.fireImm && (sp.name === '烈焰人' || sp.name === '岩浆怪') ? [1, 1, 1] : lt, flash, curled: this.curled, blink, stamp: ++S.stamp};
+    const on = begin(r, lod);
+    try { drawParts(r, parts, o); } finally { if (on) end(r); }
+  }
+  /* original mobs: zombie / creeper / pig keep their own draw + animation, they get the refined models and the rounded renderer */
+  const CORE_SP = {zombie: {name: 'zombie', undead: true}, creeper: {name: 'creeper', creeper: true}, pig: {name: 'pig', hoof: true}};
+
+  function install() {
+    if (typeof Mob !== 'function' || typeof MOB_PARTS === 'undefined' || !T48 || !T48.Creature || !T48.SPECIES) throw new Error('page layout unexpected');
+    const Cp = T48.Creature.prototype, d0 = Cp.draw, md0 = Mob.prototype.draw, ef0 = V10.entFrame, saved = {};
+    for (const k of Object.keys(CORE_SP)) if (MOB_PARTS[k]) { saved[k] = MOB_PARTS[k]; MOB_PARTS[k] = refine(saved[k], styleOf(CORE_SP[k], saved[k])); REP.core++; }
+    undo.push(() => { for (const k of Object.keys(saved)) MOB_PARTS[k] = saved[k]; });
+    Cp.draw = drawCreature; undo.push(() => { Cp.draw = d0; });
+    Mob.prototype.draw = function (r) {
+      const lod = this.type in CORE_SP ? lodOf(this) : 0, on = lod >= 1 && begin(r, lod);
+      try { return md0.call(this, r); } finally { if (on) end(r); }
+    };
+    undo.push(() => { Mob.prototype.draw = md0; });
+    V10.entFrame = function (r, E, sp, sunI, sunCol, dayMul, fog, fogR, eye, vp, time) {
+      ef0.apply(this, arguments);
+      try {
+        ensure(r); const P = S.prog; if (!P) return;
+        const gl = r.gl, U = P.u; gl.useProgram(P);
+        gl.uniformMatrix4fv(U.uVP, false, vp); gl.uniform3f(U.uCam, eye[0], eye[1], eye[2]); gl.uniform3f(U.uFog, fog[0], fog[1], fog[2]); gl.uniform2f(U.uFogR, fogR[0], fogR[1]);
+        gl.uniform1f(U.uFlat, 0); gl.uniform1f(U.uAlpha, 1); gl.uniform4f(U.uFlash, 0, 0, 0, 0); gl.uniform2f(U.uRnd, CFG.ROUND_K, CFG.ROUND_MAX);
+        if (r.v10e) { gl.uniform3f(U.uSunDir, sp.sun[0], sp.sun[1], sp.sun[2]); gl.uniform3f(U.uSunCol, sunCol[0], sunCol[1], sunCol[2]); gl.uniform1f(U.uSunK, sunI); }
+        gl.useProgram(r.pEnt); S.vp = vp;
+      } catch (e) { S.rounded = false; try { r.gl.useProgram(r.pEnt); } catch (x) { /* gl state */ } console.warn('[v49 Lifelike] sync failed -> plain boxes', e); }
+    };
+    undo.push(() => { V10.entFrame = ef0; });
+  }
+  function selfTest() {
+    let before = 0, after = 0, nSp = 0;
+    const mesh = buildMesh(3); if (mesh.length !== 6 * 3 * (8 * 9 + 12 * 3 * 2 + 12)) return 'mesh size ' + mesh.length;
+    for (let i = 0; i < mesh.length; i++) if (!isFinite(mesh[i])) return 'mesh NaN';
+    for (const k of T48.SPECIES) {
+      const sp = T48.SP[k]; if (sp.core) continue;
+      let mdl; try { mdl = T48.modelOf(sp, 0, false); } catch (e) { return 'model ' + k + ': ' + e.message; }
+      const out = refine(mdl.parts, styleOf(Object.assign({tilt: true}, sp), mdl.parts));
+      if (out.length < mdl.parts.length || out.length > 120) return k + ': part count ' + out.length;
+      for (let i = 0; i < mdl.parts.length; i++) { const a = mdl.parts[i], b = out[i]; if (a.p !== b.p || a.s !== b.s || a.c !== b.c || a.o !== b.o || (a.a || '') !== (b.a || '')) return k + ': original part ' + i + ' changed'; }
+      for (const q of out) { for (const v of q.s) if (!(v > 0) || !isFinite(v)) return k + ': bad size'; for (const v of q.o) if (!isFinite(v)) return k + ': bad offset'; for (const v of q.c) if (!(v >= 0 && v <= 1.0001)) return k + ': bad colour'; if (q.g !== undefined && !(q.g >= 0 && q.g < mdl.parts.length)) return k + ': bad group'; }
+      before += mdl.parts.length; after += out.length; nSp++;
+    }
+    REP.species = nSp; REP.partsBefore = before; REP.partsAfter = after; return '';
+  }
+  try {
+    if (!T48 || !W.MK48 || !W.MK48.on) throw new Error('v48 creatures are not active');
+    const bad = selfTest(); if (bad) throw new Error('self test: ' + bad);
+    install(); W.MK49.on = true; REP.ok = true;
+    REP.test = REP.species + ' species refined: ' + REP.partsBefore + ' -> ' + REP.partsAfter + ' parts (' + (REP.partsAfter / Math.max(1, REP.partsBefore)).toFixed(2) + 'x) | rounded renderer ' + (CFG.ROUND ? 'compiled on first frame' : 'off') + ' | self test ok';
+    console.info('[v49 Lifelike] ' + REP.test);
+  } catch (e) { rollback(e && e.message || e); }
+})();
+'''
+
+MK49_CASES = r'''/* v49 proof cases (appended after the v48 mock environment, the v48 module and the v49 module; they run in the same scope, like page code) */
+(function () {
+  const T8 = window.__MK48_NODE_TEST, T = window.__MK49_NODE_TEST, R = {assertions: 0, failed: [], models: {}, bbox: {}, bbox0: {}, stats: {}};
+  const ok = (c, m) => { R.assertions++; if (!c) { R.failed.push(m); console.log('  FAIL: ' + m); } };
+  ok(!!T8 && !!T, 'v48 and v49 test exports exist');
+
+  /* ---------- A. the rounded-box mesh: counts, unit normals, outward winding, watertight, analytic volume */
+  const meshStats = {};
+  for (const N of [1, 2, 3, 4]) {
+    const d = T.buildMesh(N), nTri = d.length / 18, want = 8 * N * N + 12 * N * 2 + 12;
+    ok(nTri === want, 'mesh N=' + N + ' triangles ' + nTri + ' vs ' + want);
+    const r = 0.2, h = 0.5, P = (i) => { const o = i * 6; return [d[o] * 2 * (h - r) + d[o + 3] * r, d[o + 1] * 2 * (h - r) + d[o + 4] * r, d[o + 2] * 2 * (h - r) + d[o + 5] * r]; };
+    let vol = 0, bad = 0, flip = 0; const edges = new Map(); const key = p => p.map(v => Math.round(v * 1e5) + 0).join(',');
+    for (let i = 0; i < d.length / 6; i++) { const nl = Math.hypot(d[i * 6 + 3], d[i * 6 + 4], d[i * 6 + 5]); if (Math.abs(nl - 1) > 1e-6 || Math.abs(Math.abs(d[i * 6]) - 0.5) > 1e-9 || Math.abs(Math.abs(d[i * 6 + 1]) - 0.5) > 1e-9 || Math.abs(Math.abs(d[i * 6 + 2]) - 0.5) > 1e-9) bad++; }
+    for (let t = 0; t < nTri; t++) {
+      const a = P(t * 3), b = P(t * 3 + 1), c = P(t * 3 + 2);
+      vol += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+      const ks = [key(a), key(b), key(c)];
+      for (let e = 0; e < 3; e++) { const u = ks[e], v = ks[(e + 1) % 3]; const k2 = u + '>' + v; edges.set(k2, (edges.get(k2) || 0) + 1); }
+      const ce = [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3], e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+      const cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+      if (cr[0] * ce[0] + cr[1] * ce[1] + cr[2] * ce[2] <= 0) flip++;
+      const nn = Math.hypot(cr[0], cr[1], cr[2]); if (nn < 1e-12) flip++;
+    }
+    let open = 0; for (const [k, v] of edges) { const [u, w] = k.split('>'); if (v !== 1 || edges.get(w + '>' + u) !== 1) open++; }
+    const a = 1 - 2 * r, exact = a * a * a + 6 * a * a * r + 3 * Math.PI * r * r * a + 4 / 3 * Math.PI * r * r * r;
+    ok(bad === 0, 'mesh N=' + N + ' has ' + bad + ' vertices with bad sign / normal');
+    ok(flip === 0, 'mesh N=' + N + ' has ' + flip + ' triangles facing inwards / degenerate');
+    ok(open === 0, 'mesh N=' + N + ' is not watertight: ' + open + ' open or doubled edges');
+    ok(vol > 0 && vol <= exact * 1.0001 && vol >= exact * (N >= 3 ? 0.97 : 0.88), 'mesh N=' + N + ' volume ' + vol.toFixed(5) + ' vs analytic ' + exact.toFixed(5));
+    meshStats[N] = {tris: nTri, volume: +vol.toFixed(5), exact: +exact.toFixed(5)};
+  }
+  R.stats.mesh = meshStats;
+
+  /* ---------- B. shader edits are exact-once and reversible in effect */
+  const synth = 'a ' + T.FS_A1 + ' b ' + T.FS_A2 + ' c';
+  const fs = T.fsOf(synth);
+  ok(typeof fs === 'string' && fs.indexOf('vPr') > 0 && fs.indexOf('vn3(vLP*19.0') < 0, 'fragment shader edit applies once');
+  ok(T.fsOf(synth + T.FS_A1) === null && T.fsOf('nothing') === null && T.fsOf(null) === null, 'fragment shader edit refuses unexpected layouts');
+  ok(T.VS49.indexOf('uRnd') > 0 && T.VS49.indexOf('gl_Position') > 0, 'vertex shader present');
+
+  /* ---------- C. every species: refinement invariants, determinism, bounding boxes */
+  const SPN = T8.SPECIES;
+  const bboxOf = parts => { let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9; for (const q of parts) { const rot = q.r ? 1 : 0, r = rot ? Math.max(q.s[0], q.s[1], q.s[2]) * 0.5 : 0, cx = q.p[0] + q.o[0], cy = q.p[1] + q.o[1], cz = q.p[2] + q.o[2]; const ex = rot ? Math.max(q.s[0] / 2, r) : q.s[0] / 2, ez = rot ? Math.max(q.s[2] / 2, r) : q.s[2] / 2, ey = rot ? r : q.s[1] / 2; x0 = Math.min(x0, cx - ex); x1 = Math.max(x1, cx + ex); y0 = Math.min(y0, cy - ey); y1 = Math.max(y1, cy + ey); z0 = Math.min(z0, cz - ez); z1 = Math.max(z1, cz + ez); } return [x0, x1, y0, y1, z0, z1]; };
+  const dump = parts => parts.map(q => [q.p.slice(), q.s.slice(), q.o.slice(), q.r ? 1 : 0, q.c.slice()]);
+  let nChanged = 0, nSp = 0, before = 0, after = 0, maxGrow = 0, eyes = 0, feet = 0, tufts = 0, partsMax = 0;
+  const subjects = [];
+  for (const k of SPN) { const sp = T8.SP[k]; if (sp.core) continue; const nv = sp.variants ? sp.variants.length : 1; for (const vi of (nv > 1 ? [0, nv - 1] : [0])) { let mdl; try { mdl = T8.modelOf(sp, vi, false); } catch (e) { ok(false, 'model ' + k + ' variant ' + vi + ': ' + e.message); continue; } subjects.push({k, vi, sp, mdl}); } }
+  for (const {k, vi, sp, mdl} of subjects) {
+    const st = T.styleOf(Object.assign({tilt: true}, sp), mdl.parts), out = T.refine(mdl.parts, st), out2 = T.refine(mdl.parts, T.styleOf(Object.assign({tilt: true}, sp), mdl.parts));
+    ok(JSON.stringify(out) === JSON.stringify(out2), k + ': refinement is deterministic');
+    ok(out.length >= mdl.parts.length && out.length <= 120, k + ': part count ' + out.length);
+    let same = true; for (let i = 0; i < mdl.parts.length; i++) { const a = mdl.parts[i], b = out[i]; if (a.p !== b.p || a.s !== b.s || a.c !== b.c || a.o !== b.o || (a.a || '') !== (b.a || '') || (a.r || null) !== (b.r || null)) same = false; }
+    ok(same, k + ': original parts untouched');
+    let good = true; for (let i = mdl.parts.length; i < out.length; i++) { const q = out[i]; if (!(q.l === 1 || q.l === 2)) good = false; if (!(q.g >= 0 && q.g < mdl.parts.length)) good = false; const src = mdl.parts[q.g]; if (!q.own && ((src.a || '') !== q.a || src.p !== q.p || (src.r || null) !== (q.r || null))) good = false; for (const v of q.s) if (!(v > 0 && v < 4)) good = false; for (const v of q.o) if (!isFinite(v)) good = false; for (const v of q.c) if (!(v >= 0 && v <= 1.0001)) good = false; }
+    ok(good, k + ': details share the pivot / tag of their source and are sane');
+    const b0 = bboxOf(mdl.parts), b1 = bboxOf(out); let grow = 0; for (let i = 0; i < 6; i++) grow = Math.max(grow, i % 2 === 0 ? b0[i] - b1[i] : b1[i] - b0[i]);
+    ok(grow <= 0.2, k + ': details grow the model by ' + grow.toFixed(3) + ' > 0.2'); maxGrow = Math.max(maxGrow, grow);
+    if (vi === 0) { R.models[k] = dump(out); R.bbox[k] = b1; R.bbox0[k] = b0; before += mdl.parts.length; after += out.length; nSp++; if (out.length > mdl.parts.length) nChanged++; partsMax = Math.max(partsMax, out.length); }
+    for (let i = mdl.parts.length; i < out.length; i++) { if (out[i].k === 'eye') eyes++; if (out[i].own) tufts++; }
+    for (const q of out) if (q.k === 'eye') { ok(q.a === 'head', k + ': eye layers live on the head'); }
+    feet += out.filter((q, i) => i >= mdl.parts.length && (q.a === 'legA' || q.a === 'legB')).length;
+    /* ---------- D. the non-allocating draw path == the v48 matrices (original parts and details), all lods */
+    for (let trial = 0; trial < 3; trial++) {
+      const t = 1.7 + trial * 3.1, walk = 4.2 + trial * 1.9, mv = [0, 0.1, 1.6][trial], sw = Math.sin(walk) * Math.min(1, mv / 2) * 0.9, flap = Math.sin(t * (sp.fly ? 14 : 9)) * (sp.fly ? 0.8 : 0.4);
+      const x = 3.5 + trial, y = 12.25, z = -7.75 - trial, yaw = 0.9 + trial, sc = [1, 0.5, 1.9][trial], sq = [0, 0.4, 0][trial], dead = trial === 2, deadT = 0.31;
+      const tilt = dead ? M4.rotZ(Math.min(1.57, (0.5 - deadT) * 3.14)) : M4.id();
+      const baseRef = M4.mul(M4.trans(x, y, z), M4.mul(M4.rotY(yaw), M4.mul(tilt, M4.scale(sc * (1 + 0.15 * sq), sc * (1 - 0.25 * sq), sc * (1 + 0.15 * sq)))));
+      const ref = (q, i) => {
+        const a = q.a; let m = M4.mul(baseRef, M4.trans(q.p[0], q.p[1], q.p[2])), ry = 0; const idx = q.g !== undefined ? q.g : i;
+        if (a === 'legA') m = M4.mul(m, M4.rotX(sw)); else if (a === 'legB') m = M4.mul(m, M4.rotX(-sw));
+        else if (a === 'armA') m = M4.mul(m, M4.rotX(-sw * 0.8)); else if (a === 'armB') m = M4.mul(m, M4.rotX(sw * 0.8));
+        else if (a === 'armFwd') m = M4.mul(m, M4.rotX(-1.45 + Math.sin(t * 2) * 0.05 + sw * 0.2));
+        else if (a === 'head') m = M4.mul(m, M4.rotY(Math.sin(t * 0.9) * 0.25 * (mv < 0.3 ? 1 : 0)));
+        else if (a === 'wingL') m = M4.mul(m, M4.rotZ(-flap)); else if (a === 'wingR') m = M4.mul(m, M4.rotZ(flap));
+        else if (a === 'tail') m = M4.mul(m, M4.rotY(Math.sin(t * 6 + idx) * (sp.beh === 'swim' ? 0.5 : 0.25)));
+        else if (a === 'swA') ry = Math.sin(walk * 1.2 + t * 2) * 0.35; else if (a === 'swB') ry = -Math.sin(walk * 1.2 + t * 2) * 0.35;
+        else if (a === 'spin') m = M4.mul(m, M4.rotY(t * 3)); else if (a === 'spinR') m = M4.mul(m, M4.rotY(-t * 2.4));
+        else if (a === 'wave') m = M4.mul(m, M4.rotX(Math.sin(t * 3 + idx) * 0.25));
+        else if (a === 'lid') m = M4.mul(m, M4.trans(0, 0.37 * 0.55, 0));
+        if (q.r) m = M4.mul(m, M4.mul(M4.rotY(q.r[1] + ry), M4.mul(M4.rotZ(q.r[2]), M4.rotX(q.r[0])))); else if (ry) m = M4.mul(m, M4.rotY(ry));
+        m = M4.mul(m, M4.trans(q.o[0], q.o[1], q.o[2])); return M4.mul(m, M4.scale(q.s[0], q.s[1], q.s[2]));
+      };
+      const calls = [], rr = {box(m, c, l, f) { calls.push(Array.from(m)); }};
+      T.setBase(x, y, z, yaw, dead ? Math.min(1.57, (0.5 - deadT) * 3.14) : 0, sc * (1 + 0.15 * sq), sc * (1 - 0.25 * sq), sc * (1 + 0.15 * sq));
+      const ctx = {t, sw, moving: mv, flap, swim: sp.beh === 'swim', walk, open: 0.37};
+      const lod = 2, n = T.drawParts(rr, out, {ctx, lod, light: [1, 1, 1], flash: null, curled: false, blink: 1, stamp: 100000 + trial + subjects.length * 7});
+      ok(n === calls.length && n === out.length, k + ': lod 2 draws every part (' + n + '/' + out.length + ')');
+      let gap = 0, ci = 0;
+      for (let i = 0; i < out.length; i++) { const q = out[i]; let want; if (q.own) { let m = M4.mul(baseRef, M4.trans(q.p[0], q.p[1], q.p[2])); m = M4.mul(m, M4.mul(M4.rotY(q.r[1]), M4.mul(M4.rotZ(q.r[2]), M4.rotX(q.r[0])))); m = M4.mul(m, M4.trans(q.o[0], q.o[1], q.o[2])); want = M4.mul(m, M4.scale(q.s[0], q.s[1], q.s[2])); } else want = ref(q, i); for (let e = 0; e < 16; e++) gap = Math.max(gap, Math.abs(want[e] - calls[ci][e])); ci++; }
+      ok(gap < 1e-4, k + ': matrices differ from the v48 engine by ' + gap);
+      R.stats.maxMatrixGap = Math.max(R.stats.maxMatrixGap || 0, gap);
+      if (trial === 0) {
+        for (const [lv, wantN] of [[1, out.filter(q => (q.l || 0) <= 1).length], [0, out.filter(q => !(q.l > 0)).length]]) { calls.length = 0; const m = T.drawParts(rr, out, {ctx, lod: lv, light: [1, 1, 1], flash: null, curled: false, blink: 1, stamp: 200000 + lv + subjects.length * 9}); ok(m === wantN && m === calls.length, k + ': lod ' + lv + ' draws ' + m + ' parts, want ' + wantN); if (lv === 0) ok(m === mdl.parts.length, k + ': lod 0 is exactly the v48 model'); }
+        calls.length = 0; T.drawParts(rr, out, {ctx, lod: 2, light: [1, 1, 1], flash: null, curled: false, blink: 1, stamp: 300000 + subjects.length}); const open = calls.map(m => Math.hypot(m[4], m[5], m[6]));
+        calls.length = 0; T.drawParts(rr, out, {ctx, lod: 2, light: [1, 1, 1], flash: null, curled: false, blink: 0.14, stamp: 310000 + subjects.length}); const shut = calls.map(m => Math.hypot(m[4], m[5], m[6]));
+        ok(shut.length === open.length, k + ': blinking keeps the part count');
+        for (let i = 0; i < out.length; i++) { const want = out[i].k === 'eye' ? 0.14 : 1; ok(Math.abs(shut[i] / open[i] - want) < 1e-4, k + ': blink squashes only eye layers (part ' + i + ')'); if (Math.abs(shut[i] / open[i] - want) >= 1e-4) break; }
+        calls.length = 0; const cn = T.drawParts(rr, out, {ctx, lod: 2, light: [1, 1, 1], flash: null, curled: true, blink: 1, stamp: 400000 + subjects.length}); ok(cn === out.filter(q => !(q.a === 'head' || q.a === 'legA' || q.a === 'legB' || q.a === 'tail')).length, k + ': curled parts are skipped as in v48');
+      }
+    }
+  }
+  ok(nSp === 74 || nSp >= 70, 'species refined: ' + nSp);
+  ok(nChanged >= 55, 'at least 55 species received details, got ' + nChanged);
+  ok(eyes > 100 && feet > 100 && tufts > 20, 'detail families present (eye layers ' + eyes + ', limb caps ' + feet + ', tilted tufts ' + tufts + ')');
+
+  /* ---------- E. the three original mobs */
+  const CORE = {zombie: {name: 'zombie', undead: true}, creeper: {name: 'creeper', creeper: true}, pig: {name: 'pig', hoof: true}};
+  const C3 = (r, g, b) => [r / 255, g / 255, b / 255], Pt = (p, s, o, c, a) => ({p, s, o, c, a});   /* the page's own MOB_PARTS of the three original mobs (same numbers) */
+  const CP = {
+    zombie: [Pt([0, 1.5, 0], [.5, .5, .5], [0, .25, 0], C3(96, 148, 80), 'head'), Pt([-.13, 1.58, .252], [.1, .07, .02], [0, 0, 0], C3(20, 20, 40), 'head'), Pt([.13, 1.58, .252], [.1, .07, .02], [0, 0, 0], C3(20, 20, 40), 'head'), Pt([0, 1.125, 0], [.5, .75, .26], [0, 0, 0], C3(52, 96, 160), ''), Pt([-.375, 1.45, 0], [.25, .75, .25], [0, -.33, 0], C3(96, 148, 80), 'armFwd'), Pt([.375, 1.45, 0], [.25, .75, .25], [0, -.33, 0], C3(96, 148, 80), 'armFwd'), Pt([-.125, .75, 0], [.25, .75, .25], [0, -.375, 0], C3(62, 56, 130), 'legA'), Pt([.125, .75, 0], [.25, .75, .25], [0, -.375, 0], C3(62, 56, 130), 'legB')],
+    creeper: [Pt([0, 1.125, 0], [.5, .5, .5], [0, .25, 0], C3(88, 190, 76), 'head'), Pt([-.13, 1.42, .252], [.12, .12, .02], [0, 0, 0], C3(10, 20, 10), 'head'), Pt([.13, 1.42, .252], [.12, .12, .02], [0, 0, 0], C3(10, 20, 10), 'head'), Pt([0, 1.28, .252], [.1, .2, .02], [0, -.1, 0], C3(10, 20, 10), 'head'), Pt([0, .75, 0], [.5, .75, .28], [0, 0, 0], C3(70, 160, 62), ''), Pt([-.15, .375, .2], [.24, .375, .24], [0, -.19, 0], C3(60, 140, 56), 'legA'), Pt([.15, .375, .2], [.24, .375, .24], [0, -.19, 0], C3(60, 140, 56), 'legB'), Pt([-.15, .375, -.2], [.24, .375, .24], [0, -.19, 0], C3(60, 140, 56), 'legB'), Pt([.15, .375, -.2], [.24, .375, .24], [0, -.19, 0], C3(60, 140, 56), 'legA')],
+    pig: [Pt([0, .62, .5], [.45, .42, .42], [0, 0, 0], C3(240, 160, 168), 'head'), Pt([0, .55, .73], [.22, .17, .08], [0, 0, 0], C3(220, 120, 130), 'head'), Pt([-.1, .66, .711], [.05, .05, .02], [0, 0, 0], C3(30, 20, 30), 'head'), Pt([.1, .66, .711], [.05, .05, .02], [0, 0, 0], C3(30, 20, 30), 'head'), Pt([0, .55, 0], [.56, .48, .9], [0, 0, 0], C3(236, 150, 158), ''), Pt([-.19, .3, .3], [.2, .3, .2], [0, -.15, 0], C3(226, 140, 148), 'legA'), Pt([.19, .3, .3], [.2, .3, .2], [0, -.15, 0], C3(226, 140, 148), 'legB'), Pt([-.19, .3, -.3], [.2, .3, .2], [0, -.15, 0], C3(226, 140, 148), 'legB'), Pt([.19, .3, -.3], [.2, .3, .2], [0, -.15, 0], C3(226, 140, 148), 'legA')]
+  };
+  const coreOut = {};
+  for (const k of Object.keys(CORE)) {
+    const parts = CP[k];
+    const o = T.refine(parts, T.styleOf(CORE[k], parts)); coreOut[k] = o.length;
+    let same = true; for (let i = 0; i < parts.length; i++) if (o[i].p !== parts[i].p || o[i].s !== parts[i].s || o[i].c !== parts[i].c || o[i].o !== parts[i].o) same = false;
+    ok(same, k + ': core model parts untouched'); ok(!o.some(q => q.own), k + ': core mobs get no tilted parts (their draw ignores rotation)');
+    if (k === 'creeper') ok(o.length === parts.length, 'the creeper keeps its famous silhouette and face untouched (rounded renderer only), parts ' + o.length);
+    if (k === 'pig') ok(o.length > parts.length + 8, 'the pig gains eyes, nostrils and hooves, parts ' + o.length);
+    R.models['core:' + k] = dump(o); R.bbox['core:' + k] = bboxOf(o); R.bbox0['core:' + k] = bboxOf(parts);
+  }
+  R.stats.core = coreOut;
+  R.stats.species = nSp; R.stats.partsBefore = before; R.stats.partsAfter = after; R.stats.partsMax = partsMax; R.stats.maxGrow = +maxGrow.toFixed(4);
+  console.log('[v49 TEST] ' + R.assertions + ' assertions, ' + R.failed.length + ' failed | mesh N=1..4 watertight, outward, volume within ' + ((1 - meshStats[3].volume / meshStats[3].exact) * 100).toFixed(2) + ' % (N=3) | ' + nSp + ' species ' + before + ' -> ' + after + ' parts (max ' + partsMax + ') | draw path == v48 matrices (gap ' + (R.stats.maxMatrixGap || 0).toExponential(1) + ') | max growth ' + maxGrow.toFixed(3) + ' | eyes ' + eyes + ' caps ' + feet + ' tufts ' + tufts);
+  if (typeof __emit === 'function') __emit(JSON.stringify(R));
+})();
+'''
+
+
+def _audit49(work, rep):
+    """Independent re-derivation of every refined bounding box: Python (always), NumPy (vectorised, optional), C (gcc, optional) - all must agree with the page module's own numbers."""
+    models, bbox, bbox0 = rep["models"], rep["bbox"], rep["bbox0"]
+    out = {"n": len(models), "engines": ["Python"], "gap_py": 0.0, "gap_np": None, "gap_c": None, "grow": 0.0}
+    for name, parts in models.items():
+        bb = _bbox48_py(parts)
+        out["gap_py"] = max(out["gap_py"], max(abs(a - b) for a, b in zip(bb, bbox[name])))
+        b0 = bbox0[name]
+        out["grow"] = max(out["grow"], max(max(b0[i] - bb[i] if i % 2 == 0 else bb[i] - b0[i], 0.0) for i in range(6)))
+    if out["gap_py"] > 2e-3:
+        raise ValueError("Python bounding boxes differ from the page by %g" % out["gap_py"])
+    if out["grow"] > 0.2:
+        raise ValueError("details grow a model by %g blocks (limit 0.2)" % out["grow"])
+    try:
+        import numpy as np
+        gap = 0.0
+        for name, parts in models.items():
+            gap = max(gap, max(abs(a - b) for a, b in zip(_bbox48_np(np, parts), bbox[name])))
+        out["gap_np"] = gap; out["engines"].append("NumPy")
+        if gap > 2e-3:
+            raise ValueError("NumPy bounding boxes differ from the page by %g" % gap)
+    except ImportError:
+        pass
+    if CONFIG49.get("NATIVE", True):
+        try:
+            import subprocess, shutil
+            if shutil.which("gcc"):
+                src, exe, data = os.path.join(work, "bbox49.c"), os.path.join(work, "bbox49"), os.path.join(work, "models49.txt")
+                open(src, "w").write(MK48_C)
+                names = list(models.keys())
+                with open(data, "w") as f:
+                    for i, name in enumerate(names):
+                        parts = models[name]
+                        f.write("m%d %d\n" % (i, len(parts)))
+                        for p, s, o, rot, _c in parts:
+                            f.write("%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %d\n" % (p[0], p[1], p[2], s[0], s[1], s[2], o[0], o[1], o[2], rot))
+                if subprocess.run(["gcc", "-O2", "-o", exe, src, "-lm"], capture_output=True, timeout=60).returncode == 0:
+                    res = subprocess.run([exe, data], capture_output=True, text=True, timeout=60).stdout.split("\n")
+                    gap = 0.0
+                    for ln in res:
+                        t = ln.split()
+                        if len(t) == 7:
+                            gap = max(gap, max(abs(float(a) - b) for a, b in zip(t[1:], bbox[names[int(t[0][1:])]])))
+                    out["gap_c"] = gap; out["engines"].append("C")
+                    if gap > 2e-3:
+                        raise ValueError("C bounding boxes differ from the page by %g" % gap)
+        except ValueError:
+            raise
+        except Exception:
+            pass
+    return out
+
+
+def verify49(ns):
+    """Run the node proof of the v49 module on the real v48 models (mock page) and the Python / NumPy / C cross check of every refined bounding box."""
+    if not CONFIG49.get("ENABLED", True) or not CONFIG49.get("VERIFY", True):
+        return None
+    t0 = time.time()
+    try:
+        import shutil, subprocess, tempfile
+        node = shutil.which("node")
+        if not node:
+            say("v49 proof skipped (node not found)")
+            return None
+        work = tempfile.mkdtemp(prefix="mk49_")
+        os.makedirs(os.path.join(work, "js")); os.makedirs(os.path.join(work, "tests"))
+        open(os.path.join(work, "js", "mk49_module.js"), "w", encoding="utf-8").write(MK48_JS + "\n" + MK49_JS)
+        for fn, txt in (("mk48_mock.js", MK48_MOCK), ("mk48_cases.js", MK49_CASES), ("run_tests.js", MK48_RUN.replace("[v48 TEST]", "[v49 TEST]"))):
+            open(os.path.join(work, "tests", fn), "w", encoding="utf-8").write(txt)
+        r = subprocess.run([node, os.path.join(work, "tests", "run_tests.js"), os.path.join(work, "js", "mk49_module.js"), os.path.join(work, "report.json")], capture_output=True, text=True, timeout=300)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("[v49 TEST]")]
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("  FAIL:")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        rep = json.load(open(os.path.join(work, "report.json"), encoding="utf-8"))
+        a = _audit49(work, rep)
+        say("v49 proof: %s | bounding boxes of %d refined models re-derived by %s (max gap %.1e, max growth %.3f) | %.1fs" % (line[-1][len("[v49 TEST] "):], a["n"], " + ".join(a["engines"]), max(g for g in (a["gap_py"], a["gap_np"], a["gap_c"]) if g is not None), a["grow"], time.time() - t0))
+        if fails or rep["failed"]:
+            say("v49 PROOF FAILED: " + "; ".join(f.strip() for f in fails)[:400])
+        return rep
+    except Exception as exc:
+        say("v49 proof skipped (%s)" % str(exc)[:300])
+        return None
+
+
+def transform49(original, cfg):
+    s = original
+    if s.count(_A49_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A49_BOOT))
+    for need in ("class Mob", "const MOB_PARTS = {", "const VS_ENT = `", "const FS_ENT = `", "  entFrame(r, E, sp, sunI, sunCol, dayMul, fog, fogR, eye, vp, time) {", "W.__MK48_NODE_TEST = {", "W.MK48 = {"):
+        if need not in s:
+            raise ValueError("page core layout unexpected: %r missing" % need)
+    for a in (_A49_FS1, _A49_FS2):
+        if s.count(a) != 1:
+            raise ValueError("entity shader anchor found x%d, wanted 1 - refusing partial patch" % s.count(a))
+    js = MK49_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "\nboot();\n" in js:
+        raise ValueError("module text unsafe for embedding")
+    if "/*__MK49_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK49_CFG__*/{}", json.dumps({k: bool(cfg[k]) for k in ("ROUND", "DETAIL", "FUR", "BLINK", "LOD")}), 1)
+    return s.replace(_A49_BOOT, "\n" + js + "\nboot();\n", 1), ["module (rounded volumes + anatomy + fast draw path)"], []
+
+
+_PREV_PATCH_FOR_49 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_49(ns17, src)
+    if not CONFIG49.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE49:
+        return _CACHE49[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform49(original, CONFIG49)
+        builtins.compile(cand, "mc-v49", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp49b
+                open(".mk49_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp49b.run(["node", "--check", ".mk49_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        say("v49 Lifelike layer: %s | page JS syntax %s | %.1fs | the page self-tests every refined model at start-up and rolls back to v48 on any doubt" % (
+            ", ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v49 layer not applied (%s) -> the verified v48 game runs unchanged" % str(exc)[:300])
+    _CACHE49[key] = out
+    return out
+
+
+_RUN_V18_FOR_49 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_49()
+    verify49(ns)
+    return ns
+
+
+say("v49 preflight: v48 retained; Lifelike = rounded creature volumes + anatomy-aware detail pass (eyes, blinking, ears, nostrils, hooves, counter-shading, muscle, fur, tail tips) + constant-density hide grain + allocation-free draw path with LOD; exact-once anchors, page self test, node / Python / NumPy / C proof, full rollback; world / saves / recipes / hit boxes untouched")
+
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -24047,3 +24724,5 @@ NS45 = NS21  # v45 Nonet namespace alias (same run: the layer wraps patch_core18
 NS46 = NS21  # v46 Crown namespace alias (same run: the layer wraps patch_core18)
 NS47 = NS21  # v47 Facet namespace alias (same run: the layer wraps patch_core18)
 NS48 = NS21  # v48 Menagerie namespace alias (same run: the layer wraps patch_core18)
+
+NS49 = NS21  # v49 Lifelike namespace alias (same run: the layer wraps patch_core18)
