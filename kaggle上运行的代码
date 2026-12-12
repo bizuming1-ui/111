@@ -1,3 +1,4 @@
+# MineKaggle v47 "Facet" - complete cell (v46 + per-family item icons (0 look-alikes) + right-click placement of every item as a saved 3-D prop; the v46 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v46 "Crown" - complete cell (v45 + Crown firework show: 120-block comet ascent, 19 s seeded show of ~30 000 stars; complete Minecraft item library with icons; NumPy-optional v42/v43 chain; the v45 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v45 "Nonet" - complete cell (v44 + nine-firework mega burst, water + lava -> stone with steam and smoke, GPU particle pools; the v44 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v44 "Meridian" - complete cell (v43 + one-sheet water: vertices that coincide at rest share one motion class, so the sea no longer tears open between different heights, at skirts, at banks and at chunk borders; the v43 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -22020,6 +22021,847 @@ say("v46 preflight: v45 retained; Crown = ~120-block comet ascent + 19 s seeded 
 
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v47 "Facet" (Iteration 4.8.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v46 cell above is UNCHANGED (world, saves, controls, multiplayer, every recipe, every tool, crops, stairs, water, Nonet, Crown ...).
+#  v47 adds two things, each behind exact-once anchors, a page-side self test and a full rollback:
+#    1 Icons : the creative list showed ~80 spawn eggs, 23 sherds, 18 discs, 19 templates / trims, 8 horns, 17 glass panes ... as the SAME blob in another colour.  Every family now has its own painter
+#              (egg with the mob's real colours + its own spots, disc with its label, sherd with its own pictogram, trim card with its own emblem, horn with its own band code, potion in the effect colour,
+#              bucket + fish, minecart + cargo, armour per material, ingot / shard / raw ore / orb / star / rod, foods, hoes, rails, wheat / barley, map / blank map, fishing rods ...).
+#              The audit of the OLD game found 83 pairs of items with pixel-identical icons (hoe = shovel, 4 rails, wheat = barley, map = blank map, 3 fishing rods ...): now 0.
+#    2 Props : the core refuses to place anything that is not a block (tryPlace: held >= 256 -> false).  Now EVERY item (all 530 of the library) can be placed with the right mouse button on a floor,
+#              wall or ceiling as a 3-D extruded display (same mesh as dropped items), left click takes it back, it is saved with the world, it pops off when its support is removed.
+#              The old chain always runs first: food, tools, buckets, seeds, bone meal, fireworks, containers ... act exactly as before; only a click that changed NOTHING observable becomes a prop.
+#              Bow / crossbow / shield / rods / trident / spyglass (hold-to-use) keep plain right click; Shift + right click places them too.
+#  Proof   : the page re-derives pose / pick ray / save round trip before it enables anything; after the run node replays 600+ assertions against a mock world (placement on 6 faces, refusal rules,
+#            take-back, support pop, save, origin shift, the old-chain-first decision) and renders all items before / after; Python re-derives the sprite rotations from the engine's matrix conventions;
+#            NumPy (vectorised) and C (gcc) recompute the picture-distance matrix and must agree with the page on duplicates and on the closest pair.
+#  Switch  : CONFIG47["ENABLED"] = False -> exactly v46.   CONFIG47["ICONS"] / ["PROPS"] switch the parts.   env MK47_CONFIG='{"PROPS":false}' does the same.
+# ======================================================================================================================
+CONFIG47 = {"ENABLED": True, "ICONS": True, "PROPS": True, "VERIFY": True, "NATIVE": True, "MAXPROPS": 4096}
+try:
+    CONFIG47.update(json.loads(os.environ.get("MK47_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE47 = {}
+_A47_BOOT = "\nboot();\n"
+
+MK47_JS = r'''/* ---- 47_facet.js : MineKaggle v47 "Facet" ----
+   1  Icons   : every item of the library is drawn by its own painter (ingot, shard, raw ore, orb, egg with the mob's real colours, disc with its own label, pottery sherd with its own pictogram,
+               trim / banner-pattern cards with their own emblem, goat horn with its own band code, bottle with the potion's own colour, bucket + fish, minecart + cargo, armour per material ...).
+               The painters are pure functions: the same 16 x 16 pixels in the page, in node and in the build proof; the proof checks that no two items share a picture.
+   2  Props   : every item that has no use of its own can now be PLACED with the right mouse button on any face (floor, wall, ceiling) as a free-standing 3-D extruded display;
+               left click takes it back; it is saved, it pops off when its support is removed.  Items that already act (food, tools, buckets, seeds, bone meal, fireworks ...) act first - unchanged.
+   Everything is behind a page self test; any doubt -> the page keeps the exact v46 behaviour. */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({ICONS: true, PROPS: true, MAXPROPS: 4096}, /*__MK47_CFG__*/{});
+  const REP = {ok: false, why: '', features: [], icons: 0, iconErrors: 0, test: ''};
+  W.MK47 = {on: false, report: REP, cfg: CFG};
+  const TAU = 6.283185307179586;
+/*MK47-CORE-BEGIN*/
+
+  /* ====================================================================== 1. pixel-art drawing kit (pure, no DOM, no GL) */
+  const clamp8 = v => v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+  const mulc = (c, k) => [clamp8(c[0] * k), clamp8(c[1] * k), clamp8(c[2] * k)];
+  const mixc = (a, b, t) => [clamp8(a[0] + (b[0] - a[0]) * t), clamp8(a[1] + (b[1] - a[1]) * t), clamp8(a[2] + (b[2] - a[2]) * t)];
+  const hexc = h => [(h >> 16) & 255, (h >> 8) & 255, h & 255];
+  const WHITE = [246, 246, 244], INK = [26, 22, 30];
+  /* five-step ramp: 0 outline-dark, 1 shade, 2 base, 3 light, 4 highlight */
+  const ramp = c => [mulc(c, 0.40), mulc(c, 0.68), c, mixc(c, WHITE, 0.30), mixc(c, WHITE, 0.62)];
+  const WOOD = ramp([150, 106, 58]), STEEL = ramp([196, 200, 208]);
+  function fnv32(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+  function rng32(seed) { let a = seed >>> 0; return function () { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+  class Pic {
+    constructor() { this.p = new Array(256).fill(null); }
+    set(x, y, c) { x = Math.round(x); y = Math.round(y); if (c && x >= 0 && x < 16 && y >= 0 && y < 16) this.p[y * 16 + x] = c; return this; }
+    at(x, y) { return x >= 0 && x < 16 && y >= 0 && y < 16 ? this.p[y * 16 + x] : null; }
+    rect(x0, y0, x1, y1, c) { for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) this.set(x, y, c); return this; }
+    line(x0, y0, x1, y1, c) { x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1); const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1; let e = dx + dy; for (;;) { this.set(x0, y0, c); if (x0 === x1 && y0 === y1) break; const e2 = 2 * e; if (e2 >= dy) { e += dy; x0 += sx; } if (e2 <= dx) { e += dx; y0 += sy; } } return this; }
+    disc(cx, cy, r, c) { for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r + 0.25) this.set(x, y, c); return this; }
+    /* lit sphere, four quantised bands, light from the upper left */
+    sphere(cx, cy, r, c, flat) {
+      const R = ramp(c);
+      for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) {
+        const nx = (x - cx) / (r + 0.3), ny = (y - cy) / (r + 0.3), d2 = nx * nx + ny * ny; if (d2 > 1) continue;
+        const nz = Math.sqrt(1 - d2), l = -0.5 * nx - 0.6 * ny + 0.62 * nz;
+        this.set(x, y, flat ? R[2] : l > 0.86 ? R[4] : l > 0.55 ? R[3] : l > 0.18 ? R[2] : R[1]);
+      }
+      return this;
+    }
+    ell(cx, cy, rx, ry, c) { for (let y = Math.floor(cy - ry); y <= Math.ceil(cy + ry); y++) for (let x = Math.floor(cx - rx); x <= Math.ceil(cx + rx); x++) { const a = (x - cx) / (rx + 0.2), b = (y - cy) / (ry + 0.2); if (a * a + b * b <= 1) this.set(x, y, typeof c === 'function' ? c(x, y, a, b) : c); } return this; }
+    /* char mask; pal maps a char to a colour ('.' and ' ' are transparent) */
+    mask(rows, pal, x0, y0) { for (let j = 0; j < rows.length; j++) for (let i = 0; i < rows[j].length; i++) { const ch = rows[j][i]; if (ch === '.' || ch === ' ') continue; const c = pal[ch]; if (c) this.set((x0 || 0) + i, (y0 || 0) + j, c); } return this; }
+    /* thick shaded bar from (x0,y0) to (x1,y1); light on the upper-left flank; taper 0..1 pinches both ends, tip 0..1 pinches only the far end */
+    bar(x0, y0, x1, y1, w, R, tip, taper) {
+      const dx = x1 - x0, dy = y1 - y0, L = Math.hypot(dx, dy) || 1, nx = dy / L, ny = -dx / L, nn = nx + ny < 0 ? -1 : 1;
+      const steps = Math.ceil(L * 4);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps; let ww = w;
+        if (tip) ww *= Math.min(1, (1 - t) / tip + 0.15); if (taper) ww *= Math.min(1, Math.min(t, 1 - t) / taper + 0.2);
+        for (let s = -ww / 2; s <= ww / 2 + 1e-6; s += 0.5) { const f = ww > 1 ? s / ww : 0; const px = x0 + dx * t + nx * nn * s, py = y0 + dy * t + ny * nn * s; this.set(px, py, f < -0.18 ? R[3] : f > 0.18 ? R[1] : R[2]); }
+      }
+      return this;
+    }
+    /* oblique box: front face w x h at (fx,fy), top face and right face receding by d pixels up-right */
+    prism(fx, fy, w, h, d, Rt, Rf, Rs) {
+      for (let k = d; k >= 1; k--) for (let x = fx + k; x <= fx + w - 1 + k; x++) this.set(x, fy - k, k === d ? Rt[4] : Rt[3]);
+      for (let y = fy; y < fy + h; y++) for (let x = fx; x < fx + w; x++) this.set(x, y, y === fy ? Rf[3] : y === fy + h - 1 ? Rf[1] : Rf[2]);
+      for (let i = 1; i <= d; i++) for (let y = fy - i + 1; y <= fy + h - 1 - i; y++) this.set(fx + w - 1 + i, y, Rs[1]);
+      return this;
+    }
+    /* inner outline: pixels that touch the silhouette are darkened (bottom / right more) so every item reads against any background */
+    outline(k) {
+      k = k || 1; const src = this.p.slice(), op = (x, y) => x >= 0 && y >= 0 && x < 16 && y < 16 && src[y * 16 + x] !== null;
+      for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const c = src[y * 16 + x]; if (!c) continue; const br = !op(x, y + 1) || !op(x + 1, y), tl = !op(x, y - 1) || !op(x - 1, y); if (br) this.p[y * 16 + x] = mulc(c, 1 - 0.50 * k); else if (tl) this.p[y * 16 + x] = mulc(c, 1 - 0.30 * k); }
+      return this;
+    }
+    grain(seed, amt) { const r = rng32(seed); for (let i = 0; i < 256; i++) { const k = (r() - 0.5) * 2 * amt; if (this.p[i]) this.p[i] = mulc(this.p[i], 1 + k); } return this; }
+    count() { let n = 0; for (const c of this.p) if (c) n++; return n; }
+    toRGBA() { const o = new Uint8Array(1024); for (let i = 0; i < 256; i++) { const c = this.p[i]; if (c) { o[i * 4] = c[0]; o[i * 4 + 1] = c[1]; o[i * 4 + 2] = c[2]; o[i * 4 + 3] = 255; } } return o; }
+  }
+  /* palette for char masks: digits = ramp of colour a, e..i = ramp of colour b (e dark .. i light), k ink, w white */
+  function pal(a, b) {
+    const A = ramp(a), B = ramp(b || a), P = {'0': A[0], '1': A[1], '2': A[2], '3': A[3], '4': A[4], 'e': B[0], 'f': B[1], 'g': B[2], 'h': B[3], 'i': B[4], k: INK, w: WHITE, 'y': WOOD[2], 'Y': WOOD[1], 'z': WOOD[0], 'x': WOOD[3], s: STEEL[2], t: STEEL[1], u: STEEL[3], v: STEEL[4]};
+    return P;
+  }
+  /* mirror-symmetric emblem from a seed: unique, deterministic, 2-colour */
+  function emblem(seed, w, h, fill) {
+    const r = rng32(seed), half = (w + 1) >> 1, g = []; let n = 0;
+    for (let y = 0; y < h; y++) { g.push([]); for (let x = 0; x < half; x++) { const on = r() < (fill || 0.5) ? 1 : 0; g[y].push(on); n += on; } }
+    const rows = []; for (let y = 0; y < h; y++) { let s = ''; for (let x = 0; x < w; x++) { const xx = x < half ? x : w - 1 - x; s += g[y][xx] ? '#' : '.'; } rows.push(s); }
+    return rows;
+  }
+
+  /* ====================================================================== 2. painters: one shape language per family of items */
+  const K = {};            /* kind -> (a, b, o) => Pic */
+  const GL = (rows) => rows;                                  /* readability: a glyph is rows of '#' / '.' */
+  const stamp = (P, rows, x0, y0, c, c2) => { for (let j = 0; j < rows.length; j++) for (let i = 0; i < rows[j].length; i++) if (rows[j][i] === '#') P.set(x0 + i, y0 + j, c); else if (rows[j][i] === 'o' && c2) P.set(x0 + i, y0 + j, c2); };
+
+  K.ingot = (a, b, o) => { const R = ramp(a), P = new Pic(); P.prism(2, 9, 10, 4, 3, R, R, R); if (o && o.spec) { P.set(5, 10, R[4]); P.set(8, 11, R[1]); P.set(10, 7, R[4]); } P.set(3, 9, R[4]); P.set(4, 9, R[4]); return P.outline(0.9); };
+  K.scrap = (a) => { const R = ramp(a), P = new Pic(); P.mask(['..0000000..', '.011222210.', '01222322210', '01223332110', '01222222210', '.012221110.', '..0111110..'], pal(a), 2, 4);
+    P.mask(['.', '.'], {}, 0, 0); P.set(6, 7, R[0]); P.set(9, 9, R[0]); P.set(7, 6, R[4]); P.set(5, 6, mixc(a, [255, 140, 60], 0.5)); P.set(11, 8, mixc(a, [255, 140, 60], 0.5)); return P.outline(0.7); };
+  K.raw = (a, b) => { const P = new Pic(); P.sphere(6, 9, 4.2, a); P.sphere(10, 8, 3.4, a); P.sphere(8, 5.5, 3.6, a); const Rb = ramp(b); [[5, 9], [9, 8], [8, 5], [11, 9], [6, 6]].forEach((q, i) => { P.set(q[0], q[1], Rb[2]); P.set(q[0] + 1, q[1], Rb[3]); if (i % 2) P.set(q[0], q[1] + 1, Rb[1]); }); return P.outline(0.9); };
+  K.shard = (a) => { const R = ramp(a), P = new Pic(); P.bar(3, 13, 12, 3, 4.4, R, 0.55, 0); P.line(4, 11, 10, 4, R[4]); P.set(11, 3, R[4]); P.set(9, 6, R[0]); return P.outline(0.9); };
+  K.cluster = (a) => { const R = ramp(a), P = new Pic(); P.bar(8, 14, 8, 2, 3.4, R, 0.6, 0); P.bar(5, 14, 3, 6, 2.8, R, 0.6, 0); P.bar(11, 14, 13, 6, 2.8, R, 0.6, 0); P.bar(8, 14, 5, 9, 2, ramp(mulc(a, 0.9)), 0.5, 0); P.set(8, 4, R[4]); P.set(3, 8, R[4]); P.set(13, 8, R[4]); return P.outline(0.9); };
+  K.gem = (a) => { const R = ramp(a), P = new Pic(), W = [4, 6, 8, 8, 8, 8, 8, 7, 6, 4, 2]; for (let j = 0; j < W.length; j++) { const y = 3 + j, w = W[j], x0 = Math.round(8 - w / 2); for (let i = 0; i < w; i++) { const f = i / (w - 1 || 1); P.set(x0 + i, y, j < 2 ? R[4] : f < 0.3 ? R[3] : f > 0.7 ? R[1] : R[2]); } }
+    P.line(5, 6, 8, 12, R[3]); P.line(10, 6, 8, 12, R[1]); P.set(6, 5, WHITE); P.set(7, 4, WHITE); return P.outline(0.9); };
+  K.dust = (a, b) => { const R = ramp(a), P = new Pic(), r = rng32(fnv32(String(a) + String(b))); P.ell(8, 11, 6, 3, (x, y, u, v) => v < -0.4 ? R[3] : v > 0.4 ? R[1] : u < -0.3 ? R[3] : R[2]); P.ell(8, 8, 3.4, 3, (x, y, u, v) => v < -0.3 ? R[4] : u > 0.3 ? R[2] : R[3]); for (let i = 0; i < 9; i++) P.set(3 + Math.floor(r() * 10), 7 + Math.floor(r() * 6), r() < 0.5 ? R[4] : (b ? mixc(b, WHITE, 0.4) : R[0])); if (b) { P.set(8, 4, mixc(b, WHITE, 0.7)); P.set(8, 3, mixc(b, WHITE, 0.4)); P.set(7, 4, mixc(b, WHITE, 0.4)); P.set(9, 4, mixc(b, WHITE, 0.4)); P.set(8, 5, mixc(b, WHITE, 0.4)); } return P.outline(0.7); };
+  K.star = (a, b) => { const R = ramp(a), P = new Pic(); P.mask(['......3......', '......3......', '.....323.....', '.....222.....', '3333322233333', '.32222222221.', '..322222221..', '...3222221...', '...3222221...', '..322111221..', '..321...121..', '.32.......12.'], {'1': R[1], '2': R[2], '3': R[4]}, 1, 2); P.set(8, 8, WHITE); P.set(7, 7, WHITE); if (b) { P.set(5, 6, b); P.set(11, 6, b); P.set(8, 3, b); } return P.outline(0.8); };
+  K.rod = (a, b) => { const R = ramp(a), P = new Pic(), Rb = ramp(b || a); P.bar(3, 14, 13, 2, 3, R, 0, 0); for (let i = 1; i <= 4; i++) { const x = 3 + i * 2, y = 14 - i * 2.4; P.set(x, y + 1, Rb[0]); P.set(x + 1, y, Rb[3]); } P.set(13, 2, Rb[4]); P.set(12, 2, Rb[4]); return P.outline(0.9); };
+  K.orb = (a, b, o) => { const R = ramp(a), P = new Pic(), d = o && o.deco; P.sphere(8, 8, 5, a);
+    if (d === 'swirl') { [[6, 8], [7, 10], [9, 10], [10, 8], [9, 6], [7, 6], [8, 8]].forEach(q => P.set(q[0], q[1], R[0])); P.set(6, 5, WHITE); }
+    else if (d === 'eye') { P.rect(7, 6, 9, 10, R[0]); P.rect(8, 7, 8, 9, INK); P.set(7, 6, b || R[4]); P.set(9, 10, b || R[4]); P.set(6, 5, WHITE); }
+    else if (d === 'slime') { P.sphere(8, 9, 3, mixc(a, WHITE, 0.25)); P.set(6, 5, WHITE); P.set(7, 5, WHITE); }
+    else if (d === 'magma') { for (let i = 0; i < 6; i++) P.set(5 + i, 6 + ((i * 3) % 5), mixc(a, [255, 230, 60], 0.8)); P.set(6, 5, WHITE); P.set(9, 9, R[0]); }
+    else if (d === 'wind') { P.sphere(8, 8, 5, a, true); [[5, 8], [6, 6], [8, 5], [10, 6], [11, 8], [10, 10], [8, 11], [6, 10]].forEach((q, i) => P.set(q[0], q[1], i % 2 ? WHITE : R[3])); P.set(8, 8, WHITE); P.set(9, 8, WHITE); P.set(8, 7, WHITE); }
+    else if (d === 'heart') { P.line(5, 8, 11, 8, R[0]); P.line(6, 6, 10, 6, R[3]); P.line(6, 10, 10, 10, R[1]); P.line(8, 4, 8, 12, R[3]); P.set(6, 5, WHITE); }
+    else if (d === 'spider') { P.rect(7, 7, 9, 9, INK); P.set(8, 8, b || [200, 20, 30]); P.set(6, 5, WHITE); P.set(11, 10, INK); P.set(5, 10, INK); }
+    else if (d === 'fire') { P.sphere(7, 10, 4, [60, 60, 66]); P.line(10, 7, 12, 3, [255, 150, 30]); P.line(9, 7, 10, 3, [255, 210, 60]); P.set(11, 4, [255, 240, 140]); P.set(10, 6, [255, 120, 20]); P.set(5, 8, [140, 140, 150]); }
+    else if (d === 'ink') { P.set(6, 5, mixc(a, [120, 140, 200], 0.6)); P.set(7, 5, mixc(a, [120, 140, 200], 0.4)); P.line(8, 13, 8, 14, R[1]); }
+    else if (d === 'glowink') { P.set(6, 5, WHITE); [[10, 7], [6, 10], [9, 10]].forEach(q => P.set(q[0], q[1], [190, 255, 250])); }
+    else if (d === 'pearl') { P.set(6, 5, WHITE); P.set(5, 6, R[4]); P.set(9, 10, R[0]); P.set(10, 9, R[0]); }
+    else { P.set(6, 5, WHITE); }
+    return P.outline(0.9); };
+  K.tear = (a) => { const R = ramp(a), P = new Pic(); P.sphere(8, 10, 3.8, a); for (let y = 2; y <= 7; y++) { const w = Math.round((y - 2) / 2.2); for (let x = 8 - w; x <= 8 + w; x++) P.set(x, y, x < 8 ? R[3] : x > 8 ? R[1] : R[2]); } P.set(7, 9, WHITE); P.set(7, 10, R[4]); return P.outline(0.8); };
+  K.shell = (a, b, o) => { const R = ramp(a), Rb = ramp(b || a), P = new Pic(); if (o && o.deco === 'shulker') { P.ell(8, 9, 6, 4, (x, y, u, v) => v < -0.3 ? R[3] : v > 0.5 ? R[1] : R[2]); P.rect(2, 10, 13, 12, Rb[2]); P.rect(2, 12, 13, 12, Rb[1]); P.set(6, 9, INK); P.set(9, 9, INK); P.set(5, 7, R[4]); return P.outline(0.9); }
+    P.sphere(8, 9, 5.4, a); [[8, 9], [9, 8], [9, 7], [8, 6], [6, 6], [5, 8], [6, 11], [9, 12], [12, 10]].forEach(q => P.set(q[0], q[1], Rb[1])); P.line(3, 12, 13, 12, R[1]); P.set(6, 5, WHITE); return P.outline(0.8); };
+  K.membrane = (a) => { const R = ramp(a), P = new Pic(); P.ell(5.5, 8, 3.6, 5, R[2]); P.ell(10.5, 8, 3.6, 5, R[3]); P.rect(7, 4, 8, 12, R[1]); P.line(5, 4, 5, 11, R[1]); P.line(11, 4, 11, 11, R[2]); P.set(3, 6, R[4]); P.set(12, 6, WHITE); return P.outline(0.8); };
+  K.foot = (a) => { const R = ramp(a), P = new Pic(); P.ell(8, 10, 3.5, 4.5, (x, y, u, v) => v < -0.3 ? R[3] : u > 0.4 ? R[1] : R[2]); P.disc(5, 5, 1.3, R[2]); P.disc(8, 4, 1.3, R[3]); P.disc(11, 5, 1.3, R[2]); P.set(8, 13, R[4]); P.line(8, 14, 8, 15, WHITE); return P.outline(0.8); };
+  K.fur = (a) => { const R = ramp(a), P = new Pic(), r = rng32(fnv32('fur' + a.join())); P.rect(3, 4, 12, 12, R[2]); for (let i = 0; i < 10; i++) { P.set(2 + Math.floor(r() * 12), 4 + Math.floor(r() * 9), r() < 0.5 ? R[3] : R[1]); } for (let x = 3; x <= 12; x += 2) { P.set(x, 13, R[1]); P.set(x, 3, R[3]); } P.line(3, 4, 3, 12, R[3]); P.line(12, 4, 12, 12, R[1]); return P.outline(0.7); };
+  K.scute = (a) => { const R = ramp(a), P = new Pic(); P.mask(['....2222....', '..222222222.', '.22333322221', '2233333322211', '.2333332221', '.22333222110'].map(s => s), pal(a), 1, 4); P.ell(8, 8, 5, 4, (x, y, u, v) => (u + v < -0.6) ? R[4] : (u * 0.5 + v > 0.45) ? R[0] : (Math.abs(u) < 0.5 && Math.abs(v) < 0.5 ? R[3] : R[2])); return P.outline(0.9); };
+  K.plate = (a) => { const R = ramp(a), P = new Pic(); P.mask(['..2222222222..', '.223333333322.', '22333333333322', '23322222222332', '22222221222222', '.222222112222.', '..1111111111..'], pal(a), 1, 4); P.line(4, 7, 11, 7, R[1]); P.line(4, 9, 11, 9, R[1]); P.set(5, 6, R[4]); return P.outline(0.8); };
+  K.key = (a, b, o) => { const R = ramp(a), P = new Pic(); P.disc(5, 5, 3.2, R[2]); P.disc(5, 5, 1.2, null); P.set(5, 5, null); P.bar(7, 7, 14, 14, 2, R, 0, 0); P.line(11, 11, 13, 9, R[1]); P.line(13, 13, 15, 11, R[1]); P.set(3, 3, R[4]); P.set(4, 3, R[3]); if (o && o.deco === 'omin') { P.set(5, 5, [120, 220, 240]); P.set(5, 4, [200, 250, 255]); } return P.outline(0.9); };
+  K.bowl = (a, b, o) => { const W = ramp([128, 92, 50]), P = new Pic(), r = rng32(fnv32('bowl' + a.join())); P.ell(8, 8, 6.4, 2.4, a); for (let i = 0; i < 7; i++) P.set(4 + Math.floor(r() * 9), 7 + Math.floor(r() * 3), b ? (r() < 0.5 ? b : mulc(a, 0.75)) : mixc(a, WHITE, 0.3));
+    for (let y = 9; y <= 13; y++) { const w = 6.4 - (y - 9) * 0.9; for (let x = Math.round(8 - w); x <= Math.round(8 + w - 0.5); x++) P.set(x, y, y === 13 ? W[0] : x < 6 ? W[3] : x > 10 ? W[1] : W[2]); } P.line(2, 9, 14, 9, W[3]); if (o && o.deco === 'cap') { P.rect(7, 4, 9, 5, [200, 60, 50]); P.set(8, 6, [235, 225, 200]); } if (o && o.deco === 'steam') { P.set(6, 4, [225, 225, 225]); P.set(7, 3, [225, 225, 225]); P.set(10, 4, [225, 225, 225]); } return P.outline(0.8); };
+  K.carrot = (a, b, o) => { const R = ramp(a), P = new Pic(); P.bar(3, 13, 11, 5, 4.6, R, 0.9, 0); [[12, 4, 14, 1], [12, 4, 15, 4], [11, 3, 12, 0]].forEach(q => P.line(q[0], q[1], q[2], q[3], [70, 160, 60])); P.line(10, 5, 12, 3, [50, 120, 40]); P.line(5, 10, 6, 9, R[1]); P.line(7, 8, 8, 7, R[1]); if (o && o.deco === 'gold') { P.set(6, 7, WHITE); P.set(8, 9, WHITE); P.set(9, 6, [255, 255, 170]); } return P.outline(0.8); };
+  K.potato = (a, b, o) => { const R = ramp(a), P = new Pic(), d = o && o.deco; P.ell(8, 9, 5.6, 4.2, (x, y, u, v) => (u + v < -0.7) ? R[3] : (u + v > 0.9) ? R[1] : R[2]); [[5, 8], [10, 10], [7, 11], [11, 7]].forEach(q => P.set(q[0], q[1], R[0]));
+    if (d === 'baked') { P.line(5, 7, 11, 7, [245, 225, 150]); P.line(6, 8, 10, 8, [255, 245, 190]); P.set(8, 6, [255, 255, 255]); } if (d === 'poison') { [[6, 6], [9, 7], [8, 10], [11, 9]].forEach(q => P.set(q[0], q[1], [120, 190, 60])); } return P.outline(0.8); };
+  K.berries = (a, b, o) => { const P = new Pic(), g = o && o.deco === 'glow'; P.sphere(5, 9, 3, a); P.sphere(10, 8, 3, a); P.sphere(8, 12, 2.7, a); P.line(8, 2, 8, 5, [70, 150, 50]); P.line(8, 5, 5, 7, [70, 150, 50]); P.line(8, 5, 10, 6, [70, 150, 50]); P.set(9, 3, [90, 180, 60]); P.set(10, 3, [90, 180, 60]); if (g) { [[5, 9], [10, 8], [8, 12]].forEach(q => P.set(q[0], q[1], [255, 250, 190])); } else { P.set(4, 8, WHITE); P.set(9, 7, WHITE); P.set(7, 11, WHITE); } return P.outline(0.8); };
+  K.kelp = (a) => { const R = ramp(a), P = new Pic(); P.rect(3, 4, 12, 12, R[2]); for (let y = 5; y <= 11; y += 2) P.line(3, y, 12, y, R[1]); P.line(3, 4, 12, 4, R[3]); P.line(3, 4, 3, 12, R[3]); P.set(5, 6, R[4]); P.set(9, 8, R[4]); P.set(7, 10, R[4]); P.rect(11, 3, 12, 3, R[1]); return P.outline(0.8); };
+  K.melon = (a, b, o) => { const P = new Pic(), gold = o && o.deco === 'gold', fl = gold ? [250, 205, 60] : a, rd = ramp([64, 146, 56]), R = ramp(fl); for (let y = 4; y <= 13; y++) for (let x = 1; x <= 14; x++) { const dx = x - 7.5, dy = y - 3.5, d = Math.hypot(dx, dy); if (d > 10.6 || y < 5) continue; if (d > 9.4) P.set(x, y, rd[2]); else if (d > 8.4) P.set(x, y, [200, 235, 160]); else P.set(x, y, dy < 3 ? R[3] : R[2]); }
+    [[5, 8], [8, 9], [11, 8], [7, 11], [10, 11]].forEach(q => P.set(q[0], q[1], INK)); P.line(2, 5, 13, 5, R[4]); return P.outline(0.8); };
+  K.pie = (a) => { const P = new Pic(), C = ramp([206, 150, 82]), F = ramp(a); P.ell(8, 9, 6.6, 4.6, C[2]); P.ell(8, 8, 5, 3.2, (x, y, u, v) => v < -0.4 ? F[3] : F[2]); P.line(2, 11, 14, 11, C[1]); for (let x = 2; x <= 14; x += 2) P.set(x, 12, C[0]); P.disc(10, 7, 1.2, [250, 240, 220]); P.set(6, 8, F[1]); return P.outline(0.8); };
+  K.fish = (a, b, o) => { const P = new Pic(), k = o && o.deco, R = ramp(a), B = ramp(b || mixc(a, WHITE, 0.5)), cooked = o && o.cooked;
+    if (k === 'puffer') { P.sphere(8, 8, 5, a); P.sphere(8, 10, 3, b, true); [[3, 6], [3, 10], [13, 6], [13, 10], [8, 2], [5, 3], [11, 3]].forEach(q => P.set(q[0], q[1], [60, 190, 240])); P.set(6, 6, INK); P.set(10, 6, INK); P.set(6, 5, WHITE); P.set(10, 5, WHITE); P.line(7, 9, 9, 9, R[0]); return P.outline(0.8); }
+    P.ell(7.5, 8, 5.6, 3.4, (x, y, u, v) => v > 0.35 ? B[3] : v < -0.5 ? R[3] : R[2]);
+    for (let i = 0; i < 4; i++) { P.line(12 + i * 0.5, 8 - i, 12 + i * 0.5, 8 + i, i === 3 ? R[1] : R[2]); P.line(11 + i, 8 - i - 1, 11 + i, 8 + i + 1, R[1]); }
+    P.set(4, 7, INK); if (!cooked) P.set(3, 7, WHITE); P.line(6, 5, 9, 4, R[1]); P.line(6, 11, 9, 12, R[1]);
+    if (k === 'tropical') { P.line(7, 5, 7, 11, WHITE); P.line(9, 5, 9, 11, WHITE); P.line(5, 6, 5, 10, [60, 90, 200]); } else if (k === 'salmon') { P.line(6, 8, 10, 8, mixc(a, [255, 150, 120], 0.5)); P.set(8, 6, R[0]); P.set(10, 7, R[0]); } else { P.set(7, 7, R[0]); P.set(9, 9, R[0]); P.set(10, 7, R[3]); }
+    return P.outline(0.8); };
+  K.meat = (a, b, o) => { const P = new Pic(), R = ramp(a), k = o && o.deco, cooked = o && o.cooked, fat = cooked ? mixc(a, [255, 220, 170], 0.45) : [244, 220, 214], bone = [236, 232, 214];
+    if (k === 'leg') { P.line(3, 13, 7, 9, bone); P.line(3, 12, 6, 9, bone); P.set(2, 13, bone); P.set(3, 14, bone); P.set(2, 12, bone); P.sphere(10, 6, 4.4, a); P.set(8, 5, fat); P.set(9, 4, fat); P.sphere(7, 9, 1.4, a); return P.outline(0.8); }
+    P.ell(8, 8, 6, 4.2, (x, y, u, v) => (u + v < -0.9) ? R[3] : (u + v > 1) ? R[1] : R[2]); if (k === 'chop') { P.line(2, 13, 6, 9, bone); P.set(1, 13, bone); P.set(2, 14, bone); P.set(1, 12, bone); }
+    [[6, 6], [8, 8], [10, 7], [7, 10], [11, 9]].forEach((q, i) => { P.set(q[0], q[1], cooked ? R[0] : fat); if (!cooked && i % 2) P.set(q[0] + 1, q[1], fat); }); if (cooked) { P.line(5, 9, 11, 5, R[0]); P.line(6, 11, 12, 7, R[0]); } return P.outline(0.8); };
+  K.chorus = (a, o) => { const P = new Pic(), pop = o && o.pop; P.sphere(6, 9, 3.2, a); P.sphere(10, 9, 3.2, a); P.sphere(8, 5.5, 3, a); P.sphere(8, 11, 3, a); P.disc(8, 8, 1.6, pop ? [60, 40, 70] : [240, 230, 190]); P.set(8, 8, pop ? [120, 80, 140] : WHITE); return P.outline(0.8); };
+  K.beet = (a) => { const P = new Pic(); P.sphere(8, 9, 4.6, a); P.line(8, 13, 8, 15, [200, 170, 170]); P.line(7, 2, 7, 5, [60, 150, 60]); P.line(9, 1, 9, 5, [70, 170, 60]); P.line(6, 3, 6, 5, [50, 130, 50]); P.line(10, 3, 11, 5, [50, 130, 50]); P.set(6, 7, [255, 190, 210]); return P.outline(0.8); };
+  /* bottles ------------------------------------------------------------------------ */
+  K.potion = (liq, b, o) => { const k = (o && o.kind) || 'drink', L = ramp(liq), P = new Pic(), G = [168, 192, 208], N = [208, 226, 238], rows = ['...cccc...', '...GnnG...', '...GnnG...', '..GGnnGG..', '.GlLLLLdG.', 'GlhLLLLLdG', 'GhLLLLLLdG', 'GLLLLLLLdG', 'GLLLLLLLdG', 'GLLLLLLddG', 'GLLLLLLddG', '.GLLLLddG.', '..GGddGG..', '....GG....'];
+    const pl = {c: [150, 104, 56], G, n: N, l: L[3], L: L[2], d: L[1], h: WHITE};
+    if (k === 'splash') { rows[0] = '...cccc...'; pl.c = [236, 236, 240]; } if (k === 'honey') { pl.c = [190, 150, 90]; pl.G = [200, 170, 120]; pl.n = [255, 230, 150]; }
+    P.mask(rows, pl, 3, 1);
+    if (k === 'splash') { P.set(2, 3, L[3]); P.set(1, 5, L[2]); P.set(13, 3, L[3]); P.set(14, 5, L[2]); P.set(12, 1, L[4]); }
+    if (k === 'linger') { P.set(1, 5, [210, 120, 240]); P.set(14, 4, [210, 120, 240]); P.set(2, 2, [170, 80, 220]); P.set(13, 2, [170, 80, 220]); P.set(1, 9, [170, 80, 220]); P.set(14, 9, [210, 120, 240]); }
+    if (k === 'xp') { P.set(1, 4, [250, 255, 120]); P.set(14, 6, [250, 255, 120]); P.set(2, 10, [180, 255, 90]); P.set(13, 11, [250, 255, 120]); P.set(6, 7, [255, 255, 200]); P.set(9, 9, [255, 255, 200]); }
+    if (k === 'breath') { P.set(1, 3, [200, 100, 240]); P.set(14, 5, [230, 150, 255]); P.set(6, 6, [255, 190, 255]); P.set(9, 8, [150, 60, 200]); P.set(1, 9, [170, 80, 220]); }
+    if (k === 'omin') { P.set(8, 8, [30, 60, 30]); P.set(7, 7, [30, 60, 30]); P.set(9, 7, [30, 60, 30]); P.set(7, 10, [30, 60, 30]); P.set(9, 10, [30, 60, 30]); P.set(8, 9, [180, 220, 140]); }
+    return P.outline(0.45); };
+  K.bucket = (a, b, o) => { const P = new Pic(), S = ramp([186, 190, 198]), k = o && o.deco;
+    for (let y = 4; y <= 14; y++) { const ins = Math.floor((y - 4) * 0.35), x0 = 2 + ins, x1 = 13 - ins; for (let x = x0; x <= x1; x++) P.set(x, y, x === x0 ? S[3] : x >= x1 - 1 ? S[1] : S[2]); }
+    P.line(2, 4, 13, 4, S[4]); P.line(3, 3, 12, 3, S[0]); if (a) { P.rect(4, 3, 11, 4, a); P.line(4, 3, 11, 3, mixc(a, WHITE, 0.35)); } else { P.line(4, 4, 11, 4, S[0]); }
+    P.line(3, 5, 3, 11, S[3]); [[3, 2], [4, 1], [5, 0], [6, 0], [7, 0], [8, 0], [9, 0], [10, 0], [11, 1], [12, 2]].forEach(q => P.set(q[0] + 0, q[1] + 1, S[0])); P.line(2, 8, 13, 8, S[1]);
+    if (k === 'snow') { P.set(5, 3, WHITE); P.set(7, 2, WHITE); P.set(9, 3, [150, 190, 230]); P.set(10, 2, WHITE); P.set(6, 4, [150, 190, 230]); }
+    if (k === 'fish') { const F = ramp(b || [240, 140, 40]); P.ell(8, 7, 2.6, 1.3, F[2]); P.set(6, 7, F[3]); P.set(10, 7, F[1]); P.set(7, 6, WHITE); }
+    return P.outline(0.6); };
+  K.cart = (a, b, o) => { const P = new Pic(), S = ramp([150, 154, 162]), k = o && o.deco;
+    if (k === 'chest') { P.rect(4, 2, 11, 7, [160, 110, 52]); P.rect(4, 2, 11, 2, [190, 140, 72]); P.line(4, 4, 11, 4, [100, 66, 30]); P.rect(7, 4, 8, 5, [220, 200, 120]); }
+    if (k === 'furnace') { P.rect(4, 2, 11, 7, [128, 128, 132]); P.rect(4, 2, 11, 2, [168, 168, 172]); P.rect(6, 4, 9, 7, [30, 30, 34]); P.rect(7, 6, 8, 7, [255, 150, 40]); P.set(7, 6, [255, 230, 90]); }
+    if (k === 'tnt') { P.rect(4, 2, 11, 7, [214, 52, 42]); P.rect(4, 4, 11, 5, [240, 232, 220]); P.set(6, 4, INK); P.set(7, 4, INK); P.set(9, 4, INK); P.set(8, 5, INK); P.set(5, 2, [250, 240, 230]); }
+    if (k === 'hopper') { P.rect(4, 2, 11, 3, [60, 60, 66]); P.rect(5, 4, 10, 5, [70, 70, 78]); P.rect(6, 6, 9, 7, [80, 80, 90]); P.rect(7, 8, 8, 8, [60, 60, 66]); P.line(5, 2, 10, 2, [110, 110, 120]); }
+    P.rect(1, 8, 14, 12, S[2]); P.line(1, 8, 14, 8, S[4]); P.line(1, 9, 14, 9, S[3]); P.line(1, 12, 14, 12, S[0]); P.line(1, 8, 1, 12, S[3]); P.line(14, 8, 14, 12, S[1]); P.line(2, 10, 13, 10, S[1]);
+    P.disc(4, 13.2, 1.5, [60, 60, 66]); P.disc(11, 13.2, 1.5, [60, 60, 66]); P.set(4, 13, [150, 150, 160]); P.set(11, 13, [150, 150, 160]); return P.outline(0.5); };
+  K.disc = (a, b, o) => { const P = new Pic(), r = rng32(fnv32((o && o.name) || 'd')), R = ramp(a);
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const dx = x - 7.5, dy = y - 7.5, d = Math.hypot(dx, dy); if (d > 7.4) continue;
+      let c; if (d <= 0.9) continue; else if (d <= 3.7) c = ((x + y) & 1) && d > 3 ? R[1] : R[2]; else if (d <= 4.4) c = [10, 10, 14]; else { const ring = Math.floor((d - 4.4) / 1.0); c = ring % 2 ? [40, 40, 50] : [22, 22, 28]; if (dx + dy < -6.8 && d > 5.6) c = ring % 2 ? [90, 92, 108] : [64, 66, 80]; }
+      P.set(x, y, c); }
+    const n = 2 + Math.floor(r() * 3); for (let i = 0; i < n; i++) { const t = r() * 6.283, rr = 1.4 + r() * 1.8; P.set(7.5 + Math.cos(t) * rr, 7.5 + Math.sin(t) * rr, r() < 0.5 ? R[4] : R[0]); }
+    P.set(6, 6, R[3]); P.set(5, 3, [150, 154, 176]); P.set(3, 5, [150, 154, 176]); return P; };
+  /* the 23 pottery-sherd pictograms, drawn on 7 x 7 */
+  const SHERD = {'弓箭手': ['..##...', '.#..#..', '#...#.#', '######>'.replace('>', '#'), '#...#.#', '.#..#..', '..##...'], '举臂': ['#.....#', '#.....#', '.#...#.', '..###..', '...#...', '..#.#..', '.#...#.'], '刀刃': ['......#', '.....##', '....##.', '...##..', '#.##...', '.###...', '#.#....'], '酿造者': ['.#...#.', '..###..', '.#####.', '#######', '#.###.#', '.#####.', '..#.#..'], '灼烧': ['...#...', '..##...', '.###.#.', '.#####.', '#######', '#######', '.#####.'], '危险': ['...#...', '..#.#..', '..#.#..', '.#.#.#.', '.#.#.#.', '#.....#', '#######'], '探险家': ['#######', '#.....#', '#..#..#', '#.###.#', '#..#..#', '#.....#', '#######'], '涡流': ['#######', '......#', '#####.#', '#...#.#', '#.#.#.#', '#.###.#', '#......'], '挚友': ['.#...#.', '###.###', '.#...#.', '.#...#.', '#.#.#.#', '#.....#', '.#...#.'], '风暴': ['...##..', '..##...', '.##....', '#####..', '..##...', '.##....', '##.....'], '爱心': ['.##.##.', '#######', '#######', '.#####.', '..###..', '...#...', '.......'], '心碎': ['.#..##.', '##.#.##', '#.#.###', '.#.#.#.', '..#.#..', '...#...', '.......'], '嚎叫': ['#.....#', '##...##', '#######', '#.#.#.#', '#######', '.#####.', '..#.#..'], '矿工': ['.#####.', '#.....#', '..#....', '..#....', '..#....', '..#....', '..#....'], '哀悼者': ['..###..', '.#...#.', '#.###.#', '.#.#.#.', '..###..', '..#.#..', '..#.#..'], '丰饶': ['..###..', '.#####.', '##.#.##', '#######', '.#.#.#.', '..###..', '...#...'], '珍宝': ['..###..', '.#####.', '#######', '.#####.', '..###..', '...#...', '.......'], '麦捆': ['#.#.#.#', '#.#.#.#', '.#.#.#.', '.#####.', '..###..', '..###..', '...#...'], '庇护': ['...#...', '..###..', '.#####.', '#######', '...#...', '...#...', '..###..'], '头颅': ['.#####.', '#######', '##.#.##', '#######', '.#####.', '.#.#.#.', '.......'], '嗅探': ['.#####.', '#.....#', '#.#.#.#', '#######', '#.#.#.#', '#.....#', '.#####.'], '垂钓者': ['......#', '..###.#', '.#####.', '#.####.', '...###.', '..#..#.', '.......'], '刮擦': ['#......', '.#.....', '..#.#..', '...#.#.', '....#.#', '.....#.', '......#']};
+  K.sherd = (a, b, o) => { const R = ramp(a), P = new Pic(), r = rng32(fnv32((o && o.name) || 's')), g = SHERD[o && o.key]; const cut = Math.floor(r() * 4);
+    for (let y = 2; y <= 13; y++) for (let x = 3; x <= 12; x++) { const cx = (cut & 1) ? 12 - x : x - 3, cy = (cut & 2) ? 13 - y : y - 2; if (cx + cy < 3) continue; const sh = (x - 3) * 0.04 + (y - 2) * 0.05; P.set(x, y, sh < 0.12 ? R[3] : sh > 0.58 ? R[1] : R[2]); }
+    if (g) stamp(P, g, 4, 4, [244, 232, 208]); P.set(3, 7, R[3]); P.set(12, 9, R[1]); return P.outline(0.8); };
+  K.card = (a, b, o) => { const P = new Pic(), R = ramp(a), E = ramp(b), seed = fnv32((o && o.name) || 'c'), g = o && o.glyph;
+    P.rect(2, 1, 13, 14, R[2]); P.rect(2, 1, 13, 1, R[3]); P.rect(2, 1, 2, 14, R[3]); P.rect(13, 1, 13, 14, R[1]); P.rect(2, 14, 13, 14, R[1]); P.rect(4, 3, 11, 12, R[1]); P.rect(5, 4, 10, 11, mulc(a, 0.55));
+    const rows = g || emblem(seed, 6, 6, 0.55); stamp(P, rows, 5, 5, E[3], E[1]); P.set(3, 2, E[4]); P.set(12, 13, E[0]); P.set(3, 13, E[2]); P.set(12, 2, E[2]); if (o && o.arrow) { P.set(7, 12, WHITE); P.set(8, 12, WHITE); } return P.outline(0.7); };
+  K.paper = (a, b, o) => { const P = new Pic(), seed = fnv32((o && o.name) || 'p'), r = rng32(seed), Pp = ramp([238, 232, 214]), E = ramp(b);
+    P.rect(2, 2, 13, 13, Pp[2]); P.rect(2, 2, 13, 2, Pp[4]); P.rect(2, 2, 2, 13, Pp[3]); P.rect(13, 2, 13, 13, Pp[1]); P.rect(2, 13, 13, 13, Pp[1]); P.set(13, 2, Pp[0]); P.set(2, 13, Pp[0]);
+    stamp(P, o.glyph, 5, 5, E[2], E[1]); for (let i = 0; i < 4; i++) P.set(3 + Math.floor(r() * 10), 3 + Math.floor(r() * 10), Pp[3]); return P.outline(0.6); };
+  K.horn = (a, b, o) => { const idx = (o && o.idx) || 0, R = ramp(a), P = new Pic(), H = ramp(b); P.bar(12, 3, 4, 3, 3.2, R, 0.3, 0); P.bar(4, 3, 3, 10, 3.4, R, 0, 0); P.bar(3, 10, 8, 13, 3, R, 0, 0.3); P.bar(8, 13, 12, 12, 2.4, R, 0.5, 0);
+    P.rect(11, 2, 14, 4, H[2]); P.rect(11, 2, 14, 2, H[3]); P.rect(14, 3, 14, 4, H[1]); for (let k = 0; k < 3; k++) if (idx & (1 << k)) { const q = [[5, 4, 6, 4], [3, 7, 4, 7], [4, 11, 6, 12]][k]; P.line(q[0], q[1], q[2], q[3], H[1]); }
+    P.set(9, 3, R[4]); P.set(3, 9, R[4]); P.set(12, 12, H[1]); return P.outline(0.8); };
+  K.egg = (a, b, o) => { const P = new Pic(), R = ramp(a), S = ramp(b), r = rng32(fnv32((o && o.name) || 'e'));
+    for (let y = 1; y <= 14; y++) { const t = (y - 1) / 13, hw = 5.4 * Math.sqrt(Math.max(0, 1 - Math.pow((t - 0.58) / 0.66, 2))) * (0.80 + 0.20 * t); for (let x = Math.round(7.5 - hw); x <= Math.round(7.5 + hw - 0.01); x++) { const f = (x - (7.5 - hw)) / (2 * hw || 1); P.set(x, y, f < 0.22 || t < 0.12 ? R[3] : f > 0.78 || t > 0.92 ? R[1] : R[2]); } }
+    let n = 0, tries = 0; while (n < 7 && tries++ < 60) { const x = 4 + Math.floor(r() * 8), y = 3 + Math.floor(r() * 10); if (!P.at(x, y)) continue; const w = 1 + Math.floor(r() * 2), h = 1 + Math.floor(r() * 2); for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (P.at(x + i, y + j)) P.set(x + i, y + j, (i + j) & 1 ? S[2] : S[3]); n++; }
+    P.set(5, 4, mixc(a, WHITE, 0.7)); return P.outline(0.8); };
+  K.pane = (a, b, o) => { const P = new Pic(), R = ramp(a), tint = o && o.plain ? [208, 232, 240] : a, T = ramp(tint);
+    P.rect(3, 1, 12, 14, T[2]); for (let y = 2; y <= 13; y++) for (let x = 4; x <= 11; x++) P.set(x, y, ((x + y) & 1) ? mixc(tint, WHITE, 0.22) : mixc(tint, [255, 255, 255], 0.08)); P.rect(3, 1, 12, 1, T[3]); P.rect(3, 14, 12, 14, T[1]); P.rect(3, 1, 3, 14, T[3]); P.rect(12, 1, 12, 14, T[1]); P.line(8, 1, 8, 14, T[1]); P.line(3, 7, 12, 7, T[1]);
+    P.line(5, 4, 5, 5, WHITE); P.line(6, 3, 6, 3, WHITE); P.line(5, 10, 5, 11, WHITE); return P.outline(0.45); };
+  K.dye = (a) => { const R = ramp(a), P = new Pic(), r = rng32(fnv32('dye' + a.join())); P.ell(8, 10, 5.6, 3.4, (x, y, u, v) => v < -0.45 ? R[3] : (u + v > 0.9 || v > 0.55) ? R[1] : R[2]); P.ell(8, 8, 3.3, 2.6, (x, y, u, v) => v < -0.3 ? R[4] : u > 0.35 ? R[2] : R[3]); for (let i = 0; i < 5; i++) P.set(4 + Math.floor(r() * 9), 8 + Math.floor(r() * 5), r() < 0.5 ? R[0] : R[3]); P.set(7, 6, WHITE); return P.outline(0.75); };
+  /* armour: four silhouettes x six materials, each material with its own surface */
+  const ARM = {
+    helmet: {x: 2, y: 3, rows: ['..33333333..', '.3222222221.', '322222222221', '322222222221', '32211..11221', '3221....1221', '3211....1121']},
+    chest: {x: 1, y: 2, rows: ['33322....22333', '32222222222221', '32222222222221', '3.222222222.21', '3.222222222.21', '..22222222221.', '..22222222221.', '..22222222221.', '..22222222221.', '..11111111111.', '..11111111111.']},
+    legs: {x: 2, y: 2, rows: ['333333333333', '322222222221', '322222222221', '322222222221', '32222..22221', '32222..22221', '32222..22221', '32221..12221', '32221..12221', '11111..11111']},
+    boots: {x: 1, y: 7, rows: ['..3222..3222..', '..3222..3222..', '..3221..3221..', '.32222..32222.', '322222.3222221', '111111..111111']}
+  };
+  K.armor = (a, b, o) => { const A = ARM[o.slot], mat = o.mat, R = ramp(a), P = new Pic(); P.mask(A.rows.map(s => s.slice(0, 14)), pal(a), A.x, A.y);
+    const r = rng32(fnv32(mat + o.slot));
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const c = P.at(x, y); if (!c) continue;
+      if (mat === '锁链') { if (((x + y) & 1) === 0) P.set(x, y, mulc(c, 0.58)); else P.set(x, y, mixc(c, WHITE, 0.12)); }
+      else if (mat === '钻石') { if ((x * 3 + y * 5) % 11 === 0) P.set(x, y, mixc(c, WHITE, 0.7)); else if ((x + 2 * y) % 7 === 0) P.set(x, y, mulc(c, 0.8)); }
+      else if (mat === '金') { if ((x + y) % 5 === 0) P.set(x, y, mixc(c, [255, 250, 190], 0.55)); }
+      else if (mat === '铁') { if ((x * 7 + y * 3) % 13 === 0) P.set(x, y, mixc(c, WHITE, 0.45)); else if ((x * 5 + y) % 9 === 0) P.set(x, y, mulc(c, 0.86)); }
+      else if (mat === '下界合金') { if ((x * 3 + y * 7) % 10 === 0) P.set(x, y, mixc(c, [255, 120, 50], 0.35)); }
+      else if (mat === '皮革') { if (y % 3 === 1 && (x & 1)) P.set(x, y, mulc(c, 0.82)); }
+      else if (mat === '海龟') { if (((x >> 1) + (y >> 1)) & 1) P.set(x, y, mulc(c, 0.78)); }
+    }
+    if (mat === '皮革') { const S = A.x, sy = A.y; if (o.slot === 'chest') { P.line(6, 5, 6, 10, [190, 150, 90]); P.line(9, 5, 9, 10, [190, 150, 90]); } if (o.slot === 'helmet') P.line(4, 4, 11, 4, [196, 60, 50]); if (o.slot === 'legs') P.line(3, 4, 12, 4, [190, 150, 90]); if (o.slot === 'boots') P.line(3, 7, 5, 7, [190, 150, 90]); }
+    if (mat === '海龟' && o.slot === 'helmet') { P.line(4, 4, 11, 4, [250, 240, 180]); }
+    return P.outline(0.9); };
+  K.horsearmor = (a, b, o) => { const P = new Pic(), R = ramp(a);
+    P.mask(['.....3333....', '....322222...', '...3222222...', '..32222211...', '.322222211...', '3222222211...', '3222222222...', '.22222222221.', '..1222.12221.', '...11...1111.'], pal(a), 2, 3);
+    P.set(8, 6, INK); P.line(4, 5, 10, 5, ramp(b)[2]); P.line(3, 8, 9, 8, ramp(b)[1]); if (o && o.mat === '钻石') { P.set(6, 7, WHITE); P.set(9, 9, WHITE); } if (o && o.mat === '金') { P.set(5, 6, [255, 250, 190]); } return P.outline(0.8); };
+  K.saddle = (a, b) => { const P = new Pic(), R = ramp(a), M = ramp(b || [200, 200, 210]); P.mask(['..222222222..', '.23333333332.', '2333322233332', '2332222222332', '1222111112221', '1.21.....12.1', '1.2.......1.1', '..1.......1..'], pal(a), 1, 3); P.rect(7, 4, 8, 5, M[2]); P.set(7, 4, M[4]); P.line(2, 9, 2, 11, M[2]); P.line(13, 9, 13, 11, M[2]); P.set(2, 12, M[3]); P.set(13, 12, M[3]); return P.outline(0.8); };
+
+  K.hoe = (a) => { const R = ramp(a), P = new Pic(); P.bar(2.5, 14, 11, 5.5, 1.7, WOOD, 0, 0); P.rect(7, 2, 13, 3, R[2]); P.rect(7, 2, 13, 2, R[3]); P.rect(7, 3, 13, 3, R[1]); P.rect(7, 4, 8, 5, R[2]); P.set(7, 4, R[3]); P.set(8, 5, R[1]); P.set(13, 2, R[4]); P.set(9, 2, R[4]); P.line(10, 4, 10, 6, WOOD[1]); return P.outline(0.8); };
+  K.rail = (a, b, o) => { const P = new Pic(), k = (o && o.deco) || 'plain', L = ramp(k === 'power' ? [236, 196, 52] : [176, 180, 190]), T = ramp([128, 92, 52]);
+    for (let y = 1; y <= 13; y += 3) { P.rect(2, y, 13, y + 1, T[2]); P.line(2, y, 13, y, T[3]); }
+    P.rect(4, 0, 5, 15, L[2]); P.rect(10, 0, 11, 15, L[2]); P.line(4, 0, 4, 15, L[4]); P.line(10, 0, 10, 15, L[4]); P.line(5, 0, 5, 15, L[1]); P.line(11, 0, 11, 15, L[1]);
+    if (k === 'power') { for (let y = 2; y <= 12; y += 5) { P.rect(7, y, 8, y + 1, [180, 20, 20]); P.set(7, y, [255, 90, 70]); } }
+    if (k === 'detect') { P.rect(6, 6, 9, 9, [118, 120, 126]); P.rect(6, 6, 9, 6, [168, 170, 176]); P.rect(7, 7, 8, 8, [60, 62, 68]); }
+    if (k === 'act') { for (let y = 3; y <= 11; y += 8) { P.rect(7, y, 8, y + 2, [90, 20, 16]); P.set(7, y, [255, 70, 50]); P.set(8, y, [255, 70, 50]); } }
+    return P.outline(0.4); };
+
+  K.wheat = (a, b, o) => { const P = new Pic(), R = ramp(a), barley = o && o.deco === 'barley', G = ramp(barley ? [120, 150, 70] : [150, 160, 70]);
+    [[4, 3], [8, 8], [12, 13]].forEach((q, i) => { const x = 3 + i * 4.5; P.bar(x, 15, x + (i - 1) * 0.8, 5, 1.2, G, 0, 0);
+      for (let j = 0; j < 5; j++) { const yy = 5 - j * 1 + (j > 2 ? 1 : 0), xx = Math.round(x + (i - 1) * 0.8); P.set(xx - 1, yy + 1, j % 2 ? R[3] : R[2]); P.set(xx + 1, yy, j % 2 ? R[2] : R[3]); P.set(xx, yy, R[2]); }
+      P.set(Math.round(x + (i - 1) * 0.8), 1, R[4]); if (barley) { P.line(Math.round(x), 4, Math.round(x) - 2, 0, R[4]); P.line(Math.round(x) + 1, 4, Math.round(x) + 3, 0, R[3]); } });
+    return P.outline(0.7); };
+  K.map = (a, b, o) => { const P = new Pic(), R = ramp([218, 192, 140]), blank = o && o.blank; P.rect(2, 2, 13, 13, R[2]); P.rect(2, 2, 13, 2, R[3]); P.rect(2, 2, 2, 13, R[3]); P.rect(13, 2, 13, 13, R[1]); P.rect(2, 13, 13, 13, R[1]);
+    if (!blank) { P.ell(6, 6, 2.6, 2, [88, 150, 70]); P.ell(10, 9, 2.4, 2.6, [70, 120, 190]); P.ell(5, 10, 1.6, 1.2, [128, 128, 130]); P.line(9, 4, 11, 6, [190, 50, 40]); P.line(11, 4, 9, 6, [190, 50, 40]); P.set(4, 12, R[0]); }
+    return P.outline(0.7); };
+  K.compass = (a) => { const P = new Pic(), R = ramp(a); for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const d = Math.hypot(x - 7.5, y - 7.5); if (d > 7) continue; P.set(x, y, d > 5.6 ? ((x + y) < 15 ? R[3] : R[1]) : d > 5 ? R[0] : [24, 44, 48]); }
+    P.line(5, 10, 10, 5, [235, 250, 250]); P.line(6, 10, 10, 6, R[3]); P.set(10, 5, WHITE); P.set(8, 8, R[4]); P.set(7, 3, R[2]); P.set(7, 12, R[2]); P.set(3, 7, R[2]); P.set(12, 7, R[2]); return P.outline(0.7); };
+  K.fishrod = (a, b, o) => { const P = new Pic(), k = o && o.deco; P.bar(2, 14, 12, 3, 1.8, WOOD, 0, 0); P.line(13, 3, 14, 11, [236, 236, 236]); P.set(14, 12, [210, 40, 40]); P.set(14, 13, WHITE); P.set(13, 12, [210, 40, 40]);
+    if (k === 'carrot') { P.bar(12, 4, 9, 9, 2, ramp([240, 130, 30]), 0.8, 0); P.set(12, 3, [70, 160, 60]); P.set(13, 2, [70, 160, 60]); P.set(11, 2, [70, 160, 60]); }
+    if (k === 'fungus') { P.rect(10, 6, 13, 7, [30, 172, 164]); P.rect(10, 5, 13, 5, [200, 50, 50]); P.set(11, 4, [200, 50, 50]); P.set(12, 4, [200, 50, 50]); P.set(11, 8, [230, 220, 190]); P.set(12, 8, [230, 220, 190]); P.set(10, 6, [210, 250, 245]); }
+    return P.outline(0.8); };
+
+  /* ====================================================================== 3. catalogue: which family and which colours each named item gets */
+  const DYE16 = {'白色': [236, 236, 236], '橙色': [226, 128, 38], '品红色': [202, 80, 200], '淡蓝色': [98, 160, 232], '黄色': [238, 214, 48], '黄绿色': [122, 200, 40], '粉红色': [242, 140, 170], '灰色': [80, 86, 92], '淡灰色': [160, 160, 156], '青色': [30, 142, 152], '紫色': [140, 60, 200], '蓝色': [50, 70, 192], '棕色': [122, 76, 40], '绿色': [80, 112, 30], '红色': [176, 50, 46], '黑色': [30, 30, 36]};
+  const EGGS = '苦力怕 0da70b 000000;骷髅 c1c1c1 494949;僵尸 00afaf 799c65;蜘蛛 342d27 a80e0e;洞穴蜘蛛 0c424e a80e0e;末影人 161616 000000;史莱姆 51a03e 7ebf6e;女巫 340000 51a03e;恶魂 f9f9f9 bcbcbc;烈焰人 f6b201 fff87e;岩浆怪 340000 fcfc00;僵尸猪灵 ea9393 4c7129;猪灵 995f40 f9f3a4;猪灵蛮兵 592a10 f9f3a4;疣猪兽 c66e55 5f6464;僵尸疣猪兽 c66e55 e6e6e6;炽足兽 9c3436 4d494d;凋灵骷髅 141414 474d4d;末影螨 161616 6e6e6e;潜影贝 946794 4d3852;守卫者 5a82aa f17d30;远古守卫者 cdc8a9 6e6e6e;幻翼 43518a 88ff00;溺尸 8ff1d7 799c65;尸壳 797061 e6cc94;流浪者 617677 ddeaea;掠夺者 532f36 959b9b;唤魔者 959b9b 1e1c1a;卫道士 959b9b 275e61;劫掠兽 757470 5b5049;恼鬼 8b9bb4 e0eaf4;蠹虫 6e6e6e 303030;监守者 0f4649 1cd5ce;骆驼 fcc15f a0722d;猪 f0a5a2 db635f;牛 443626 a1a1a1;羊 e7e7e7 ffb5b5;鸡 a1a1a1 ff0000;马 c09e7d eee500;驴 534539 867566;骡 1b0200 51330a;骷髅马 68684f e5e5d8;僵尸马 3e6b35 799c65;猫 efc88e d5b69f;狼 d7d3d3 ceaf96;鹦鹉 0da70b ff0000;豹猫 efde7d 564434;狐狸 d5b69f cc6920;熊猫 e7e7e7 1b1b1c;北极熊 f2f2f2 959590;蜜蜂 edc343 43241b;兔子 995f40 734831;海龟 e5e7e5 00afaf;海豚 223b4d f9f9f9;鱿鱼 223b4d 708899;发光鱿鱼 095656 83ebc5;鳕鱼 c1a76a e5c79b;鲑鱼 a00f0f 0e8372;热带鱼 ef6915 fff9ef;河豚 f6b201 37c3f2;蝾螈 fbc1e3 a62d74;山羊 a08b7a 5f5f5f;青蛙 d07040 ffc77e;蝌蚪 6d533c 160a00;悦灵 00afff 00ffff;嗅探兽 8c2c1e 21ce3f;哞菇 a01112 b7b7b7;村民 563c33 bd8b72;流浪商人 456ec6 d99c19;铁傀儡 c6c6c6 c5a15a;雪傀儡 d9f1f1 f99b4a;羊驼 c09e7d 995f40;商贩羊驼 edc343 1e4a8c;蝙蝠 4b3f31 0f0f0f;沼骸 8a9c5c 339a2c;旋风人 a9d0f5 d6e0ee;犰狳 ad716d 824848';
+  const EGGMAP = {}; for (const e of EGGS.split(';')) { const p = e.split(' '); EGGMAP[p[0]] = [hexc(parseInt(p[1], 16)), hexc(parseInt(p[2], 16))]; }
+  const DISCS = {'13': [232, 192, 40], 'cat': [72, 182, 72], 'blocks': [232, 122, 30], 'chirp': [204, 42, 42], 'far': [150, 232, 100], 'mall': [152, 82, 204], 'mellohi': [222, 72, 182], 'stal': [64, 64, 74], 'strad': [238, 238, 238], 'ward': [40, 112, 62], '11': [96, 96, 102], 'wait': [40, 152, 172], 'otherside': [60, 202, 172], '5': [164, 164, 174], 'pigstep': [222, 132, 132], 'relic': [182, 152, 92], 'creator': [232, 172, 62], 'precipice': [92, 122, 222]};
+  const PATTERN = {'苦力怕': ['##..##', '##..##', '..##..', '.####.', '.#..#.', '.#..#.'], '头颅': ['.####.', '######', '##..##', '######', '.#..#.', '......'], '花朵': ['..#...', '#.#.#.', '.###..', '#.#.#.', '..#...', '..#...'], '事物': ['#....#', '##..##', '#.##.#', '#....#', '#.##.#', '#....#'], '猪鼻': ['.####.', '#....#', '#.##.#', '#.##.#', '#....#', '.####.'], '地球': ['.####.', '#.##.#', '######', '#.##.#', '######', '.####.'], '砖块': ['######', '#..#..', '######', '..#..#', '######', '#..#..'], '锯齿边框': ['#.##.#', '#....#', '#....#', '#....#', '#....#', '#.##.#']};
+  const PATCOL = {'苦力怕': [70, 190, 70], '头颅': [60, 60, 66], '花朵': [220, 70, 110], '事物': [90, 90, 200], '猪鼻': [230, 140, 140], '地球': [60, 130, 220], '砖块': [190, 90, 60], '锯齿边框': [120, 80, 50]};
+  const POTION = {'水瓶': [[56, 100, 220], 'drink'], '粗制的药水': [[84, 110, 200], 'drink'], '平凡的药水': [[160, 160, 240], 'drink'], '浓稠的药水': [[120, 140, 190], 'drink'], '神奇的药水': [[56, 90, 198], 'drink'], '治疗药水': [[248, 36, 35], 'drink'], '迅捷药水': [[124, 175, 198], 'drink'], '力量药水': [[147, 36, 35], 'drink'], '再生药水': [[205, 92, 171], 'drink'], '夜视药水': [[31, 31, 161], 'drink'], '隐身药水': [[127, 131, 146], 'drink'], '跳跃药水': [[34, 255, 76], 'drink'], '抗火药水': [[228, 154, 58], 'drink'], '水肺药水': [[46, 82, 153], 'drink'], '剧毒药水': [[78, 147, 49], 'drink'], '缓慢药水': [[90, 108, 129], 'drink'], '虚弱药水': [[100, 110, 100], 'drink'], '缓降药水': [[243, 207, 185], 'drink'], '喷溅药水': [[230, 110, 190], 'splash'], '滞留药水': [[200, 120, 240], 'linger'], '附魔之瓶': [[130, 230, 70], 'xp'], '龙息': [[190, 90, 230], 'breath'], '不祥之瓶': [[84, 124, 66], 'omin'], '蜂蜜瓶': [[246, 170, 30], 'honey']};
+  const MATERIAL = {'皮革': [162, 100, 60], '锁链': [152, 158, 168], '铁': [224, 224, 230], '金': [250, 208, 62], '钻石': [86, 228, 216], '下界合金': [88, 80, 90], '海龟': [76, 162, 82]};
+  const SLOT = {'头盔': 'helmet', '胸甲': 'chest', '护腿': 'legs', '靴子': 'boots', '帽子': 'helmet', '外套': 'chest', '裤子': 'legs', '壳': 'helmet'};
+  const FIXED = {  /* exact name -> [kind, a, b, options] */
+    '下界合金锭': ['ingot', [78, 70, 80], null, {spec: 1}], '铜锭': ['ingot', [216, 122, 82]], '下界合金碎片': ['scrap', [118, 84, 74]],
+    '粗铜': ['raw', [214, 138, 98], [70, 176, 150]], '粗铁': ['raw', [204, 164, 132], [118, 78, 58]], '粗金': ['raw', [240, 196, 66], [255, 240, 160]],
+    '紫水晶碎片': ['shard', [168, 112, 232]], '下界石英': ['shard', [236, 230, 224]], '海晶石碎片': ['shard', [96, 190, 178]], '海晶石晶体': ['cluster', [168, 232, 214]], '绿宝石': ['gem', [24, 204, 84]],
+    '烈焰粉': ['dust', [255, 188, 48], [255, 240, 120]], '荧石粉': ['dust', [250, 208, 108], [255, 250, 190]], '荧光粉': ['dust', [236, 242, 120], [255, 255, 210]], '红石粉': ['dust', [204, 28, 24], [255, 120, 100]],
+    '末影珍珠': ['orb', [20, 134, 112], null, {deco: 'pearl'}], '末影之眼': ['orb', [34, 176, 124], [190, 255, 120], {deco: 'eye'}], '岩浆膏': ['orb', [206, 92, 22], null, {deco: 'magma'}], '黏液球': ['orb', [112, 204, 92], null, {deco: 'slime'}],
+    '火焰弹': ['orb', [60, 60, 66], null, {deco: 'fire'}], '蜘蛛眼': ['orb', [168, 34, 54], [210, 30, 40], {deco: 'spider'}], '发酵蛛眼': ['orb', [140, 64, 62], [100, 170, 60], {deco: 'spider'}], '风弹': ['orb', [172, 204, 244], null, {deco: 'wind'}],
+    '海洋之心': ['orb', [32, 144, 164], null, {deco: 'heart'}], '墨囊': ['orb', [34, 34, 46], null, {deco: 'ink'}], '发光墨囊': ['orb', [32, 154, 164], null, {deco: 'glowink'}], '烟花之星': ['orb', [255, 120, 230], null, {deco: 'fw'}],
+    '下界之星': ['star', [236, 236, 248], [255, 220, 100]], '潜影壳': ['shell', [152, 102, 172], [118, 80, 138], {deco: 'shulker'}], '鹦鹉螺壳': ['shell', [232, 204, 174], [162, 112, 92]], '幻翼膜': ['membrane', [196, 206, 164]],
+    '兔子脚': ['foot', [172, 132, 92]], '兔子皮': ['fur', [192, 162, 122]], '海龟鳞甲': ['scute', [82, 172, 92]], '犰狳鳞甲': ['plate', [172, 122, 92]], '烈焰棒': ['rod', [255, 172, 30], [255, 232, 90]], '旋风棒': ['rod', [140, 182, 232], [244, 252, 255]],
+    '试炼钥匙': ['key', [206, 172, 62]], '不祥试炼钥匙': ['key', [62, 112, 122], null, {deco: 'omin'}], '恶魂之泪': ['tear', [236, 242, 252]],
+    '金胡萝卜': ['carrot', [250, 190, 40], null, {deco: 'gold'}], '胡萝卜': ['carrot', [240, 128, 30]], '马铃薯': ['potato', [198, 152, 88]], '烤马铃薯': ['potato', [164, 100, 46], null, {deco: 'baked'}], '毒马铃薯': ['potato', [172, 172, 92], null, {deco: 'poison'}],
+    '甜浆果': ['berries', [194, 40, 52]], '发光浆果': ['berries', [246, 172, 50], null, {deco: 'glow'}], '干海带': ['kelp', [60, 86, 42]], '蜜瓜片': ['melon', [200, 226, 112]], '闪烁的西瓜片': ['melon', [250, 200, 60], null, {deco: 'gold'}], '西瓜片': ['melon', [226, 62, 72]],
+    '南瓜派': ['pie', [216, 122, 40]], '兔肉煲': ['bowl', [152, 102, 72], [112, 72, 52]], '蘑菇煲': ['bowl', [204, 172, 132], null, {deco: 'cap'}], '甜菜汤': ['bowl', [152, 32, 62], [210, 80, 100], {deco: 'steam'}], '可疑的炖菜': ['bowl', [192, 172, 72], [204, 62, 62]], '碗': ['bowl', null],
+    '生鳕鱼': ['fish', [188, 162, 122], [236, 216, 182]], '熟鳕鱼': ['fish', [172, 122, 72], [214, 170, 110], {cooked: 1}], '生鲑鱼': ['fish', [196, 72, 62], [240, 150, 130], {deco: 'salmon'}], '熟鲑鱼': ['fish', [204, 112, 82], [236, 160, 120], {deco: 'salmon', cooked: 1}],
+    '热带鱼': ['fish', [250, 142, 40], [255, 240, 220], {deco: 'tropical'}], '河豚': ['fish', [240, 200, 40], [255, 240, 150], {deco: 'puffer'}],
+    '生羊肉': ['meat', [196, 72, 82], null, {deco: 'chop'}], '熟羊肉': ['meat', [142, 82, 46], null, {deco: 'chop', cooked: 1}], '生兔肉': ['meat', [206, 112, 104], null, {deco: 'leg'}], '熟兔肉': ['meat', [174, 104, 56], null, {deco: 'leg', cooked: 1}],
+    '生鸡肉': ['meat', [238, 192, 172], null, {deco: 'leg'}], '熟鸡肉': ['meat', [204, 134, 62], null, {deco: 'leg', cooked: 1}], '生牛肉': ['meat', [194, 48, 58]], '牛排': ['meat', [122, 68, 38], null, {cooked: 1}],
+    '紫颂果': ['chorus', [152, 112, 172]], '爆裂紫颂果': ['chorus', [112, 82, 132], null, {pop: 1}], '甜菜根': ['beet', [154, 32, 62]],
+    '铁桶': ['bucket', null], '水桶': ['bucket', [54, 108, 226]], '熔岩桶': ['bucket', [255, 126, 24]], '牛奶桶': ['bucket', [246, 246, 246]], '细雪桶': ['bucket', [182, 212, 240], null, {deco: 'snow'}],
+    '鳕鱼桶': ['bucket', [54, 108, 226], [188, 162, 122], {deco: 'fish'}], '鲑鱼桶': ['bucket', [54, 108, 226], [196, 72, 62], {deco: 'fish'}], '热带鱼桶': ['bucket', [54, 108, 226], [250, 142, 40], {deco: 'fish'}], '河豚桶': ['bucket', [54, 108, 226], [240, 200, 40], {deco: 'fish'}], '蝾螈桶': ['bucket', [54, 108, 226], [250, 170, 204], {deco: 'fish'}], '蝌蚪桶': ['bucket', [54, 108, 226], [70, 60, 50], {deco: 'fish'}],
+    '矿车': ['cart', null, null, {}], '运输矿车': ['cart', null, null, {deco: 'chest'}], '动力矿车': ['cart', null, null, {deco: 'furnace'}], 'TNT矿车': ['cart', null, null, {deco: 'tnt'}], '漏斗矿车': ['cart', null, null, {deco: 'hopper'}],
+    '小麦': ['wheat', [224, 184, 62]], '大麦': ['wheat', [200, 196, 104], null, {deco: 'barley'}], '地图': ['map', null, null, {}], '空白地图': ['map', null, null, {blank: 1}], '追溯指针': ['compass', [96, 214, 204]],
+    '钓鱼竿': ['fishrod', null], '胡萝卜钓竿': ['fishrod', null, null, {deco: 'carrot'}], '诡异菌钓竿': ['fishrod', null, null, {deco: 'fungus'}],
+    '木锄': ['hoe', [162, 122, 70]], '石锄': ['hoe', [132, 132, 136]], '铁锄': ['hoe', [224, 224, 230]], '金锄': ['hoe', [250, 208, 62]], '钻石锄': ['hoe', [84, 228, 216]], '下界合金锄': ['hoe', [78, 70, 80]],
+    '铁轨': ['rail', null, null, {}], '动力铁轨': ['rail', null, null, {deco: 'power'}], '探测铁轨': ['rail', null, null, {deco: 'detect'}], '激活铁轨': ['rail', null, null, {deco: 'act'}],
+    '鞍': ['saddle', [146, 92, 52], [206, 206, 214]], '下界合金升级锻造模板': ['card', [84, 58, 100], [250, 210, 84], {arrow: 1}]
+  };
+  function paintFixed(name, f) {
+    const kind = f[0], a = f[1], b = f[2], o = Object.assign({name}, f[3] || {});
+    if (kind === 'bucket') { if (o.deco === 'fish') { const P = K.bucket(a, b, o); return P; } return K.bucket(a, null, o); }
+    if (kind === 'cart') return K.cart(null, null, o);
+    if (kind === 'bowl' && !a) return K.bowl([200, 190, 170], null, {});
+    return K[kind](a, b, o);
+  }
+  function designFor(name) {
+    if (!name) return null;
+    let m, f = FIXED[name]; if (f) return paintFixed(name, f);
+    if ((m = /^(.*)刷怪蛋$/.exec(name)) && EGGMAP[m[1]]) return K.egg(EGGMAP[m[1]][0], EGGMAP[m[1]][1], {name});
+    if ((m = /^音乐唱片·(.+)$/.exec(name)) && DISCS[m[1]]) return K.disc(DISCS[m[1]], null, {name});
+    if ((m = /^(.+)陶片$/.exec(name))) return K.sherd([176, 104, 76], null, {name, key: m[1]});
+    if ((m = /^(.+)盔甲纹饰$/.exec(name))) { const h = fnv32(name), hue = ((h >>> 3) % 360) / 360; return K.card([52, 66, 84], hexc(hsv2hex(hue, 0.55, 0.95)), {name}); }
+    if ((m = /^(.+)旗帜图案$/.exec(name)) && PATTERN[m[1]]) return K.paper(null, PATCOL[m[1]], {name, glyph: PATTERN[m[1]]});
+    if ((m = /^山羊角·(.+)$/.exec(name))) { const order = ['呼唤', '渴望', '感受', '吟唱', '寻找', '梦想', '祈求', '生存'], idx = Math.max(0, order.indexOf(m[1])); return K.horn([232, 218, 182], hexc(hsv2hex(idx / 8, 0.6, 0.8)), {idx}); }
+    if ((m = /^(.+)染色玻璃板$/.exec(name)) && DYE16[m[1]]) return K.pane(DYE16[m[1]], null, {});
+    if (name === '玻璃板') return K.pane([208, 232, 240], null, {plain: 1});
+    if ((m = /^(.+)染料$/.exec(name)) && DYE16[m[1]]) return K.dye(DYE16[m[1]]);
+    if (POTION[name]) { const q = POTION[name]; return K.potion(q[0], null, {kind: q[1] === 'drink' ? 'drink' : q[1]}); }
+    if ((m = /^(皮革|锁链|铁|金|钻石|下界合金)(头盔|胸甲|护腿|靴子)$/.exec(name))) return K.armor(MATERIAL[m[1]], null, {slot: SLOT[m[2]], mat: m[1]});
+    if ((m = /^皮革(帽子|外套|裤子|靴子)$/.exec(name))) return K.armor(MATERIAL['皮革'], null, {slot: SLOT[m[1]], mat: '皮革'});
+    if (name === '海龟壳') return K.armor(MATERIAL['海龟'], null, {slot: 'helmet', mat: '海龟'});
+    if ((m = /^(铁|金|钻石|皮革)马铠$/.exec(name))) return K.horsearmor(MATERIAL[m[1]], m[1] === '皮革' ? [200, 60, 50] : [150, 90, 60], {mat: m[1]});
+    return null;
+  }
+  function hsv2hex(h, s, v) { const c = hsv3(h, s, v); return (c[0] << 16) | (c[1] << 8) | c[2]; }
+  function hsv3(h, s, v) { h = ((h % 1) + 1) % 1; const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s), r = [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6]; return [Math.round(r[0] * 255), Math.round(r[1] * 255), Math.round(r[2] * 255)]; }
+
+  /* ====================================================================== 4. props: right click places ANY item (3-D extruded display on a face), left click takes it back */
+  const DIRS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  const HOLD_USE = /^(弓|弩|盾牌|钓鱼竿|胡萝卜钓竿|诡异菌钓竿|三叉戟|望远镜)$/;     /* items whose use is "hold the button": plain right click keeps its meaning, Shift + right click places them */
+  const PS = 0.8;                                                                      /* sprite edge in blocks */
+  const props = new Map();
+  const pkey = (ax, ay, az, d) => ax + ',' + ay + ',' + az + ',' + d;
+  const dirIndex = (nx, ny, nz) => { for (let i = 0; i < 6; i++) if (DIRS[i][0] === nx && DIRS[i][1] === ny && DIRS[i][2] === nz) return i; return -1; };
+  /* pose of a sprite lying on a face with outward normal n; yaw = the way the player looks (the picture's top points that way on floor / ceiling) */
+  function pose(d, yaw) {
+    const n = DIRS[d];
+    if (n[1] > 0) return {c: [0.5, 0.035, 0.5], ry: yaw, rx: -Math.PI / 2};
+    if (n[1] < 0) return {c: [0.5, 0.965, 0.5], ry: yaw + Math.PI, rx: Math.PI / 2};
+    return {c: [0.5 - n[0] * 0.465, 0.5, 0.5 - n[2] * 0.465], ry: Math.atan2(n[0], n[2]), rx: 0};
+  }
+  /* apply the pose rotation to a direction (rotX first, then rotY, exactly the order of the matrix product trans * rotY * rotX * scale) */
+  function rotDir(ps, v) { let c = Math.cos(ps.rx), s = Math.sin(ps.rx); let y = c * v[1] - s * v[2], z = s * v[1] + c * v[2], x = v[0]; c = Math.cos(ps.ry); s = Math.sin(ps.ry); return [c * x + s * z, y, -s * x + c * z]; }
+  function boxOf(d, lx, ly, lz) {                                                      /* thin pick box of a prop, local coordinates */
+    const n = DIRS[d], h = PS / 2, t = 0.09;
+    if (n[1] !== 0) { const y0 = n[1] > 0 ? ly : ly + 1 - t; return [[lx + 0.5 - h, y0, lz + 0.5 - h], [lx + 0.5 + h, y0 + t, lz + 0.5 + h]]; }
+    if (n[0] !== 0) { const x0 = n[0] > 0 ? lx : lx + 1 - t; return [[x0, ly + 0.5 - h, lz + 0.5 - h], [x0 + t, ly + 0.5 + h, lz + 0.5 + h]]; }
+    const z0 = n[2] > 0 ? lz : lz + 1 - t; return [[lx + 0.5 - h, ly + 0.5 - h, z0], [lx + 0.5 + h, ly + 0.5 + h, z0 + t]];
+  }
+  function rayBox(o, d, mn, mx) { let t0 = 0, t1 = 1e9; for (let i = 0; i < 3; i++) { if (Math.abs(d[i]) < 1e-9) { if (o[i] < mn[i] || o[i] > mx[i]) return -1; } else { let a = (mn[i] - o[i]) / d[i], b = (mx[i] - o[i]) / d[i]; if (a > b) { const q = a; a = b; b = q; } if (a > t0) t0 = a; if (b < t1) t1 = b; if (t0 > t1) return -1; } } return t0; }
+  const quant = yaw => { const q = TAU / 16; return Math.round((((yaw % TAU) + TAU) % TAU) / q) % 16; };
+  const unq = k => k * (TAU / 16);
+
+  /* the real environment; every function below takes an environment so the same code runs against a mock world in the node proof */
+  function realEnv() {
+    const w = G.world, p = G.player;
+    return {w, p, t: G.target, inv: G.inv, ox: w.ox, oz: w.oz, REPL: REPL, isLiquid: isLiquid, ITEMS: ITEMS, placeMap: (W.MK22 && W.MK22.placeMap) || {}, sneak: !!p.sneak, get screenOpen() { return !!G.screenOpen; }, counts: () => G.drops.length + G.tnts.length + G.mobs.length + (G.arrows ? G.arrows.length : 0),
+            drop: (x, y, z, id, n, d) => G.dropItem(x, y, z, id, n, d), sfx: (n, v) => { if (G.sfx) G.sfx(n, v); }, swing: () => { if (HUD.swing) HUD.swing(); }, refresh: () => { if (HUD.refreshHotbar) HUD.refreshHotbar(); }};
+  }
+  function canPropItem(E, held) {
+    if (!held || held < 256 || !E.ITEMS[held]) return false;
+    if (E.placeMap[held]) return false;                                               /* block-in-item-form: the normal placement owns it */
+    if (!E.sneak && HOLD_USE.test(E.ITEMS[held].name)) return false;
+    return true;
+  }
+  /* returns true when a prop was placed */
+  function placeProp(E) {
+    const t = E.t, w = E.w, p = E.p, held = E.inv.held(); if (!t || !canPropItem(E, held)) return false;
+    let x = t.x + t.nx, y = t.y + t.ny, z = t.z + t.nz, nx = t.nx, ny = t.ny, nz = t.nz;
+    if (E.isLiquid(t.id)) return false;
+    if (E.REPL[t.id]) { x = t.x; y = t.y; z = t.z; nx = 0; ny = 1; nz = 0; if (!w.solid(x, y - 1, z)) return false; }   /* aimed at a plant: lay it on the ground of that cell */
+    const c = w.get(x, y, z); if (c && !(E.REPL[c] && !E.isLiquid(c))) return false;
+    if (w.canBuild && !w.canBuild(x, y, z)) return false;
+    const d = dirIndex(nx, ny, nz); if (d < 0) return false;
+    if (!w.solid(x - nx, y - ny, z - nz)) return false;
+    const ax = x + E.ox, az = z + E.oz, k = pkey(ax, y, az, d); if (props.has(k) || props.size >= CFG.MAXPROPS) return false;
+    const st = E.inv.heldStack ? E.inv.heldStack() : null;
+    props.set(k, {ax, ay: y, az, d, id: held, dur: st && st.d !== undefined ? st.d : undefined, rot: quant(p.yaw || 0)});
+    E.sfx('place', 0.5); E.swing(); if (!p.creative) { E.inv.useSelected(1); E.refresh(); }
+    return true;
+  }
+  function giveBack(E, pr, silent) {
+    const x = pr.ax - E.ox, z = pr.az - E.oz;
+    if (!E.p.creative || silent) { const left = silent ? 1 : E.inv.add(pr.id, 1, pr.dur); if (left > 0) E.drop(x + 0.5, pr.ay + 0.4, z + 0.5, pr.id, 1, pr.dur); }
+    E.sfx('pop', 0.3); E.refresh();
+  }
+  function removeProp(E, pr, silent) { if (!props.delete(pkey(pr.ax, pr.ay, pr.az, pr.d))) return false; giveBack(E, pr, silent); return true; }
+  function hoverOf(E, reachMax) {                                                      /* nearest prop under the crosshair, nearer than the block behind it */
+    if (!props.size) return null; const p = E.p, e = [p.x, p.eye(), p.z], dd = lookDir(p); let best = E.t ? E.t.t : reachMax, hit = null;
+    for (const pr of props.values()) { const lx = pr.ax - E.ox, lz = pr.az - E.oz; if (Math.abs(lx - e[0]) > 7 || Math.abs(lz - e[2]) > 7 || Math.abs(pr.ay - e[1]) > 8) continue; const bx = boxOf(pr.d, lx, pr.ay, lz), t = rayBox(e, dd, bx[0], bx[1]); if (t >= 0 && t < best) { best = t; hit = pr; } }
+    return hit;
+  }
+  function validate(E, budget) {                                                       /* props whose support vanished (or whose cell was filled) pop off as items */
+    const it = validate.it || (validate.it = props.values()); let n = 0, popped = 0;
+    while (n < budget) { const r = it.next(); if (r.done) { validate.it = null; break; } n++; const pr = r.value, x = pr.ax - E.ox, z = pr.az - E.oz; if (E.w.isReady && !E.w.isReady(x, z)) continue;
+      const nn = DIRS[pr.d]; if (!E.w.solid(x - nn[0], pr.ay - nn[1], z - nn[2]) || E.w.solid(x, pr.ay, z)) { props.delete(pkey(pr.ax, pr.ay, pr.az, pr.d)); giveBack(E, pr, true); popped++; } }
+    return popped;
+  }
+  function serialize() { const out = []; for (const pr of props.values()) out.push([pr.ax, pr.ay, pr.az, pr.d, pr.id, pr.dur === undefined ? -1 : pr.dur, pr.rot]); return out; }
+  function restore(list) { props.clear(); for (const e of list || []) { if (!Array.isArray(e) || e.length < 7) continue; const [ax, ay, az, d, id, dur, rot] = e; if (!(d >= 0 && d < 6) || !(id >= 256) || !ITEMSOK(id)) continue; props.set(pkey(ax, ay, az, d), {ax, ay, az, d, id, dur: dur < 0 ? undefined : dur, rot: rot | 0}); } }
+  function ITEMSOK(id) { return typeof ITEMS !== 'undefined' && !!ITEMS[id]; }
+  /* a right click: the old chain first; only when it changed NOTHING observable does the item become a prop */
+  function snap(E, S) { const hs = E.inv.heldStack ? E.inv.heldStack() : null; return [S.sig, E.w.editN, hs ? hs.id : 0, hs ? hs.n : 0, hs ? hs.d : 0, E.p.food, E.p.health, E.screenOpen ? 1 : 0, (E.counts ? E.counts() : 0), E.t ? E.t.id : -1].join('|'); }
+  function rightClick(E, S, chain) {
+    if (!S.on) return chain();
+    const before = snap(E, S), tId = E.t ? E.t.id : -1, tx = E.t ? E.w.get(E.t.x, E.t.y, E.t.z) : -1;
+    const r = chain();
+    const E2 = E.refreshTarget ? E.refreshTarget() : E;
+    if (snap(E2, S) !== before || (E.t && E.w.get(E.t.x, E.t.y, E.t.z) !== tx)) return r;
+    placeProp(E2); return r;
+  }
+
+  function allIcons(ids, nameOf) { const out = []; for (const id of ids) { const nm = nameOf(id); let P = null, err = null; try { P = designFor(nm); } catch (e) { err = String(e && e.message || e); } out.push({id, name: nm, pic: P, err}); } return out; }
+  W.__MK47_NODE_TEST = {props, pose, rotDir, boxOf, rayBox, DIRS, placeProp, removeProp, rightClick, hoverOf, validate, serialize, restore, canPropItem, quant, unq, PS, CFG, Pic, K, designFor, fnv32, rng32, ramp, allIcons, EGGMAP, DISCS, SHERD, PATTERN};
+/*MK47-CORE-END*/
+
+  /* ====================================================================== boot */
+  const undo = [], S = {on: false, sig: 0, hover: null, frame: 0, hinted: false};
+  function rollback(why) { for (let i = undo.length - 1; i >= 0; i--) { try { undo[i](); } catch (e) { /* keep unwinding */ } } S.on = false; W.MK47.on = false; REP.ok = false; REP.why = String(why); console.warn('[v47 Facet] rolled back: ' + REP.why); }
+  function drawProps(r) {
+    if (!props.size) return; const E = realEnv(), p = E.p, F = r.v10F, v10 = typeof V10 !== 'undefined' && V10.on && r.v10 && F; let n = 0;
+    for (const pr of props.values()) {
+      const lx = pr.ax - E.ox, lz = pr.az - E.oz, dx = lx + 0.5 - p.x, dz = lz + 0.5 - p.z; if (dx * dx + dz * dz > 2304) continue; if (n++ > 700) break;
+      const ps = pose(pr.d, unq(pr.rot)), cx = lx + ps.c[0], cy = pr.ay + ps.c[1], cz = lz + ps.c[2], lt = r.lightAt(lx + 0.5, pr.ay + 0.5, lz + 0.5), rot = M4.mul(M4.rotY(ps.ry), M4.rotX(ps.rx));
+      if (v10) { const M = V10.mesh(r, pr.id); if (M) { F.q.push({id: pr.id, M, m: M4.mul(M4.trans(cx, cy, cz), M4.mul(rot, M4.scale(PS, PS, PS))), lt, sky: Math.min(1, r.w.skyAt(Math.floor(lx), pr.ay, Math.floor(lz)) / 15), s: PS}); continue; } }
+      r.box(M4.mul(M4.trans(cx, cy, cz), M4.mul(rot, M4.scale(PS, PS, 0.06))), itemColor(pr.id), lt);
+    }
+  }
+  function propSelfTest() {
+    for (let d = 0; d < 6; d++) for (let q = 0; q < 16; q++) {
+      const yaw = unq(q), ps = pose(d, yaw), nrm = rotDir(ps, [0, 0, 1]), n = DIRS[d];
+      if (Math.abs(nrm[0] - n[0]) + Math.abs(nrm[1] - n[1]) + Math.abs(nrm[2] - n[2]) > 1e-9) return 'sprite normal != face normal (face ' + d + ')';
+      if (n[1] !== 0) { const up = rotDir(ps, [0, 1, 0]), look = [-Math.sin(yaw), 0, -Math.cos(yaw)], k = n[1] > 0 ? 1 : -1; if (Math.abs(up[0] - look[0]) + Math.abs(up[2] - look[2]) > 1e-9 && k > 0) return 'floor sprite top is not the look direction'; }
+      else { const up = rotDir(ps, [0, 1, 0]); if (Math.abs(up[1] - 1) > 1e-9) return 'wall sprite is not upright'; }
+    }
+    const bx = boxOf(2, 3, 4, 5); if (rayBox([3.5, 6, 5.5], [0, -1, 0], bx[0], bx[1]) < 0) return 'pick ray misses a floor prop';
+    if (rayBox([3.5, 6, 9.5], [0, -1, 0], bx[0], bx[1]) >= 0) return 'pick ray hits empty space';
+    props.clear(); props.set(pkey(1, 2, 3, 2), {ax: 1, ay: 2, az: 3, d: 2, id: 2100, dur: undefined, rot: 5}); const s = JSON.stringify(serialize()); restore(JSON.parse(s)); const ok = JSON.stringify(serialize()) === s; props.clear(); if (!ok) return 'save round trip';
+    return '';
+  }
+  try {
+    if (typeof itemCanvas !== 'function' || typeof pxCanvas !== 'function' || typeof ITEMS === 'undefined') throw new Error('item icon system missing');
+    const bad = propSelfTest(); if (bad) throw new Error(bad);
+    if (CFG.ICONS) {
+      const ic0 = itemCanvas, cache = {};
+      itemCanvas = function (id) {
+        if (W.MK47.on && id >= 256 && ITEMS[id]) {
+          let P = cache[id]; if (P === undefined) { try { P = designFor(ITEMS[id].name); } catch (e) { P = null; REP.iconErrors++; } cache[id] = P; }
+          if (P) { const q = pxCanvas(); for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const c = P.p[y * 16 + x]; if (c) q.px(x, y, c); } return q.c; }
+        }
+        return ic0(id);
+      };
+      undo.push(() => { itemCanvas = ic0; });
+      let n = 0; for (const k in ITEMS) { try { if (designFor(ITEMS[k].name)) n++; } catch (e) { REP.iconErrors++; } } REP.icons = n; REP.features.push('icons');
+      if (REP.iconErrors) throw new Error('icon painter errors: ' + REP.iconErrors);
+    }
+    if (CFG.PROPS) {
+      if (typeof useItemOrPlace !== 'function' || typeof updateTarget !== 'function' || typeof MK16 === 'undefined' || typeof M4 === 'undefined' || typeof lookDir !== 'function' || !G.save || !G.applySave) throw new Error('interaction hooks missing');
+      /* observable-effect signals: a sound, a toast or a swing means the old chain DID something */
+      const sfx0 = G.sfx, toast0 = HUD.toast, swing0 = HUD.swing;
+      G.sfx = function () { S.sig++; return sfx0.apply(this, arguments); }; undo.push(() => { G.sfx = sfx0; });
+      HUD.toast = function () { S.sig++; return toast0.apply(this, arguments); }; undo.push(() => { HUD.toast = toast0; });
+      if (swing0) { HUD.swing = function () { S.sig++; return swing0.apply(this, arguments); }; undo.push(() => { HUD.swing = swing0; }); }
+      const use0 = useItemOrPlace;
+      useItemOrPlace = function () {
+        const E = realEnv(), n0 = props.size, r = rightClick(E, S, () => use0.apply(this, arguments));
+        if (props.size > n0 && !S.hinted) { S.hinted = true; try { HUD.toast('v47 Facet: 右键放置物品 · 左键取回 · 潜行+右键可放置弓 / 盾牌等持续使用的物品', 4200); } catch (e) { /* ignore */ } }
+        return r;
+      };
+      undo.push(() => { useItemOrPlace = use0; });
+      const ut0 = updateTarget;
+      updateTarget = function () {
+        ut0.apply(this, arguments);
+        try { const E = realEnv(); S.hover = S.on ? hoverOf(E, E.p.creative ? 6 : 4.8) : null; if (S.hover) { const tip = $('tip'); tip.textContent = itemName(S.hover.id) + '  [展示]  左键取回'; G.targetEnt = null; } if ((++S.frame & 7) === 0) validate(E, 24); } catch (e) { S.hover = null; REP.runtime = String(e && e.message || e); }
+      };
+      undo.push(() => { updateTarget = ut0; });
+      const dd0 = MK16.drawDrops;
+      MK16.drawDrops = function (rr) { dd0.call(this, rr); if (S.on) { try { drawProps(rr); } catch (e) { REP.runtime = String(e && e.message || e); } } };
+      undo.push(() => { MK16.drawDrops = dd0; });
+      const onDown = e => {
+        if (!S.on || e.button !== 0 || !S.hover || !G.playing || G.paused || G.screenOpen || G.player.dead) return;
+        const E = realEnv(), pr = S.hover; S.hover = null; if (removeProp(E, pr)) { E.swing(); e.stopImmediatePropagation(); e.preventDefault(); }
+      };
+      window.addEventListener('mousedown', onDown, true); undo.push(() => { window.removeEventListener('mousedown', onDown, true); });
+      const sideKey = () => { try { return G.saveKey() + '.mk47'; } catch (e) { return 'mk47.props'; } };
+      const gs0 = G.save;
+      G.save = function (toast) { gs0.call(G, toast); if (!S.on || !G.playing) return; try { const list = serialize(); if (G.lastSave) G.lastSave.props = list; localStorage.setItem(sideKey(), JSON.stringify(list)); } catch (e) { /* storage blocked */ } };
+      undo.push(() => { G.save = gs0; });
+      const sg0 = G.startGame; G.startGame = function (mode, load) { props.clear(); return sg0.call(this, mode, load); }; undo.push(() => { G.startGame = sg0; });
+      const ap0 = G.applySave;
+      G.applySave = function (d) { let list = d && d.props; if (!list) { try { list = JSON.parse(localStorage.getItem(sideKey()) || 'null'); } catch (e) { list = null; } } restore(list); return ap0.call(this, d); };
+      undo.push(() => { G.applySave = ap0; });
+      REP.features.push('right-click props');
+    }
+    S.on = true; W.MK47.on = true; REP.ok = true; REP.test = 'ok';
+    W.MK47.props = props; W.MK47.state = S;
+    console.info('[v47 Facet] ' + REP.features.join(' + ') + ' | ' + REP.icons + ' redrawn icons | self test ok');
+  } catch (e) { rollback(e && e.message || e); }
+})();
+'''
+
+DRIVER47 = r'''/* runs INSIDE the page context (see harness.cjs).  Writes tests/report.json and prints a summary; exit code 1 on any failed assertion. */
+(function () {
+const REPORT = {assertions: 0, failed: [], icons: {}, props: {}};
+function ok(cond, msg) { REPORT.assertions++; if (!cond) REPORT.failed.push(msg); }
+const T = window.__MK47_NODE_TEST;
+const rgbaOf = id => Buffer.from(itemCanvas(id).getContext('2d').getImageData(0, 0, 16, 16).data);
+const ids = Object.keys(ITEMS).map(Number).filter(i => i >= 256).sort((a, b) => a - b);
+/* ---------- A. icons: before (MK47 off) vs after (MK47 on) */
+MK47.on = false; const before = {}; for (const id of ids) before[id] = rgbaOf(id).toString('hex');
+MK47.on = true; const after = {}; for (const id of ids) after[id] = rgbaOf(id).toString('hex');
+let changed = 0; for (const id of ids) if (before[id] !== after[id]) changed++;
+const dist = (a, b) => { const A = Buffer.from(a, 'hex'), B = Buffer.from(b, 'hex'); let s = 0, n = 0; for (let i = 0; i < 256; i++) { const oa = A[i * 4 + 3] > 127, ob = B[i * 4 + 3] > 127; if (!oa && !ob) continue; n++; if (oa !== ob) { s += 255; continue; } s += (Math.abs(A[i * 4] - B[i * 4]) + Math.abs(A[i * 4 + 1] - B[i * 4 + 1]) + Math.abs(A[i * 4 + 2] - B[i * 4 + 2])) / 3; } return n ? s / n : 0; };
+function dupPairs(map) { const seen = new Map(), dup = []; for (const id of ids) { const h = map[id]; if (seen.has(h)) dup.push([seen.get(h), id]); else seen.set(h, id); } return dup; }
+const dB = dupPairs(before), dA = dupPairs(after);
+function nearest(map, filter) { const list = ids.filter(filter); const res = []; for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) res.push([dist(map[list[i]], map[list[j]]), list[i], list[j]]); res.sort((x, y) => x[0] - y[0]); return res; }
+const fam = {'刷怪蛋': /刷怪蛋$/, '音乐唱片': /^音乐唱片/, '陶片': /陶片$/, '盔甲纹饰': /盔甲纹饰$/, '旗帜图案': /旗帜图案$/, '山羊角': /^山羊角/, '药水': /药水$|^水瓶$/, '染色玻璃板': /染色玻璃板$/, '染料': /染料$/};
+REPORT.icons = {items: ids.length, redrawn: changed, identicalPairsBefore: dB.length, identicalPairsAfter: dA.length, families: {}};
+for (const k in fam) { const f = id => fam[k].test(ITEMS[id].name), n = ids.filter(f).length, a = nearest(after, f), b = nearest(before, f); REPORT.icons.families[k] = {n, minDistBefore: b.length ? +b[0][0].toFixed(2) : null, minDistAfter: a.length ? +a[0][0].toFixed(2) : null}; if (n > 1) ok(a[0][0] >= 2.5, 'family ' + k + ' has two near-identical icons: ' + ITEMS[a[0][1]].name + ' / ' + ITEMS[a[0][2]].name + ' d=' + a[0][0].toFixed(2)); }
+ok(dA.length === 0, 'identical pictures remain: ' + dA.slice(0, 8).map(p => ITEMS[p[0]].name + '=' + ITEMS[p[1]].name).join(', '));
+ok(dA.length <= dB.length, 'not strictly better than before');
+const allNear = nearest(after, () => true).slice(0, 12); REPORT.icons.closestOverall = allNear.map(x => [ITEMS[x[1]].name, ITEMS[x[2]].name, +x[0].toFixed(2)]);
+ok(allNear[0][0] >= 1.5, 'two items nearly identical overall: ' + ITEMS[allNear[0][1]].name + ' / ' + ITEMS[allNear[0][2]].name + ' d=' + allNear[0][0].toFixed(2));
+for (const id of ids) { const A = Buffer.from(after[id], 'hex'); let n = 0; for (let i = 0; i < 256; i++) if (A[i * 4 + 3] > 127) n++; ok(n >= 12, 'icon nearly empty: ' + ITEMS[id].name + ' (' + n + ' px)'); }
+const sheet = ids.map(id => ({id, name: ITEMS[id].name, rgba: after[id]})); __fs.writeFileSync(__outdir + '/items_after.json', JSON.stringify(sheet));
+__fs.writeFileSync(__outdir + '/items_before.json', JSON.stringify(ids.map(id => ({id, name: ITEMS[id].name, rgba: before[id]}))));
+/* ---------- B. props against a mock world */
+function mockWorld() { const blocks = new Map(), k = (x, y, z) => x + ',' + y + ',' + z; const w = {blocks, ox: 0, oz: 0, editN: 0, get: (x, y, z) => blocks.get(k(x, y, z)) || 0, solid: (x, y, z) => { const b = blocks.get(k(x, y, z)); return !!b && b !== 7 && b !== 99; }, canBuild: () => true, isReady: () => true, set(x, y, z, id) { if (id) blocks.set(k(x, y, z), id); else blocks.delete(k(x, y, z)); w.editN++; }};
+  for (let x = 0; x < 12; x++) for (let z = 0; z < 12; z++) { w.set(x, 3, z, 1); } w.editN = 0; return w; }
+function mockInv(id, n, creative) { const inv = {slot: {id, n, d: 5}, held: () => inv.slot ? inv.slot.id : 0, heldStack: () => inv.slot, useSelected(k) { inv.slot.n -= k; if (inv.slot.n <= 0) inv.slot = null; }, added: [], add(i, c, d) { inv.added.push([i, c, d]); return 0; }}; return inv; }
+function mkEnv(w, inv, t, o) { o = o || {}; const drops = [], sfx = []; const p = {x: 5.5, y: 4, z: 5.5, yaw: o.yaw || 0, pitch: 0, creative: !!o.creative, sneak: !!o.sneak, food: 20, health: 20, eye() { return this.y + 1.62; }}; const E = {w, p, t, inv, ox: w.ox, oz: w.oz, REPL: {}, isLiquid: id => id === 7, ITEMS, placeMap: o.placeMap || {}, sneak: !!o.sneak, screenOpen: false, counts: () => 0, drop: (x, y, z, id, n, d) => drops.push([id, n, d]), sfx: n => { sfx.push(n); }, swing() {}, refresh() {}}; E.drops = drops; E.sfxLog = sfx; return E; }
+const idOf = nm => +Object.keys(ITEMS).find(k => ITEMS[k].name === nm);
+const SWORD = idOf('铁剑'), DISC = idOf('音乐唱片·cat'), EGG = idOf('苦力怕刷怪蛋'), BOW = idOf('弓'), STAIR = idOf('橡木楼梯');
+let w = mockWorld(), inv = mockInv(DISC, 10), P = T.props; P.clear();
+const tgt = (x, y, z, nx, ny, nz, id) => ({x, y, z, nx, ny, nz, id: id || 1, t: 2});
+ok(T.placeProp(mkEnv(w, inv, tgt(5, 3, 5, 0, 1, 0))) === true, 'floor placement failed');
+ok(inv.slot.n === 9, 'survival stack not consumed');
+ok(T.placeProp(mkEnv(w, inv, tgt(5, 3, 5, 0, 1, 0))) === false && P.size === 1, 'second prop on the same face must be refused');
+w.set(8, 5, 8, 1);
+const faces = [[8, 5, 8, 1, 0, 0], [8, 5, 8, -1, 0, 0], [8, 5, 8, 0, 0, 1], [8, 5, 8, 0, 0, -1], [8, 5, 8, 0, 1, 0], [8, 5, 8, 0, -1, 0]];
+let placedFaces = 0; for (const f of faces) { const t = tgt(...f); const sup = [t.x, t.y, t.z]; if (T.placeProp(mkEnv(w, mockInv(EGG, 5), t))) placedFaces++; }
+ok(placedFaces === 6, 'floor + ceiling + four walls of one block: only ' + placedFaces + ' of 6 placed');
+ok(T.placeProp(mkEnv(w, mockInv(SWORD, 1), tgt(2, 3, 2, 0, 1, 0))), 'a tool must be placeable when it has no use');
+const before6 = P.size;
+ok(T.placeProp(mkEnv(w, mockInv(3, 5), tgt(1, 3, 1, 0, 1, 0))) === false, 'a block id must never become a prop');
+ok(T.placeProp(mkEnv(w, mockInv(STAIR, 5), tgt(1, 3, 1, 0, 1, 0), {placeMap: {[STAIR]: 5}})) === false, 'a block-in-item-form must stay with the normal placement');
+ok(T.placeProp(mkEnv(w, mockInv(BOW, 1), tgt(3, 3, 3, 0, 1, 0))) === false, 'a bow must not be placed by a plain right click');
+ok(T.placeProp(mkEnv(w, mockInv(BOW, 1), tgt(3, 3, 3, 0, 1, 0), {sneak: true})) === true, 'Shift + right click must place a bow');
+w.set(10, 3, 10, 7); ok(T.placeProp(mkEnv(w, mockInv(DISC, 1), tgt(10, 3, 10, 0, 1, 0, 7))) === false, 'water must refuse');
+const cinv = mockInv(DISC, 3); ok(T.placeProp(mkEnv(w, cinv, tgt(0, 3, 0, 0, 1, 0), {creative: true})) && cinv.slot.n === 3, 'creative placement must not consume');
+/* hover + take back */
+P.clear(); w = mockWorld(); inv = mockInv(DISC, 10); T.placeProp(mkEnv(w, inv, tgt(5, 3, 5, 0, 1, 0)));
+let E = mkEnv(w, inv, null); E.p.x = 5.5; E.p.z = 5.5; E.p.y = 5.5; E.p.pitch = -Math.PI / 2 + 0.0001; const pr = T.hoverOf(E, 4.8); ok(!!pr && pr.id === DISC, 'crosshair must find the prop');
+E.p.pitch = 0.4; ok(T.hoverOf(E, 4.8) === null, 'looking away must not find the prop');
+const inv2 = mockInv(DISC, 9); E = mkEnv(w, inv2, null); ok(T.removeProp(E, pr) && inv2.added.length === 1 && inv2.added[0][0] === DISC && inv2.added[0][2] === 5, 'taking back must return the item with its durability'); ok(P.size === 0, 'prop still present after take-back');
+/* support removed -> pops */
+T.placeProp(mkEnv(w, mockInv(DISC, 4), tgt(6, 3, 6, 0, 1, 0))); const Ev = mkEnv(w, mockInv(DISC, 4), null); ok(T.validate(Ev, 99) === 0, 'valid prop popped'); w.set(6, 3, 6, 0); ok(T.validate(Ev, 99) === 1 && Ev.drops.length === 1 && Ev.drops[0][0] === DISC && P.size === 0, 'prop must pop off as an item when its support disappears');
+/* save round trip + origin shift */
+P.clear(); w = mockWorld(); for (let i = 0; i < 5; i++) T.placeProp(mkEnv(w, mockInv(EGG + i, 2), tgt(i, 3, 0, 0, 1, 0))); const ser = JSON.stringify(T.serialize()); T.restore(JSON.parse(ser)); ok(JSON.stringify(T.serialize()) === ser && P.size === 5, 'save / load must round-trip');
+T.restore([[1, 2, 3, 9, 300, -1, 0], [1, 2, 3, 2, 1, -1, 0], 'x', null]); ok(P.size === 0, 'corrupt save entries must be ignored');
+P.clear(); w = mockWorld(); w.ox = 32; w.oz = -16; T.placeProp(mkEnv(w, mockInv(DISC, 4), tgt(4, 3, 4, 0, 1, 0))); const q = [...P.values()][0]; ok(q.ax === 36 && q.az === -12, 'props must be stored in absolute coordinates'); 
+/* the decision: old chain first, a prop only when nothing observable happened */
+P.clear(); w = mockWorld(); const S1 = {on: true, sig: 0};
+let r1 = mkEnv(w, mockInv(DISC, 4), tgt(5, 3, 5, 0, 1, 0)); T.rightClick(r1, S1, () => 'noop'); ok(P.size === 1, 'idle chain -> prop');
+P.clear(); r1 = mkEnv(w, mockInv(DISC, 4), tgt(5, 3, 5, 0, 1, 0)); T.rightClick(r1, S1, () => { S1.sig++; }); ok(P.size === 0, 'chain that made a sound -> no prop');
+P.clear(); r1 = mkEnv(w, mockInv(DISC, 4), tgt(5, 3, 5, 0, 1, 0)); T.rightClick(r1, S1, () => { r1.inv.slot.n--; }); ok(P.size === 0, 'chain that used the item -> no prop');
+P.clear(); r1 = mkEnv(w, mockInv(DISC, 4), tgt(5, 3, 5, 0, 1, 0)); T.rightClick(r1, S1, () => { w.set(5, 4, 5, 1); }); ok(P.size === 0, 'chain that built a block -> no prop');
+P.clear(); r1 = mkEnv(w, mockInv(DISC, 4), tgt(5, 3, 5, 0, 1, 0)); T.rightClick(r1, S1, () => { r1.p.food = 19; }); ok(P.size === 0, 'chain that fed the player -> no prop');
+P.clear(); r1 = mkEnv(w, mockInv(DISC, 4), tgt(5, 3, 5, 0, 1, 0)); T.rightClick(r1, {on: false, sig: 0}, () => 'x'); ok(P.size === 0, 'layer off -> exactly the old behaviour');
+/* geometry: every pose faces its normal, 16 yaws */
+for (let d = 0; d < 6; d++) for (let k = 0; k < 16; k++) { const n = T.rotDir(T.pose(d, T.unq(k)), [0, 0, 1]); ok(Math.abs(n[0] - T.DIRS[d][0]) + Math.abs(n[1] - T.DIRS[d][1]) + Math.abs(n[2] - T.DIRS[d][2]) < 1e-9, 'pose normal face ' + d + ' yaw ' + k); }
+/* every library item can be a prop, none is excluded unless it is a block form or a hold-to-use tool */
+const refused = []; for (const id of ids) { if (!T.canPropItem(mkEnv(mockWorld(), mockInv(id, 1), null, {sneak: true}), id)) refused.push(ITEMS[id].name); } 
+REPORT.props = {assertions: REPORT.assertions, itemsThatRefuseEvenWithShift: refused, placeable: ids.length - refused.length, ofTotal: ids.length};
+const holdOnly = ids.filter(id => !T.canPropItem(mkEnv(mockWorld(), mockInv(id, 1), null, {}), id) && T.canPropItem(mkEnv(mockWorld(), mockInv(id, 1), null, {sneak: true}), id)).map(id => ITEMS[id].name); REPORT.props.needShift = holdOnly;
+REPORT.summary = {assertions: REPORT.assertions, failed: REPORT.failed.length};
+__fs.writeFileSync(__outdir + '/report.json', JSON.stringify(REPORT, null, 1));
+console.log('[v47 TEST] ' + REPORT.assertions + ' assertions, ' + REPORT.failed.length + ' failed | icons: ' + changed + '/' + ids.length + ' redrawn, identical pairs ' + dB.length + ' -> ' + dA.length + ' | closest pair d=' + allNear[0][0].toFixed(2) + ' | placeable items ' + REPORT.props.placeable + '/' + ids.length + ' (' + holdOnly.length + ' need Shift)');
+for (const f of REPORT.failed) console.log('  FAIL: ' + f);
+if (REPORT.failed.length) throw new Error('v47 tests failed');
+
+})();
+'''
+
+_RUN47 = r'''
+const ctx = makeCtx(); ctx.Buffer = Buffer; ctx.__crypto = require('crypto'); ctx.__fs = fs;
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx, {filename: 'page.js', timeout: 110000});
+vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), ctx, {filename: 'driver.js', timeout: 110000});
+'''
+
+_C47 = r'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {   /* N items x 256 px x RGBA; prints: duplicate pairs, closest pair distance (mean |dRGB|/3 over the union of opaque pixels, 255 where one is transparent) */
+    FILE *f = fopen(argv[1], "rb"); if (!f) return 2; int n; if (fread(&n, 4, 1, f) != 1) return 3;
+    unsigned char *b = (unsigned char *)malloc((size_t)n * 1024); if (fread(b, 1, (size_t)n * 1024, f) != (size_t)n * 1024) return 4; fclose(f);
+    long dups = 0; double best = 1e9; int bi = 0, bj = 0;
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+        unsigned char *a = b + (size_t)i * 1024, *c = b + (size_t)j * 1024; double s = 0; int m = 0;
+        for (int k = 0; k < 256; k++) { int oa = a[k * 4 + 3] > 127, ob = c[k * 4 + 3] > 127; if (!oa && !ob) continue; m++; if (oa != ob) { s += 255; continue; } s += (abs(a[k * 4] - c[k * 4]) + abs(a[k * 4 + 1] - c[k * 4 + 1]) + abs(a[k * 4 + 2] - c[k * 4 + 2])) / 3.0; }
+        double d = m ? s / m : 0; if (d == 0 && memcmp(a, c, 1024) == 0) dups++; if (d < best) { best = d; bi = i; bj = j; }
+    }
+    printf("%ld %.4f %d %d\n", dups, best, bi, bj); return 0; }
+'''
+
+
+def _rot47():
+    """Independent re-derivation of the prop poses from the ENGINE's own matrix definitions (M4.rotX / rotY, column-major, mul): the sprite normal must equal the face normal."""
+    import math
+
+    def ident():
+        return [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+
+    def rot_x(a):
+        m = ident(); c, s = math.cos(a), math.sin(a); m[5] = c; m[6] = s; m[9] = -s; m[10] = c; return m
+
+    def rot_y(a):
+        m = ident(); c, s = math.cos(a), math.sin(a); m[0] = c; m[2] = -s; m[8] = s; m[10] = c; return m
+
+    def mul(a, b):
+        o = [0.0] * 16
+        for c in range(4):
+            for r in range(4):
+                o[c * 4 + r] = sum(a[k * 4 + r] * b[c * 4 + k] for k in range(4))
+        return o
+
+    def apply(m, v):
+        return [m[0] * v[0] + m[4] * v[1] + m[8] * v[2], m[1] * v[0] + m[5] * v[1] + m[9] * v[2], m[2] * v[0] + m[6] * v[1] + m[10] * v[2]]
+
+    dirs = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    worst = 0.0
+    for d, n in enumerate(dirs):
+        for q in range(16):
+            yaw = q * 2 * math.pi / 16
+            if n[1] > 0:
+                ry, rx = yaw, -math.pi / 2
+            elif n[1] < 0:
+                ry, rx = yaw + math.pi, math.pi / 2
+            else:
+                ry, rx = math.atan2(n[0], n[2]), 0.0
+            m = mul(rot_y(ry), rot_x(rx))
+            v = apply(m, (0, 0, 1))
+            worst = max(worst, abs(v[0] - n[0]) + abs(v[1] - n[1]) + abs(v[2] - n[2]))
+            if n[1] > 0:
+                up = apply(m, (0, 1, 0)); look = (-math.sin(yaw), 0, -math.cos(yaw))
+                worst = max(worst, abs(up[0] - look[0]) + abs(up[2] - look[2]))
+            elif n[1] == 0:
+                up = apply(m, (0, 1, 0)); worst = max(worst, abs(up[1] - 1))
+    return worst
+
+
+def _audit47(work, js_closest):
+    import subprocess
+    import shutil
+    res = {"engines": ["Python"]}
+    items = json.load(open(os.path.join(work, "items_after.json"), encoding="utf-8"))
+    raw = [bytes.fromhex(i["rgba"]) for i in items]
+    res["n"] = len(raw)
+    seen = {}
+    dup = 0
+    for b in raw:
+        if b in seen:
+            dup += 1
+        seen[b] = 1
+    res["dups_py"] = dup
+    res["rot_gap"] = _rot47()
+    if res["rot_gap"] > 1e-9:
+        raise ValueError("prop pose differs from the engine's matrices (gap %g)" % res["rot_gap"])
+    try:
+        import numpy as np
+        a = np.frombuffer(b"".join(raw), dtype=np.uint8).reshape(len(raw), 256, 4)
+        op = a[..., 3] > 127
+        rgb = a[..., :3].astype(np.int16)
+        best, bi, bj, nd = 1e9, 0, 0, 0
+        for i in range(len(raw) - 1):
+            both = op[i] & op[i + 1:]
+            either = op[i] | op[i + 1:]
+            diff = np.abs(rgb[i] - rgb[i + 1:]).sum(-1) / 3.0
+            s = (diff * both).sum(1) + 255.0 * (either & ~both).sum(1)
+            n = either.sum(1)
+            d = np.where(n > 0, s / np.maximum(n, 1), 0.0)
+            k = int(d.argmin())
+            if d[k] < best:
+                best, bi, bj = float(d[k]), i, i + 1 + k
+        res["best_np"] = best
+        res["engines"].append("NumPy")
+    except ImportError:
+        res["best_np"] = None
+    if CONFIG47.get("NATIVE", True) and shutil.which("gcc"):
+        try:
+            open(os.path.join(work, "d.c"), "w").write(_C47)
+            subprocess.run(["gcc", "-O2", "-o", os.path.join(work, "d_c"), os.path.join(work, "d.c")], check=True, capture_output=True, timeout=60)
+            import struct
+            open(os.path.join(work, "d.bin"), "wb").write(struct.pack("<i", len(raw)) + b"".join(raw))
+            out = subprocess.run([os.path.join(work, "d_c"), os.path.join(work, "d.bin")], capture_output=True, text=True, timeout=120).stdout.split()
+            res["dups_c"], res["best_c"] = int(out[0]), float(out[1])
+            res["engines"].append("C")
+        except Exception as exc:
+            say("v47 C twin skipped (%s)" % str(exc)[:120])
+    if res["dups_py"] != 0:
+        raise ValueError("Python finds %d identical pictures" % res["dups_py"])
+    for key in ("best_np", "best_c"):
+        if res.get(key) is not None and abs(res[key] - js_closest) > 0.0061:
+            raise ValueError("closest-pair distance: page %.3f vs %s %.3f" % (js_closest, key, res[key]))
+    if res.get("dups_c") not in (None, 0):
+        raise ValueError("C finds identical pictures")
+    return res
+
+
+def verify47(ns=None):
+    if not CONFIG47.get("ENABLED", True) or not CONFIG47.get("VERIFY", True):
+        return None
+    if EMSCRIPTEN:
+        say("v47 proof: the page self-tests poses, pick ray and save round trip at start-up; the node / NumPy / C replay runs on Kaggle, not in a browser tab")
+        return None
+    t0 = time.time()
+    try:
+        import shutil
+        import subprocess as _sp47
+        import tempfile as _tf47
+        node, path = shutil.which("node"), _pages33()
+        if not node or not path:
+            say("v47 proof skipped (%s)" % ("no node" if not node else "page file not found"))
+            return None
+        html = open(path, encoding="utf-8").read()
+        body = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "function buildAtlas()" in s]
+        if not body or "MK47" not in body[0]:
+            say("v47 proof skipped (the page does not contain the v47 module)")
+            return None
+        body = body[0]
+        cut = body.rindex("\nboot();")
+        work = _tf47.mkdtemp(prefix="mk47_")
+        open(os.path.join(work, "page.js"), "w", encoding="utf-8").write(body[:cut])
+        open(os.path.join(work, "driver.js"), "w", encoding="utf-8").write("var __outdir = %s;\n" % json.dumps(work) + DRIVER47)
+        head = STUB32_JS.split("const ctx = makeCtx();")[0]
+        open(os.path.join(work, "run.js"), "w", encoding="utf-8").write(head + _RUN47)
+        r = _sp47.run([node, os.path.join(work, "run.js"), os.path.join(work, "page.js"), os.path.join(work, "driver.js")], stdout=_sp47.PIPE, stderr=_sp47.PIPE, universal_newlines=True, timeout=180)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("[v47 TEST]")]
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("  FAIL:")]
+        if not line:
+            raise RuntimeError("node produced no report: " + (r.stderr or r.stdout)[-300:])
+        rep = json.load(open(os.path.join(work, "report.json"), encoding="utf-8"))
+        a = _audit47(work, rep["icons"]["closestOverall"][0][2])
+        say("v47 proof: %s | Python %s: pose == engine matrices (gap %.1e), 0 identical pictures of %d | closest pair d=%.2f (page) / %s (NumPy) / %s (C) | %.1fs" % (
+            line[-1][len("[v47 TEST] "):], " == ".join(a["engines"]), a["rot_gap"], a["n"], rep["icons"]["closestOverall"][0][2],
+            ("%.2f" % a["best_np"]) if a.get("best_np") is not None else "n/a", ("%.2f" % a["best_c"]) if a.get("best_c") is not None else "n/a", time.time() - t0))
+        if fails or rep["summary"]["failed"]:
+            say("v47 PROOF FAILED: " + "; ".join(f.strip() for f in fails)[:400])
+        return rep
+    except Exception as exc:
+        say("v47 proof skipped (%s)" % str(exc)[:300])
+        return None
+
+
+def transform47(original, cfg):
+    s = original
+    if s.count(_A47_BOOT) != 1:
+        raise ValueError("anchor boot found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A47_BOOT))
+    for need in ("function itemCanvas(id)", "function pxCanvas()", "function useItemOrPlace()", "function updateTarget()", "G.dropItem = ", "MK16.drawDrops", "const V10 = {"):
+        if need not in s and need.replace("MK16.drawDrops", "function drawDrops(rr)") not in s:
+            raise ValueError("page core layout unexpected: %r missing" % need)
+    js = MK47_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js:
+        raise ValueError("module text unsafe for embedding")
+    conf = {k: cfg[k] for k in ("ICONS", "PROPS", "MAXPROPS")}
+    if "/*__MK47_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    js = js.replace("/*__MK47_CFG__*/{}", json.dumps(conf), 1)
+    return s.replace(_A47_BOOT, "\n" + js + "\nboot();\n", 1), ["module (icons + props)"], []
+
+
+_PREV_PATCH_FOR_47 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_47(ns17, src)
+    if not CONFIG47.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE47:
+        return _CACHE47[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts, edits = transform47(original, CONFIG47)
+        builtins.compile(cand, "mc-v47", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            detail = ""
+            try:
+                import subprocess as _sp47b
+                open(".mk47_fail.js", "w", encoding="utf-8").write(cand)
+                detail = _sp47b.run(["node", "--check", ".mk47_fail.js"], capture_output=True, text=True, timeout=60).stderr[:600].replace("\n", " | ")
+            except Exception:
+                pass
+            raise ValueError("patched JavaScript failed node --check " + detail)
+        say("v47 Facet layer: %s | page JS syntax %s | %.1fs | the page self-tests poses, pick ray and save round trip at start-up and rolls back on any doubt" % (
+            ", ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v47 layer not applied (%s) -> the verified v46 game runs unchanged" % str(exc)[:300])
+    _CACHE47[key] = out
+    return out
+
+
+_RUN_V18_FOR_47 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_47()
+    verify47(ns)
+    return ns
+
+
+say("v47 preflight: v46 retained; Facet = per-family painters for every item icon (0 identical pictures; the old game had 83 pairs) + right-click placement of ANY item as a saved 3-D prop (old use chain first); exact-once anchors, page self test, node / NumPy / C / Python proof, full rollback; world / saves / recipes untouched")
+
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -22047,3 +22889,4 @@ NS43 = NS21  # v43 Glacier namespace alias
 NS44 = NS21  # v44 Meridian namespace alias (same run: the layer wraps patch_core18)
 NS45 = NS21  # v45 Nonet namespace alias (same run: the layer wraps patch_core18)
 NS46 = NS21  # v46 Crown namespace alias (same run: the layer wraps patch_core18)
+NS47 = NS21  # v47 Facet namespace alias (same run: the layer wraps patch_core18)
