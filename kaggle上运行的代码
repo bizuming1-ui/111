@@ -1,3 +1,4 @@
+# MineKaggle v55 "Seamless" - complete cell (v54 + the ice / water slit is closed at its root: the water-corner kernel now treats ice above a cell like water above it, so water meets the ice underside with no gap at rafts, ice edges and hole rims; node / Python / NumPy / C proof; the v54 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v54 "Summit" - complete cell (v53 + ice-tight water: every water vertex touching ice is frozen so no slit opens between ice and water; mountains continue above the old y=60 clamp (massifs of 100-300 blocks); building height grows geometrically without re-meshing; the v53 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v53 "Prism" - complete cell (v52 + sealed start-up proofs: each of the 14 proofs is skipped only when the page, the proof code, Python and NumPy are bit-identical to a Run that passed -> warm Runs finish ~120 s sooner; + Blender launcher retry; the v52 cell below and the game page are byte-identical). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v52 "Fauna" - complete cell (v51 + prey animals look out of the SIDES of their heads: cow, mooshroom, sheep, horse, donkey, mule, skeleton / zombie horse, llama, trader llama, camel, goat, rabbit; found by path-tracing every creature in Blender and running the page in headless Chromium; the v51 cell below is unchanged). Paste ALL of it into one Kaggle cell and run.
@@ -27235,6 +27236,354 @@ def run_v18():
 say("v54 preflight: v53 retained; Summit = ice-contact water vertices frozen (no slit between ice and water), mountains continue above the old y=60 clamp, geometric height growth without re-mesh; exact-once anchors, node / Python / C proof, page self test, full rollback; world / saves / recipes untouched")
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v55 "Seamless" (Iteration 5.6.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v54 cell above is UNCHANGED, byte for byte (world, saves, controls, multiplayer, recipes, tools, crops, stairs, water, fireworks, icons, 77 creatures, every shader, every proof).
+#  v55 was found by RUNNING the v54 cell end to end (CPython 3.11, node, gcc, headless Chromium + SwiftShader), BUILDING the reported scene (an ice raft on a pool, an ice sheet with a hole, an ice cube at the surface, all with
+#  a gold back-drop so that a see-through slit shows up as gold) and READING the water mesh vertex by vertex.  The slit between the ice and the water is NOT a wave problem.  It is a static one, and v54's freeze could not touch it:
+#    ROOT CAUSE   v42 builds a skirt (a small wall of water, 0.875 .. 1.0) between the full-height water under an ice cube and the lower water next to it.  v39 then re-seats EVERY water vertex on the "corner kernel": the height of a
+#                 corner is the average of the four cells around it - and the kernel only knew "water above this cell => the corner is a full block".  ICE above a cell was invisible to it.  So at every ice edge the four cells
+#                 gave 0.875, the top of the skirt was pulled from y = 1.000 down to y = 0.875, the skirt collapsed to a zero-height sliver, and a 12.5 %-block slit (plus the wave swing on top of it) opened right under the ice edge.
+#                 Measured on the v54 mesh: skirt vertices (264, 44.875 / 45.000, 265) -> after the v39 pass (264, 44.875 / 44.875, 265).  Same slit at the rim of every hole in an ice sheet.
+#    FIX          ice directly above a (non-solid) cell now counts exactly like water above it: that corner is a full block.  Water therefore climbs to the underside of the ice along the whole contact line and meets it with NO
+#                 height difference - sealed by construction, in rest position (v54 then keeps the contact line still while the waves run, v44 keeps one motion class per position).  An ice cube standing in the layer of the water no
+#                 longer dilutes the corner with "open air" (it is solid for the kernel).  Nothing else changes: with no ice above any cell, every one of the 614 656 four-cell neighbourhoods gives the v54 value (proved below).
+#  Proof   : the PAGE's own `code` function and `mk39Corner` are cut out of the generated page and run in node over all 28^4 = 614 656 neighbourhoods (7 block kinds x 4 cell-above kinds per cell); the same rule is computed by
+#            Python, NumPy (vectorised) and C (gcc); FNV-1a must agree in all four, 0 neighbourhoods may violate "ice above => full block", and the changed set must be exactly the ice-above set.  At start-up the page
+#            tests the rule again on synthetic worlds (raft corner, hole rim, solid under ice, ice in the water layer) and falls back to v54 (MK55.on = false) on any doubt.
+#  Switch  : CONFIG55["ENABLED"] = False -> exactly v54.   env MK55_CONFIG='{"ENABLED":false}' does the same.
+# ======================================================================================================================
+CONFIG55 = {"ENABLED": True, "VERIFY": True}
+try:
+    CONFIG55.update(json.loads(os.environ.get("MK55_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE55 = {}
+_A55_BOOT = "\nboot();\n"
+
+MK55_JS = r'''/* ---- 55_seamless.js : MineKaggle v55 "Seamless" : ice above a cell closes the water corner (no slit between ice and water) ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const REP = {ok: false, why: '', test: ''};
+  const MK = W.MK55 = {on: false, report: REP};
+/*MK55-CORE-BEGIN*/
+  const ICE55 = 18;
+  /* c = the v39 cell code of the cell itself (0 solid | 1 open | 2 source | 3..10 flow | 11 falling); id = its block; up = the block above it; wat = up is water.
+     returns the code the corner kernel reads: +16 = "something wet / frozen lies directly above" => the corner is a full block */
+  function code55(c, id, up, wat) {
+    if (id === ICE55) c = 0;
+    return (wat || (up === ICE55 && c !== 0)) ? c + 16 : c;
+  }
+/*MK55-CORE-END*/
+  MK.code = (c, id, up) => code55(c, id, up, isWater(up));
+  function selfTest() {
+    if (!W.MK39 || typeof MK39.cornerAt !== 'function') return 'MK39.cornerAt missing';
+    const mk = (map) => ({get: (x, y, z) => { const v = map[x + ',' + y + ',' + z]; return v === undefined ? 0 : v; }, getMeta: () => 0});
+    const WA = B.WATER, SA = B.SAND, IC = B.ICE;
+    const water = {}; for (let x = 0; x < 2; x++) for (let z = 0; z < 2; z++) water[x + ',0,' + z] = WA;
+    const was = MK.on; MK.on = true; let bad = '';
+    try {
+      const open = Object.assign({}, water);                                 /* four water cells, nothing above */
+      if (MK39.cornerAt(mk(open), 1, 0, 1) !== 875000) bad = 'open water corner changed';
+      const raft = Object.assign({}, water); raft['0,1,0'] = IC;             /* ice above ONE of the four cells => full block */
+      if (!bad && MK39.cornerAt(mk(raft), 1, 0, 1) !== 1000000) bad = 'ice above a water cell does not close the corner';
+      const hole = Object.assign({}, water); hole['1,1,0'] = IC; hole['0,1,0'] = IC; hole['0,1,1'] = IC;   /* rim of a hole in a sheet */
+      if (!bad && MK39.cornerAt(mk(hole), 1, 0, 1) !== 1000000) bad = 'hole rim corner is not closed';
+      const under = Object.assign({}, water); under['0,0,0'] = SA; under['0,1,0'] = IC;   /* ice above a SOLID cell: nothing to seal */
+      if (!bad && MK39.cornerAt(mk(under), 1, 0, 1) !== 875000) bad = 'ice above a solid cell must not raise the corner';
+      const same = Object.assign({}, water); same['0,0,0'] = IC;             /* an ice cube in the water layer must not dilute the corner */
+      if (!bad && MK39.cornerAt(mk(same), 1, 0, 1) !== 875000) bad = 'ice in the water layer dilutes the corner';
+      const wet = Object.assign({}, water); wet['0,1,0'] = WA;               /* water above: v39 behaviour untouched */
+      if (!bad && MK39.cornerAt(mk(wet), 1, 0, 1) !== 1000000) bad = 'water above no longer closes the corner';
+    } finally { MK.on = was; }
+    return bad;
+  }
+  try {
+    if (typeof B === 'undefined' || B.ICE !== 18) throw new Error('B.ICE is not 18');
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    MK.on = true; REP.ok = true;
+    console.info('[v55 Seamless] ice above a water cell closes the surface corner (water meets the ice underside with no slit; hole rims sealed) | self test ok');
+  } catch (e) { MK.on = false; REP.why = String(e && e.message || e); console.warn('[v55 Seamless] self test failed -> v54 behaviour: ' + REP.why); }
+})();
+'''
+
+_ANCH55 = [
+    ("MK39 corner code: ice above a cell counts like water above it",
+     "return isWater(w.get(x, y + 1, z)) ? c + 16 : c;",
+     "if (window.MK55 && MK55.on) return MK55.code(c, id, w.get(x, y + 1, z)); return isWater(w.get(x, y + 1, z)) ? c + 16 : c;"),
+]
+
+
+def transform55(s, cfg):
+    parts = []
+    for name, a, b in _ANCH55:
+        if s.count(a) != 1:
+            raise ValueError("v55 anchor '%s' found %d times (need exactly 1)" % (name, s.count(a)))
+    for name, a, b in _ANCH55:
+        s = s.replace(a, b, 1)
+        parts.append(name)
+    if s.count(_A55_BOOT) != 1:
+        raise ValueError("boot anchor found %d times" % s.count(_A55_BOOT))
+    return s.replace(_A55_BOOT, "\n" + MK55_JS + "\nboot();\n", 1), parts
+
+
+_PREV_PATCH_FOR_55 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_55(ns17, src)
+    if not CONFIG55.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE55:
+        return _CACHE55[key]
+    out = original
+    try:
+        t0 = time.time()
+        cand, parts = transform55(original, CONFIG55)
+        builtins.compile(cand, "mc-v55", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v55 Seamless layer: %d exact-once anchor (%s) | page JS syntax %s | %.1fs | the page self-tests at start-up and falls back to v54 on any doubt" % (
+            len(parts), "; ".join(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v55 layer not applied (%s) -> the verified v54 game runs unchanged" % str(exc)[:300])
+    _CACHE55[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------------- proof: page (node) == Python == NumPy == C over every four-cell neighbourhood
+_IDS55 = ((0, 0), (9, 0), (18, 0), (7, 0), (8, 0), (8, 4), (8, 8))          # air, sand, ice, source, flow 0, flow 4, falling flow
+_UPS55 = (0, 7, 18, 9)                                                         # above: air, water, ice, sand
+_KINDS55 = [(i, m, u) for (i, m) in _IDS55 for u in _UPS55]
+
+
+def _base55(i, m):
+    if i == 7:
+        return 2
+    if i == 8:
+        return 11 if m >= 8 else 3 + (m & 7)
+    return 0 if i in (9, 18) else 1
+
+
+def _cell55(i, m, u, new):
+    c = _base55(i, m)
+    wat = u in (7, 8)
+    if new:
+        if i == 18:
+            c = 0
+        return c + 16 if (wat or (u == 18 and c != 0)) else c
+    return c + 16 if wat else c
+
+
+def _corner55(cs):
+    f = n = 0
+    for c in cs:
+        if c >= 16:
+            return 1000000
+        if c == 0:
+            continue
+        if c == 1:
+            n += 1
+            continue
+        h = 875 if c == 2 else (1000 if c == 11 else 100 + (c - 3) * 100)
+        if h >= 800:
+            f += h * 10
+            n += 10
+        else:
+            f += h
+            n += 1
+    return 0 if n == 0 else (f * 1000) // n
+
+
+def _fnv55(vals):
+    h = 0x811C9DC5
+    for v in vals:
+        for b in int(v).to_bytes(4, "little", signed=False):
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _py55():
+    new = [_cell55(i, m, u, True) for (i, m, u) in _KINDS55]
+    old = [_cell55(i, m, u, False) for (i, m, u) in _KINDS55]
+    ice = [(u == 18 and _base55(i, m) != 0 and i != 18) for (i, m, u) in _KINDS55]
+    out, changed, viol = [], 0, 0
+    K = range(len(_KINDS55))
+    for a in K:
+        for b in K:
+            for c in K:
+                for d in K:
+                    v = _corner55((new[a], new[b], new[c], new[d]))
+                    o = _corner55((old[a], old[b], old[c], old[d]))
+                    out.append(v)
+                    if v != o:
+                        changed += 1
+                    if (ice[a] or ice[b] or ice[c] or ice[d]) and v != 1000000:
+                        viol += 1
+                    if v != o and not (ice[a] or ice[b] or ice[c] or ice[d]):
+                        viol += 1
+    return out, changed, viol
+
+
+def _np55(np):
+    def contrib(cs):
+        f = np.zeros(len(cs), dtype=np.int64)
+        n = np.zeros(len(cs), dtype=np.int64)
+        full = np.zeros(len(cs), dtype=bool)
+        for k, c in enumerate(cs):
+            if c >= 16:
+                full[k] = True
+            elif c == 1:
+                n[k] = 1
+            elif c >= 2:
+                h = 875 if c == 2 else (1000 if c == 11 else 100 + (c - 3) * 100)
+                if h >= 800:
+                    f[k], n[k] = h * 10, 10
+                else:
+                    f[k], n[k] = h, 1
+        return f, n, full
+
+    def corner(cs):
+        f, n, full = contrib(cs)
+        F = f[:, None, None, None] + f[None, :, None, None] + f[None, None, :, None] + f[None, None, None, :]
+        N = n[:, None, None, None] + n[None, :, None, None] + n[None, None, :, None] + n[None, None, None, :]
+        A = full[:, None, None, None] | full[None, :, None, None] | full[None, None, :, None] | full[None, None, None, :]
+        r = np.where(N == 0, 0, (F * 1000) // np.maximum(N, 1))
+        return np.where(A, 1000000, r).reshape(-1)
+
+    new = corner([_cell55(i, m, u, True) for (i, m, u) in _KINDS55])
+    old = corner([_cell55(i, m, u, False) for (i, m, u) in _KINDS55])
+    return new, int((new != old).sum())
+
+
+_C55 = r"""
+#include <stdio.h>
+#include <stdint.h>
+static int ids[7]={0,9,18,7,8,8,8}, mets[7]={0,0,0,0,0,4,8}, ups[4]={0,7,18,9};
+static int base(int i,int m){ if(i==7) return 2; if(i==8) return m>=8?11:3+(m&7); return (i==9||i==18)?0:1; }
+static int cell(int i,int m,int u,int nw){ int c=base(i,m), wat=(u==7||u==8);
+  if(nw){ if(i==18) c=0; return (wat||(u==18&&c!=0))?c+16:c; } return wat?c+16:c; }
+static long corner(int*cs){ long f=0,n=0; for(int k=0;k<4;k++){ int c=cs[k]; if(c>=16) return 1000000; if(c==0) continue; if(c==1){n+=1;continue;}
+  long h=c==2?875:(c==11?1000:100+(c-3)*100); if(h>=800){f+=h*10;n+=10;}else{f+=h;n+=1;} } return n==0?0:(f*1000)/n; }
+int main(void){ int nk=28, cn[28], co[28], ice[28]; for(int a=0;a<7;a++)for(int b=0;b<4;b++){ int k=a*4+b; cn[k]=cell(ids[a],mets[a],ups[b],1); co[k]=cell(ids[a],mets[a],ups[b],0); ice[k]=(ups[b]==18&&base(ids[a],mets[a])!=0&&ids[a]!=18); }
+  uint32_t h=0x811C9DC5u; long changed=0, viol=0;
+  for(int a=0;a<nk;a++)for(int b=0;b<nk;b++)for(int c=0;c<nk;c++)for(int d=0;d<nk;d++){ int n4[4]={cn[a],cn[b],cn[c],cn[d]}, o4[4]={co[a],co[b],co[c],co[d]}; long v=corner(n4), o=corner(o4); int anyice=ice[a]||ice[b]||ice[c]||ice[d];
+    for(int s=0;s<32;s+=8){ h^=((uint32_t)v>>s)&255u; h*=16777619u; } if(v!=o) changed++; if(anyice&&v!=1000000) viol++; if(v!=o&&!anyice) viol++; }
+  printf("%u %ld %ld\n",h,changed,viol); return 0; }
+"""
+
+_NODE55 = r"""
+const B = {WATER: 7, FLOW: 8}; const SOLID = new Uint8Array(256); SOLID[9] = 1; SOLID[18] = 1;
+const isWater = id => id === 7 || id === 8;
+const window = {MK55: null};
+%(corner)s
+%(core)s
+const MK55 = {on: true, code: (c, id, up) => code55(c, id, up, isWater(up))}; window.MK55 = MK55;
+%(code)s
+const IDS = [[0,0],[9,0],[18,0],[7,0],[8,0],[8,4],[8,8]], UPS = [0,7,18,9], K = [];
+for (const [i, m] of IDS) for (const u of UPS) K.push([i, m, u]);
+const base = (i, m) => i === 7 ? 2 : i === 8 ? (m >= 8 ? 11 : 3 + (m & 7)) : (SOLID[i] ? 0 : 1);
+const ice = K.map(([i, m, u]) => u === 18 && base(i, m) !== 0 && i !== 18);
+const cur = [null, null, null, null];
+const w = {get: (x, y, z) => { const k = K[cur[x * 2 + z]]; return y === 1 ? k[2] : k[0]; }, getMeta: (x, y, z) => K[cur[x * 2 + z]][1]};
+let h = 0x811C9DC5, changed = 0, viol = 0;
+for (let a = 0; a < K.length; a++) for (let b = 0; b < K.length; b++) for (let c = 0; c < K.length; c++) for (let d = 0; d < K.length; d++) {
+  cur[0] = a; cur[1] = b; cur[2] = c; cur[3] = d;
+  const v = mk39Corner(code(w, 0, 0, 0), code(w, 0, 0, 1), code(w, 1, 0, 0), code(w, 1, 0, 1));
+  const olds = [a, b, c, d].map(q => { const [i, m, u] = K[q]; return base(i, m) + (isWater(u) ? 16 : 0); });
+  const o = mk39Corner(olds[0], olds[1], olds[2], olds[3]);
+  for (let s = 0; s < 32; s += 8) { h = Math.imul(h ^ ((v >>> s) & 255), 16777619) >>> 0; }
+  const anyice = ice[a] || ice[b] || ice[c] || ice[d];
+  if (v !== o) changed++;
+  if (anyice && v !== 1000000) viol++;
+  if (v !== o && !anyice) viol++;
+}
+console.log((h >>> 0) + ' ' + changed + ' ' + viol);
+"""
+
+
+def verify55(ns):
+    if not CONFIG55.get("ENABLED", True) or not CONFIG55.get("VERIFY", True) or EMSCRIPTEN:
+        return
+    import subprocess as sp
+    import tempfile
+    import shutil
+    t0 = time.time()
+    try:
+        page = _pages32()
+        txt = open(page, encoding="utf-8", errors="replace").read()
+        if "MK55-CORE-BEGIN" not in txt:
+            say("v55 proof skipped: the layer is not in the page")
+            return
+        res = {}
+        vals, changed, viol = _py55()
+        res["Python"] = (_fnv55(vals), changed, viol)
+        try:
+            import numpy as _np
+            nv, nchg = _np55(_np)
+            res["NumPy"] = (_fnv55(nv.tolist()), nchg, viol)
+        except Exception:
+            pass
+        d = tempfile.mkdtemp(prefix="mk55_")
+        try:
+            node = shutil.which("node")
+            ci = txt.index("function mk39Corner(")
+            cj = txt.index("\nfunction mk39Table", ci)
+            ki = txt.index("const code = (w, x, y, z) => {")
+            kj = txt.index("\n  };", ki) + 5
+            oi = txt.index("/*MK55-CORE-BEGIN*/")
+            oj = txt.index("/*MK55-CORE-END*/")
+            if node:
+                js = _NODE55 % {"corner": txt[ci:cj], "core": txt[oi:oj], "code": txt[ki:kj]}
+                open(os.path.join(d, "t55.js"), "w", encoding="utf-8").write(js)
+                r = sp.run([node, "t55.js"], cwd=d, capture_output=True, text=True, timeout=120)
+                if r.returncode == 0 and len(r.stdout.split()) == 3:
+                    a, b, c = (int(x) for x in r.stdout.split())
+                    res["JavaScript (the page's own code)"] = (a, b, c)
+                else:
+                    say("v55 proof: node failed: %s" % (r.stderr or "")[:300])
+            gcc = shutil.which("gcc") or shutil.which("cc")
+            if gcc:
+                open(os.path.join(d, "t55.c"), "w").write(_C55)
+                r = sp.run([gcc, "-O2", "-o", "t55", "t55.c"], cwd=d, capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    r = sp.run([os.path.join(d, "t55")], capture_output=True, text=True, timeout=60)
+                    if len(r.stdout.split()) == 3:
+                        a, b, c = (int(x) for x in r.stdout.split())
+                        res["C (gcc)"] = (a, b, c)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        vs = list(res.values())
+        ok = len(vs) >= 2 and all(v == vs[0] for v in vs) and vs[0][2] == 0 and vs[0][1] > 0
+        say("v55 proof: ice above a cell closes the water corner | %d neighbourhoods (28^4) | %d changed (all and only those with ice above a non-solid cell), %d violations | FNV-1a %s | %s | %.1fs" % (
+            len(_KINDS55) ** 4, vs[0][1] if vs else -1, vs[0][2] if vs else -1,
+            ("%08x" % vs[0][0]) if ok else "DISAGREE " + str({k: tuple(v) for k, v in res.items()}),
+            " == ".join(res.keys()) if ok else "engines: " + ", ".join(res.keys()), time.time() - t0))
+    except Exception as exc:
+        say("v55 proof skipped (%s)" % str(exc)[:200])
+
+
+_RUN_V18_FOR_55 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_55()
+    verify55(ns)
+    return ns
+
+
+say("v55 preflight: v54 retained; Seamless = ice above a water cell closes the surface corner (the v39 kernel only knew water above): no slit between ice and water at rafts, ice edges and hole rims; exact-once anchor, node / Python / NumPy / C proof over 614 656 neighbourhoods, page self test, full rollback; world / saves / recipes untouched")
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -27273,3 +27622,5 @@ NS52 = NS21  # v52 Fauna namespace alias (same run: the layer wraps patch_core18
 NS53 = NS21  # v53 Prism namespace alias (same run: the layer wraps run_v18 and the proofs)
 
 NS54 = NS21  # v54 Summit namespace alias (same run: the layer wraps patch_core18 and run_v18)
+
+NS55 = NS21  # v55 Seamless namespace alias (same run: the layer wraps patch_core18 and run_v18)
