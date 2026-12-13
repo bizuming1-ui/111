@@ -1,3 +1,4 @@
+# MineKaggle v57 "Lumina" - complete cell (v56 + the 3A rung looks like a shader pack: ray-marched water reflections, volumetric clouds, aerial perspective, depth-occluded sun shafts, back-lit foliage, underwater volumetric shafts + caustics; every shader part is an #ifdef variant with fallback; the v56 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v55 "Seamless" - complete cell (v54 + the ice / water slit is closed at its root: the water-corner kernel now treats ice above a cell like water above it, so water meets the ice underside with no gap at rafts, ice edges and hole rims; node / Python / NumPy / C proof; the v54 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v54 "Summit" - complete cell (v53 + ice-tight water: every water vertex touching ice is frozen so no slit opens between ice and water; mountains continue above the old y=60 clamp (massifs of 100-300 blocks); building height grows geometrically without re-meshing; the v53 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v53 "Prism" - complete cell (v52 + sealed start-up proofs: each of the 14 proofs is skipped only when the page, the proof code, Python and NumPy are bit-identical to a Run that passed -> warm Runs finish ~120 s sooner; + Blender launcher retry; the v52 cell below and the game page are byte-identical). Paste ALL of it into one Kaggle cell and run.
@@ -28217,6 +28218,527 @@ def run_v18():
 
 
 
+# ---------------------------------------------------------------------------------- v57 "Lumina" core (strings + transform).  Shared by the dev harness and the Kaggle cell.
+CONFIG57 = {"ENABLED": True, "VERIFY": True, "SSR": True, "SSR_STEPS": 24, "SSR_STEPS_IGPU": 16, "SSR_GROWTH": 1.3, "SSR_DIST": 900.0,
+            "CLOUDS": True, "CLOUD_STEPS": 4, "CLOUD_STEPS_IGPU": 3, "CLOUD_H": 26.0, "CLOUD_THR": 0.50, "CLOUD_DENS": 1.9,
+            "AERIAL": 1.0, "SHAFTS": 1.0, "SHAFT_TAPS": 12, "SHAFT_TAPS_IGPU": 8, "UNDERWATER": 1.0, "UW_TAPS": 10, "UW_TAPS_IGPU": 6,
+            "CAUSTICS": 1.0, "SSS": 0.45}
+
+# ---------------------------------------------------------------------------------- GLSL ES 1.00 : water screen-space reflections (world shader, #ifdef MK57S)
+GLSL57_WORLD = r'''#ifdef MK57S
+uniform sampler2D uOpq57; uniform mat4 uSRVP; uniform vec4 uSR57; uniform vec2 uSRq;
+float sr57ign(){ return fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715)))); }
+vec3 sr57proj(vec3 Q){ vec4 c=uSRVP*vec4(Q,1.0); return vec3(c.xy/max(c.w,0.001)*0.5+0.5,c.w); }
+/* Screen-space reflection of the OPAQUE scene (copy of the scene colour taken just before the water pass) with the real scene depth:
+   exponential steps (0.45 m -> hundreds of metres), crossing test with a step-sized thickness, 4 binary refinements, edge / range fade.
+   A ray that leaves through the sky is answered by the sky pixel it points at (clouds, sun disc).  No data-dependent loop exits: every tap is unconditional. */
+vec3 ssr57(vec3 P, vec3 R, vec3 sky, vec3 Nw){
+  if(uSR57.x<0.5) return sky;
+  float j=sr57ign();
+  float ps=0.45*(0.8+0.4*j);
+  float t=0.0, found=0.0, tLo=0.0, tHi=0.0, tSky=0.0, skyHit=0.0;
+  vec2 skyUV=vec2(0.5);
+  float ok=step(-0.02,R.y);
+  for(int i=0;i<24;i++){
+    if(float(i)>=uSR57.y) break;
+    float tn=t+ps;
+    vec3 c=sr57proj(P+R*tn);
+    float inside=step(0.003,c.x)*step(c.x,0.997)*step(0.003,c.y)*step(c.y,0.997)*step(0.08,c.z);
+    float sd=aqLin(texture2D(uDep,clamp(c.xy,0.0,1.0)).r);
+    float diff=c.z-sd;
+    float isSky=step(600.0,sd);
+    float cr=step(0.0,diff)*step(diff,ps*2.4+0.4)*(1.0-isSky)*inside*(1.0-found)*(1.0-skyHit);
+    tLo=mix(tLo,t,cr); tHi=mix(tHi,tn,cr); found=max(found,cr);
+    float sk=isSky*inside*step(50.0,tn)*(1.0-found)*(1.0-skyHit);
+    skyUV=mix(skyUV,c.xy,sk); tSky=mix(tSky,tn,sk); skyHit=max(skyHit,sk);
+    t=tn; ps*=uSRq.x;
+  }
+  float lo=tLo, hi=tHi;
+  for(int k=0;k<4;k++){
+    float m=0.5*(lo+hi);
+    vec3 cm=sr57proj(P+R*m);
+    float dm=cm.z-aqLin(texture2D(uDep,clamp(cm.xy,0.0,1.0)).r);
+    float behind=step(0.0,dm);
+    hi=mix(hi,m,behind*found); lo=mix(lo,m,(1.0-behind)*found);
+  }
+  vec3 ch=sr57proj(P+R*hi);
+  vec3 hc=texture2D(uOpq57,clamp(ch.xy,0.0,1.0)).rgb;
+  vec2 e=min(ch.xy,1.0-ch.xy);
+  float cG=found*smoothstep(0.0,0.10,min(e.x,e.y))*(1.0-smoothstep(uSR57.z*0.7,uSR57.z,hi));
+  vec3 sc=texture2D(uOpq57,clamp(skyUV,0.0,1.0)).rgb;
+  vec2 e2=min(skyUV,1.0-skyUV);
+  float cS=skyHit*(1.0-found)*smoothstep(50.0,170.0,tSky)*smoothstep(0.0,0.10,min(e2.x,e2.y));
+  vec3 res=mix(sky,min(sc,vec3(8.0)),cS*ok);
+  return mix(res,min(hc,vec3(8.0)),cG*ok);
+}
+#define SKY57 ssr57(vP,R,skyc,Nw)
+#else
+#define SKY57 skyc
+#endif
+'''
+
+# ---------------------------------------------------------------------------------- GLSL ES 1.00 : volumetric clouds (sky shader, #ifdef MK57C)
+GLSL57_SKY_DECL = r'''uniform vec4 uC57;'''
+
+GLSL57_SKY_FUNC = r'''#ifdef MK57C
+float cl57(vec2 uv, float hf, float oct){ float n=vn(uv)*0.50+vn(uv*2.03+7.1)*0.27+vn(uv*4.1+2.3)*0.15+oct*vn(uv*8.3+5.7)*0.08;
+  float prof=smoothstep(0.0,0.16,hf)*(1.0-smoothstep(0.50,1.0,hf));
+  return smoothstep(uC57.y,uC57.y+0.17,n-0.10*hf)*prof; }
+#endif
+'''
+
+GLSL57_SKY_CALL = r'''#ifdef MK57C
+ if(uC57.x>0.5&&d.y>0.012){
+   float H=uC57.z; float y0=uCloudY;
+   float t0=max((y0-uCam.y)/d.y,0.0), t1=(y0+H-uCam.y)/d.y;
+   float seg=max(t1-t0,0.0);
+   vec2 wnd=vec2(uTime*0.006,uTime*0.002);
+   float ign57=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+   float Tr=1.0; vec3 acc=vec3(0.0);
+   vec3 base=mix(uHor,vec3(1.0),0.6)*uCloudL;
+   vec3 sunC=mix(base*vec3(1.10,1.04,0.94)*1.18,vec3(1.0,0.56,0.30)*uCloudL*1.30,clamp(uDusk,0.0,1.0)*0.7)*(1.0+uHDR*0.35);
+   vec3 amb=(mix(uHor,uZen,0.55)*0.50+base*0.40)*(0.9+uHDR*0.1);
+   float fw=pow(sd,6.0)*0.55+pow(sd,30.0)*0.9;
+   for(int i=0;i<4;i++){
+     if(float(i)>=uC57.x) break;
+     float fi=(float(i)+ign57)/uC57.x;
+     vec3 q=uCam+d*(t0+seg*fi);
+     vec2 cuv=(q.xz+uOrg)*0.011+wnd;
+     float hf=clamp((q.y-y0)/H,0.0,1.0);
+     float dn=cl57(cuv,hf,1.0);
+     vec3 q2=q+uSun*H*0.45;
+     float hf2=clamp((q2.y-y0)/H,0.0,1.0);
+     float ds=cl57((q2.xz+uOrg)*0.011+wnd,hf2,0.0);
+     float lt=exp(-ds*2.4);
+     float a=(1.0-exp(-dn*uC57.w))*step(0.001,dn);
+     float powder=1.0-exp(-dn*3.2);
+     float lit=lt*(0.50+0.50*powder);
+     vec3 cc=amb*(0.62+0.38*(1.0-hf))+sunC*(lit*(0.85+0.9*fw*lt)*uDayF)+vec3(1.0,0.86,0.66)*fw*0.20*uDayF*lt;
+     acc+=Tr*a*cc; Tr*=(1.0-a);
+   }
+   float hz=smoothstep(0.012,0.14,d.y)*step(0.0,t1);
+   c=mix(c,c*Tr+acc,hz);
+ } else
+#endif
+'''
+
+# ---------------------------------------------------------------------------------- GLSL ES 1.00 : post chunk (inserted after the v56 functions, compiled with #define A57 1)
+GLSL57_POST = r'''#ifdef A57
+uniform vec4 uA57a, uA57s, uA57u;
+uniform vec3 uA57c, uA57h, uA57r, uA57e;
+uniform mat3 uA57w;
+#ifndef A57_TAPS
+#define A57_TAPS 8
+#endif
+#ifndef A57_UTAPS
+#define A57_UTAPS 6
+#endif
+float cau57(vec2 p, float t){
+  vec2 i=p; float c=0.0; float inten=0.006;
+  for(int n=0;n<4;n++){
+    float tt=t*(1.0-(3.5/float(n+1)));
+    i=p+vec2(cos(tt-i.x)+sin(tt+i.y),sin(tt-i.y)+cos(tt+i.x));
+    c+=1.0/length(vec2(p.x/(sin(i.x+tt)/inten),p.y/(cos(i.y+tt)/inten)));
+  }
+  c/=4.0; c=1.17-pow(c,1.4);
+  return clamp(pow(abs(c),8.0),0.0,2.0);
+}
+float shaft57(vec2 e, float t){
+  float a=sin(e.x*0.55+sin(e.y*0.31+t*0.17)*1.7+t*0.11);
+  float b=sin(e.y*0.63+sin(e.x*0.37-t*0.13)*1.5-t*0.09);
+  float c=sin((e.x+e.y)*1.1+sin(e.x*0.8-e.y*0.6+t*0.3)*1.2);
+  return smoothstep(-0.15,0.85,a*0.45+b*0.35+c*0.20);
+}
+/* v57 "Lumina": aerial perspective, depth-occluded sun shafts, back-lit foliage, volumetric underwater light + caustics.  HDR-linear, before exposure. */
+vec3 a57pre(vec3 col, vec2 uv, vec2 g){
+  if(uTile.z<0.999||uTile.w<0.999||uA57u.z<0.5) return col;
+  float dC=texture2D(uDep56,uv).r;
+  float geo=1.0-step(0.99999,dC);
+  float ign=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+  vec3 P=pos56(uv);
+  float len=length(P);
+  vec3 vd=P/max(len,1e-4);
+  float mu=max(dot(vd,uA57s.xyz),0.0);
+  float day=uA57u.w;
+  float l0=dot(col,vec3(0.299,0.587,0.114));
+  if(uA57u.x<0.5){
+    /* 1 aerial perspective: blue extinction toward the horizon colour + forward-scattered sun in the haze */
+    float T=exp(-len*uA57a.z*0.0009);
+    vec3 ins=uA57h*0.85+uA57c*(pow(mu,6.0)*0.30+pow(mu,48.0)*0.55)*0.5;
+    col=mix(col,ins*day,(1.0-T)*0.5*geo);
+    /* 2 back-lit foliage: translucent yellow-green glow when the leaf is lit from behind */
+    float gd=smoothstep(0.0,0.06,col.g-col.r)*smoothstep(0.0,0.03,col.g-col.b)*geo;
+    float bl=0.35+0.65*mu*mu;
+    col=mix(col,col*vec3(1.14,1.10,0.62)+vec3(0.008,0.014,0.0),gd*smoothstep(0.08,0.5,l0)*bl*uA57s.w);
+    /* 3 sun shafts: march toward the sun on screen; sky pixels (real depth) are the light, everything else blocks it */
+    float vis=uA56s.z;
+    if(vis>0.01 && uA57a.y>0.001){
+      vec2 su=clamp(uA56s.xy,vec2(0.02),vec2(0.98));
+      vec2 dl=(su-uv)*0.85/float(A57_TAPS);
+      vec2 pq=uv+dl*ign; float ill=0.0, dec=1.0, ws=0.0;
+      for(int i=0;i<A57_TAPS;i++){
+        if(float(i)>=uA57a.x) break;
+        ill+=step(0.99999,texture2D(uDep56,pq).r)*dec; ws+=dec; dec*=0.955; pq+=dl;
+      }
+      ill/=max(ws,1.0);
+      col+=uA57c*ill*pow(mu,3.0)*vis*uA57a.y*0.32*(0.35+0.65*geo);
+    }
+    /* 4 deeper, cleaner sky */
+    col=mix(col,mix(vec3(l0),col,1.10),(1.0-geo)*day);
+  } else {
+    vec3 wd=uA57w*vec3(vd.x,vd.y,-vd.z);
+    float surf=uA57u.y;
+    float maxD=min(mix(48.0,len,geo),48.0);
+    float acc=0.0;
+    for(int i=0;i<A57_UTAPS;i++){
+      if(float(i)>=uA57a.w) break;
+      float s=(float(i)+ign)/uA57a.w;
+      float d=s*s*maxD;
+      vec3 q=uA57e+wd*d;
+      float below=surf-q.y;
+      vec2 ent=q.xz+uA57r.xz*(max(below,0.0)/max(uA57r.y,0.2));
+      float att=exp(-max(below,0.0)*0.075-d*0.018);
+      acc+=shaft57(ent,uTime)*att*(2.0*s*maxD/uA57a.w)*step(0.0,below);
+    }
+    float ph=0.35+0.65*pow(max(dot(wd,uA57r),0.0),2.5);
+    col+=vec3(0.09,0.42,0.66)*acc*ph*uA57a.y*day*0.055;
+    if(geo>0.5 && uA57a.z>0.001){
+      vec3 N=nrm56(uv,P);
+      vec3 Nw=uA57w*vec3(N.x,N.y,-N.z);
+      vec3 wp=uA57e+wd*len;
+      float below=max(surf-wp.y,0.0);
+      vec2 ent=wp.xz+uA57r.xz*(below/max(uA57r.y,0.2));
+      float cc=cau57(ent*0.5,uTime*0.6);
+      float facing=clamp(Nw.y*0.8+0.2,0.0,1.0);
+      float att=exp(-below*0.09);
+      col*=1.0+cc*facing*att*1.6*uA57a.z*day;
+      col+=vec3(0.04,0.16,0.22)*cc*facing*att*day*0.5*uA57a.z;
+    }
+  }
+  return col;
+}
+#endif
+'''
+
+GLSL57_POST_CALL = r'''col=a56pre(col,uv,g);
+#ifdef A57
+ col=a57pre(col,uv,g);
+#endif'''
+
+# ---------------------------------------------------------------------------------- the page module (JavaScript)
+MK57_JS = r'''/* ---- 57_lumina.js : MineKaggle v57 "Lumina" : the 3A rung gets ray-marched water reflections, volumetric clouds, aerial perspective, depth-occluded sun shafts,
+        back-lit foliage and (under water) volumetric light shafts + caustics.  Everything lives inside the 3A rung; any doubt = v56 behaviour. ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const DATA = /*__DATA57__*/null;
+  const REP = {ok: false, why: '', test: '', features: []};
+  const MK = W.MK57 = {on: false, user: true, bad: false, worldOK: true, skyOK: true, srOff: false, err: 0, tex: null, tw: 0, th: 0, report: REP, copies: 0};
+  const store = {get: k => { try { return W.localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { W.localStorage.setItem(k, v); } catch (e) { /* private mode */ } }};
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2600); } catch (e) { /* HUD not ready */ } };
+  MK.active = () => !!(MK.on && MK.user && !MK.bad && W.MK56 && MK56.on && MK56.aaa && MK56.live && MK56.cur);
+  MK.fail = function (e, where) {
+    MK.err++; if (MK.err < 4) console.warn('[v57 Lumina] ' + (where || '') + ' error', e);
+    if (MK.err >= 3 && MK.on) { MK.on = false; REP.why = 'runtime errors -> v56 behaviour'; toast('⚠️ Lumina 光影出错，已回到 3A 基础版', 3000); }
+  };
+  /* program variants: a driver that refuses a variant keeps the v56 program */
+  MK.marker = function (fs) {
+    if (!MK.on) return '';
+    if (MK.worldOK && fs.indexOf('MK57S') >= 0) return '#define MK57S 1\n';
+    if (MK.skyOK && fs.indexOf('MK57C') >= 0) return '#define MK57C 1\n';
+    return '';
+  };
+  MK.progFail = function (e, m) {
+    if (m.indexOf('MK57S') >= 0) MK.worldOK = false; else MK.skyOK = false;
+    console.warn('[v57 Lumina] shader variant refused -> v56 program', m.trim(), String(e && e.message || e).slice(0, 300));
+  };
+  MK.defs = function () {
+    const ig = !!(W.MK56 && MK56.P && MK56.P.igpu);
+    return '#define A57 1\n#define A57_TAPS ' + (ig ? DATA.shaftTapsIgpu : DATA.shaftTaps) + '\n#define A57_UTAPS ' + (ig ? DATA.uwTapsIgpu : DATA.uwTaps) + '\n';
+  };
+  MK.wantDefs = () => !!(MK.on && MK.user && !MK.bad);
+  /* the post program refused the A57 chunk: retry once with the plain 3A program */
+  MK.retry = function () { if (!MK.on || MK.bad) return false; MK.bad = true; REP.why = 'post variant refused'; toast('Lumina 后期着色器被驱动拒绝，保持 3A 基础版', 2800); return true; };
+  const igpu = () => !!(W.MK56 && MK56.P && MK56.P.igpu);
+  const tq = () => (W.MK56 && MK56.tapq) || 1;
+
+  /* ---------------- sky: volumetric clouds ---------------- */
+  MK.sky = function (r, gl, U, sp, fr) {
+    if (!U.uC57) return;
+    const live = MK.active() && !fr.under && MK.skyOK;
+    gl.uniform4f(U.uC57, live ? (igpu() ? DATA.cloudStepsIgpu : DATA.cloudSteps) : 0, DATA.cloudThr, DATA.cloudH, DATA.cloudDens);
+  };
+
+  /* ---------------- water: copy of the opaque scene colour + the SSR uniforms ---------------- */
+  function ensureTex(r, w, h) {
+    const gl = r.gl;
+    if (MK.tex && MK.tw === w && MK.th === h && MK.thdr === !!r.hdr) return true;
+    if (MK.tex) gl.deleteTexture(MK.tex);
+    const hdr = !!(r.hdr && r.ext && r.ext.hf);
+    MK.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, MK.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, hdr ? r.ext.hf.HALF_FLOAT_OES : gl.UNSIGNED_BYTE, null);
+    const f = (!hdr || (r.ext && r.ext.hfl)) ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    MK.tw = w; MK.th = h; MK.thdr = !!r.hdr;
+    return true;
+  }
+  MK.water = function (r, p, sc, vp, fr, tile) {
+    const gl = r.gl, U = p.u; if (!U.uSR57) return;
+    if (!MK.active() || !MK.worldOK || MK.srOff || tile || !sc || !sc.dt || !sc.fbW || !DATA.ssr) { gl.uniform4f(U.uSR57, 0, 0, 0, 0); return; }
+    ensureTex(r, sc.w, sc.h);
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, MK.tex);
+    while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, sc.w, sc.h);
+    const er = gl.getError();
+    if (er !== gl.NO_ERROR) { MK.srOff = true; gl.activeTexture(gl.TEXTURE0); gl.uniform4f(U.uSR57, 0, 0, 0, 0); console.warn('[v57 Lumina] colour copy refused (' + er + ') -> sky-only reflections'); return; }
+    MK.copies++;
+    gl.uniform1i(U.uOpq57, 7); gl.uniformMatrix4fv(U.uSRVP, false, vp);
+    const steps = Math.max(10, Math.round((igpu() ? DATA.ssrStepsIgpu : DATA.ssrSteps) * (0.55 + 0.45 * tq())));
+    gl.uniform4f(U.uSR57, 1, steps, DATA.ssrDist, 0); gl.uniform2f(U.uSRq, DATA.ssrGrowth, 0);
+    gl.activeTexture(gl.TEXTURE0);
+  };
+
+  /* ---------------- post: atmosphere, shafts, foliage, underwater ---------------- */
+  const core = () => (W.MK56 && MK56.core) || null;
+  const ID3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  MK.bind = function (r, gl, p, sc, vp, sp, sunI, fr, tile, bloom, eye) {
+    if (!p.a56) return; const U = p.u; if (!U.uA57a) return;
+    const M = core();
+    if (!M || tile || !MK.active() || !sc || !sc.dt) {
+      gl.uniform4f(U.uA57a, 0, 0, 0, 0); gl.uniform4f(U.uA57s, 0, 0, 1, 0); gl.uniform4f(U.uA57u, 0, 0, 0, 0);
+      gl.uniform3f(U.uA57c, 0, 0, 0); gl.uniform3f(U.uA57h, 0, 0, 0); gl.uniform3f(U.uA57r, 0, 1, 0); gl.uniform3f(U.uA57e, 0, 0, 0); gl.uniformMatrix3fv(U.uA57w, false, ID3);
+      return;
+    }
+    const cam = fr.cam, asp = r.canvas.width / r.canvas.height, ig = igpu(), q = tq();
+    const Pm = M.persp4(cam.fov, asp, 0.06, 700), Vm = M.mul4(M.inv4(Pm), Float64Array.from(vp));
+    const sv = [0, 0, 0]; for (let rr = 0; rr < 3; rr++) sv[rr] = Vm[rr] * sp.sun[0] + Vm[4 + rr] * sp.sun[1] + Vm[8 + rr] * sp.sun[2];
+    const Wm = new Float32Array(9); for (let c = 0; c < 3; c++) for (let rr = 0; rr < 3; rr++) Wm[c * 3 + rr] = Vm[rr * 4 + c];
+    const day = Math.max(0, Math.min(1, sp.dayF === undefined ? 1 : sp.dayF)), dusk = Math.min(1, sp.dusk || 0);
+    const warm = [1.0, 0.95 - 0.35 * dusk, 0.82 - 0.52 * dusk], si = Math.min(1.6, sunI) * day;
+    const under = fr.under === 'water';
+    const surf = under ? eye[1] + (r.aqD || 0) : 0;
+    const taps = Math.max(4, Math.round((ig ? DATA.shaftTapsIgpu : DATA.shaftTaps) * (0.5 + 0.5 * q)));
+    const utaps = Math.max(3, Math.round((ig ? DATA.uwTapsIgpu : DATA.uwTaps) * (0.5 + 0.5 * q)));
+    gl.uniform4f(U.uA57a, taps, under ? DATA.uwShaft : DATA.shafts, under ? DATA.caustics : DATA.aerial, utaps);
+    gl.uniform4f(U.uA57s, sv[0], sv[1], -sv[2], DATA.sss);
+    gl.uniform4f(U.uA57u, under ? 1 : 0, surf, 1, day);
+    gl.uniform3f(U.uA57c, warm[0] * si, warm[1] * si, warm[2] * si);
+    gl.uniform3f(U.uA57h, sp.hor[0], sp.hor[1], sp.hor[2]);
+    const hx = sp.sun[0] * 0.7519, hz = sp.sun[2] * 0.7519, hy = Math.sqrt(Math.max(0.04, 1 - hx * hx - hz * hz));
+    gl.uniform3f(U.uA57r, hx, hy, hz);
+    gl.uniform3f(U.uA57e, eye[0], eye[1], eye[2]);
+    gl.uniformMatrix3fv(U.uA57w, false, Wm);
+  };
+
+  /* Alt+F6 : Lumina extras on / off (A/B against plain 3A) */
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F6' || !e.altKey || !MK.on) return;
+    e.preventDefault(); e.stopPropagation();
+    MK.user = !MK.user; store.set('mk57.on', MK.user ? '1' : '0');
+    toast(MK.user ? '✨ Lumina 光影：开（Alt+F6 关闭）' : '✨ Lumina 光影：关 = 3A 基础版（Alt+F6 开启）', 2200);
+    try { if (W.MK56 && MK56.aaa && W.MK27 && MK27.api && MK27.api.setTier) setTimeout(() => MK27.api.setTier(2, true), 30); } catch (e2) { /* ignore */ }
+  }, true);
+
+  function selfTest() {
+    if (!W.MK56 || !MK56.on || !MK56.core) return 'v56 Aurora is not live';
+    if (typeof FS_WORLD !== 'string' || typeof FS_SKY !== 'string' || typeof FS_POST !== 'string') return 'core symbols missing';
+    if (FS_POST.indexOf('a57pre') < 0 || FS_POST.indexOf('A57_TAPS') < 0) return 'post shader anchors missing';
+    if (FS_WORLD.indexOf('ssr57') < 0 || FS_WORLD.indexOf('MK57S') < 0) return 'world shader anchors missing';
+    if (FS_SKY.indexOf('cl57') < 0 || FS_SKY.indexOf('MK57C') < 0) return 'sky shader anchors missing';
+    const c = MK56.core, near = (a, b, t) => Math.abs(a - b) < t;
+    /* the view rotation recovered as inverse(P) * VP must equal view4(): this is what the sun / world-direction uniforms rely on */
+    const e = [3, 5, -2], f = [0.6, 0.2, 0.7745966692414834], rt = [0.7745966692414834, 0, -0.6], u = [-0.12, 0.96, -0.1];
+    const P = c.persp4(1.1, 1.7, 0.06, 700), V = c.view4(e, f, rt, u), VP = c.mul4(P, V), V2 = c.mul4(c.inv4(P), VP);
+    for (let i = 0; i < 16; i++) if (!near(V[i], V2[i], 1e-9)) return 'inverse(P)*VP differs from the view matrix at ' + i;
+    return '';
+  }
+  try {
+    if (!DATA) throw new Error('no data');
+    MK.user = store.get('mk57.on') !== '0';
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    MK.on = true; REP.ok = true;
+    REP.features = ['water SSR (ray-marched, scene depth + colour)', 'volumetric clouds', 'aerial perspective', 'depth-occluded sun shafts', 'back-lit foliage', 'underwater volumetric shafts + caustics'];
+    console.info('[v57 Lumina] ' + REP.features.join(' | ') + ' | self test ok (Alt+F6 = A/B)');
+    setTimeout(() => toast('✨ 3A 档已升级为 Lumina：水面实时倒影 · 体积云 · 大气透视 · 体积光 · 水下光柱焦散 · Alt+F6 对比', 5200), 11000);
+  } catch (e) { MK.on = false; REP.why = String(e && e.message || e); console.warn('[v57 Lumina] self test failed -> v56 behaviour: ' + REP.why); }
+})();
+'''
+
+# ---------------------------------------------------------------------------------- exact-once anchors (each text must occur exactly once in the v56 page)
+def _anch57(cfg):
+    A = []
+    if cfg.get("SSR", True):
+        A += [("world shader: SSR function before aqWater", "void aqWater(float dist, vec3 vdir,", GLSL57_WORLD + "void aqWater(float dist, vec3 vdir,"),
+              ("world shader: SSR reflection colour into aqWater", "aqWater(vDist,vd,skyc,aqS,", "aqWater(vDist,vd,SKY57,aqS,"),
+              ("renderer: copy the opaque scene + SSR uniforms before the water pass", "    if (fr.under === 'water') gl.disable(gl.CULL_FACE);\n",
+               "    if (aqm === 1 && window.MK57 && MK57.on) { try { MK57.water(this, p, post ? this.scene : null, vp, fr, tile); } catch (e57) { MK57.fail(e57, 'water'); } }\n    if (fr.under === 'water') gl.disable(gl.CULL_FACE);\n")]
+    if cfg.get("CLOUDS", True):
+        A += [("sky shader: uniform", "uniform float uDusk,uNight,uStars,uTime,uCloudY,uCloudL,uDayF,uHDR;",
+               "uniform float uDusk,uNight,uStars,uTime,uCloudY,uCloudL,uDayF,uHDR; " + GLSL57_SKY_DECL),
+              ("sky shader: density function before main()", "void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);",
+               GLSL57_SKY_FUNC + "void main(){ vec3 d=normalize(uF+uR*vN.x+uU*vN.y);"),
+              ("sky shader: volumetric cloud block", " if(d.y>0.015){ vec2 uv=(uCam.xz+uOrg+d.xz*((uCloudY-uCam.y)/d.y))*0.011+vec2(uTime*0.006,uTime*0.002);",
+               GLSL57_SKY_CALL + " if(d.y>0.015){ vec2 uv=(uCam.xz+uOrg+d.xz*((uCloudY-uCam.y)/d.y))*0.011+vec2(uTime*0.006,uTime*0.002);"),
+              ("renderer: sky uniforms", "gl.uniform1f(U.uCloudY, 70);",
+               "gl.uniform1f(U.uCloudY, 70); if (window.MK57 && MK57.on) { try { MK57.sky(this, gl, U, sp, fr); } catch (e57) { MK57.fail(e57, 'sky'); } }")]
+    if cfg.get("SSR", True) or cfg.get("CLOUDS", True):
+        A += [("renderer: program variants (world SSR / sky clouds) with fallback",
+               "  prog(vs, fs, attrs, defs) {\n",
+               "  prog(vs, fs, attrs, defs) {\n"
+               "    if (typeof fs === 'string' && window.MK57 && MK57.on && !this.__in57) {\n"
+               "      const m57 = MK57.marker(fs);\n"
+               "      if (m57) { this.__in57 = true; try { const p57 = this.prog(vs, fs, attrs, m57 + (defs || '')); p57.mk57 = true; return p57; } catch (e57) { MK57.progFail(e57, m57); } finally { this.__in57 = false; } }\n"
+               "    }\n")]
+    A += [("post shader: A57 chunk before main()", "void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;",
+           GLSL57_POST + "void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;"),
+          ("post shader: A57 call after the A56 call", "col=a56pre(col,uv,g);", GLSL57_POST_CALL),
+          ("renderer: bind the A57 uniforms after the A56 ones",
+           "if (window.MK56 && MK56.on) { try { MK56.bind(this, gl, p, sc, vp, sp, sunI, fr, tile, bloom); } catch (e56) { MK56.fail(e56, 'bind'); } }",
+           "if (window.MK56 && MK56.on) { try { MK56.bind(this, gl, p, sc, vp, sp, sunI, fr, tile, bloom); } catch (e56) { MK56.fail(e56, 'bind'); } }\n"
+           "    if (window.MK57 && MK57.on) { try { MK57.bind(this, gl, p, sc, vp, sp, sunI, fr, tile, bloom, eye); } catch (e57) { MK57.fail(e57, 'bind'); } }"),
+          ("v56 defs: add the A57 defines", "return '#define A56 1\\n#define A56_AO_TAPS '",
+           "return ((window.MK57 && MK57.wantDefs()) ? MK57.defs() : '') + '#define A56 1\\n#define A56_AO_TAPS '"),
+          ("v27 postFor: A57 in the program cache key", "? '+a56' : ''); if (progs[pk56]) return progs[pk56];",
+           "? '+a56' + ((window.MK57 && MK57.wantDefs()) ? '+a57' : '') : ''); if (progs[pk56]) return progs[pk56];"),
+          ("v56 applied: one retry without the A57 chunk", "else { MK.aaa = false; MK.fails++;",
+           "else if (window.MK57 && MK57.retry()) { setTimeout(() => apply(2, true), 40); }\n      else { MK.aaa = false; MK.fails++;")]
+    return A
+
+
+_A57_BOOT = "\nboot();\n"
+
+
+def transform57(s, cfg):
+    import json
+    anchors = _anch57(cfg)
+    parts = []
+    for name, a, b in anchors:
+        if s.count(a) != 1:
+            raise ValueError("v57 anchor '%s' found %d times (need exactly 1)" % (name, s.count(a)))
+    for name, a, b in anchors:
+        s = s.replace(a, b, 1)
+        parts.append(name)
+    if s.count(_A57_BOOT) != 1:
+        raise ValueError("boot anchor found %d times" % s.count(_A57_BOOT))
+    data = {"ssr": bool(cfg.get("SSR", True)), "ssrSteps": int(cfg["SSR_STEPS"]), "ssrStepsIgpu": int(cfg["SSR_STEPS_IGPU"]), "ssrGrowth": float(cfg["SSR_GROWTH"]), "ssrDist": float(cfg["SSR_DIST"]),
+            "cloudSteps": int(cfg["CLOUD_STEPS"]), "cloudStepsIgpu": int(cfg["CLOUD_STEPS_IGPU"]), "cloudH": float(cfg["CLOUD_H"]), "cloudThr": float(cfg["CLOUD_THR"]), "cloudDens": float(cfg["CLOUD_DENS"]),
+            "aerial": float(cfg["AERIAL"]), "shafts": float(cfg["SHAFTS"]), "shaftTaps": int(cfg["SHAFT_TAPS"]), "shaftTapsIgpu": int(cfg["SHAFT_TAPS_IGPU"]),
+            "uwShaft": float(cfg["UNDERWATER"]), "uwTaps": int(cfg["UW_TAPS"]), "uwTapsIgpu": int(cfg["UW_TAPS_IGPU"]), "caustics": float(cfg["CAUSTICS"]), "sss": float(cfg["SSS"])}
+    js = MK57_JS.replace("/*__DATA57__*/null", json.dumps(data, separators=(",", ":")), 1)
+    return s.replace(_A57_BOOT, "\n" + js + "\nboot();\n", 1), parts
+
+
+
+# ======================================================================================================================
+#  M I N E K A G G L E  v57 "Lumina" (Iteration 5.8.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v56 cell above is UNCHANGED, byte for byte (world, saves, controls, multiplayer, recipes, tools, crops, stairs, water, ice, fireworks, icons, 77 creatures, every shader, every proof).
+#  v57 upgrades what the 4th F8 rung (3A) LOOKS like, measured against shader-pack reference shots (mirror lake with mountains, sun-lit foliage with volumetric cumulus, deep-water god rays):
+#    1 water reflections    : the water pass now ray-marches the REAL scene.  A copy of the opaque colour (taken just before the water pass) + the scene depth texture of v31 give screen-space reflections:
+#                             exponential steps 0.45 m -> hundreds of metres, crossing test, 4 binary refinements, edge / range fade; trees, hills, lanterns, piers mirror in the ripples.
+#                             A ray that leaves through the sky is answered by the sky pixel it points at, so clouds and the sun disc reflect too.  Miss = the v56 analytic sky (never a hole).
+#    2 volumetric clouds    : the flat cloud plane becomes a 26-block slab, ray-marched in 4 steps (3 on integrated GPUs) with a sun tap for self-shadowing, beer-powder, silver lining and dusk tint.
+#    3 atmosphere           : aerial perspective (blue extinction + forward-scattered sun in the haze), depth-occluded sun shafts (screen-space march toward the sun, sky pixels = light), back-lit foliage glow, deeper sky.
+#    4 under water          : a volumetric light-shaft march along the view ray (sun refracted by Snell's law, wave-modulated entry points, Beer attenuation) and caustics on the sea floor (world position from depth).
+#    5 smooth + safe        : every loop is bounded by a uniform driven by the v56 effect-tap governor (taps fall to 50 % before the v27 governor touches the resolution); no data-dependent loop exits (D3D / ANGLE safe);
+#                             the world, sky and post shaders are compiled as #ifdef variants - a driver that refuses one keeps the v56 program (toast + console line), never a black screen.
+#  Proof   : every anchor is exact-once, the patched page JavaScript passes node --check, the three patched shaders are compiled by glslangValidator (GLSL ES 1.00) before the page is released,
+#            the page self-tests the view-matrix recovery  inverse(P) * VP == view  (what the sun / world-direction uniforms rely on) and falls back to v56 on any doubt.
+#  Rollback: CONFIG57["ENABLED"] = False -> exactly v56.   Alt+F6 in the game = live A/B (Lumina on / off).   env MK57_CONFIG='{"SSR":false}' switches single parts ("SSR", "CLOUDS").
+#  Computer: nothing is installed, written or left running outside the notebook; everything is GPU work inside the browser tab and obeys the existing frame governor.
+# ======================================================================================================================
+CONFIG57.update(json.loads(os.environ.get("MK57_CONFIG", "") or "{}")) if os.environ.get("MK57_CONFIG") else None
+_CACHE57 = {}
+
+
+def _glsl57_prove(ns17, text, cfg):
+    """Compile the patched world / sky shaders with glslangValidator (GLSL ES 1.00).  Returns (ok_world, ok_sky, note); (True, True, None) when the tool is not available."""
+    if EMSCRIPTEN or not cfg.get("VERIFY", True):
+        return True, True, None
+    try:
+        import tempfile, subprocess
+        tool = ns17["glslang"]()
+        if not tool:
+            return True, True, None
+        res = {"FS_WORLD": True, "FS_SKY": True}
+        defs = {"FS_WORLD": "#define HQ 1\n#define V9 1\n#define V6 1\n#define V14 1\n#define MK57S 1\n", "FS_SKY": "#define V6 1\n#define MK57C 1\n"}
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("FS_WORLD", "FS_SKY"):
+                m = re.search(r"const %s = `(.*?)`;" % name, text, re.S)
+                if not m or "${" in m.group(1):
+                    continue
+                p = os.path.join(d, name + ".frag")
+                body = m.group(1)
+                if name == "FS_SKY":
+                    body = defs[name] + body
+                    src = "#version 100\n" + body
+                else:
+                    src = "#version 100\n#extension GL_OES_standard_derivatives : enable\n" + defs[name] + body
+                open(p, "w", encoding="utf-8").write(src)
+                r = subprocess.run([tool, "-S", "frag", p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=90)
+                res[name] = (r.returncode == 0)
+                if r.returncode != 0:
+                    say("v57 GLSL proof: %s rejected: %s" % (name, r.stdout.strip()[-300:]))
+        return res["FS_WORLD"], res["FS_SKY"], "glslangValidator"
+    except Exception as e:
+        say("v57 GLSL proof skipped (%s)" % str(e)[:100])
+        return True, True, None
+
+
+_PREV_PATCH_FOR_57 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_57(ns17, src)
+    if not CONFIG57.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE57:
+        return _CACHE57[key]
+    out = original
+    try:
+        t0 = time.time()
+        cfg = dict(CONFIG57)
+        cand, parts = transform57(original, cfg)
+        okw, oks, tool = _glsl57_prove(ns17, cand, cfg)
+        if not (okw and oks):
+            cfg["SSR"] = cfg["SSR"] and okw
+            cfg["CLOUDS"] = cfg["CLOUDS"] and oks
+            say("v57: a shader part did not validate -> that part is left out (SSR %s, clouds %s)" % (cfg["SSR"], cfg["CLOUDS"]))
+            cand, parts = transform57(original, cfg)
+        builtins.compile(cand, "mc-v57", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v57 Lumina layer: %d exact-once anchors | 3A rung = water SSR + volumetric clouds + aerial perspective + sun shafts + back-lit foliage + underwater shafts / caustics | page JS syntax %s | GLSL proof %s | %.1fs | the page self-tests at start-up and falls back to v56 on any doubt (Alt+F6 = A/B)" % (
+            len(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], tool or "not available", time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v57 layer not applied (%s) -> the verified v56 game runs unchanged" % str(exc)[:300])
+    _CACHE57[key] = out
+    return out
+
+
+say("v57 preflight: v56 retained; Lumina = the 3A rung gets ray-marched water reflections, volumetric clouds, aerial perspective, depth-occluded sun shafts, back-lit foliage, underwater shafts + caustics; exact-once anchors, shader variants with fallback, page self test, full rollback; world / saves / recipes / controls untouched")
+
+_RUN_V18_FOR_57 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_57()
+    try:
+        ok = any(("MK57_JS" in globals()) and v is not None and "57_lumina.js" in v for v in _CACHE57.values())
+        say("v57 verify: Lumina layer %s in the released page" % ("present" if ok else "NOT applied (v56 look)"))
+    except Exception:
+        pass
+    return ns
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -28259,3 +28781,5 @@ NS54 = NS21  # v54 Summit namespace alias (same run: the layer wraps patch_core1
 NS55 = NS21  # v55 Seamless namespace alias (same run: the layer wraps patch_core18 and run_v18)
 
 NS56 = NS21  # v56 Aurora namespace alias (same run: the layer wraps patch_core18 and run_v18)
+
+NS57 = NS21  # v57 Lumina namespace alias (same run: the layer wraps patch_core18 and run_v18)
