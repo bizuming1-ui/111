@@ -1,3 +1,4 @@
+# MineKaggle v58 "Genesis" - complete cell (v57 + a seed box on the title screen: type ANY text or number as the seed of a new world, live terrain preview, one save per world, same text = same world = same multiplayer room; native C + Rust bake kept for the default world; the v57 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v57 "Lumina" - complete cell (v56 + the 3A rung looks like a shader pack: ray-marched water reflections, volumetric clouds, aerial perspective, depth-occluded sun shafts, back-lit foliage, underwater volumetric shafts + caustics; every shader part is an #ifdef variant with fallback; the v56 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v55 "Seamless" - complete cell (v54 + the ice / water slit is closed at its root: the water-corner kernel now treats ice above a cell like water above it, so water meets the ice underside with no gap at rafts, ice edges and hole rims; node / Python / NumPy / C proof; the v54 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v54 "Summit" - complete cell (v53 + ice-tight water: every water vertex touching ice is frozen so no slit opens between ice and water; mountains continue above the old y=60 clamp (massifs of 100-300 blocks); building height grows geometrically without re-meshing; the v53 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
@@ -28739,6 +28740,444 @@ def run_v18():
     return ns
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v58 "Genesis" (Iteration 5.9.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v57 cell above is UNCHANGED, byte for byte (world, saves, controls, multiplayer, recipes, tools, crops, stairs, water, ice, fireworks, icons, 77 creatures, every shader, every proof).
+#  v58 adds ONE thing - the world is no longer chosen by editing the cell, it is chosen IN THE GAME:
+#    1 seed box     : the title screen gets a "Worlds & seeds" card.  Type ANY text or number (Chinese, emoji, a sentence, 12345 ...), see the terrain it will make in a live 512 x 512 block preview, press
+#                     "create - survival / creative".  Same text = same world = same multiplayer room (friends just type the same words).  Empty = a random seed, the dice button fills one in.
+#    2 world list   : every world you created is listed with its own save (continue / new / delete, two-click guarded); old saves of other numeric seeds are found automatically.
+#                     The world the cell baked natively (C terrain + Rust decoration, default seed 20240607) stays one click away and keeps its saves and its native speed.
+#    3 how it works : text -> 32-bit seed = FNV-1a over the UTF-8 bytes + the murmur3 finaliser (full avalanche: "世界1" and "世界2" are unrelated worlds).  The page then boots with that seed: the terrain of an
+#                     infinite world is a pure function of (seed, x, y, z), so the JS twin generator (Web Workers) streams the new world; save key, multiplayer room, spawn search, mountains, caves, ores,
+#                     villages ... all already derive from the seed and follow it.  Nothing else is touched: v58 only wraps MENU.title / MENU.pause and sets the seed BEFORE boot() runs.
+#    4 URL / config : file.html?seed=anything opens that world directly.   CONFIG58["SEED_TEXT"] = "my world" makes the Python cell BAKE that seed natively (C + Rust) as the default world.
+#  Proof   : the seed function is evaluated by Python (reference), node (the very function text that ships in the page) and C (gcc) on 40+ vectors (ASCII, CJK, emoji, astral, long) -> all must agree; the vectors
+#            are shipped in the page and re-checked there before anything is enabled.  The patched page JavaScript passes node --check.  Every anchor is exact-once.
+#  Rollback: CONFIG58["ENABLED"] = False -> exactly v57.   Any doubt in the page (hash vector mismatch, no title menu, no storage) -> the page behaves exactly like v57.   env MK58_CONFIG='{"PREVIEW":false}' tunes it.
+#  Computer: nothing is installed, written or left running outside the notebook.
+# ======================================================================================================================
+CONFIG58 = {"ENABLED": True, "SEED_TEXT": "", "PREVIEW": True, "VERIFY": True}
+try:
+    CONFIG58.update(json.loads(os.environ.get("MK58_CONFIG", "") or "{}"))
+except Exception:
+    pass
+_CACHE58 = {}
+_A58_BOOT = "\nboot();\n"
+_A58_SEED = '"SEED": 20240607,'
+_VEC58 = ["", "a", "b", "A", "0", "1", "-1", "12345", "20240607", "4294967295", "hello", "Hello", "hello world", "  spaced  ", "seed with spaces and symbols !@#$%^&*()",
+          "世界", "世界1", "世界2", "我的世界", "我的世界!", "你好，世界", "テスト", "한국어", "Привет", "مرحبا", "résumé", "naïve café", "🌍", "🌍🌎🌏", "👨‍👩‍👧‍👦", "𠮷野家", "ÿ", "\u00ff\u0100", "tab\there", "line\nbreak",
+          "The quick brown fox jumps over the lazy dog", "x" * 64, "世" * 21, "Minecraft", "minekaggle", "kaggle", "0123456789abcdefghijklmnopqrstuvwxyz"]
+
+
+def seed_hash58(text):
+    """text -> 32-bit seed: FNV-1a over the UTF-8 bytes, then the murmur3 finaliser (reference implementation; the page and the C program must equal it)."""
+    h = 0x811C9DC5
+    for b in str(text).encode("utf-8"):
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h
+
+
+def seed_from_text58(text):
+    """Same normalisation as the page (NFC + trim).  Empty -> None."""
+    import unicodedata
+    t = unicodedata.normalize("NFC", str(text or "")).strip()
+    return seed_hash58(t) if t else None
+
+
+_C58 = r'''#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+/* v58 Genesis - independent C twin of the seed function.  stdin: one UTF-8 string per line, hex encoded ("-" = empty).  stdout: the seed per line. */
+int main(void) {
+  char line[4096];
+  while (fgets(line, sizeof line, stdin)) {
+    size_t n = strlen(line);
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    uint32_t h = 2166136261u;
+    if (!(n == 1 && line[0] == '-')) for (size_t i = 0; i + 1 < n; i += 2) { unsigned v = 0; if (sscanf(line + i, "%2x", &v) != 1) return 2; h ^= (uint32_t)v; h *= 16777619u; }
+    h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+    printf("%u\n", (unsigned)h);
+  }
+  return 0;
+}
+'''
+
+MK58_JS = r'''/* ---- 58_genesis.js : MineKaggle v58 "Genesis" : type ANY text as the seed of a new world ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const CFG = Object.assign({ENABLED: true, PREVIEW: true, baseText: '', VEC: []}, /*__MK58_CFG__*/{});
+  const REP = {ok: false, why: '', seed: 0, text: '', custom: false, vectors: 0};
+  W.MK58 = {on: false, report: REP, cfg: CFG};
+/*MK58-HASH-BEGIN*/
+  /* text -> 32-bit world seed: FNV-1a over the UTF-8 bytes, then the murmur3 finaliser (full avalanche, so "a" / "b" / "世界1" / "世界2" give unrelated worlds).
+     Python, C and this function agree on every test vector (proved at build time, re-checked by the page before anything is enabled). */
+  function utf8Bytes(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) {
+        const d = str.charCodeAt(i + 1);
+        if (d >= 0xDC00 && d <= 0xDFFF) { c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i++; } else c = 0xFFFD;
+      } else if (c >= 0xD800 && c <= 0xDFFF) c = 0xFFFD;
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return out;
+  }
+  function seedHash(text) {
+    const b = utf8Bytes(String(text)); let h = 0x811C9DC5 | 0;
+    for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 16777619); }
+    h ^= h >>> 16; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); h ^= h >>> 16;
+    return h >>> 0;
+  }
+/*MK58-HASH-END*/
+  W.__MK58_NODE_TEST = {seedHash: seedHash};
+  const MK0 = W.__MK;
+  if (!CFG.ENABLED) { REP.why = 'disabled'; return; }
+  if (!MK0 || !MK0.meta || typeof MENU === 'undefined' || typeof G === 'undefined') { REP.why = 'no page data (headless)'; return; }
+  for (const v of CFG.VEC) { if (seedHash(v[0]) !== (v[1] >>> 0)) { REP.why = 'seed hash vector mismatch -> v57 behaviour'; console.warn('[v58] ' + REP.why); return; } }
+  REP.vectors = CFG.VEC.length;
+
+  /* ------------------------------------------------------------ storage (localStorage, window.name as a second net) */
+  const KEY_WORLDS = 'minekaggle.worlds58', KEY_LAST = 'minekaggle.last58', NAME_TAG = 'mk58=';
+  let LS = null; try { LS = W.localStorage; LS.getItem('mk58.probe'); } catch (e) { LS = null; }
+  const readJSON = k => { try { return JSON.parse(LS.getItem(k)); } catch (e) { return null; } };
+  const writeJSON = (k, v) => { try { LS.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
+  function readLast() {
+    let v = LS ? readJSON(KEY_LAST) : null;
+    if (!v) { try { const n = String(W.name || ''); if (n.indexOf(NAME_TAG) === 0) v = JSON.parse(decodeURIComponent(n.slice(NAME_TAG.length))); } catch (e) { v = null; } }
+    return v && typeof v === 'object' ? v : null;
+  }
+  function writeLast(v) { if (LS) writeJSON(KEY_LAST, v); try { W.name = NAME_TAG + encodeURIComponent(JSON.stringify(v)); } catch (e) { /* none */ } }
+
+  const DEF = MK0.meta.seed >>> 0;                         /* the world the Python cell baked (default 20240607, or CONFIG58["SEED_TEXT"]) */
+  const norm = s => { s = String(s == null ? '' : s); try { s = s.normalize('NFC'); } catch (e) { /* old engine */ } return s.trim(); };
+  const seedOfText = t => { t = norm(t); return (t === '' || t === String(DEF)) ? DEF : seedHash(t); };
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  const saveKeyOf = seed => 'minekaggle.save.' + seed + '.inf2';
+  const hasSaveOf = seed => { try { return !!(LS && LS.getItem(saveKeyOf(seed))); } catch (e) { return false; } };
+  const randomText = () => {
+    let a = null; try { a = new Uint32Array(2); W.crypto.getRandomValues(a); } catch (e) { a = [(Math.random() * 4294967296) >>> 0, (Math.random() * 4294967296) >>> 0]; }
+    return (a[0].toString(36) + a[1].toString(36)).slice(0, 9);
+  };
+
+  /* ------------------------------------------------------------ the world list */
+  function loadWorlds() {
+    const out = [], seen = new Set();
+    const reg = (LS && readJSON(KEY_WORLDS)) || [];
+    for (const e of Array.isArray(reg) ? reg : []) {
+      if (!e || typeof e.text !== 'string' || !e.text) continue;
+      const seed = seedOfText(e.text); if (seen.has(seed) || seed === DEF) continue; seen.add(seed); out.push({text: e.text, seed: seed, ts: +e.ts || 0});
+    }
+    try {   /* old saves of other numeric seeds (CONFIG SEED edits) stay reachable */
+      for (let i = 0; LS && i < LS.length; i++) {
+        const m = /^minekaggle\.save\.(\d+)\.inf2$/.exec(LS.key(i) || ''); if (!m) continue;
+        const seed = (+m[1]) >>> 0; if (seen.has(seed) || seed === DEF) continue; seen.add(seed); out.push({text: '', seed: seed, ts: 0, legacy: true});
+      }
+    } catch (e) { /* none */ }
+    out.sort((a, b) => b.ts - a.ts);
+    return out;
+  }
+  function remember(text, seed) {
+    if (!LS || !text || seed === DEF) return;
+    const list = loadWorlds().filter(e => e.seed !== seed && !e.legacy);
+    list.unshift({text: text, seed: seed, ts: Date.now()}); writeJSON(KEY_WORLDS, list.slice(0, 60).map(e => ({text: e.text, ts: e.ts})));
+  }
+  function forget(w) {
+    try {
+      if (LS) { const del = []; for (let i = 0; i < LS.length; i++) { const k = LS.key(i) || ''; if (k.indexOf(saveKeyOf(w.seed)) === 0) del.push(k); } del.forEach(k => LS.removeItem(k)); }
+      if (LS && w.text) writeJSON(KEY_WORLDS, loadWorlds().filter(e => e.seed !== w.seed && !e.legacy).map(e => ({text: e.text, ts: e.ts})));
+    } catch (e) { /* none */ }
+  }
+  const labelOf = (text, seed) => seed === DEF ? (CFG.baseText || '默认世界') : (text || ('种子 ' + seed));
+
+  /* ------------------------------------------------------------ choose the world BEFORE boot() runs */
+  let sel = {text: '', seed: DEF, mode: null, ready: false};
+  try {
+    let url = null;
+    try { const q = new URLSearchParams(W.location.search || ''); url = q.get('seed'); if (url == null) { const m = /[#&]seed=([^&]*)/.exec(W.location.hash || ''); if (m) url = decodeURIComponent(m[1]); } } catch (e) { url = null; }
+    const last = readLast();
+    if (url != null && norm(url) !== '') { const t = norm(url); sel = {text: t, seed: seedOfText(t), mode: null, ready: false}; }
+    else if (last && typeof last.text === 'string') { const t = norm(last.text); sel = {text: t, seed: seedOfText(t), mode: last.mode || null, ready: !!last.ready}; }
+  } catch (e) { sel = {text: '', seed: DEF, mode: null, ready: false}; }
+  if (sel.seed !== DEF) {
+    /* a custom world: the natively baked square belongs to the default seed -> drop it, the JS twin generator (Web Workers) streams every chunk of the new seed */
+    MK0.meta.seed = sel.seed; MK0.bake = null; MK0.world = null; MK0.biomes = null; MK0.meta.preview = ''; MK0.meta.stats = {}; MK0.meta.size = '';
+    try { delete MK0.meta.spawn; } catch (e) { /* none */ }
+    try { MK0.meta.stages = (MK0.meta.stages || []).concat([{lang: 'JS', name: 'v58 Genesis: 自定义种子 "' + sel.text + '" → ' + sel.seed, ms: 0, ok: true, note: '原生烘焙区域属于默认世界, 已跳过; 全部区块由 gen.js 孪生生成器 (Web Worker) 即时生成'}]); } catch (e) { /* none */ }
+    MK0.meta.pipeline = String(MK0.meta.pipeline || 'JS') + ' · 自定义种子';
+    REP.custom = true;
+  }
+  const CUR = sel.seed;
+  REP.seed = CUR; REP.text = sel.text;
+  if (sel.text) remember(sel.text, CUR);
+  writeLast({text: sel.text, seed: CUR, mode: sel.mode, ready: sel.ready});
+
+  /* ------------------------------------------------------------ title screen: seed card, live preview, saved worlds */
+  const BCOL = [[34, 88, 170], [224, 207, 142], [112, 172, 72], [52, 122, 54], [216, 192, 112], [208, 226, 236], [128, 128, 136], [62, 112, 88]];
+  function paintPreview(cv, seed, N, step) {
+    const g = W.MKGEN; if (!g || typeof g.columnFull !== 'function' || !cv || !cv.getContext) return false;
+    const ctx = cv.getContext('2d'); if (!ctx) return false;
+    cv.width = N; cv.height = N;
+    const hs = new Int16Array(N * N), bs = new Uint8Array(N * N), half = (N * step) / 2, sea = g.SEA || 20;
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const v = g.columnFull(seed >>> 0, Math.floor(i * step - half), Math.floor(j * step - half)); hs[j * N + i] = v & 255; bs[j * N + i] = (v >> 8) & 255; }
+    const img = ctx.createImageData(N, N), d = img.data;
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const k = j * N + i, h = hs[k], b = bs[k], c = BCOL[b] || BCOL[2]; let r = c[0], gg = c[1], bl = c[2];
+      if (b === 0) { const dep = Math.max(0, Math.min(1, (sea - h) / 18)), f = 1 - 0.55 * dep; r *= f; gg *= f; bl *= (1 - 0.25 * dep); }
+      else {
+        if (b === 6 && h >= sea + 30) { r = 238; gg = 242; bl = 248; }
+        const dl = (i > 0 && j > 0) ? (h - hs[k - N - 1]) : 0, f = Math.max(0.68, Math.min(1.3, 0.86 + (h - sea) * 0.006 + dl * 0.05)); r *= f; gg *= f; bl *= f;
+      }
+      d[k * 4] = Math.min(255, r); d[k * 4 + 1] = Math.min(255, gg); d[k * 4 + 2] = Math.min(255, bl); d[k * 4 + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0); return true;
+  }
+  function injectCSS() {
+    if (document.getElementById('mk58css')) return;
+    const st = document.createElement('style'); st.id = 'mk58css';
+    st.textContent = '.mk58{background:rgba(8,18,34,.82);border:1px solid rgba(124,252,154,.35);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;color:#dff0ff;font-size:13px;pointer-events:auto;text-align:left}' +
+      '.mk58 h3{margin:0;font-size:15px;color:#7CFC9A;letter-spacing:1px}.mk58 code{background:rgba(255,255,255,.12);padding:1px 5px;border-radius:4px;color:#ffe9a8;word-break:break-all}' +
+      '.mk58 .row{display:flex;gap:6px;align-items:center}.mk58 input[type=text]{flex:1;min-width:0;font:600 15px inherit;font-family:inherit;padding:8px 10px;background:#0b1220;color:#fff;border:2px solid #3d5a8a;border-radius:6px;outline:none}' +
+      '.mk58 input[type=text]:focus{border-color:#7CFC9A}.mk58 button{font:700 13px inherit;font-family:inherit;padding:8px 10px;background:linear-gradient(#4a6a9a,#33507a);color:#fff;border:2px solid #111;border-radius:6px;cursor:pointer}' +
+      '.mk58 button:hover{background:linear-gradient(#6f8fe0,#4a62b5)}.mk58 button.go{background:linear-gradient(#4f9a52,#357a3a);flex:1}.mk58 button.go:hover{background:linear-gradient(#66c26a,#3f9444)}' +
+      '.mk58 button.warn{background:linear-gradient(#9a4a4a,#7a3333);flex:1}.mk58 button.ghost{background:rgba(255,255,255,.1);padding:4px 8px;font-size:12px}' +
+      '.mk58 .pv{display:flex;gap:10px;align-items:center}.mk58 canvas{width:96px;height:96px;image-rendering:pixelated;border:2px solid #000;border-radius:4px;background:#0b1220;flex:none}' +
+      '.mk58 .note{font-size:12px;opacity:.85;line-height:1.5}.mk58 .wl{display:flex;flex-direction:column;gap:5px;max-height:170px;overflow:auto}' +
+      '.mk58 .w{display:flex;gap:6px;align-items:center;background:rgba(255,255,255,.07);border-radius:6px;padding:5px 7px}.mk58 .w .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+      '.mk58 .w.cur{outline:1px solid #7CFC9A}.mk58 .ready{background:rgba(60,140,70,.35);border:1px solid #7CFC9A;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px}' +
+      '.mk58-seed{font-size:13px;color:#cfe8ff;background:rgba(0,0,0,.45);border-radius:6px;padding:6px 10px;margin:4px 0}.mk58-seed code{background:rgba(255,255,255,.12);padding:1px 5px;border-radius:4px;color:#ffe9a8}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+  const toast = (t, ms) => { try { HUD.toast(t, ms || 2500); } catch (e) { /* none */ } };
+  const startMode = mode => { if (mode === 'resume') G.startGame(null, true); else G.startGame(mode === 'creative' ? 'creative' : 'survival', false); };
+  function go(text, mode) {
+    text = norm(text); const seed = seedOfText(text);
+    if (text) remember(text, seed);
+    if (seed === CUR) { writeLast({text: text, seed: seed, mode: null, ready: false}); startMode(mode); return; }
+    writeLast({text: text, seed: seed, mode: mode, ready: true});
+    toast('🌍 正在创建世界「' + labelOf(text, seed) + '」…', 4000);
+    setTimeout(() => { try { W.location.reload(); } catch (e) { toast('无法重新载入页面, 请手动刷新 (F5)', 5000); } }, 60);
+  }
+  let armed = null;                                         /* two-click guard for destructive buttons */
+  const arm = (btn, id, label) => { if (armed && armed.id === id) { clearTimeout(armed.t); armed = null; return true; } if (armed) clearTimeout(armed.t); const old = btn.textContent; btn.textContent = label; armed = {id: id, t: setTimeout(() => { btn.textContent = old; armed = null; }, 3500)}; return false; };
+
+  function decorate() {
+    const root = document.getElementById('menu'); if (!root) return;
+    const left = root.querySelector('.tleft'); if (!left) return;
+    injectCSS();
+    const card = document.createElement('div'); card.className = 'mk58'; card.id = 'mk58';
+    const curLabel = labelOf(sel.text, CUR);
+    let html = '<h3>🌍 世界与种子 · Genesis</h3>' +
+      '<div class="row"><div class="note" style="flex:1">当前世界: <b>' + esc(curLabel) + '</b> · 种子 <code>' + CUR + '</code>' + (REP.custom ? '' : ' · 原版烘焙世界') + '</div><button class="ghost" id="mk58-copy" type="button" title="复制种子文字, 发给朋友即可进入同一个世界 / 联机房间">📋</button></div>';
+    if (sel.ready && sel.mode) {
+      const resume = sel.mode === 'resume' && hasSaveOf(CUR);
+      html += '<div class="ready"><div>✅ 世界「' + esc(curLabel) + '」已准备好</div><button class="big go" id="mk58-ready" type="button" style="font-size:17px;padding:12px 8px">▶ ' + (resume ? '继续存档' : (sel.mode === 'creative' ? '进入 · 创造模式' : '进入 · 生存模式')) + '</button></div>';
+    }
+    html += '<div class="note">创建新世界: 输入<b>任意文字或数字</b>作为种子 (中文 / 表情 / 句子都行; 相同文字 = 相同世界, 联机房间也相同)</div>' +
+      '<div class="row"><input type="text" id="mk58-in" maxlength="64" autocomplete="off" spellcheck="false" placeholder="例如: 我的世界 / hello / 12345 (留空 = 随机)"><button id="mk58-dice" type="button" title="随机种子">🎲</button></div>' +
+      '<div class="pv"><canvas id="mk58-pv" width="96" height="96"></canvas><div class="note" id="mk58-info" style="flex:1"></div></div>' +
+      '<div class="row" id="mk58-btns"></div><div class="note" id="mk58-sub" style="opacity:.7"></div>' +
+      '<div class="note"><b>已有世界</b></div><div class="wl" id="mk58-list"></div>';
+    card.innerHTML = html; left.insertBefore(card, left.firstChild);
+    const $$ = id => card.querySelector('#' + id);
+    const inp = $$('mk58-in'), info = $$('mk58-info'), btns = $$('mk58-btns'), pv = $$('mk58-pv'), list = $$('mk58-list'), sub = $$('mk58-sub');
+    ['keydown', 'keyup', 'keypress', 'mousedown'].forEach(ev => inp.addEventListener(ev, e => e.stopPropagation()));
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); const f = card.querySelector('#mk58-btns .go'); if (f) f.click(); } });
+    $$('mk58-copy').onclick = () => { const t = sel.text || String(CUR); try { navigator.clipboard.writeText(t).then(() => toast('已复制种子: ' + t), () => toast('种子: ' + t, 4000)); } catch (e) { toast('种子: ' + t, 4000); } };
+    const rd = $$('mk58-ready'); if (rd) { rd.onclick = () => { writeLast({text: sel.text, seed: CUR, mode: null, ready: false}); startMode(sel.mode); }; writeLast({text: sel.text, seed: CUR, mode: null, ready: false}); }
+
+    let pvTimer = 0;
+    function refresh() {
+      const raw = inp.value, text = norm(raw), blank = text === '', seed = blank ? null : seedOfText(text), has = seed !== null && hasSaveOf(seed);
+      info.innerHTML = blank ? '留空将使用<b>随机种子</b>。<br>下方预览显示当前世界 (512×512 格)。' :
+        '文字「' + esc(text.length > 24 ? text.slice(0, 24) + '…' : text) + '」<br>→ 世界种子 <code>' + seed + '</code>' + (seed === CUR ? '<br>(就是当前世界)' : '') + (has ? '<br>💾 该世界已有存档' : '');
+      btns.innerHTML = '';
+      const mk = (cls, label, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = label; b.onclick = () => fn(b); btns.appendChild(b); return b; };
+      const pick = () => { let t = norm(inp.value); if (t === '') { t = randomText(); inp.value = t; } return t; };
+      if (has) {
+        mk('go', '💾 继续该世界', () => go(text, 'resume'));
+        mk('warn', '⛏ 重开·生存', b => { if (arm(b, 'r1', '再点一次确认')) go(text, 'survival'); });
+        mk('warn', '✨ 重开·创造', b => { if (arm(b, 'r2', '再点一次确认')) go(text, 'creative'); });
+        sub.textContent = '「重开」会在下次自动保存时覆盖该世界的旧存档。';
+      } else {
+        mk('go', '⛏ 创建 · 生存', () => go(pick(), 'survival'));
+        mk('go', '✨ 创建 · 创造', () => go(pick(), 'creative'));
+        sub.textContent = (seed !== null && seed !== CUR) || blank ? '进入新种子前页面会重新载入一次 (几秒), 然后点「进入」即可。' : '';
+      }
+      clearTimeout(pvTimer);
+      if (CFG.PREVIEW) pvTimer = setTimeout(() => { try { paintPreview(pv, blank ? CUR : seed, 96, 5); } catch (e) { /* none */ } }, 140);
+    }
+    inp.addEventListener('input', refresh);
+    $$('mk58-dice').onclick = () => { inp.value = randomText(); refresh(); inp.focus(); };
+
+    function renderList() {
+      const all = [{text: CFG.baseText || '', seed: DEF, def: true, ts: 1e15}].concat(loadWorlds());
+      list.innerHTML = '';
+      for (const w of all) {
+        const row = document.createElement('div'); row.className = 'w' + (w.seed === CUR ? ' cur' : '');
+        const has = hasSaveOf(w.seed), name = w.def ? (CFG.baseText ? CFG.baseText + ' (默认)' : '默认世界 (原版种子 ' + DEF + ')') : (w.text || ('种子 ' + w.seed));
+        const key = w.def ? '' : (w.text || String(w.seed));
+        row.innerHTML = '<span class="n" title="' + esc(name) + ' · ' + w.seed + '">' + (w.seed === CUR ? '▶ ' : '') + esc(name) + (has ? ' 💾' : '') + '</span>';
+        const add = (label, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls || ''; b.textContent = label; b.onclick = () => fn(b); row.appendChild(b); };
+        if (has) add('继续', 'go', () => go(key, 'resume'));
+        else { add('⛏', '', () => go(key, 'survival')); add('✨', '', () => go(key, 'creative')); }
+        if (has || !w.def) add('🗑', 'ghost', b => { if (arm(b, 'd' + w.seed, '确认?')) { forget(w); renderList(); refresh(); } });
+        list.appendChild(row);
+      }
+    }
+    renderList(); refresh();
+    /* the right-hand preview of a custom world (the baked relief map belongs to the default seed) */
+    try {
+      const prev = root.querySelector('.prev');
+      if (prev && !G.meta.preview && CFG.PREVIEW) {
+        prev.innerHTML = '<canvas id="mk58-big" width="128" height="128" style="width:200px;height:200px;image-rendering:pixelated;border:2px solid #000;border-radius:4px"></canvas><div class="cap">种子 ' + CUR + (sel.text ? ' · 「' + esc(sel.text) + '」' : '') + ' 的世界预览 (512×512 格, JS 孪生生成器) · 世界在此之外无限延伸</div>';
+        setTimeout(() => { try { paintPreview(prev.querySelector('canvas'), CUR, 128, 4); } catch (e) { /* none */ } }, 30);
+      }
+    } catch (e) { /* none */ }
+    try { if (!rd) setTimeout(() => { try { inp.focus({preventScroll: true}); } catch (e) { /* none */ } }, 80); } catch (e) { /* none */ }
+  }
+  const titleBefore = MENU.title;
+  MENU.title = function () { const r = titleBefore.apply(this, arguments); try { decorate(); } catch (e) { console.warn('[v58] title card failed', e); } return r; };
+  const pauseBefore = MENU.pause;
+  MENU.pause = function () {
+    const r = pauseBefore.apply(this, arguments);
+    try { const p = document.getElementById('menu').querySelector('.pause'), h = p && p.querySelector('h2'); if (h) { injectCSS(); const d = document.createElement('div'); d.className = 'mk58-seed'; d.innerHTML = '🌍 世界「' + esc(labelOf(sel.text, CUR)) + '」 · 种子 <code>' + CUR + '</code><br><span style="opacity:.75">「返回标题」→ 输入新种子即可创建另一个世界 (当前世界会自动保存)</span>'; h.insertAdjacentElement('afterend', d); } } catch (e) { /* none */ }
+    return r;
+  };
+  REP.ok = true; W.MK58.on = true; W.MK58.seedOf = seedOfText; W.MK58.paint = paintPreview; W.MK58.world = {text: sel.text, seed: CUR, custom: REP.custom};
+  console.info('[v58 Genesis] world "' + (sel.text || (REP.custom ? '' : 'default')) + '" seed ' + CUR + (REP.custom ? ' (JS twin generator streams it)' : ' (baked default world)') + ' | ' + REP.vectors + ' hash vectors agree');
+})();
+'''
+
+
+def _proof58(vectors):
+    """Python (reference) == node (the exact function text shipped in the page) == C (gcc).  Returns (engines, error or None)."""
+    py = [seed_hash58(t) for t in vectors]
+    engines = ["Python"]
+    if EMSCRIPTEN:
+        return engines, None
+    import shutil, subprocess, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        node = shutil.which("node")
+        if node:
+            m = re.search(r"/\*MK58-HASH-BEGIN\*/(.*?)/\*MK58-HASH-END\*/", MK58_JS, re.S)
+            if not m:
+                return engines, "hash block markers missing in the page module"
+            jp, vp = os.path.join(d, "h.js"), os.path.join(d, "v.json")
+            open(jp, "w", encoding="utf-8").write("(function(){\n" + m.group(1) + "\nconst V = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));\nconsole.log(JSON.stringify(V.map(seedHash)));\n})();\n")
+            open(vp, "w", encoding="utf-8").write(json.dumps(vectors))
+            r = subprocess.run([node, jp, vp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+            if r.returncode != 0:
+                return engines, "node failed: " + r.stderr[-200:]
+            got = json.loads(r.stdout.strip().splitlines()[-1])
+            if got != py:
+                bad = [vectors[i] for i in range(len(py)) if got[i] != py[i]][:3]
+                return engines, "node disagrees with Python on %r" % (bad,)
+            engines.append("JavaScript (node)")
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc:
+            cp, ep = os.path.join(d, "s.c"), os.path.join(d, "s.bin")
+            open(cp, "w").write(_C58)
+            r = subprocess.run([cc, "-O2", "-o", ep, cp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=90)
+            if r.returncode == 0:
+                inp = "\n".join((t.encode("utf-8").hex() or "-") for t in vectors) + "\n"
+                r = subprocess.run([ep], input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+                got = [int(x) for x in r.stdout.split()]
+                if r.returncode != 0 or got != py:
+                    return engines, "C disagrees with Python"
+                engines.append("C (gcc)")
+    return engines, None
+
+
+def transform58(original, cfg):
+    s = original
+    if s.count(_A58_BOOT) != 1:
+        raise ValueError("anchor boot() found x%d, wanted 1 (core changed) - refusing partial patch" % s.count(_A58_BOOT))
+    for need in ("const MENU = {", "G.startGame = async (mode, load) =>", "G.saveKey = () => 'minekaggle.save.' + G.meta.seed + '.inf2';", "const MK = window.__MK || null;"):
+        if s.count(need) != 1:
+            raise ValueError("page core layout unexpected: %r found x%d, wanted 1" % (need, s.count(need)))
+    js = MK58_JS
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "`" in js or "\nboot();\n" in js:
+        raise ValueError("module text unsafe for embedding")
+    if "/*__MK58_CFG__*/{}" not in js:
+        raise ValueError("config placeholder missing")
+    notes = []
+    base_text = ""
+    st = str(cfg.get("SEED_TEXT") or "")
+    if st.strip():
+        if s.count(_A58_SEED) == 1:
+            s = s.replace(_A58_SEED, '"SEED": %d,' % seed_from_text58(st), 1)
+            base_text = st.strip()
+            notes.append("default world baked natively from SEED_TEXT %r -> seed %d" % (base_text, seed_from_text58(st)))
+        else:
+            notes.append("SEED_TEXT ignored (CONFIG SEED anchor found x%d, wanted 1)" % s.count(_A58_SEED))
+    page_cfg = {"ENABLED": True, "PREVIEW": bool(cfg.get("PREVIEW", True)), "baseText": base_text, "VEC": [[t, seed_hash58(t)] for t in _VEC58]}
+    blob = json.dumps(page_cfg, separators=(",", ":")).replace("</", "<\\/")
+    js = js.replace("/*__MK58_CFG__*/{}", blob, 1)
+    return s.replace(_A58_BOOT, "\n" + js + "\nboot();\n", 1), ["page module (seed card, live preview, world list)"] + notes
+
+
+_PREV_PATCH_FOR_58 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_58(ns17, src)
+    if not CONFIG58.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE58:
+        return _CACHE58[key]
+    out = original
+    try:
+        t0 = time.time()
+        engines = ["Python"]
+        if CONFIG58.get("VERIFY", True):
+            engines, err = _proof58(_VEC58)
+            if err:
+                raise ValueError("seed function proof failed: " + err)
+        cand, parts = transform58(original, CONFIG58)
+        builtins.compile(cand, "mc-v58", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v58 Genesis layer: %s | seed function %d vectors agree across %s | page JS syntax %s | %.1fs | in the game: title screen -> type ANY text as the seed of a new world (live preview, world list, saves per world); any doubt in the page = exactly v57" % (
+            "; ".join(parts), len(_VEC58), " = ".join(engines), {True: "OK", False: "FAILED", None: "not checked"}[syntax], time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v58 layer not applied (%s) -> the verified v57 game runs unchanged" % str(exc)[:300])
+    _CACHE58[key] = out
+    return out
+
+
+say("v58 preflight: v57 retained; Genesis = type ANY text as the seed of a new world on the title screen (live terrain preview, per-world saves, same text = same world = same multiplayer room); exact-once anchors, Python / node / C proof of the seed function, page self test, full rollback; world / saves / recipes / controls untouched")
+
+_RUN_V18_FOR_58 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_58()
+    try:
+        ok = any(v is not None and "58_genesis.js" in v for v in _CACHE58.values())
+        say("v58 verify: Genesis layer %s in the released page%s" % ("present" if ok else "NOT applied (v57 behaviour)", " - on the title screen type a seed and press create" if ok else ""))
+    except Exception:
+        pass
+    return ns
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -28783,3 +29222,5 @@ NS55 = NS21  # v55 Seamless namespace alias (same run: the layer wraps patch_cor
 NS56 = NS21  # v56 Aurora namespace alias (same run: the layer wraps patch_core18 and run_v18)
 
 NS57 = NS21  # v57 Lumina namespace alias (same run: the layer wraps patch_core18 and run_v18)
+
+NS58 = NS21  # v58 Genesis namespace alias (same run: the layer wraps patch_core18 and run_v18)
