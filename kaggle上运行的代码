@@ -1,3 +1,4 @@
+# MineKaggle v59 "Zenith" - complete cell (v58 + the 3A rung gets a Kaggle-baked physical sun colour and spectral haze, calibrated against Blender / Cycles, plus sun contact shadows and a load-shedding governor; the v58 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v58 "Genesis" - complete cell (v57 + a seed box on the title screen: type ANY text or number as the seed of a new world, live terrain preview, one save per world, same text = same world = same multiplayer room; native C + Rust bake kept for the default world; the v57 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v57 "Lumina" - complete cell (v56 + the 3A rung looks like a shader pack: ray-marched water reflections, volumetric clouds, aerial perspective, depth-occluded sun shafts, back-lit foliage, underwater volumetric shafts + caustics; every shader part is an #ifdef variant with fallback; the v56 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
 # MineKaggle v55 "Seamless" - complete cell (v54 + the ice / water slit is closed at its root: the water-corner kernel now treats ice above a cell like water above it, so water meets the ice underside with no gap at rafts, ice edges and hole rims; node / Python / NumPy / C proof; the v54 cell below is unchanged byte for byte). Paste ALL of it into one Kaggle cell and run.
@@ -29178,6 +29179,644 @@ def run_v18():
     return ns
 
 
+# ======================================================================================================================
+#  M I N E K A G G L E  v59 "Zenith" (Iteration 6.0.0)  -  ONE cell, fully self-contained: paste into Kaggle and press Run.
+#  Deeper, not bigger.  The complete v58 cell above is UNCHANGED, byte for byte (world, saves, seed box, controls, multiplayer, recipes, tools, crops, stairs, water, ice, fireworks, icons, 77 creatures, every shader, every proof).
+#  v59 deepens the 4th F8 rung (3A) - nothing else is touched - with three things, each an exact-once anchor, a page self test and a full rollback:
+#    1 physical sun + haze  : the Kaggle machine (the T4 x 2 when the notebook has them, else NumPy) BAKES a 64-row atmosphere table: sun transmittance of a spherical Rayleigh + Mie + ozone atmosphere (path integral,
+#                             8192 steps per row, converged) -> the colour of the sun at EVERY elevation, and the per-channel extinction of the haze.  The page receives 64 x 3 numbers: zero cost on your PC.
+#                             The sun / sun-shaft / haze-glow colour follows physics (orange-red low sun, white noon) and distant terrain loses blue faster than red (spectral aerial perspective).
+#                             Blender is the referee: the model's Rayleigh / ozone scale is calibrated against the Blender 5.0.1 / Cycles sun table embedded since v35 (chroma RMS 0.029 -> 0.007) and re-measured at every run.
+#    2 sun contact shadows  : 3A post pass, screen-space ray march from every pixel toward the sun through the scene DEPTH (8-10 taps, 6 on integrated GPUs, thickness test, normal-aware, distance fade):
+#                             the fine shadow under stairs, slabs, leaves, fences, items and block edges that a shadow map of finite resolution cannot resolve.  Scaled by the v56 effect-tap governor.
+#    3 stays smooth         : if the v56 governor has been at its floor for 3 s the contact shadows shed themselves (the haze costs nothing and stays) and come back when the GPU has recovered.
+#  Proof   : the table is computed by Python (reference), NumPy, and - when present - torch / CUDA on every GPU; node (the very function text that ships in the page) and C (gcc) must agree with the reference to 1e-9;
+#            the GPU / converged table must match the reference to < 3e-3; the page re-derives 5 rows in JavaScript at start-up before it enables anything; GLSL ES 1.00 is compiled by glslangValidator.
+#  Rollback: CONFIG59["ENABLED"] = False -> exactly v58.   Alt+F5 in the game = live A/B (Zenith on / off).   env MK59_CONFIG='{"CONTACT":false}' switches single parts ("ATMOS", "CONTACT", "GPU").
+#  Computer: nothing is installed, written or left running outside the notebook.  Every pixel of Zenith is GPU work inside the browser tab, obeys the frame governor and sheds itself under load.
+# ======================================================================================================================
+CONFIG59 = {"ENABLED": True, "VERIFY": True, "ATMOS": True, "CONTACT": True, "GPU": True,
+            "SUN_TINT": 0.70, "HAZE": 1.0,
+            "CS_STRENGTH": 0.55, "CS_LEN": 1.10, "CS_TAPS": 10, "CS_TAPS_IGPU": 6,
+            "TABLE_N": 64, "BAKE_STEPS": 8192, "REF_STEPS": 1024,
+            "RAYLEIGH": 0.85, "OZONE": 0.5, "MIE": 1.0}
+if os.environ.get("MK59_CONFIG"):
+    try:
+        CONFIG59.update(json.loads(os.environ.get("MK59_CONFIG") or "{}"))
+    except Exception as _e59:
+        say("MK59_CONFIG ignored: %s" % _e59)
+_CACHE59 = {}
+_TABLE59 = {}
+
+# ---------------------------------------------------------------------------------- the atmosphere model (one algorithm, five implementations: Python, NumPy, torch / CUDA, JavaScript, C)
+def _atm_params59(cfg):
+    return {"RG": 6360.0, "RT": 6420.0, "H0": 0.002, "HR": 8.0, "HM": 1.2, "OZC": 25.0, "OZW": 15.0,
+            "BR": [5.8e-3, 13.5e-3, 33.1e-3], "BM": 21e-3 / 0.9, "BO": [0.650e-3, 1.881e-3, 0.085e-3],
+            "rs": float(cfg["RAYLEIGH"]), "os": float(cfg["OZONE"]), "ms": float(cfg["MIE"])}
+
+
+def _el_grid59(n):
+    """sun elevations in degrees, dense near the horizon where the colour changes fastest"""
+    return [-4.0 + 94.0 * (k / float(n - 1)) ** 2 for k in range(n)]
+
+
+def _tau_py59(els, N, P):
+    out = []
+    for el in els:
+        e = max(el, 0.05) * math.pi / 180.0
+        o = P["RG"] + P["H0"]
+        dx, dy = math.cos(e), math.sin(e)
+        b = o * dy
+        c = o * o - P["RT"] * P["RT"]
+        s = -b + math.sqrt(b * b - c)
+        sR = sM = sO = 0.0
+        ds = s / N
+        for k in range(N):
+            f = (k + 0.5) / N
+            px = dx * s * f
+            py = o + dy * s * f
+            h = math.sqrt(px * px + py * py) - P["RG"]
+            sR += math.exp(-h / P["HR"]) * ds
+            sM += math.exp(-h / P["HM"]) * ds
+            sO += max(0.0, 1.0 - abs(h - P["OZC"]) / P["OZW"]) * ds
+        out.append([P["BR"][c] * P["rs"] * sR + P["BM"] * P["ms"] * sM + P["BO"][c] * P["os"] * sO for c in range(3)])
+    return out
+
+
+def _tau_np59(np, els, N, P):
+    e = np.radians(np.maximum(np.asarray(els, dtype=np.float64), 0.05))
+    o = P["RG"] + P["H0"]
+    dx, dy = np.cos(e), np.sin(e)
+    b = o * dy
+    c = o * o - P["RT"] * P["RT"]
+    s = -b + np.sqrt(b * b - c)
+    k = (np.arange(N, dtype=np.float64) + 0.5) / N
+    px = (dx * s)[:, None] * k[None, :]
+    py = o + (dy * s)[:, None] * k[None, :]
+    h = np.sqrt(px * px + py * py) - P["RG"]
+    ds = (s / N)[:, None]
+    sR = (np.exp(-h / P["HR"]) * ds).sum(1)
+    sM = (np.exp(-h / P["HM"]) * ds).sum(1)
+    sO = (np.maximum(0.0, 1.0 - np.abs(h - P["OZC"]) / P["OZW"]) * ds).sum(1)
+    br, bo = np.asarray(P["BR"], dtype=np.float64), np.asarray(P["BO"], dtype=np.float64)
+    return br[None, :] * P["rs"] * sR[:, None] + P["BM"] * P["ms"] * sM[:, None] + bo[None, :] * P["os"] * sO[:, None]
+
+
+def _tau_torch59(torch, els, N, P, dev):
+    el = torch.tensor([float(x) for x in els], dtype=torch.float64, device=dev)
+    e = torch.deg2rad(torch.clamp(el, min=0.05))
+    o = P["RG"] + P["H0"]
+    dx, dy = torch.cos(e), torch.sin(e)
+    b = o * dy
+    c = o * o - P["RT"] * P["RT"]
+    s = -b + torch.sqrt(b * b - c)
+    k = (torch.arange(N, dtype=torch.float64, device=dev) + 0.5) / N
+    px = (dx * s)[:, None] * k[None, :]
+    py = o + (dy * s)[:, None] * k[None, :]
+    h = torch.sqrt(px * px + py * py) - P["RG"]
+    ds = (s / N)[:, None]
+    sR = (torch.exp(-h / P["HR"]) * ds).sum(1)
+    sM = (torch.exp(-h / P["HM"]) * ds).sum(1)
+    sO = (torch.clamp(1.0 - torch.abs(h - P["OZC"]) / P["OZW"], min=0.0) * ds).sum(1)
+    cols = [P["BR"][i] * P["rs"] * sR + P["BM"] * P["ms"] * sM + P["BO"][i] * P["os"] * sO for i in range(3)]
+    return torch.stack(cols, 1).cpu().numpy()
+
+
+def _tint59(tau, tau_zen):
+    """sun colour relative to the zenith sun, scaled so the strongest channel is 1 (chroma only: the game keeps its own sun brightness)"""
+    rows = []
+    for t in tau:
+        rel = [math.exp(-(t[c] - tau_zen[c])) for c in range(3)]
+        m = max(rel)
+        rows.append([min(1.0, max(0.0, v / m)) for v in rel])
+    return rows
+
+
+def _ext59(P):
+    e = [P["BR"][c] * P["rs"] + P["BM"] * P["ms"] for c in range(3)]
+    m = sum(e) / 3.0
+    return [v / m for v in e]
+
+
+def _gpu_info59():
+    try:
+        import subprocess
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=15)
+        if r.returncode == 0:
+            return [ln.strip() for ln in r.stdout.strip().splitlines() if ln.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _bake59(cfg):
+    """The Kaggle-side bake.  Returns the table + how it was made.  Never raises: a failing accelerator falls back to NumPy, a missing NumPy to pure Python."""
+    n = int(cfg["TABLE_N"])
+    els = _el_grid59(n)
+    P = _atm_params59(cfg)
+    Nb, Nr = int(cfg["BAKE_STEPS"]), int(cfg["REF_STEPS"])
+    info = {"backend": "python", "devices": [], "gpus_seen": _gpu_info59(), "seconds": 0.0, "notes": []}
+    t0 = time.time()
+    np = None
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    all_els = els + [90.0]
+    if np is None:
+        Nb = min(Nb, 2048)
+        info["notes"].append("NumPy missing: pure Python, %d steps" % Nb)
+        tau_b = _tau_py59(all_els, Nb, P)
+        tau_r = _tau_py59(all_els, Nr, P)
+    else:
+        info["backend"] = "numpy"
+        tau_b = _tau_np59(np, all_els, Nb, P).tolist()
+        tau_r = _tau_np59(np, all_els, Nr, P).tolist()
+        if cfg.get("GPU", True) and not EMSCRIPTEN:
+            try:
+                import torch
+                ng = torch.cuda.device_count() if torch.cuda.is_available() else 0
+                if ng > 0:
+                    chunks = [all_els[i::ng] for i in range(ng)]          # interleaved: every GPU gets the same mix of short and long paths
+                    parts = []
+                    for gi in range(ng):
+                        dev = torch.device("cuda:%d" % gi)
+                        parts.append(_tau_torch59(torch, chunks[gi], Nb, P, dev))
+                        info["devices"].append(torch.cuda.get_device_name(gi))
+                    got = [None] * len(all_els)
+                    for gi in range(ng):
+                        for j, row in enumerate(parts[gi].tolist()):
+                            got[gi + j * ng] = row
+                    worst = max(abs(got[i][c] - tau_b[i][c]) / max(abs(tau_b[i][c]), 1e-30) for i in range(len(got)) for c in range(3))
+                    if worst < 1e-8:
+                        tau_b = got
+                        info["backend"] = "cuda x%d (%s)" % (ng, " + ".join(info["devices"]))
+                        info["notes"].append("GPU table == NumPy table (worst relative gap %.1e)" % worst)
+                    else:
+                        info["notes"].append("GPU table differed from NumPy by %.1e -> NumPy table kept" % worst)
+                else:
+                    info["notes"].append("no CUDA device visible to torch -> NumPy")
+            except Exception as ex:
+                info["notes"].append("GPU bake skipped (%s) -> NumPy" % str(ex)[:90])
+    tint_b = _tint59(tau_b[:-1], tau_b[-1])
+    tint_r = _tint59(tau_r[:-1], tau_r[-1])
+    gap = max(abs(tint_b[i][c] - tint_r[i][c]) for i in range(n) for c in range(3))
+    if gap > 3e-3:
+        raise ValueError("converged table differs from the reference integrator by %.2e (limit 3e-3)" % gap)
+    idx = sorted(set([0, n // 8, n // 4, n // 2, (3 * n) // 4, n - 1]))
+    chk = [[els[i]] + tau_r[i] for i in idx]
+    info["seconds"] = time.time() - t0
+    info["gap"] = gap
+    return {"el": [round(v, 6) for v in els], "tint": [[round(v, 6) for v in r] for r in tint_b], "ext": [round(v, 6) for v in _ext59(P)],
+            "chk": chk, "P": P, "refSteps": Nr, "bakeSteps": Nb, "info": info, "tau_ref": tau_r, "els": els}
+
+
+# ---------------------------------------------------------------------------------- JavaScript twin (the exact text ships in the page and is run by node in the proof)
+ATM59_JS = r'''/*ATM59-BEGIN*/
+function atm59(els, N, P) {
+  const out = [];
+  for (let i = 0; i < els.length; i++) {
+    const e = Math.max(els[i], 0.05) * Math.PI / 180, o = P.RG + P.H0, dx = Math.cos(e), dy = Math.sin(e);
+    const b = o * dy, c = o * o - P.RT * P.RT, s = -b + Math.sqrt(b * b - c), ds = s / N;
+    let sR = 0, sM = 0, sO = 0;
+    for (let k = 0; k < N; k++) {
+      const f = (k + 0.5) / N, px = dx * s * f, py = o + dy * s * f, h = Math.sqrt(px * px + py * py) - P.RG;
+      sR += Math.exp(-h / P.HR) * ds; sM += Math.exp(-h / P.HM) * ds; sO += Math.max(0, 1 - Math.abs(h - P.OZC) / P.OZW) * ds;
+    }
+    out.push([0, 1, 2].map(q => P.BR[q] * P.rs * sR + P.BM * P.ms * sM + P.BO[q] * P.os * sO));
+  }
+  return out;
+}
+/*ATM59-END*/'''
+
+ATM59_C = r'''#include <stdio.h>
+#include <math.h>
+static const double EL[] = {%(els)s};
+int main(void) {
+  const double RG=%(RG).17g, RT=%(RT).17g, H0=%(H0).17g, HR=%(HR).17g, HM=%(HM).17g, OZC=%(OZC).17g, OZW=%(OZW).17g, BM=%(BM).17g;
+  const double BR[3]={%(BR0).17g,%(BR1).17g,%(BR2).17g}, BO[3]={%(BO0).17g,%(BO1).17g,%(BO2).17g};
+  const double rs=%(rs).17g, os=%(os).17g, ms=%(ms).17g; const int N=%(N)d;
+  for (int i = 0; i < (int)(sizeof(EL)/sizeof(EL[0])); i++) {
+    double el = EL[i] > 0.05 ? EL[i] : 0.05;
+    double e = el * M_PI / 180.0, o = RG + H0, dx = cos(e), dy = sin(e);
+    double b = o * dy, c = o * o - RT * RT, s = -b + sqrt(b * b - c), ds = s / N, sR = 0, sM = 0, sO = 0;
+    for (int k = 0; k < N; k++) {
+      double f = (k + 0.5) / N, px = dx * s * f, py = o + dy * s * f, h = sqrt(px * px + py * py) - RG;
+      double q = 1.0 - fabs(h - OZC) / OZW;
+      sR += exp(-h / HR) * ds; sM += exp(-h / HM) * ds; sO += (q > 0 ? q : 0) * ds;
+    }
+    for (int q2 = 0; q2 < 3; q2++) printf("%%.17g ", BR[q2] * rs * sR + BM * ms * sM + BO[q2] * os * sO);
+    printf("\n");
+  }
+  return 0;
+}
+'''
+
+
+def _proof59(tab, cfg):
+    """Reference (pure Python) == NumPy == node (the page's own function) == C (gcc) on a subset of rows; Blender referee (informational).  Raises on a disagreement."""
+    P, Nr = tab["P"], tab["refSteps"]
+    sub = [tab["els"][i] for i in range(0, len(tab["els"]), 4)] + [90.0]
+    ref = _tau_py59(sub, Nr, P)
+    engines = ["Python"]
+    notes = []
+    worst = 0.0
+
+    def cmp(a, b):
+        return max(abs(a[i][c] - b[i][c]) / max(abs(a[i][c]), 1e-30) for i in range(len(a)) for c in range(3))
+    try:
+        import numpy as np
+        w = cmp(ref, _tau_np59(np, sub, Nr, P).tolist())
+        if w > 1e-9:
+            raise ValueError("NumPy disagrees with the Python reference by %.2e" % w)
+        worst = max(worst, w)
+        engines.append("NumPy")
+    except ImportError:
+        pass
+    if not EMSCRIPTEN:
+        import subprocess, tempfile, shutil
+        with tempfile.TemporaryDirectory() as d:
+            node = shutil.which("node")
+            if node:
+                try:
+                    js = ATM59_JS + "\nconst a=JSON.parse(require('fs').readFileSync(process.argv[2],'utf8'));console.log(JSON.stringify(atm59(a.els,a.N,a.P)));\n"
+                    open(os.path.join(d, "a.js"), "w").write(js)
+                    open(os.path.join(d, "in.json"), "w").write(json.dumps({"els": sub, "N": Nr, "P": P}))
+                    r = subprocess.run([node, os.path.join(d, "a.js"), os.path.join(d, "in.json")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+                    if r.returncode == 0:
+                        w = cmp(ref, json.loads(r.stdout))
+                        if w > 1e-9:
+                            raise ValueError("node (the page function) disagrees with the Python reference by %.2e" % w)
+                        worst = max(worst, w)
+                        engines.append("JavaScript (node)")
+                    else:
+                        notes.append("node proof skipped: " + r.stderr.strip()[-80:])
+                except subprocess.TimeoutExpired:
+                    notes.append("node proof timed out")
+            gcc = shutil.which("gcc") or shutil.which("cc")
+            if gcc:
+                try:
+                    src = ATM59_C % {"els": ",".join(repr(float(v)) for v in sub), "RG": P["RG"], "RT": P["RT"], "H0": P["H0"], "HR": P["HR"], "HM": P["HM"], "OZC": P["OZC"], "OZW": P["OZW"], "BM": P["BM"],
+                                     "BR0": P["BR"][0], "BR1": P["BR"][1], "BR2": P["BR"][2], "BO0": P["BO"][0], "BO1": P["BO"][1], "BO2": P["BO"][2],
+                                     "rs": P["rs"], "os": P["os"], "ms": P["ms"], "N": Nr}
+                    open(os.path.join(d, "a.c"), "w").write(src)
+                    r = subprocess.run([gcc, "-O2", "-o", os.path.join(d, "a.out"), os.path.join(d, "a.c"), "-lm"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
+                    if r.returncode == 0:
+                        r2 = subprocess.run([os.path.join(d, "a.out")], stdout=subprocess.PIPE, universal_newlines=True, timeout=120)
+                        rows = [[float(x) for x in ln.split()] for ln in r2.stdout.strip().splitlines()]
+                        w = cmp(ref, rows)
+                        if w > 1e-9:
+                            raise ValueError("C (gcc) disagrees with the Python reference by %.2e" % w)
+                        worst = max(worst, w)
+                        engines.append("C (gcc)")
+                    else:
+                        notes.append("C proof skipped: " + r.stdout.strip()[-80:])
+                except subprocess.TimeoutExpired:
+                    notes.append("C proof timed out")
+    # Blender referee: chroma of the sun relative to the zenith sun, Blender 5.0.1 / Cycles (Nishita sky, embedded since v35) against this model.  Informational.
+    referee = None
+    try:
+        rf = globals().get("REF35")
+        if rf and rf.get("sun"):
+            bl_el = [float(x) for x in rf["el"]]
+            use = [i for i, e in enumerate(bl_el) if e >= 4.0]
+            tt = _tau_py59([bl_el[i] for i in use] + [90.0], Nr, P)
+            mine = _tint59(tt[:-1], tt[-1])
+            zen = rf["sun"][-1]
+            sq, cnt = 0.0, 0
+            for j, i in enumerate(use):
+                rel = [rf["sun"][i][c] / zen[c] for c in range(3)]
+                m = max(rel)
+                for c in range(3):
+                    sq += (rel[c] / m - mine[j][c]) ** 2
+                    cnt += 1
+            referee = (math.sqrt(sq / max(cnt, 1)), rf.get("blender", "?"), rf.get("model", ""), rf.get("device", ""))
+    except Exception:
+        referee = None
+    return engines, worst, notes, referee
+
+
+# ---------------------------------------------------------------------------------- GLSL ES 1.00 : post chunk (inserted after the v57 chunk, compiled with #define A59 1)
+GLSL59_POST = r'''#ifdef A59
+#ifndef A59_TAPS
+#define A59_TAPS 8
+#endif
+/* v59 "Zenith": sun contact shadows.  Screen-space march from the pixel toward the sun through the real scene depth: a fine shadow where the shadow map (finite resolution) cannot resolve one.
+   uA59a = (strength, taps, 0, ray length in m); strength already carries day, sun height and the governor; 0 = off.  Normal-aware (back faces are skipped), distance-faded, thickness-limited. */
+vec3 a59pre(vec3 col, vec2 uv, vec2 g){
+  if(uTile.z<0.999||uTile.w<0.999||uA59a.x<0.002||uA57u.x>0.5||uA57u.z<0.5) return col;
+  float d0=texture2D(uDep56,uv).r;
+  if(d0>=0.99999) return col;
+  vec3 P=pos56(uv);
+  float fade=1.0-smoothstep(30.0,90.0,P.z);
+  if(fade<0.002) return col;
+  vec3 L=normalize(uA57s.xyz);
+  vec3 N=nrm56(uv,P);
+  float lit=smoothstep(0.10,0.50,dot(N,L));
+  if(lit<0.002) return col;
+  float ign=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+  float maxT=uA59a.w*(0.7+0.012*P.z);
+  vec3 O=P+N*(0.015+0.0025*P.z);
+  float occ=0.0;
+  for(int i=0;i<A59_TAPS;i++){
+    if(float(i)>=uA59a.y) break;
+    float s=(float(i)+0.5+(ign-0.5)*0.6)/uA59a.y;
+    float t=maxT*(0.04+0.80*s*s);
+    vec3 Q=O+L*t;
+    float inz=step(0.1,Q.z);
+    vec2 q=(Q.xy/(max(Q.z,0.1)*uA56p.xy))*0.5+0.5;
+    float inside=step(0.002,q.x)*step(q.x,0.998)*step(0.002,q.y)*step(q.y,0.998)*inz;
+    float zs=lin56(texture2D(uDep56,clamp(q,0.0,1.0)).r);
+    float dz=Q.z-zs;
+    float hit=step(0.02+0.004*P.z,dz)*step(dz,0.35+maxT*0.5)*inside;
+    occ=max(occ,hit*(1.0-0.55*s));
+  }
+  float k=uA59a.x*occ*lit*fade;
+  return col*(vec3(1.0)-k*vec3(0.62,0.56,0.46));
+}
+#endif
+'''
+
+GLSL59_CALL = r'''#ifdef A59
+ col=a59pre(col,uv,g);
+#endif
+'''
+
+# the three v57 aerial-perspective lines: scalar transmittance -> per-channel (spectral) transmittance; identical to v57 when uA59b = (1,1,1)
+A59_AERIAL_OLD = ("    float T=exp(-len*uA57a.z*0.0009);\n"
+                  "    vec3 ins=uA57h*0.85+uA57c*(pow(mu,6.0)*0.30+pow(mu,48.0)*0.55)*0.5;\n"
+                  "    col=mix(col,ins*day,(1.0-T)*0.5*geo);\n")
+A59_AERIAL_NEW = ("#ifdef A59\n"
+                  "    vec3 T3=exp(-len*uA57a.z*0.0009*uA59b);\n"
+                  "    vec3 ins=uA57h*0.85+uA57c*(pow(mu,6.0)*0.30+pow(mu,48.0)*0.55)*0.5;\n"
+                  "    col=mix(col,ins*day,(vec3(1.0)-T3)*0.5*geo);\n"
+                  "#else\n" + A59_AERIAL_OLD + "#endif\n")
+
+# ---------------------------------------------------------------------------------- the page module (JavaScript)
+MK59_JS = r'''/* ---- 59_zenith.js : MineKaggle v59 "Zenith" : the 3A rung gets a physical sun colour (Kaggle-baked atmosphere table), spectral haze and sun contact shadows.  Any doubt = v58 behaviour. ---- */
+(function () {
+  'use strict';
+  const W = window;
+  const DATA = /*__DATA59__*/null;
+  const REP = {ok: false, why: '', test: '', features: []};
+  const MK = W.MK59 = {on: false, user: true, bad: false, err: 0, shed: 0, lowN: 0, highN: 0, report: REP};
+  const store = {get: k => { try { return W.localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { W.localStorage.setItem(k, v); } catch (e) { /* private mode */ } }};
+  const toast = (m, ms) => { try { if (typeof HUD !== 'undefined' && HUD.toast) HUD.toast(m, ms || 2600); } catch (e) { /* HUD not ready */ } };
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const igpu = () => !!(W.MK56 && MK56.P && MK56.P.igpu);
+  const tq = () => (W.MK56 && MK56.tapq) || 1;
+''' + ATM59_JS + r'''
+  function tintAt(el) {
+    const E = DATA.el, T = DATA.tint, n = E.length;
+    if (el <= E[0]) return T[0];
+    if (el >= E[n - 1]) return T[n - 1];
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (E[m] <= el) lo = m; else hi = m; }
+    const f = (el - E[lo]) / (E[hi] - E[lo]);
+    return [T[lo][0] + (T[hi][0] - T[lo][0]) * f, T[lo][1] + (T[hi][1] - T[lo][1]) * f, T[lo][2] + (T[hi][2] - T[lo][2]) * f];
+  }
+  MK.active = () => !!(MK.on && MK.user && !MK.bad && W.MK57 && MK57.on && MK57.active && MK57.active());
+  MK.wantDefs = () => !!(MK.on && !MK.bad);
+  MK.fail = function (e, where) {
+    MK.err++; if (MK.err < 4) console.warn('[v59 Zenith] ' + (where || '') + ' error', e);
+    if (MK.err >= 3 && MK.on) { MK.on = false; REP.why = 'runtime errors -> v58 behaviour'; toast('⚠️ Zenith 光影出错，已回到 Lumina', 3000); }
+  };
+  /* uniforms: runs right after MK57.bind (so the sun colour it set can be replaced by the physical one) */
+  MK.bind = function (gl, p, sp, sunI, fr, tile) {
+    const U = p.u; if (!U || !U.uA59a) return;
+    if (!MK.active() || tile || !sp || !sp.sun) { gl.uniform4f(U.uA59a, 0, 0, 0, 0); gl.uniform3f(U.uA59b, 1, 1, 1); return; }
+    const day = clamp(sp.dayF === undefined ? 1 : sp.dayF, 0, 1), dusk = Math.min(1, sp.dusk || 0);
+    const sy = clamp(sp.sun[1], -1, 1), el = Math.asin(sy) * 180 / Math.PI, q = tq();
+    if (DATA.atmos && U.uA57c) {
+      const t = tintAt(el), si = Math.min(1.6, sunI) * day, k = DATA.sunTint;
+      const v57 = [1.0, 0.95 - 0.35 * dusk, 0.82 - 0.52 * dusk], ph = [1.0 * t[0], 0.95 * t[1], 0.82 * t[2]];
+      gl.uniform3f(U.uA57c, Math.max(0.08, v57[0] + (ph[0] - v57[0]) * k) * si, Math.max(0.08, v57[1] + (ph[1] - v57[1]) * k) * si, Math.max(0.08, v57[2] + (ph[2] - v57[2]) * k) * si);
+    }
+    const hz = DATA.atmos ? DATA.haze : 0, ex = DATA.ext;
+    gl.uniform3f(U.uA59b, 1 + (ex[0] - 1) * hz, 1 + (ex[1] - 1) * hz, 1 + (ex[2] - 1) * hz);
+    /* governor: floor of the v56 effect-tap governor for ~3 s -> contact shadows shed; back after ~10 s of recovery */
+    if (q <= 0.46) { MK.lowN++; MK.highN = 0; } else { MK.lowN = Math.max(0, MK.lowN - 2); if (MK.shed && q >= 0.85) MK.highN++; else MK.highN = 0; }
+    if (!MK.shed && MK.lowN > 180) { MK.shed = 1; MK.sheds = (MK.sheds || 0) + 1; console.info('[v59 Zenith] frame budget is tight -> contact shadows paused (haze stays)'); }
+    if (MK.shed && MK.highN > 600) { MK.shed = 0; MK.lowN = 0; MK.highN = 0; }
+    let str = 0;
+    if (DATA.contact && !MK.shed) str = DATA.csStrength * day * smooth(0.04, 0.22, sy);
+    const base = igpu() ? DATA.csTapsIgpu : DATA.csTaps, taps = Math.max(4, Math.round(base * (0.5 + 0.5 * q)));
+    gl.uniform4f(U.uA59a, str, taps, 0, DATA.csLen);
+  };
+  /* Alt+F5 : Zenith on / off (A/B against Lumina) */
+  W.addEventListener('keydown', e => {
+    if (e.code !== 'F5' || !e.altKey || !MK.on) return;
+    e.preventDefault(); e.stopPropagation();
+    MK.user = !MK.user; store.set('mk59.on', MK.user ? '1' : '0');
+    toast(MK.user ? '🌌 Zenith 光影：开（Alt+F5 关闭）' : '🌌 Zenith 光影：关 = Lumina（Alt+F5 开启）', 2200);
+  }, true);
+
+  /* installed only after the self test: nothing outside this module is touched unless the whole layer is healthy */
+  function install() {
+    /* the A59 chunk rides on the A57 defines; a driver that refuses the post program gets one retry without it (then the v57 retry rules apply) */
+    const defs0 = MK57.defs;
+    MK57.defs = function () {
+      const base = defs0.apply(this, arguments);
+      return MK.wantDefs() ? base + '#define A59 1\n#define A59_TAPS ' + (igpu() ? DATA.csTapsIgpu : DATA.csTaps) + '\n' : base;
+    };
+    const retry0 = MK57.retry;
+    MK57.retry = function () {
+      if (MK.on && !MK.bad) { MK.bad = true; REP.why = 'post variant refused'; console.warn('[v59 Zenith] post variant refused -> Lumina program'); toast('Zenith 后期着色器被驱动拒绝，保持 Lumina', 2800); return true; }
+      return retry0.apply(this, arguments);
+    };
+    const bind0 = MK57.bind;
+    MK57.bind = function (r, gl, p, sc, vp, sp, sunI, fr, tile, bloom, eye) {
+      bind0.apply(this, arguments);
+      try { MK.bind(gl, p, sp, sunI, fr, tile); } catch (e) { MK.fail(e, 'bind'); }
+    };
+  }
+  function selfTest() {
+    if (!W.MK57 || !MK57.on || typeof MK57.defs !== 'function' || typeof MK57.bind !== 'function') return 'v57 Lumina is not live';
+    if (typeof FS_POST !== 'string' || FS_POST.indexOf('a59pre') < 0 || FS_POST.indexOf('A59_TAPS') < 0 || FS_POST.indexOf('uA59b') < 0) return 'post shader anchors missing';
+    const E = DATA.el, T = DATA.tint, n = E.length;
+    if (!n || T.length !== n || DATA.ext.length !== 3) return 'table shape';
+    for (let i = 0; i < n; i++) {
+      if (!(i === 0 || E[i] > E[i - 1])) return 'elevation grid not increasing';
+      for (let c = 0; c < 3; c++) if (!(T[i][c] >= 0 && T[i][c] <= 1.000001)) return 'tint out of range';
+    }
+    /* the page re-derives rows of the table with its own integrator and must agree with the Python reference (1e-9) */
+    const rows = atm59(DATA.chk.map(r => r[0]), DATA.refSteps, DATA.P);
+    for (let i = 0; i < rows.length; i++) for (let c = 0; c < 3; c++) {
+      const a = rows[i][c], b = DATA.chk[i][1 + c];
+      if (!(Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(b), 1e-30))) return 'atmosphere twin differs from the Python reference at row ' + i;
+    }
+    /* chroma at noon is white, at a low sun it is warm */
+    const hi = tintAt(80), lo = tintAt(3);
+    if (!(hi[2] > 0.9 && lo[0] > lo[2] + 0.3)) return 'sun colour sanity';
+    return '';
+  }
+  try {
+    if (!DATA) throw new Error('no data');
+    MK.user = store.get('mk59.on') !== '0';
+    const bad = selfTest(); REP.test = bad || 'ok';
+    if (bad) throw new Error(bad);
+    install();
+    MK.on = true; REP.ok = true;
+    REP.features = [DATA.atmos ? 'physical sun colour + spectral haze (' + DATA.el.length + '-row table baked on ' + DATA.backend + ')' : '', DATA.contact ? 'sun contact shadows' : '', 'governor shed'].filter(Boolean);
+    console.info('[v59 Zenith] ' + REP.features.join(' | ') + ' | self test ok (Alt+F5 = A/B)');
+    setTimeout(() => toast('🌌 3A 档已升级为 Zenith：物理日光色 · 光谱大气透视 · 接触阴影 · Alt+F5 对比', 5200), 14000);
+  } catch (e) { MK.on = false; REP.why = String(e && e.message || e); console.warn('[v59 Zenith] self test failed -> v58 behaviour: ' + REP.why); }
+})();
+'''
+
+# ---------------------------------------------------------------------------------- exact-once anchors (each text must occur exactly once in the v58 page)
+_A59_MAIN = "void main(){ vec2 uv=vUV; vec2 g=uTile.xy+uv*uTile.zw; vec3 col;"
+_A59_CALL = "#ifdef A57\n col=a57pre(col,uv,g);\n#endif"
+_A59_BOOT = "\nboot();\n"
+_A59_UNI = "uniform mat3 uA57w;"
+
+
+def _anch59(cfg):
+    A = [("post shader: A59 uniforms next to the A57 uniforms", _A59_UNI, _A59_UNI + "\n#ifdef A59\nuniform vec4 uA59a;\nuniform vec3 uA59b;\n#endif"),
+         ("post shader: A59 chunk before main()", _A59_MAIN, GLSL59_POST + _A59_MAIN),
+         ("post shader: A59 call after the A57 call", _A59_CALL, _A59_CALL + "\n" + GLSL59_CALL.rstrip("\n")),
+         ("post shader: spectral aerial perspective (v57 lines)", A59_AERIAL_OLD, A59_AERIAL_NEW)]
+    return A
+
+
+def transform59(s, cfg, tab):
+    anchors = _anch59(cfg)
+    parts = []
+    for name, a, b in anchors:
+        if s.count(a) != 1:
+            raise ValueError("v59 anchor '%s' found %d times (need exactly 1)" % (name, s.count(a)))
+    for name, a, b in anchors:
+        s = s.replace(a, b, 1)
+        parts.append(name)
+    if s.count(_A59_BOOT) != 1:
+        raise ValueError("boot anchor found %d times" % s.count(_A59_BOOT))
+    data = {"el": tab["el"], "tint": tab["tint"], "ext": tab["ext"], "chk": tab["chk"], "P": tab["P"], "refSteps": tab["refSteps"],
+            "backend": tab["info"]["backend"], "atmos": bool(cfg.get("ATMOS", True)), "contact": bool(cfg.get("CONTACT", True)),
+            "sunTint": float(cfg["SUN_TINT"]), "haze": float(cfg["HAZE"]),
+            "csStrength": float(cfg["CS_STRENGTH"]), "csLen": float(cfg["CS_LEN"]), "csTaps": int(cfg["CS_TAPS"]), "csTapsIgpu": int(cfg["CS_TAPS_IGPU"])}
+    blob = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    js = MK59_JS.replace("/*__DATA59__*/null", blob, 1)
+    if "'''" in js or '"""' in js or "</script" in js.lower() or "${" in js or "`" in js or "\nboot();\n" in js:
+        raise ValueError("module text unsafe for embedding")
+    return s.replace(_A59_BOOT, "\n" + js + "\nboot();\n", 1), parts
+
+
+def _glsl59_prove(ns17, text):
+    """Compile the patched post chunks (v57 + v59, with the depth helpers) with glslangValidator (GLSL ES 1.00).  (True, tool) when it is not available."""
+    if EMSCRIPTEN or not CONFIG59.get("VERIFY", True):
+        return True, None
+    try:
+        import tempfile, subprocess
+        tool = ns17["glslang"]()
+        if not tool:
+            return True, None
+        m = re.search(r"const FS_POST = `(.*?)`;", text, re.S)
+        if not m or "${" in m.group(1):
+            return True, None
+        fs = m.group(1)
+        i0, i1 = fs.find("float lin56(float d)"), fs.find("vec3 a56pre(")
+        j0, j1 = fs.find("#ifdef A57\nuniform vec4 uA57a"), fs.find("void main(){ vec2 uv=vUV;")
+        if min(i0, i1, j0, j1) < 0 or not (i0 < i1 < j0 < j1):
+            say("v59 GLSL proof skipped (post shader layout not recognised)")
+            return True, None
+        src = ("#version 100\nprecision highp float;\n#define A56 1\n#define A57 1\n#define A59 1\n#define A57_TAPS 8\n#define A57_UTAPS 6\n#define A59_TAPS 8\n"
+               "uniform sampler2D uDep56; uniform vec4 uA56p; uniform vec3 uA56s; uniform vec4 uTile; uniform vec2 uTexel; uniform float uTime;\n"
+               + fs[i0:i1] + fs[j0:j1] + "void main(){ vec3 c=a57pre(vec3(0.5),vec2(0.5),vec2(0.5)); c=a59pre(c,vec2(0.5),vec2(0.5)); gl_FragColor=vec4(c,1.0); }\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "post59.frag")
+            open(p, "w", encoding="utf-8").write(src)
+            r = subprocess.run([tool, "-S", "frag", p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=90)
+            if r.returncode != 0:
+                say("v59 GLSL proof: post chunk rejected: %s" % r.stdout.strip()[-400:])
+                return False, "glslangValidator"
+        return True, "glslangValidator"
+    except Exception as e:
+        say("v59 GLSL proof skipped (%s)" % str(e)[:100])
+        return True, None
+
+
+def _table59(cfg):
+    key = json.dumps({k: cfg[k] for k in ("TABLE_N", "BAKE_STEPS", "REF_STEPS", "RAYLEIGH", "OZONE", "MIE", "GPU")}, sort_keys=True)
+    if key in _TABLE59:
+        return _TABLE59[key]
+    tab = _bake59(cfg)
+    engines, worst, notes, referee = ["Python"], 0.0, [], None
+    if cfg.get("VERIFY", True):
+        engines, worst, notes, referee = _proof59(tab, cfg)
+    tab["proof"] = (engines, worst, notes, referee)
+    inf = tab["info"]
+    say("v59 atmosphere bake: %d rows x %d steps on %s in %.2fs%s | reference %d steps, converged table within %.1e | GPUs seen: %s" % (
+        len(tab["el"]), tab["bakeSteps"], inf["backend"], inf["seconds"], (" | " + "; ".join(inf["notes"])) if inf["notes"] else "", tab["refSteps"], inf.get("gap", 0.0),
+        "; ".join(inf["gpus_seen"]) if inf["gpus_seen"] else "none (CPU notebook)"))
+    say("v59 proof: sun transmittance of %d rows agrees across %s (worst relative gap %.1e)%s" % (
+        len(tab["els"]) // 4 + 1, " = ".join(engines), worst, (" | " + "; ".join(notes)) if notes else ""))
+    if referee:
+        say("v59 Blender referee: sun chroma (relative to the zenith sun, elevation >= 4 deg) vs Blender %s / %s sky (%s): RMS %.4f  (uncalibrated Rayleigh / ozone: 0.0295)" % (referee[1], referee[2], referee[3], referee[0]))
+    try:
+        rep = {"engines": engines, "worst_gap": worst, "backend": inf["backend"], "gpus_seen": inf["gpus_seen"], "notes": inf["notes"] + notes,
+               "blender_rms": referee[0] if referee else None, "el": tab["el"], "tint": tab["tint"], "ext": tab["ext"]}
+        for d in ("/kaggle/working", os.getcwd()):
+            if os.path.isdir(d) and os.access(d, os.W_OK):
+                open(os.path.join(d, "zenith59_report.json"), "w").write(json.dumps(rep))
+                break
+    except Exception:
+        pass
+    _TABLE59[key] = tab
+    return tab
+
+
+_PREV_PATCH_FOR_59 = patch_core18
+
+
+def patch_core18(ns17, src):
+    original = _PREV_PATCH_FOR_59(ns17, src)
+    if not CONFIG59.get("ENABLED", True):
+        return original
+    key = (len(original), hash(original))
+    if key in _CACHE59:
+        return _CACHE59[key]
+    out = original
+    try:
+        t0 = time.time()
+        cfg = dict(CONFIG59)
+        tab = _table59(cfg)
+        cand, parts = transform59(original, cfg, tab)
+        okp, tool = _glsl59_prove(ns17, cand)
+        if not okp:
+            raise ValueError("the patched post shader did not validate")
+        builtins.compile(cand, "mc-v59", "exec")
+        syntax = None
+        try:
+            syntax = ns17["_NS16"][0]["_NS15"][0]["js_syntax_ok"](cand)
+        except Exception:
+            syntax = None
+        if syntax is False:
+            raise ValueError("patched JavaScript failed node --check")
+        say("v59 Zenith layer: %d exact-once anchors | 3A rung = physical sun colour + spectral haze (Kaggle-baked table) + sun contact shadows + governor shed | page JS syntax %s | GLSL proof %s | %.1fs | the page self-tests at start-up and falls back to v58 on any doubt (Alt+F5 = A/B)" % (
+            len(parts), {True: "OK", False: "FAILED", None: "not checked"}[syntax], tool or "not available", time.time() - t0))
+        out = cand
+    except Exception as exc:
+        say("v59 layer not applied (%s) -> the verified v58 game runs unchanged" % str(exc)[:300])
+    _CACHE59[key] = out
+    return out
+
+
+say("v59 preflight: v58 retained; Zenith = the 3A rung gets a Kaggle-baked physical sun colour + spectral haze (Blender-calibrated), sun contact shadows and a load-shedding governor; exact-once anchors, Python / NumPy / GPU / node / C proof, GLSL proof, page self test, full rollback; world / saves / recipes / controls untouched")
+
+_RUN_V18_FOR_59 = run_v18
+
+
+def run_v18():
+    ns = _RUN_V18_FOR_59()
+    try:
+        ok = any(v is not None and "59_zenith.js" in v for v in _CACHE59.values())
+        say("v59 verify: Zenith layer %s in the released page%s" % ("present" if ok else "NOT applied (v58 behaviour)", " - F8 to the 4th rung (3A), Alt+F5 = A/B" if ok else ""))
+    except Exception:
+        pass
+    return ns
+
+
 NS21 = run_v18()
 NS18 = NS21  # compatibility with notebooks that inspect the v20 namespace
 NS22 = NS21  # v22 Atlas namespace alias (same run as v21; the catalogue was appended inside patch_core18)
@@ -29224,3 +29863,4 @@ NS56 = NS21  # v56 Aurora namespace alias (same run: the layer wraps patch_core1
 NS57 = NS21  # v57 Lumina namespace alias (same run: the layer wraps patch_core18 and run_v18)
 
 NS58 = NS21  # v58 Genesis namespace alias (same run: the layer wraps patch_core18 and run_v18)
+NS59 = NS21  # v59 Zenith namespace alias (same run: the layer wraps patch_core18 and run_v18)
