@@ -1,0 +1,204 @@
+# Nimbus · 工具定义、风险评估与执行
+
+function New-NimbusTool([string]$name, [string]$description, [hashtable]$properties, [string[]]$required = @()) {
+    return @{
+        type     = 'function'
+        function = @{
+            name        = $name
+            description = $description
+            parameters  = @{ type = 'object'; properties = $properties; required = @($required) }
+        }
+    }
+}
+
+function Get-NimbusToolSchema {
+    $int = @{ type = 'integer' }
+    $str = @{ type = 'string' }
+    $bool = @{ type = 'boolean' }
+    $sensitive = @{ type = 'boolean'; description = '该动作会发送消息、付款、删除、提交表单或产生不可撤销后果时设为 true' }
+    $xy = @{ type = 'integer'; description = '归一化坐标 0-1000' }
+    return @(
+        New-NimbusTool 'observe' '重新截图并读取当前窗口的无障碍树' @{}
+        New-NimbusTool 'click' '点击元素。优先使用 element 编号（更精准），没有合适编号时才用 x,y。' @{
+            element = @{ type = 'integer'; description = '无障碍树中的元素编号' }; x = $xy; y = $xy
+            button = @{ type = 'string'; enum = @('left', 'right', 'middle') }
+            count = @{ type = 'integer'; description = '2 表示双击' }; sensitive = $sensitive
+        }
+        New-NimbusTool 'type_text' '输入文字（支持中文与多行）。给出 element 时会先点击它。' @{
+            text = $str; element = $int; x = $xy; y = $xy
+            clear = @{ type = 'boolean'; description = '输入前全选清空' }
+            press_enter = $bool; sensitive = $sensitive
+        } @('text')
+        New-NimbusTool 'press_keys' '按快捷键，如 enter、ctrl+s、alt+tab、win、win+r。可传多个依次执行。' @{
+            keys = @{ type = 'array'; items = $str }; sensitive = $sensitive
+        } @('keys')
+        New-NimbusTool 'scroll' '在指定位置滚动' @{
+            x = $xy; y = $xy; element = $int
+            direction = @{ type = 'string'; enum = @('up', 'down', 'left', 'right') }
+            amount = @{ type = 'integer'; description = '滚轮格数，默认 5' }
+        } @('direction')
+        New-NimbusTool 'drag' '按住左键从起点拖到终点' @{
+            from_x = $xy; from_y = $xy; to_x = $xy; to_y = $xy; sensitive = $sensitive
+        } @('from_x', 'from_y', 'to_x', 'to_y')
+        New-NimbusTool 'open_app' '直接启动应用、打开网址或文件（比点开始菜单快得多）。例: notepad、calc、mspaint、explorer、msedge、https://…、ms-settings:' @{
+            target = $str; arguments = $str
+        } @('target')
+        New-NimbusTool 'list_windows' '列出所有打开的窗口' @{}
+        New-NimbusTool 'focus_window' '切换到标题包含指定文字（或进程名匹配）的窗口' @{ title = $str } @('title')
+        New-NimbusTool 'run_powershell' '运行 PowerShell 7 命令并返回输出。适合文件、系统信息等无需界面的工作。' @{
+            command = $str
+        } @('command')
+        New-NimbusTool 'wait' '等待界面加载' @{ ms = @{ type = 'integer'; description = '毫秒，最大 10000' } } @('ms')
+        New-NimbusTool 'ask_user' '缺少关键信息（如收件人、密码、验证码需要人工）时向用户提问' @{ question = $str } @('question')
+        New-NimbusTool 'task_done' '任务完成（或确认无法完成）时调用，给出简短总结' @{
+            summary = $str; success = $bool
+        } @('summary', 'success')
+    )
+}
+
+$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|\.Delete\()'
+
+# 返回需要确认的原因；$null 表示可直接执行
+function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
+    $passive = 'observe', 'wait', 'task_done', 'ask_user', 'list_windows'
+    if ($name -in $passive) { return $null }
+
+    if ($name -eq 'run_powershell') {
+        if ("$($arguments.command)" -match $script:DestructivePattern) { return '该命令可能删除或修改系统数据' }
+        if ($approval -ne 'auto') { return '执行 PowerShell 命令' }
+        return $null
+    }
+    if ($name -eq 'press_keys' -and (@($arguments.keys) -join ' ') -match '(?i)shift\s*\+\s*del') { return '永久删除' }
+    if ($approval -eq 'strict') { return '严格模式：每个动作都需确认' }
+    if ($approval -eq 'auto') { return $null }
+
+    if ($arguments.sensitive -eq $true) { return '模型判断这是敏感操作' }
+    if ($name -eq 'open_app' -and "$($arguments.target) $($arguments.arguments)" -match '(?i)(powershell|pwsh|\bcmd\b|regedit|\.(ps1|bat|cmd|vbs|reg|msi|scr|js)\b)') { return '启动脚本或系统工具' }
+    if ($name -in 'type_text', 'press_keys' -and $windowProcess -match '(?i)^(cmd|powershell|pwsh|WindowsTerminal|conhost|regedit)$') { return '向终端/系统工具输入' }
+    return $null
+}
+
+function Get-NimbusActionLabel([string]$name, $a) {
+    $target = if ($a.element) {
+        $el = $script:ElementMap[[int]$a.element]
+        if ($el -and $el.Name) { "「$($el.Name)」" } else { "元素 #$($a.element)" }
+    }
+    elseif ($null -ne $a.x) { "($($a.x), $($a.y))" } else { '' }
+    switch ($name) {
+        'observe' { return '观察屏幕' }
+        'click' {
+            $verb = if ($a.button -eq 'right') { '右键点击' } elseif ($a.count -ge 2) { '双击' } else { '点击' }
+            return "$verb $target"
+        }
+        'type_text' { $t = "$($a.text)"; if ($t.Length -gt 60) { $t = $t.Substring(0, 60) + '…' }; return "输入 「$t」" }
+        'press_keys' { return "按键 $(@($a.keys) -join ' → ')" }
+        'scroll' { return "向 $($a.direction) 滚动" }
+        'drag' { return "拖动 ($($a.from_x), $($a.from_y)) → ($($a.to_x), $($a.to_y))" }
+        'open_app' { return "打开 $($a.target) $($a.arguments)".Trim() }
+        'list_windows' { return '查看打开的窗口' }
+        'focus_window' { return "切换到 $($a.title)" }
+        'run_powershell' { return "运行命令: $($a.command)" }
+        'wait' { return "等待 $($a.ms) ms" }
+        'ask_user' { return '向你提问' }
+        'task_done' { return '完成任务' }
+        default { return $name }
+    }
+}
+
+function Resolve-NimbusPoint($a) {
+    if ($a.element) {
+        $el = $script:ElementMap[[int]$a.element]
+        if (-not $el) { throw "元素编号 $($a.element) 已失效，请先 observe" }
+        return @{ X = $el.X; Y = $el.Y }
+    }
+    if ($null -ne $a.x -and $null -ne $a.y) { return ConvertTo-ScreenPoint $a.x $a.y }
+    throw '需要提供 element 或 x,y'
+}
+
+function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
+    $wrapped = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; `$ProgressPreference='SilentlyContinue'; $command"
+    $info = [System.Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = (Get-Process -Id $PID).Path
+    foreach ($arg in '-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped))) {
+        $info.ArgumentList.Add($arg)
+    }
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process = [System.Diagnostics.Process]::Start($info)
+    $out = $process.StandardOutput.ReadToEndAsync()
+    $err = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit($timeoutSeconds * 1000)) {
+        $process.Kill($true)
+        return "命令超时（$timeoutSeconds 秒），已终止"
+    }
+    $text = "$($out.Result)"
+    if ($process.ExitCode -ne 0) { $text += "`n[退出码 $($process.ExitCode)] $($err.Result)" }
+    if ($text.Length -gt 8000) { $text = $text.Substring(0, 8000) + "`n…(输出已截断)" }
+    if (-not $text.Trim()) { $text = '(命令执行成功，无输出)' }
+    return $text.Trim()
+}
+
+function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
+    $speed = $config.speed
+    switch ($name) {
+        'observe' { return '已重新观察' }
+        'click' {
+            $p = Resolve-NimbusPoint $a
+            [void](Hide-NimbusIfCovering $p.X $p.Y)
+            $count = if ($a.count) { [int]$a.count } else { 1 }
+            $button = if ($a.button) { $a.button } else { 'left' }
+            Invoke-NimbusClick $p.X $p.Y $button $count $speed
+            return '已点击'
+        }
+        'type_text' {
+            if ($a.element -or $null -ne $a.x) {
+                $p = Resolve-NimbusPoint $a
+                [void](Hide-NimbusIfCovering $p.X $p.Y)
+                Invoke-NimbusClick $p.X $p.Y 'left' 1 $speed
+                Start-Sleep -Milliseconds 150
+            }
+            else { Set-NimbusTargetFocus }
+            if ($a.clear) { Send-NimbusKeys 'ctrl+a'; Send-NimbusKeys 'backspace' }
+            Send-NimbusText "$($a.text)"
+            if ($a.press_enter) { Start-Sleep -Milliseconds 80; Send-NimbusKeys 'enter' }
+            return '已输入'
+        }
+        'press_keys' {
+            Set-NimbusTargetFocus
+            foreach ($combo in @($a.keys)) { Send-NimbusKeys $combo; Start-Sleep -Milliseconds 140 }
+            return '已按键'
+        }
+        'scroll' {
+            $p = if ($a.element -or $null -ne $a.x) { Resolve-NimbusPoint $a } else { ConvertTo-ScreenPoint 500 500 }
+            [void](Hide-NimbusIfCovering $p.X $p.Y)
+            $amount = if ($a.amount) { [int]$a.amount } else { 5 }
+            Invoke-NimbusScroll $p.X $p.Y $a.direction $amount
+            return '已滚动'
+        }
+        'drag' {
+            $from = ConvertTo-ScreenPoint $a.from_x $a.from_y
+            $to = ConvertTo-ScreenPoint $a.to_x $a.to_y
+            [void](Hide-NimbusIfCovering $from.X $from.Y)
+            Invoke-NimbusDrag $from $to $speed
+            return '已拖动'
+        }
+        'open_app' {
+            if ($a.arguments) { Start-Process -FilePath $a.target -ArgumentList $a.arguments }
+            else { Start-Process -FilePath $a.target }
+            Start-Sleep -Milliseconds 1100
+            $script:TargetHandle = 0
+            return "已启动 $($a.target)"
+        }
+        'list_windows' { return Get-NimbusWindowList }
+        'focus_window' { return Set-NimbusWindowFocus $a.title }
+        'run_powershell' { return Invoke-NimbusShell "$($a.command)" }
+        'wait' {
+            Start-Sleep -Milliseconds ([Math]::Max(100, [Math]::Min(10000, [int]$a.ms)))
+            return '等待结束'
+        }
+        default { throw "未知工具: $name" }
+    }
+}
