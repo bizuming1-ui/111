@@ -29,42 +29,75 @@ function New-NimbusState {
         })
 }
 
+# 工作运行空间常驻复用：脚本只加载一次，HTTP 连接跨任务保持，任务启动几乎零延迟
+function Get-NimbusWorkerRunspace([string]$Root) {
+    # 上一个任务的管线可能还在收尾，等它结束；卡住则换新的运行空间
+    if ($script:WorkerHandle -and -not $script:WorkerHandle.AsyncWaitHandle.WaitOne(3000)) {
+        # Dispose 会阻塞到管线结束，这里只发停止信号后弃用
+        try { [void]$script:Worker.BeginStop($null, $null) } catch {}
+        $script:Worker = $null
+        $script:WorkerHandle = $null
+        $script:Runspace = $null
+    }
+    if ($script:Worker) {
+        try { $script:Worker.Dispose() } catch {}
+        $script:Worker = $null
+        $script:WorkerHandle = $null
+    }
+    if ($script:Runspace -and $script:Runspace.RunspaceStateInfo.State -eq 'Opened') { return $script:Runspace }
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    if ($IsWindows) { $runspace.ApartmentState = 'STA' }
+    $runspace.ThreadOptions = 'ReuseThread'
+    $runspace.Open()
+    $script:Runspace = $runspace
+    return $runspace
+}
+
+$script:WorkerLoader = {
+    param($Root)
+    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'DeepSeek', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
+}
+
+# 启动服务时在后台预热：加载脚本、无障碍组件，并提前完成与接口的 TLS 握手
+function Start-NimbusWarmup([string]$Root) {
+    $worker = [powershell]::Create()
+    $worker.Runspace = Get-NimbusWorkerRunspace $Root
+    [void]$worker.AddScript({
+            param($Root, $Loader)
+            . ([scriptblock]::Create($Loader)) $Root
+            try { Initialize-NimbusDesktop; Start-NimbusPrewarm (Get-NimbusConfig) } catch {}
+        }.ToString()).AddArgument($Root).AddArgument($script:WorkerLoader.ToString())
+    $script:Worker = $worker
+    $script:WorkerHandle = $worker.BeginInvoke()
+}
+
 function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, [string]$Root) {
     $State.Running = $true
     $State.Stop = $false
     $State.Reply = $null
     Add-NimbusEvent $State 'user' @{ text = $task }
 
-    # 释放上一个任务的运行空间，避免长时间使用后内存持续增长
-    if ($script:Worker) {
-        try {
-            $previous = $script:Worker.Runspace
-            $script:Worker.Dispose()
-            $previous.Dispose()
-        }
-        catch {}
-        $script:Worker = $null
-    }
-
-    $runspace = [runspacefactory]::CreateRunspace()
-    if ($IsWindows) { $runspace.ApartmentState = 'STA' }
-    $runspace.Open()
     $worker = [powershell]::Create()
-    $worker.Runspace = $runspace
+    $worker.Runspace = Get-NimbusWorkerRunspace $Root
     [void]$worker.AddScript({
-            param($Root, $Task, $State, $Config)
+            param($Root, $Task, $State, $Config, $Loader)
             $ErrorActionPreference = 'Stop'
             try {
-                foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'DeepSeek', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
+                if (-not (Get-Command Invoke-NimbusAgent -ErrorAction Ignore)) { . ([scriptblock]::Create($Loader)) $Root }
                 Initialize-NimbusDesktop
+                # 运行空间复用时清掉上一任务的元素编号与目标窗口
+                $script:ElementMap = @{}
+                $script:TargetHandle = 0
+                $script:LastCursor = $null
                 Invoke-NimbusAgent -Task $Task -State $State -Config $Config
             }
             catch {
                 [void]$State.Events.Add(@{ type = 'error'; text = "$($_.Exception.Message)"; seq = $State.Events.Count + 1 })
                 $State.Running = $false
             }
-        }).AddArgument($Root).AddArgument($task).AddArgument($State).AddArgument($Config)
-    [void]$worker.BeginInvoke()
+        }.ToString()).AddArgument($Root).AddArgument($task).AddArgument($State).AddArgument($Config).AddArgument($script:WorkerLoader.ToString())
+    $script:WorkerHandle = $worker.BeginInvoke()
     return $worker
 }
 
@@ -111,7 +144,9 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
         'GET /api/config' {
             $c = Get-NimbusConfig
             $c.hasKey = [bool]$c.apiKey
+            $c.keyCount = (Get-NimbusApiKeys $c).Count
             $c.Remove('apiKey')
+            $c.Remove('extraKeys')
             Send-NimbusJson $context $c
         }
         'POST /api/config' {
@@ -179,6 +214,7 @@ function Start-NimbusServer {
     try { [void][Nimbus.Native]::timeBeginPeriod(1) } catch {}
     $state = New-NimbusState
     $lastSeen = [DateTime]::UtcNow
+    try { Start-NimbusWarmup $Root } catch {}
     $pending = $null
 
     try {
