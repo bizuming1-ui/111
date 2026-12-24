@@ -43,6 +43,8 @@
     wait_for: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
     load_skill: '<path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4"/>',
     zoom: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5M11 8v6M8 11h6"/>',
+    hover: '<path d="M8 4l11 7-5 1.2L11.5 17z"/><path d="M4 20h8"/>',
+    drag: '<path d="M5 19L19 5M13 5h6v6"/>',
     default: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/>',
   };
 
