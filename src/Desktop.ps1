@@ -80,6 +80,17 @@ function Resize-NimbusBitmap($source, [int]$maxWidth) {
     return $target
 }
 
+function Get-NimbusForegroundHandle {
+    return [Nimbus.Native]::GetForegroundWindow()
+}
+
+# 启动应用后：新窗口一到前台就继续，最长等待时间与原先固定的 1100ms 相同
+function Wait-NimbusForegroundChange($before, [int]$maxMs = 900, [int]$settleMs = 200) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $maxMs -and (Get-NimbusForegroundHandle) -eq $before) { Start-Sleep -Milliseconds 30 }
+    Start-Sleep -Milliseconds $settleMs
+}
+
 function Get-NimbusProcessName([int]$processId) {
     try { return (Get-Process -Id $processId -ErrorAction Stop).ProcessName } catch { return '' }
 }
@@ -173,7 +184,7 @@ function Get-NimbusUiTree([int]$limit = 160) {
 }
 
 # 点击处的蓝色光圈提示（鼠标穿透、不抢焦点）
-function Show-NimbusPulse([int]$x, [int]$y) {
+function Show-NimbusPulse([int]$x, [int]$y, [string]$speed = 'balanced') {
     try {
         $form = [System.Windows.Forms.Form]::new()
         $form.FormBorderStyle = 'None'
@@ -185,14 +196,16 @@ function Show-NimbusPulse([int]$x, [int]$y) {
         $style = [Nimbus.Native]::GetWindowLong($handle, -20)
         [void][Nimbus.Native]::SetWindowLong($handle, -20, $style -bor 0x80000 -bor 0x20 -bor 0x80 -bor 0x08000000)
         $form.Opacity = 0.85
-        foreach ($size in 22, 32, 42, 50) {
+        # 极快模式只播两帧，每次点击少阻塞约 140ms
+        $sizes, $delay = if ($speed -eq 'fast') { @(30, 46), 20 } else { @(22, 32, 42, 50), 45 }
+        foreach ($size in $sizes) {
             $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
             $path.AddEllipse(0, 0, $size, $size)
             $path.AddEllipse(5, 5, $size - 10, $size - 10)
             $form.Region = [System.Drawing.Region]::new($path)
             [void][Nimbus.Native]::SetWindowPos($handle, [IntPtr](-1), $x - $size / 2, $y - $size / 2, $size, $size, 0x0050)
             [System.Windows.Forms.Application]::DoEvents()
-            Start-Sleep -Milliseconds 45
+            Start-Sleep -Milliseconds $delay
             $form.Opacity = [Math]::Max(0.2, $form.Opacity - 0.18)
         }
         $form.Dispose()
@@ -227,7 +240,7 @@ function Test-NimbusUserTakeover {
 
 function Invoke-NimbusClick([int]$x, [int]$y, [string]$button = 'left', [int]$count = 1, [string]$speed = 'balanced') {
     Move-NimbusCursor $x $y $speed
-    Show-NimbusPulse $x $y
+    Show-NimbusPulse $x $y $speed
     $down, $up = switch ($button) { 'right' { 0x0008, 0x0010 } 'middle' { 0x0020, 0x0040 } default { 0x0002, 0x0004 } }
     for ($i = 0; $i -lt [Math]::Max(1, [Math]::Min(3, $count)); $i++) {
         [Nimbus.Native]::Mouse($down, 0)
@@ -240,11 +253,16 @@ function Invoke-NimbusClick([int]$x, [int]$y, [string]$button = 'left', [int]$co
 function Invoke-NimbusDrag($from, $to, [string]$speed = 'balanced') {
     Move-NimbusCursor $from.X $from.Y $speed
     [Nimbus.Native]::Mouse(0x0002, 0)
-    Start-Sleep -Milliseconds 120
-    Move-NimbusCursor $to.X $to.Y 'deliberate'
-    [Nimbus.Native]::Mouse(0x0001, 0)
-    Start-Sleep -Milliseconds 120
-    [Nimbus.Native]::Mouse(0x0004, 0)
+    try {
+        Start-Sleep -Milliseconds 120
+        Move-NimbusCursor $to.X $to.Y 'deliberate'
+        [Nimbus.Native]::Mouse(0x0001, 0)
+        Start-Sleep -Milliseconds 120
+    }
+    finally {
+        # 中途出错也要松开左键，避免鼠标一直处于按下状态
+        [Nimbus.Native]::Mouse(0x0004, 0)
+    }
 }
 
 function Invoke-NimbusScroll([int]$x, [int]$y, [string]$direction, [int]$amount) {
@@ -269,7 +287,9 @@ $script:VirtualKeys = @{
 
 function ConvertTo-NimbusKeyCodes([string]$combo) {
     $codes = [System.Collections.Generic.List[int]]::new()
-    foreach ($part in ($combo.Trim().ToLower() -split '\s*\+\s*')) {
+    # "ctrl++" 中最后一个加号是按键本身
+    $combo = $combo.Trim() -replace '(^|\+)\s*\+$', '$1plus'
+    foreach ($part in ($combo.ToLower() -split '\s*\+\s*')) {
         if (-not $part) { continue }
         if ($script:VirtualKeys.ContainsKey($part)) { $codes.Add($script:VirtualKeys[$part]) }
         elseif ($part -match '^f([1-9]|1[0-9]|2[0-4])$') { $codes.Add(0x6F + [int]$Matches[1]) }
