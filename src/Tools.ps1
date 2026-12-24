@@ -19,6 +19,9 @@ function Get-NimbusToolSchema {
     $xy = @{ type = 'integer'; description = '归一化坐标 0-1000' }
     return @(
         New-NimbusTool 'observe' '重新截图并读取当前窗口的无障碍树' @{}
+        New-NimbusTool 'zoom' '按原始分辨率放大屏幕的一块区域。目标很小、很密或文字看不清时，先放大确认再点击' @{
+            x1 = $xy; y1 = $xy; x2 = $xy; y2 = $xy
+        } @('x1', 'y1', 'x2', 'y2')
         New-NimbusTool 'click' '点击元素。优先使用 element 编号（更精准），没有合适编号时才用 x,y。' @{
             element = @{ type = 'integer'; description = '无障碍树中的元素编号' }; x = $xy; y = $xy
             button = @{ type = 'string'; enum = @('left', 'right', 'middle') }
@@ -64,7 +67,7 @@ $script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|era
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
-    $passive = 'observe', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill'
+    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill'
     if ($name -in $passive) { return $null }
 
     if ($name -eq 'run_powershell') {
@@ -90,6 +93,7 @@ function Get-NimbusActionLabel([string]$name, $a) {
     elseif ($null -ne $a.x) { "($($a.x), $($a.y))" } else { '' }
     switch ($name) {
         'observe' { return '观察屏幕' }
+        'zoom' { return "放大查看 ($($a.x1), $($a.y1)) - ($($a.x2), $($a.y2))" }
         'click' {
             $verb = if ($a.button -eq 'right') { '右键点击' } elseif ($a.count -ge 2) { '双击' } else { '点击' }
             return "$verb $target"
@@ -115,7 +119,7 @@ function Resolve-NimbusPoint($a) {
     if ($a.element) {
         $el = $script:ElementMap[[int]$a.element]
         if (-not $el) { throw "元素编号 $($a.element) 已失效，请先 observe" }
-        return @{ X = $el.X; Y = $el.Y }
+        return Get-NimbusLivePoint $el
     }
     if ($null -ne $a.x -and $null -ne $a.y) { return ConvertTo-ScreenPoint $a.x $a.y }
     throw '需要提供 element 或 x,y'
@@ -158,6 +162,14 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
     $speed = $config.speed
     switch ($name) {
         'observe' { return '已重新观察' }
+        'zoom' {
+            if (-not $config.vision) { throw '已关闭截图（视觉），无法放大' }
+            $script:ZoomImage = @{
+                label = "放大区域 ($($a.x1),$($a.y1))-($($a.x2),$($a.y2))；点击坐标仍以全屏 0-1000 为准"
+                data  = Get-NimbusZoom $a.x1 $a.y1 $a.x2 $a.y2
+            }
+            return '已放大，见下方图片'
+        }
         'click' {
             $p = Resolve-NimbusPoint $a
             [void](Hide-NimbusIfCovering $p.X $p.Y)
