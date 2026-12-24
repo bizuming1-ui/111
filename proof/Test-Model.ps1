@@ -21,7 +21,7 @@ try {
     for ($i = 0; $i -lt 50; $i++) {
         try { [void](Invoke-RestMethod "http://127.0.0.1:$port/"); break } catch { Start-Sleep -Milliseconds 100 }
     }
-    $base = @{ baseUrl = "http://127.0.0.1:$port/v1"; model = 'deepseek-v4.1-flash-1214'; effort = 'low'; apiKey = 'ok'; race = 1; hedgeMs = 300; workspaceId = '' }
+    $base = @{ baseUrl = "http://127.0.0.1:$port/v1"; model = 'qwen3.8-flash'; effort = 'low'; apiKey = 'ok'; race = 1; hedgeMs = 300; workspaceId = '' }
     function Invoke-Turn([hashtable]$override = @{}, [scriptblock]$onTool, [scriptblock]$stop = { $false }) {
         $config = $base.Clone()
         foreach ($k in $override.Keys) { $config[$k] = $override[$k] }
@@ -40,12 +40,17 @@ try {
     Assert '用量与缓存命中' ($r.usage.total_tokens -eq 1234 -and $r.usage.cached_tokens -eq 1000 -and $r.finish -eq 'tool_calls')
 
     $sent = (Get-Content $log -Encoding utf8 | Select-Object -Last 1 | ConvertFrom-Json)
-    Assert '请求使用 DeepSeek 模型与并行工具' ($sent.body.model -ceq 'deepseek-v4.1-flash-1214' -and $sent.body.parallel_tool_calls -and $sent.path -eq '/v1/chat/completions')
+    Assert '请求使用 Qwen3.8-Flash 模型与并行工具' ($sent.body.model -ceq 'qwen3.8-flash' -and $sent.body.parallel_tool_calls -and $sent.path -eq '/v1/chat/completions')
     Assert '思考参数正确' ($sent.body.enable_thinking -and $sent.body.reasoning_effort -eq 'low')
     Assert '图片按 data URL 发送' ($sent.body.messages[1].content[1].image_url.url -ceq 'data:image/jpeg;base64,QUJD')
     [void](Invoke-Turn @{ effort = 'none' })
     $sent = (Get-Content $log -Encoding utf8 | Select-Object -Last 1 | ConvertFrom-Json)
     Assert '闪电档关闭思考' (-not $sent.body.enable_thinking -and $null -eq $sent.body.reasoning_effort)
+    Assert '开启高分辨率图像' ($sent.body.vl_high_resolution_images -eq $true)
+    $efforts = foreach ($e in 'high', 'max') { [void](Invoke-Turn @{ effort = $e }); (Get-Content $log -Encoding utf8 | Select-Object -Last 1 | ConvertFrom-Json).body }
+    Assert '均衡/深度档映射为 medium/xhigh，且保留历史思考、不带 thinking_budget' ($efforts[0].reasoning_effort -ceq 'medium' -and $efforts[1].reasoning_effort -ceq 'xhigh' -and $efforts[0].preserve_thinking -and $null -eq $efforts[0].thinking_budget)
+    $png = New-NimbusUserMessage 'z' @('iVBORw0KGgo=')
+    Assert 'PNG 放大图按 image/png 发送' ($png.content[1].image_url.url.StartsWith('data:image/png;'))
 
     $script:firstToolAt = $null
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
