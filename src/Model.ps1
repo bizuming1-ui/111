@@ -1,0 +1,499 @@
+# Nimbus · DeepSeek-V4.1-Flash-1214（阿里云百炼，OpenAI 兼容接口，HTTP/2 + SSE 流式）
+# 网络读取与解析在 .NET 后台线程进行：PowerShell 执行动作时回复流照常接收，不会积压或断开
+
+if (-not ('Nimbus.ChatLane' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Nimbus
+{
+    // 增量判断一段 JSON 对象参数是否已经写完：花括号归零即完整，字符串内的括号与转义不计
+    public sealed class JsonObjectScanner
+    {
+        int depth;
+        bool inString, escaped;
+        public bool Complete { get; private set; }
+
+        public bool Push(string chunk)
+        {
+            foreach (char c in chunk)
+            {
+                if (Complete) break;
+                if (inString)
+                {
+                    if (escaped) escaped = false;
+                    else if (c == '\\') escaped = true;
+                    else if (c == '"') inString = false;
+                }
+                else if (c == '"') inString = true;
+                else if (c == '{') depth++;
+                else if (c == '}' && depth > 0 && --depth == 0) Complete = true;
+            }
+            return Complete;
+        }
+    }
+
+    // 一次流式请求。事件为字符串数组：[类型, 参数...]
+    public sealed class ChatLane : IDisposable
+    {
+        sealed class Call
+        {
+            public string Id = "", Name = "";
+            public readonly StringBuilder Args = new StringBuilder();
+            public readonly JsonObjectScanner Scan = new JsonObjectScanner();
+            public bool Emitted, Announced;
+        }
+
+        // 全进程共用一个连接池：TLS 握手只做一次，HTTP/2 下并行竞速复用同一连接
+        static readonly HttpClient Http = new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(5),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(15),
+            ConnectTimeout = TimeSpan.FromSeconds(10)
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+
+        public readonly ConcurrentQueue<string[]> Events = new ConcurrentQueue<string[]>();
+        public string Key { get; private set; }
+        readonly CancellationTokenSource cts = new CancellationTokenSource();
+        readonly SemaphoreSlim signal;
+        readonly SortedDictionary<int, Call> calls = new SortedDictionary<int, Call>();
+
+        ChatLane(string key, SemaphoreSlim signal) { Key = key; this.signal = signal; }
+
+        public static ChatLane Start(string url, string key, byte[] body, SemaphoreSlim signal)
+        {
+            var lane = new ChatLane(key, signal);
+            Task.Run(() => lane.Run(url, body));
+            return lane;
+        }
+
+        // 预热连接：结果无关紧要，只为提前完成 DNS / TCP / TLS
+        public static void Warm(string url, string key)
+        {
+            Task.Run(async () =>
+            {
+                try
+                {
+                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                    {
+                        request.Version = new Version(2, 0);
+                        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                        using (var limit = new CancellationTokenSource(10000))
+                        using (await Http.SendAsync(request, limit.Token)) { }
+                    }
+                }
+                catch { }
+            });
+        }
+
+        public void Cancel() { try { cts.Cancel(); } catch (ObjectDisposedException) { } }
+        public void Dispose() { Cancel(); }
+
+        void Emit(params string[] e)
+        {
+            Events.Enqueue(e);
+            try { signal.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { }
+        }
+
+        static string Str(JsonElement e, string name)
+        {
+            JsonElement v;
+            return e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        }
+
+        async Task Run(string url, byte[] body)
+        {
+            try
+            {
+                using (var request = new HttpRequestMessage(HttpMethod.Post, url))
+                {
+                    request.Version = new Version(2, 0);
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Key);
+                    request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                    request.Content = new ByteArrayContent(body);
+                    request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                    using (var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token))
+                    using (cts.Token.Register(() => response.Dispose()))
+                    {
+                        if (!response.IsSuccessStatusCode)
+                        {
+                            Emit("error", ((int)response.StatusCode).ToString(), ErrorText(await response.Content.ReadAsStringAsync()));
+                            return;
+                        }
+                        using (var reader = new StreamReader(await response.Content.ReadAsStreamAsync(), Encoding.UTF8))
+                        {
+                            string line, finish = null;
+                            while ((line = await reader.ReadLineAsync()) != null)
+                            {
+                                if (cts.IsCancellationRequested) return;
+                                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                                string data = line.Substring(5).Trim();
+                                if (data == "[DONE]") break;
+                                if (!Chunk(data, ref finish)) return;
+                            }
+                            if (finish == null) { Emit("error", "0", "回复流提前结束"); return; }
+                            // 被长度截断的参数是残缺的，绝不能执行
+                            if (finish != "length") Flush(int.MaxValue);
+                            Emit("done", finish);
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (!cts.IsCancellationRequested) Emit("error", "0", e.GetBaseException().Message);
+            }
+        }
+
+        static string ErrorText(string raw)
+        {
+            try
+            {
+                using (var doc = JsonDocument.Parse(raw))
+                {
+                    JsonElement error;
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("error", out error) && error.ValueKind == JsonValueKind.Object) return Str(error, "message") ?? raw;
+                    return Str(root, "message") ?? raw;
+                }
+            }
+            catch (JsonException) { return raw.Length > 300 ? raw.Substring(0, 300) : raw; }
+        }
+
+        bool Chunk(string data, ref string finish)
+        {
+            using (var doc = JsonDocument.Parse(data))
+            {
+                var root = doc.RootElement;
+                JsonElement error, usage, choices, delta, tools, index, fn, value;
+                if (root.TryGetProperty("error", out error) && error.ValueKind == JsonValueKind.Object)
+                {
+                    Emit("error", "0", Str(error, "message") ?? "接口错误");
+                    return false;
+                }
+                if (root.TryGetProperty("usage", out usage) && usage.ValueKind == JsonValueKind.Object)
+                {
+                    string total = usage.TryGetProperty("total_tokens", out value) ? value.GetRawText() : "0";
+                    string cached = usage.TryGetProperty("prompt_tokens_details", out value) && value.ValueKind == JsonValueKind.Object
+                        && value.TryGetProperty("cached_tokens", out value) ? value.GetRawText() : "0";
+                    Emit("usage", total, cached);
+                }
+                if (!root.TryGetProperty("choices", out choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0) return true;
+                var choice = choices[0];
+                if (choice.TryGetProperty("delta", out delta) && delta.ValueKind == JsonValueKind.Object)
+                {
+                    string text = Str(delta, "reasoning_content");
+                    if (!string.IsNullOrEmpty(text)) Emit("reasoning", text);
+                    text = Str(delta, "content");
+                    if (!string.IsNullOrEmpty(text)) Emit("text", text);
+                    if (delta.TryGetProperty("tool_calls", out tools) && tools.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in tools.EnumerateArray())
+                        {
+                            int i = item.TryGetProperty("index", out index) ? index.GetInt32() : 0;
+                            Call call;
+                            if (!calls.TryGetValue(i, out call))
+                            {
+                                Flush(i);
+                                calls[i] = call = new Call();
+                            }
+                            string id = Str(item, "id");
+                            if (!string.IsNullOrEmpty(id)) call.Id = id;
+                            if (item.TryGetProperty("function", out fn) && fn.ValueKind == JsonValueKind.Object)
+                            {
+                                string name = Str(fn, "name");
+                                if (!string.IsNullOrEmpty(name)) call.Name = name;
+                                string args = Str(fn, "arguments");
+                                if (!string.IsNullOrEmpty(args)) { call.Args.Append(args); call.Scan.Push(args); }
+                            }
+                            if (!call.Announced) { call.Announced = true; Emit("tool_pending", i.ToString()); }
+                            // 参数一写完就交出去，不等整段回复结束
+                            if (call.Scan.Complete) Release(call);
+                        }
+                    }
+                }
+                string reason = Str(choice, "finish_reason");
+                if (!string.IsNullOrEmpty(reason)) finish = reason;
+            }
+            return true;
+        }
+
+        // 序号更大的调用开始时，之前的调用必然已经结束；保持模型给出的顺序
+        void Flush(int before)
+        {
+            foreach (var pair in calls) if (pair.Key < before) Release(pair.Value);
+        }
+
+        void Release(Call call)
+        {
+            if (call.Emitted || call.Id.Length == 0 || call.Name.Length == 0) return;
+            foreach (var pair in calls)
+            {
+                if (ReferenceEquals(pair.Value, call)) break;
+                if (!pair.Value.Emitted) return;
+            }
+            call.Emitted = true;
+            string args = call.Args.ToString();
+            Emit("tool", call.Id, call.Name, args.Trim().Length == 0 ? "{}" : args);
+        }
+    }
+}
+'@
+}
+
+# ConvertFrom-Json 会把 "2026-01-05T10:00:00Z" 这类字符串悄悄转成 DateTime，导致输入的文字被改写
+function ConvertFrom-NimbusJsonElement([System.Text.Json.JsonElement]$element) {
+    switch ($element.ValueKind.ToString()) {
+        'Object' {
+            $map = [ordered]@{}
+            foreach ($p in $element.EnumerateObject()) { $map[$p.Name] = ConvertFrom-NimbusJsonElement $p.Value }
+            return [pscustomobject]$map
+        }
+        'Array' { return , @(foreach ($item in $element.EnumerateArray()) { ConvertFrom-NimbusJsonElement $item }) }
+        'String' { return $element.GetString() }
+        'Number' { $n = [long]0; if ($element.TryGetInt64([ref]$n)) { return $n }; return $element.GetDouble() }
+        'True' { return $true }
+        'False' { return $false }
+        default { return $null }
+    }
+}
+
+function ConvertFrom-NimbusJson([string]$json) {
+    # 绝大多数数据不含日期，走原生解析
+    if ($json -notmatch '\d{4}-\d{2}-\d{2}T') { return $json | ConvertFrom-Json }
+    $document = [System.Text.Json.JsonDocument]::Parse($json)
+    try { return ConvertFrom-NimbusJsonElement $document.RootElement }
+    finally { $document.Dispose() }
+}
+
+# 本次可用的全部 Key：主 Key 在前，去重
+function Get-NimbusApiKeys([hashtable]$Config) {
+    return , @(@($Config.apiKey) + @($Config.extraKeys) | Where-Object { $_ } | Select-Object -Unique)
+}
+
+# 可被停止打断的退避等待
+function Wait-NimbusBackoff([int]$ms, [scriptblock]$ShouldStop) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $ms) {
+        if (& $ShouldStop) { throw 'NIMBUS_STOP' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+# 界面四档：同时决定截图精度、历史关键帧数量和思考强度
+function Get-NimbusVideoProfile([string]$effort) {
+    switch ($effort) {
+        'none' { return @{ Width = 1280; Height = 1080; History = 0; Detail = 'auto' } }
+        'high' { return @{ Width = 1600; Height = 1080; History = 1; Detail = 'high' } }
+        'max' { return @{ Width = 2560; Height = 1600; History = 3; Detail = 'high' } }
+        default { return @{ Width = 1600; Height = 1080; History = 0; Detail = 'high' } }
+    }
+}
+
+function Get-NimbusModelBase([hashtable]$Config) {
+    $url = "$($Config.baseUrl)".Trim().TrimEnd('/')
+    if ($url.Contains('{workspaceId}')) {
+        if (-not $Config.workspaceId) { throw '请先在设置中填写业务空间 ID（WorkspaceId），它和 API Key 在同一地域的百炼控制台查看' }
+        $url = $url.Replace('{workspaceId}', "$($Config.workspaceId)")
+    }
+    return $url -replace '/chat/completions$', ''
+}
+
+function Get-NimbusModelUri([hashtable]$Config) {
+    return "$(Get-NimbusModelBase $Config)/chat/completions"
+}
+
+function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) {
+    $body = [ordered]@{
+        model               = "$($Config.model)"
+        messages            = @($Messages)
+        stream              = $true
+        stream_options      = @{ include_usage = $true }
+        max_tokens          = 32768
+        enable_thinking     = $Config.effort -ne 'none'
+    }
+    if ($Config.effort -eq 'none') { $body.temperature = 0.2 }
+    else { $body.reasoning_effort = if ($Config.effort -in 'low', 'high', 'max') { "$($Config.effort)" } else { 'low' } }
+    if (@($Tools).Count -gt 0) {
+        $body.tools = @($Tools)
+        $body.tool_choice = 'auto'
+        $body.parallel_tool_calls = $true
+    }
+    return , [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $body -Depth 20 -Compress))
+}
+
+# 文字加若干张图片的用户消息；没有图片时用纯文字
+function New-NimbusUserMessage([string]$text, [string[]]$frames = @(), [string]$detail = 'high') {
+    $images = @($frames | Where-Object { $_ })
+    if ($images.Count -eq 0) { return @{ role = 'user'; content = $text } }
+    $parts = [System.Collections.Generic.List[object]]::new()
+    $parts.Add(@{ type = 'text'; text = $text })
+    foreach ($frame in $images) { $parts.Add(@{ type = 'image_url'; image_url = @{ url = "data:image/jpeg;base64,$frame"; detail = $detail } }) }
+    return @{ role = 'user'; content = $parts.ToArray() }
+}
+
+# 观察消息累积到 4 条时，一次性把除最新一条外的旧截图和旧控件树换成占位。
+# 分批裁剪而不是每步裁剪：两次裁剪之间请求前缀逐字节不变，能命中服务端缓存
+function Limit-NimbusContext([System.Collections.Generic.List[object]]$Chat, [int]$max = 4) {
+    $heavy = @(for ($i = 0; $i -lt $Chat.Count; $i++) { if ($Chat[$i].observation) { $i } })
+    if ($heavy.Count -lt $max) { return 0 }
+    $trimmed = 0
+    foreach ($i in $heavy[0..($heavy.Count - 2)]) {
+        $text = if ($Chat[$i].content -is [string]) { $Chat[$i].content } else { $Chat[$i].content[0].text }
+        $head = ($text -split '【当前观察】')[0].TrimEnd()
+        $Chat[$i] = @{ role = 'user'; content = "$head`n（较早的截图与控件树已省略，以最新观察为准）" }
+        $trimmed++
+    }
+    return $trimmed
+}
+
+# 发给接口前去掉本地标记字段
+function Get-NimbusWireMessages([System.Collections.Generic.List[object]]$Chat) {
+    return , @(foreach ($m in $Chat) {
+            if ($m.ContainsKey('observation')) { @{ role = $m.role; content = $m.content } } else { $m }
+        })
+}
+
+# 执行一轮回复。
+# race > 1 时为“对冲竞速”：hedgeMs 内无输出就并行追加请求，先出字者胜出，其余立即取消；只执行胜者的动作
+function Invoke-NimbusModelTurn {
+    param(
+        [Parameter(Mandatory)] [hashtable]$Config,
+        [Parameter(Mandatory)] [object[]]$Messages,
+        $Tools,
+        # 回调按动态作用域读取调用方变量，所以参数名不能叫 $turn
+        [Parameter(Mandatory)] [scriptblock]$OnDelta,
+        [Parameter(Mandatory)] [scriptblock]$ShouldStop,
+        # 可选：某个工具调用的参数传完后立即回调
+        [scriptblock]$OnToolCall
+    )
+    $uri = Get-NimbusModelUri $Config
+    $body = New-NimbusRequestBody $Config $Messages $Tools
+    $race = [Math]::Max(1, [Math]::Min(4, [int]$(if ($Config.race) { $Config.race } else { 1 })))
+    $hedgeMs = if ($null -ne $Config.hedgeMs) { [int]$Config.hedgeMs } else { 800 }
+    $keys = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in (Get-NimbusApiKeys $Config)) { $keys.Add($k) }
+    if ($keys.Count -eq 0) { $keys.Add('') }
+
+    $signal = [System.Threading.SemaphoreSlim]::new(0)
+    $lanes = [System.Collections.Generic.List[object]]::new()
+    $content = [Text.StringBuilder]::new()
+    $reasoning = [Text.StringBuilder]::new()
+    $calls = [ordered]@{}
+    $winner = $null
+    $started = 0
+    $failures = 0
+    $tokens = 0
+    $cached = 0
+    $ttft = 0
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $quiet = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $open = {
+        $lanes.Add([Nimbus.ChatLane]::Start($uri, $keys[$started % $keys.Count], $body, $signal))
+        $started++
+    }
+    $result = {
+        param($finish)
+        return @{
+            content = $content.ToString(); reasoning = $reasoning.ToString(); toolCalls = @($calls.Values)
+            usage = @{ total_tokens = $tokens; cached_tokens = $cached }; finish = $finish; ttft = $ttft; lanes = [Math]::Max(1, $started)
+        }
+    }
+
+    try {
+        . $open
+        while ($true) {
+            if (& $ShouldStop) { throw 'NIMBUS_STOP' }
+            if (-not $winner -and $race -gt 1 -and $lanes.Count -lt $race -and $started -lt $race -and $clock.ElapsedMilliseconds -ge $hedgeMs * $started) { . $open }
+            # 有事件立即醒来；清掉累积计数，避免空转
+            if ($signal.Wait(20)) { while ($signal.Wait(0)) {} }
+
+            $failed = $null
+            foreach ($lane in @($lanes)) {
+                if ($winner -and -not [object]::ReferenceEquals($lane, $winner)) { continue }
+                $e = $null
+                while ($lanes.Contains($lane) -and $lane.Events.TryDequeue([ref]$e)) {
+                    $quiet.Restart()
+                    $type = $e[0]
+                    if ($type -eq 'error') {
+                        $failed = @{ Status = [int]$e[1]; Message = $e[2]; Key = $lane.Key }
+                        $lane.Cancel(); [void]$lanes.Remove($lane)
+                        if ([object]::ReferenceEquals($lane, $winner)) { $winner = $null }
+                        break
+                    }
+                    if (-not $winner) {
+                        $winner = $lane
+                        $ttft = [int]$clock.ElapsedMilliseconds
+                        foreach ($other in @($lanes)) {
+                            if (-not [object]::ReferenceEquals($other, $winner)) { $other.Cancel(); [void]$lanes.Remove($other) }
+                        }
+                    }
+                    switch ($type) {
+                        'reasoning' { [void]$reasoning.Append($e[1]); & $OnDelta 'thinking' $e[1] }
+                        'text' { [void]$content.Append($e[1]); & $OnDelta 'text' $e[1] }
+                        'tool_pending' { & $OnDelta 'tool_pending' '' }
+                        'tool' {
+                            $call = @{ id = $e[1]; type = 'function'; function = @{ name = $e[2]; arguments = $e[3] } }
+                            $calls[$e[1]] = $call
+                            if ($OnToolCall) { & $OnToolCall $call; $quiet.Restart() }
+                        }
+                        'usage' { $tokens = [long]$e[1]; $cached = [long]$e[2] }
+                        'done' { return & $result $e[1] }
+                    }
+                }
+            }
+
+            $stuck = $quiet.ElapsedMilliseconds -gt 60000
+            if (-not $failed -and -not $stuck) { continue }
+            # 已经拿到动作或回复文字：按现有内容返回，绝不重新请求以免重复执行
+            if (($calls.Count -gt 0 -or $content.Length -gt 0) -and ($stuck -or $lanes.Count -eq 0)) { return & $result 'interrupted' }
+            if ($failed) {
+                $status = $failed.Status
+                if ($status -in 401, 402, 403 -and $keys.Count -gt 1) {
+                    [void]$keys.Remove($failed.Key)
+                    if ($lanes.Count -eq 0) { . $open }
+                    continue
+                }
+                if ($lanes.Count -gt 0) { continue }
+                $retryable = $status -eq 0 -or $status -eq 408 -or $status -eq 429 -or $status -ge 500
+                if (-not $retryable -or $failures -ge 3) {
+                    $hint = switch ($status) {
+                        400 { '请求被拒绝' }
+                        401 { 'API Key 无效，请在设置中检查（需与业务空间同一地域）' }
+                        402 { '百炼账户欠费' }
+                        403 { '没有访问权限，请检查 API Key、业务空间 ID 与模型开通状态' }
+                        404 { '接口地址或模型名称不存在' }
+                        429 { '请求过于频繁' }
+                        default { '无法连接百炼接口' }
+                    }
+                    throw "$hint$(if ($status) { " (HTTP $status)" }): $($failed.Message)"
+                }
+            }
+            else {
+                foreach ($lane in @($lanes)) { $lane.Cancel() }
+                $lanes.Clear()
+                if ($failures -ge 3) { throw '模型响应中断，请重试' }
+            }
+            $failures++
+            $winner = $null
+            [void]$reasoning.Clear()
+            Wait-NimbusBackoff (800 * ($failures - 1)) $ShouldStop
+            . $open
+            $quiet.Restart()
+        }
+    }
+    finally {
+        foreach ($lane in @($lanes)) { $lane.Cancel() }
+    }
+}
