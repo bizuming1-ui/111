@@ -3,6 +3,7 @@
 $script:ElementMap = @{}
 $script:TargetHandle = 0
 $script:LastCursor = $null
+$script:DesktopRoot = $PSScriptRoot
 
 function Initialize-NimbusDesktop {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -86,6 +87,73 @@ function Resize-NimbusBitmap($source, [int]$maxWidth) {
     return $target
 }
 
+# ── 截图与读取无障碍树并行：观察耗时从“两者相加”变为“取较长者” ──
+$script:ShotRunspace = $null
+
+# 在独立运行空间里开始截图。任何失败都返回 $null，由 Receive 改为原来的同步截图
+function Start-NimbusScreenshot {
+    try {
+        if (-not $script:ShotRunspace -or $script:ShotRunspace.RunspaceStateInfo.State -ne 'Opened') {
+            $runspace = [runspacefactory]::CreateRunspace()
+            $runspace.ThreadOptions = 'ReuseThread'
+            $runspace.Open()
+            $init = [powershell]::Create()
+            $init.Runspace = $runspace
+            try {
+                [void]$init.AddScript('param($dir) $ErrorActionPreference = "Stop"; . (Join-Path $dir "Native.ps1"); . (Join-Path $dir "Desktop.ps1")').AddArgument($script:DesktopRoot)
+                [void]$init.Invoke()
+            }
+            finally { $init.Dispose() }
+            $script:ShotRunspace = $runspace
+        }
+        $shell = [powershell]::Create()
+        $shell.Runspace = $script:ShotRunspace
+        [void]$shell.AddScript('$ErrorActionPreference = "Stop"; Get-NimbusScreenshot')
+        return @{ Shell = $shell; Handle = $shell.BeginInvoke() }
+    }
+    catch { return $null }
+}
+
+function Receive-NimbusScreenshot($pending) {
+    if ($pending) {
+        try {
+            $output = $pending.Shell.EndInvoke($pending.Handle)
+            if ($output.Count -gt 0 -and $output[$output.Count - 1].Full) { return $output[$output.Count - 1] }
+        }
+        catch {}
+        finally { $pending.Shell.Dispose() }
+    }
+    return Get-NimbusScreenshot
+}
+
+# 按原始分辨率截取局部区域（0-1000 坐标），用于看清小图标和小字
+function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
+    $a = ConvertTo-ScreenPoint ([Math]::Min($x1, $x2)) ([Math]::Min($y1, $y2))
+    $z = ConvertTo-ScreenPoint ([Math]::Max($x1, $x2)) ([Math]::Max($y1, $y2))
+    $w = $z.X - $a.X + 1
+    $h = $z.Y - $a.Y + 1
+    if ($w -lt 8 -or $h -lt 8) { throw '放大区域太小' }
+    $bmp = [System.Drawing.Bitmap]::new($w, $h)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try { $g.CopyFromScreen($a.X, $a.Y, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+        # 小区域最多放大 2 倍，大区域限制在 1600 宽
+        $scale = [Math]::Min(2.0, 1600 / [Math]::Max($w, $h))
+        $out = [System.Drawing.Bitmap]::new([int]($w * $scale), [int]($h * $scale))
+        try {
+            $g = [System.Drawing.Graphics]::FromImage($out)
+            try {
+                $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $g.DrawImage($bmp, 0, 0, $out.Width, $out.Height)
+            }
+            finally { $g.Dispose() }
+            return ConvertTo-JpegBase64 $out 90
+        }
+        finally { $out.Dispose() }
+    }
+    finally { $bmp.Dispose() }
+}
+
 function Get-NimbusForegroundHandle {
     return [Nimbus.Native]::GetForegroundWindow()
 }
@@ -97,35 +165,12 @@ function Wait-NimbusForegroundChange($before, [int]$maxMs = 900, [int]$settleMs 
     Start-Sleep -Milliseconds $settleMs
 }
 
-# 稳定性检测每 60ms 截一次屏，复用位图避免反复分配数十 MB
-$script:FrameFull = $null
-$script:FrameSmall = $null
-
 # 96x54 缩略帧（涂黑 Nimbus 悬浮窗，避免它自身的动画干扰判断）
 function Get-NimbusFrame {
     $b = Get-NimbusBounds
-    if (-not $script:FrameFull -or $script:FrameFull.Width -ne $b.Width -or $script:FrameFull.Height -ne $b.Height) {
-        if ($script:FrameFull) { $script:FrameFull.Dispose() }
-        $script:FrameFull = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
-    }
-    if (-not $script:FrameSmall) { $script:FrameSmall = [System.Drawing.Bitmap]::new(96, 54) }
-    $full = $script:FrameFull
-    $small = $script:FrameSmall
-    $ms = [System.IO.MemoryStream]::new()
-    try {
-        $g = [System.Drawing.Graphics]::FromImage($full)
-        try {
-            $g.CopyFromScreen($b.X, $b.Y, 0, 0, $full.Size)
-            $own = Get-NimbusOwnWindow
-            if ($own -and -not $own.Minimized) { $g.FillRectangle([System.Drawing.Brushes]::Black, $own.Left - $b.X, $own.Top - $b.Y, $own.Width, $own.Height) }
-        }
-        finally { $g.Dispose() }
-        $g = [System.Drawing.Graphics]::FromImage($small)
-        try { $g.DrawImage($full, 0, 0, 96, 54) } finally { $g.Dispose() }
-        $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
-        return , $ms.ToArray()
-    }
-    finally { $ms.Dispose() }
+    $own = Get-NimbusOwnWindow
+    $mx, $my, $mw, $mh = if ($own -and -not $own.Minimized) { ($own.Left - $b.X), ($own.Top - $b.Y), $own.Width, $own.Height } else { 0, 0, 0, 0 }
+    return , [Nimbus.Native]::CaptureFrame($b.X, $b.Y, $b.Width, $b.Height, 96, 54, $mx, $my, $mw, $mh)
 }
 
 # 自适应等待：界面稳定就立即继续，仍在变化（加载、动画）则最多等到上限
@@ -227,22 +272,40 @@ function Get-NimbusUiTree([int]$limit = 160) {
         finally { $scope.Dispose() }
 
         $interactive = '^(Button|Edit|ComboBox|CheckBox|RadioButton|Hyperlink|ListItem|MenuItem|TabItem|TreeItem|Slider|SplitButton|DataItem|Document)$'
-        $id = 0
         $b = Get-NimbusBounds
+        # 第一遍只挑出可见元素；超过上限时先保住可操作控件，纯文字让位
+        $candidates = [System.Collections.Generic.List[object]]::new()
+        $actionable = 0
+        $overflow = $false
         foreach ($el in $found) {
-            if ($id -ge $limit) { $lines.Add('…（元素过多，已截断，可滚动或查看截图）'); break }
+            if ($actionable -ge $limit -or $candidates.Count -ge 800) { $overflow = $true; break }
             $info = $el.Cached
             $role = $info.ControlType.ProgrammaticName -replace '^ControlType\.', ''
             $name = "$($info.Name)" -replace '\s+', ' '
-            if ($role -notmatch $interactive -and ($role -ne 'Text' -or -not $name)) { continue }
+            $isAction = $role -match $interactive
+            if (-not $isAction -and ($role -ne 'Text' -or -not $name)) { continue }
             $r = $info.BoundingRectangle
             if ($r.IsEmpty -or $r.Width -lt 2 -or $r.Height -lt 2) { continue }
             $cx = $r.X + $r.Width / 2
             $cy = $r.Y + $r.Height / 2
             if ($cx -lt $b.X -or $cy -lt $b.Y -or $cx -gt ($b.X + $b.Width) -or $cy -gt ($b.Y + $b.Height)) { continue }
+            if ($isAction) { $actionable++ }
+            $candidates.Add(@{ El = $el; Info = $info; Role = $role; Name = $name; X = $cx; Y = $cy; Action = $isAction })
+        }
+        $textSlots = [Math]::Max(0, $limit - $actionable)
+        $id = 0
+        foreach ($item in $candidates) {
+            if (-not $item.Action) {
+                if ($textSlots -le 0) { $overflow = $true; continue }
+                $textSlots--
+            }
+            $el = $item.El
+            $info = $item.Info
+            $role = $item.Role
+            $name = $item.Name
             $id++
-            $script:ElementMap[$id] = @{ X = [int]$cx; Y = [int]$cy; Name = $name; Role = $role }
-            $n = ConvertTo-NormalizedPoint $cx $cy
+            $script:ElementMap[$id] = @{ X = [int]$item.X; Y = [int]$item.Y; Name = $name; Role = $role; Source = $el }
+            $n = ConvertTo-NormalizedPoint $item.X $item.Y
             if ($name.Length -gt 80) { $name = $name.Substring(0, 80) + '…' }
             $line = "[$id] $role `"$name`" @($($n.X),$($n.Y))"
             if ($role -match '^(Edit|ComboBox|Document)$' -and -not $info.IsPassword) {
@@ -257,11 +320,33 @@ function Get-NimbusUiTree([int]$limit = 160) {
             if (-not $info.IsEnabled) { $line += ' (禁用)' }
             $lines.Add($line)
         }
+        if ($overflow) { $lines.Add('…（元素过多，已截断，可滚动或查看截图）') }
     }
     catch {
         $lines.Add("（无法读取无障碍树: $($_.Exception.Message)，请依靠截图）")
     }
     return $lines -join "`n"
+}
+
+# 点击前读取元素的实时位置：观察之后元素移动了（布局变化、滚动）就跟过去。
+# 读不到、或该控件已换成别的内容时，沿用观察时的坐标
+function Get-NimbusLivePoint($el) {
+    $cached = @{ X = $el.X; Y = $el.Y }
+    if (-not $el.Source) { return $cached }
+    try {
+        $current = $el.Source.Current
+        $r = $current.BoundingRectangle
+        if ($r.IsEmpty -or $r.Width -lt 2 -or $r.Height -lt 2) { return $cached }
+        if (("$($current.Name)" -replace '\s+', ' ') -cne $el.Name) { return $cached }
+    }
+    catch { return $cached }
+    $x = [int]($r.X + $r.Width / 2)
+    $y = [int]($r.Y + $r.Height / 2)
+    $b = Get-NimbusBounds
+    if ($x -lt $b.X -or $y -lt $b.Y -or $x -ge ($b.X + $b.Width) -or $y -ge ($b.Y + $b.Height)) {
+        throw "元素「$($el.Name)」已移出屏幕，请根据新的观察重试"
+    }
+    return @{ X = $x; Y = $y }
 }
 
 # 点击处的蓝色光圈提示（鼠标穿透、不抢焦点）
@@ -327,8 +412,7 @@ function Test-NimbusUserTakeover {
 
 function Invoke-NimbusClick([int]$x, [int]$y, [string]$button = 'left', [int]$count = 1, [string]$speed = 'balanced') {
     Move-NimbusCursor $x $y $speed
-    if ($speed -ne 'turbo') { Show-NimbusPulse $x $y $speed }
-    else { Start-Sleep -Milliseconds 8 }
+    Start-Sleep -Milliseconds 8
     $hold, $gap = switch ($speed) { 'turbo' { 8, 30 } 'fast' { 15, 45 } default { 25, 60 } }
     $down, $up = switch ($button) { 'right' { 0x0008, 0x0010 } 'middle' { 0x0020, 0x0040 } default { 0x0002, 0x0004 } }
     for ($i = 0; $i -lt [Math]::Max(1, [Math]::Min(3, $count)); $i++) {
@@ -337,6 +421,8 @@ function Invoke-NimbusClick([int]$x, [int]$y, [string]$button = 'left', [int]$co
         [Nimbus.Native]::Mouse($up, 0)
         Start-Sleep -Milliseconds $gap
     }
+    # 光圈放在点击之后：点击本身不必等动画
+    if ($speed -ne 'turbo') { Show-NimbusPulse $x $y $speed }
 }
 
 function Invoke-NimbusDrag($from, $to, [string]$speed = 'balanced') {
