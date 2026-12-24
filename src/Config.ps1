@@ -1,5 +1,7 @@
 # Nimbus · 本地配置与任务历史（API Key 使用 Windows DPAPI 加密，不会进入代码仓库）
 
+$script:NimbusDefaultEndpoint = 'wss://{workspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime'
+
 function Get-NimbusHome {
     $base = if ($env:NIMBUS_HOME) { $env:NIMBUS_HOME }
     else { Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Nimbus' }
@@ -9,7 +11,7 @@ function Get-NimbusHome {
 
 function Get-NimbusConfig {
     $config = @{
-        apiKey = ''; baseUrl = 'https://api.deepseek.com'; model = 'deepseek-flash'
+        apiKey = ''; baseUrl = $script:NimbusDefaultEndpoint; model = 'qwen3.8-omni-flash-realtime'; workspaceId = ''; provider = 'qwen'
         effort = 'high'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
         agent = 'general'; eager = $true; disabledSkills = @()
         race = 1; hedgeMs = 800; instant = $true
@@ -19,9 +21,13 @@ function Get-NimbusConfig {
     if (Test-Path $file) {
         # 配置文件损坏时使用默认值，而不是让设置页和任务全部报错
         $saved = try { Get-Content $file -Raw | ConvertFrom-Json } catch { $null }
+        # 旧版（DeepSeek）配置：保留偏好设置，但绝不把旧 Key 和旧地址用到 Qwen 上
+        $legacy = $saved -and $saved.provider -ne 'qwen'
         foreach ($name in @($config.Keys)) {
-            if ($name -ne 'apiKey' -and $null -ne $saved.$name) { $config[$name] = $saved.$name }
+            if ($name -eq 'apiKey' -or ($legacy -and $name -in 'baseUrl', 'model', 'provider')) { continue }
+            if ($null -ne $saved.$name) { $config[$name] = $saved.$name }
         }
+        if ($legacy) { $saved = $null }
         $extra = @(foreach ($item in @($saved.extraSecrets)) {
                 if (-not $item) { continue }
                 try { [System.Net.NetworkCredential]::new('', (ConvertTo-SecureString $item)).Password } catch {}
@@ -36,10 +42,11 @@ function Get-NimbusConfig {
             catch {}
         }
     }
-    if (-not $config.apiKey -and $env:DEEPSEEK_API_KEY) {
-        $config.apiKey = $env:DEEPSEEK_API_KEY
+    if (-not $config.apiKey -and $env:DASHSCOPE_API_KEY) {
+        $config.apiKey = $env:DASHSCOPE_API_KEY
         $keySource = 'env'
     }
+    if (-not $config.workspaceId -and $env:DASHSCOPE_WORKSPACE_ID) { $config.workspaceId = $env:DASHSCOPE_WORKSPACE_ID }
     $config.keySource = $keySource
     return $config
 }
@@ -50,6 +57,16 @@ function Save-NimbusConfig($incoming) {
     if (Test-Path $file) {
         try { (Get-Content $file -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value } }
         catch { Copy-Item -Path $file -Destination "$file.bak" -Force }
+    }
+    if ($saved.provider -ne 'qwen') {
+        foreach ($old in 'secret', 'extraSecrets', 'baseUrl', 'model') { $saved.Remove($old) }
+        $saved.provider = 'qwen'
+    }
+    if ($null -ne $incoming.workspaceId) {
+        $workspace = "$($incoming.workspaceId)".Trim()
+        # 会拼进域名，只允许安全字符
+        if ($workspace -and $workspace -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw '业务空间 ID 只能包含字母、数字、下划线和连字符' }
+        $saved.workspaceId = $workspace
     }
     $allowed = @{
         effort = 'none', 'low', 'high', 'max'; approval = 'strict', 'smart', 'auto'
@@ -65,9 +82,9 @@ function Save-NimbusConfig($incoming) {
     if ($incoming.model) { $saved.model = "$($incoming.model)".Trim() }
     if ($incoming.baseUrl) {
         $url = "$($incoming.baseUrl)".Trim()
-        if ($url -notmatch '^https://') { throw '接口地址必须以 https:// 开头' }
+        if ($url -notmatch '^(wss://|ws://(localhost|127\.0\.0\.1)[:/])') { throw '接口地址必须以 wss:// 开头' }
         # 更换接口地址时必须重新输入 Key，避免 Key 被发往别处
-        $current = if ($saved.baseUrl) { $saved.baseUrl } else { 'https://api.deepseek.com' }
+        $current = if ($saved.baseUrl) { $saved.baseUrl } else { $script:NimbusDefaultEndpoint }
         if ($url -ne $current -and -not $incoming.apiKey) { $saved.Remove('secret') }
         if ($url -ne $current) { $saved.Remove('extraSecrets') }
         $saved.baseUrl = $url
