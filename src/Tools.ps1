@@ -1,5 +1,53 @@
 # Nimbus · 工具定义、风险评估与执行
 
+# 后台边读边丢：只保留前 cap 个字符，海量输出不占内存；读取任务与进程退出分开等待
+if (-not ('Nimbus.PipeDrain' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace Nimbus
+{
+    public sealed class PipeDrain
+    {
+        readonly StringBuilder text = new StringBuilder();
+        readonly int cap;
+        bool truncated;
+        public Task Done { get; private set; }
+        public bool Truncated { get { lock (text) return truncated; } }
+
+        public PipeDrain(TextReader reader, int cap)
+        {
+            this.cap = cap;
+            Done = Task.Run(() => Pump(reader));
+        }
+
+        async Task Pump(TextReader reader)
+        {
+            var buffer = new char[4096];
+            try
+            {
+                int n;
+                while ((n = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                    lock (text)
+                    {
+                        int room = cap - text.Length;
+                        if (room > 0) text.Append(buffer, 0, Math.Min(n, room));
+                        if (n > room) truncated = true;
+                    }
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        public override string ToString() { lock (text) return text.ToString(); }
+    }
+}
+'@
+}
+
 function New-NimbusTool([string]$name, [string]$description, [hashtable]$properties, [string[]]$required = @()) {
     return @{
         type     = 'function'
@@ -133,7 +181,8 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     $wrapped = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; `$ProgressPreference='SilentlyContinue'; $command"
     $info = [System.Diagnostics.ProcessStartInfo]::new()
     $info.FileName = (Get-Process -Id $PID).Path
-    foreach ($arg in '-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped))) {
+    # -OutputFormat Text：否则 -EncodedCommand 的错误流是一大段 CLIXML
+    foreach ($arg in '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped))) {
         $info.ArgumentList.Add($arg)
     }
     $info.RedirectStandardOutput = $true
@@ -142,10 +191,10 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     $info.CreateNoWindow = $true
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
     $process = [System.Diagnostics.Process]::Start($info)
-    $out = $process.StandardOutput.ReadToEndAsync()
-    $err = $process.StandardError.ReadToEndAsync()
+    $out = [Nimbus.PipeDrain]::new($process.StandardOutput, 8000)
+    $err = [Nimbus.PipeDrain]::new($process.StandardError, 8000)
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    while (-not $process.WaitForExit(100)) {
+    while (-not $process.WaitForExit(50)) {
         if ($script:ShouldStop -and (& $script:ShouldStop)) {
             $process.Kill($true)
             return '用户停止了任务，命令已终止'
@@ -155,9 +204,11 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
             return "命令超时（$timeoutSeconds 秒），已终止"
         }
     }
-    $text = "$($out.Result)"
-    if ($process.ExitCode -ne 0) { $text += "`n[退出码 $($process.ExitCode)] $($err.Result)" }
-    if ($text.Length -gt 8000) { $text = $text.Substring(0, 8000) + "`n…(输出已截断)" }
+    # 命令启动的后台进程可能一直握着输出管道：进程退出后最多再等 0.5 秒
+    [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($out.Done, $err.Done), 500)
+    $text = $out.ToString()
+    if ($process.ExitCode -ne 0) { $text += "`n[退出码 $($process.ExitCode)] $($err.ToString())" }
+    if ($text.Length -gt 8000 -or $out.Truncated) { $text = $text.Substring(0, [Math]::Min(8000, $text.Length)) + "`n…(输出已截断)" }
     if (-not $text.Trim()) { $text = '(命令执行成功，无输出)' }
     return $text.Trim()
 }
