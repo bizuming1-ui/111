@@ -22,6 +22,7 @@
         <div><strong>Nimbus</strong><span>Computer Use</span></div>
       </div>
       <button class="nav primary" id="newTask"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新任务</button>
+      <button class="nav" id="openLibrary"><svg viewBox="0 0 24 24"><path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4M4 17l8 4 8-4"/></svg>技能与 Agent</button>
       <div class="section">最近任务</div>
       <div class="history" id="history"></div>
       <button class="nav" id="openSettings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>设置</button>
@@ -33,6 +34,7 @@
           <strong id="title">新任务</strong>
           <span class="status" id="status"><i></i><b id="statusText">就绪</b></span>
         </div>
+        <select class="agent" id="agent" aria-label="Agent" title="选择 Agent"></select>
         <div class="segmented" id="effort" role="radiogroup" aria-label="推理强度">
           <button data-value="none">闪电</button>
           <button data-value="low">快速</button>
@@ -89,6 +91,7 @@
       <div class="row">
         <label>动作速度
           <select name="speed">
+            <option value="turbo">闪电（瞬移、无光圈）</option>
             <option value="fast">极快</option>
             <option value="balanced">平衡</option>
             <option value="deliberate">慢速演示</option>
@@ -106,11 +109,35 @@
         <label>最大步数<input type="number" name="maxSteps" min="5" max="200" value="60"></label>
         <label class="switch">发送截图（视觉）<input type="checkbox" name="vision" checked><i></i></label>
       </div>
+      <label class="switch">流式抢跑（动作边生成边执行）<input type="checkbox" name="eager" checked><i></i></label>
       <div class="actions">
         <button type="button" class="button" id="closeSettings">取消</button>
         <button type="submit" class="button accent">保存</button>
       </div>
     </form>
+  </div>
+
+  <div class="overlay" id="library" hidden>
+    <div class="sheet wide">
+      <h2>技能与 Agent</h2>
+      <div class="segmented tabs" id="libTabs">
+        <button type="button" data-kind="skill" class="on">技能</button>
+        <button type="button" data-kind="agent">Agent</button>
+      </div>
+      <div class="lib-list" id="libList"></div>
+      <label>从链接安装（GitHub 上的 SKILL.md / AGENT.md 或其所在文件夹）
+        <input id="libUrl" placeholder="https://github.com/…/SKILL.md" spellcheck="false">
+      </label>
+      <label>或粘贴内容
+        <textarea id="libContent" rows="6" spellcheck="false" placeholder="---&#10;name: my-skill&#10;description: 什么时候使用&#10;---&#10;操作步骤…"></textarea>
+      </label>
+      <small class="note">第三方内容会作为指令发给模型，安装前请先预览并确认来源可信。它无法放宽确认策略。</small>
+      <div class="actions">
+        <button type="button" class="button" id="closeLibrary">关闭</button>
+        <button type="button" class="button" id="libPreview">预览链接</button>
+        <button type="button" class="button accent" id="libInstall">安装</button>
+      </div>
+    </div>
   </div>
 
   <div class="lightbox" id="lightbox" hidden><img alt="屏幕截图"></div>
