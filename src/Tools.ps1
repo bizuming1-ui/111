@@ -49,6 +49,10 @@ function Get-NimbusToolSchema {
             command = $str
         } @('command')
         New-NimbusTool 'wait' '等待界面加载' @{ ms = @{ type = 'integer'; description = '毫秒，最大 10000' } } @('ms')
+        New-NimbusTool 'wait_for' '等到当前窗口出现包含指定文字的元素（页面加载、对话框弹出时用它代替盲等）' @{
+            text = $str; timeout_ms = @{ type = 'integer'; description = '最长等待毫秒，默认 5000，最大 15000' }
+        } @('text')
+        New-NimbusTool 'load_skill' '读取一个技能的完整操作指南（系统提示里列出了可用技能）' @{ name = $str } @('name')
         New-NimbusTool 'ask_user' '缺少关键信息（如收件人、密码、验证码需要人工）时向用户提问' @{ question = $str } @('question')
         New-NimbusTool 'task_done' '任务完成（或确认无法完成）时调用，给出简短总结' @{
             summary = $str; success = $bool
@@ -60,7 +64,7 @@ $script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|era
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
-    $passive = 'observe', 'wait', 'task_done', 'ask_user', 'list_windows'
+    $passive = 'observe', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill'
     if ($name -in $passive) { return $null }
 
     if ($name -eq 'run_powershell') {
@@ -99,6 +103,8 @@ function Get-NimbusActionLabel([string]$name, $a) {
         'focus_window' { return "切换到 $($a.title)" }
         'run_powershell' { return "运行命令: $($a.command)" }
         'wait' { return "等待 $($a.ms) ms" }
+        'wait_for' { return "等待出现「$($a.text)」" }
+        'load_skill' { return "加载技能 $($a.name)" }
         'ask_user' { return '向你提问' }
         'task_done' { return '完成任务' }
         default { return $name }
@@ -165,24 +171,25 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
                 $p = Resolve-NimbusPoint $a
                 [void](Hide-NimbusIfCovering $p.X $p.Y)
                 Invoke-NimbusClick $p.X $p.Y 'left' 1 $speed
-                Start-Sleep -Milliseconds 150
+                Start-Sleep -Milliseconds $(switch ($speed) { 'turbo' { 40 } 'fast' { 90 } default { 150 } })
             }
             else { Set-NimbusTargetFocus }
             if ($a.clear) { Send-NimbusKeys 'ctrl+a'; Send-NimbusKeys 'backspace' }
-            Send-NimbusText "$($a.text)"
-            if ($a.press_enter) { Start-Sleep -Milliseconds 80; Send-NimbusKeys 'enter' }
+            Send-NimbusText "$($a.text)" $speed
+            if ($a.press_enter) { Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 30 } else { 80 }); Send-NimbusKeys 'enter' }
             return '已输入'
         }
         'press_keys' {
             Set-NimbusTargetFocus
-            foreach ($combo in @($a.keys)) { Send-NimbusKeys $combo; Start-Sleep -Milliseconds 140 }
+            $gap = switch ($speed) { 'turbo' { 50 } 'fast' { 90 } default { 140 } }
+            foreach ($combo in @($a.keys)) { Send-NimbusKeys $combo; Start-Sleep -Milliseconds $gap }
             return '已按键'
         }
         'scroll' {
             $p = if ($a.element -or $null -ne $a.x) { Resolve-NimbusPoint $a } else { ConvertTo-ScreenPoint 500 500 }
             [void](Hide-NimbusIfCovering $p.X $p.Y)
             $amount = if ($a.amount) { [int]$a.amount } else { 5 }
-            Invoke-NimbusScroll $p.X $p.Y $a.direction $amount
+            Invoke-NimbusScroll $p.X $p.Y $a.direction $amount $speed
             return '已滚动'
         }
         'drag' {
@@ -212,6 +219,37 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             }
             return '等待结束'
         }
+        'wait_for' { return Wait-NimbusElement "$($a.text)" ([int]$a.timeout_ms) }
+        'load_skill' { return Get-NimbusSkillBody "$($a.name)" "$($config.root)" @($config.disabledSkills) }
         default { throw "未知工具: $name" }
     }
+}
+
+# 轮询无障碍树等待文字出现；结束后恢复原元素编号，避免同批后续动作错位
+function Wait-NimbusElement([string]$text, [int]$timeoutMs) {
+    if (-not $text.Trim()) { throw 'wait_for 需要 text' }
+    if ($timeoutMs -le 0) { $timeoutMs = 5000 }
+    $timeoutMs = [Math]::Min(15000, $timeoutMs)
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $map = $script:ElementMap
+    $target = $script:TargetHandle
+    try {
+        while ($true) {
+            if ((Get-NimbusUiTree).IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return "已出现「$text」（$($watch.ElapsedMilliseconds) ms）" }
+            if ($watch.ElapsedMilliseconds -ge $timeoutMs) { return "等待超时：$timeoutMs ms 内没有出现「$text」" }
+            if ($script:ShouldStop -and (& $script:ShouldStop)) { return '用户停止了任务' }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    finally {
+        $script:ElementMap = $map
+        $script:TargetHandle = $target
+    }
+}
+
+# 同一批里前面的动作可能已经切换了窗口，此时旧编号的坐标会点错地方
+function Test-NimbusElementStale($a) {
+    if (-not $a.element -or -not $script:TargetHandle) { return $false }
+    $window = Get-NimbusTargetWindow
+    return [bool]($window -and $window.Handle -ne $script:TargetHandle)
 }
