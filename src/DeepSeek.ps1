@@ -1,6 +1,41 @@
 # Nimbus · DeepSeek 流式客户端（OpenAI 兼容接口）
 # 模型名 deepseek-flash 当前由 DeepSeek-V4.1-Flash-1214 提供服务
 
+# ConvertFrom-Json 会把 "2026-01-05T10:00:00Z" 这类字符串悄悄转成 DateTime，导致输入的文字被改写
+function ConvertFrom-NimbusJsonElement([System.Text.Json.JsonElement]$element) {
+    switch ($element.ValueKind.ToString()) {
+        'Object' {
+            $map = [ordered]@{}
+            foreach ($p in $element.EnumerateObject()) { $map[$p.Name] = ConvertFrom-NimbusJsonElement $p.Value }
+            return [pscustomobject]$map
+        }
+        'Array' { return , @(foreach ($item in $element.EnumerateArray()) { ConvertFrom-NimbusJsonElement $item }) }
+        'String' { return $element.GetString() }
+        'Number' { $n = [long]0; if ($element.TryGetInt64([ref]$n)) { return $n }; return $element.GetDouble() }
+        'True' { return $true }
+        'False' { return $false }
+        default { return $null }
+    }
+}
+
+function ConvertFrom-NimbusJson([string]$json) {
+    # 绝大多数数据不含日期，走原生解析
+    if ($json -notmatch '\d{4}-\d{2}-\d{2}T') { return $json | ConvertFrom-Json }
+    $document = [System.Text.Json.JsonDocument]::Parse($json)
+    try { return ConvertFrom-NimbusJsonElement $document.RootElement }
+    finally { $document.Dispose() }
+}
+
+# 同一任务内复用连接，省去每一步的 TCP/TLS 握手
+$script:NimbusHttp = $null
+function Get-NimbusHttpClient {
+    if (-not $script:NimbusHttp) {
+        $script:NimbusHttp = [System.Net.Http.HttpClient]::new()
+        $script:NimbusHttp.Timeout = [TimeSpan]::FromMinutes(10)
+    }
+    return $script:NimbusHttp
+}
+
 function Invoke-DeepSeekStream {
     param(
         [Parameter(Mandatory)] $Messages,
@@ -23,10 +58,10 @@ function Invoke-DeepSeekStream {
     $json = $body | ConvertTo-Json -Depth 20 -Compress
     $uri = "$($Config.baseUrl.TrimEnd('/'))/chat/completions"
 
-    $client = [System.Net.Http.HttpClient]::new()
-    $client.Timeout = [TimeSpan]::FromMinutes(10)
+    $client = Get-NimbusHttpClient
+    $response = $null
+    $reader = $null
     try {
-        $response = $null
         for ($attempt = 1; $attempt -le 4; $attempt++) {
             $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $uri)
             $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Config.apiKey)
@@ -45,6 +80,7 @@ function Invoke-DeepSeekStream {
             $status = [int]$response.StatusCode
             $detail = $response.Content.ReadAsStringAsync().Result
             if (($status -eq 429 -or $status -ge 500) -and $attempt -lt 4) {
+                $response.Dispose()
                 Start-Sleep -Seconds (2 * $attempt)
                 continue
             }
@@ -73,7 +109,7 @@ function Invoke-DeepSeekStream {
             if (-not $line.StartsWith('data:')) { continue }
             $data = $line.Substring(5).Trim()
             if ($data -eq '[DONE]') { break }
-            $chunk = $data | ConvertFrom-Json
+            $chunk = ConvertFrom-NimbusJson $data
             if ($chunk.error) { throw "接口错误: $($chunk.error.message)" }
             if ($chunk.usage) { $usage = $chunk.usage }
             if (-not $chunk.choices -or $chunk.choices.Count -eq 0) { continue }
@@ -115,5 +151,9 @@ function Invoke-DeepSeekStream {
             finish    = $finish
         }
     }
-    finally { $client.Dispose() }
+    finally {
+        # 只释放本次响应，连接留给下一步复用
+        if ($reader) { $reader.Dispose() }
+        if ($response) { $response.Dispose() }
+    }
 }
