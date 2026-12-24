@@ -1,0 +1,45 @@
+[
+  {
+    "id": "poem",
+    "task": "打开记事本，写一首关于秋天的四行短诗，不要保存",
+    "trees": ["活动窗口: \"桌面\" [explorer]", "活动窗口: \"无标题 - 记事本\" [notepad]\n[1] Document \"文本编辑器\" @(500,520) (已聚焦)", "活动窗口: \"*无标题 - 记事本\" [notepad]\n[1] Document \"文本编辑器\" @(500,520) 值=\"秋风起处叶辞枝…\" (已聚焦)"],
+    "turns": [
+      { "reasoning": "先启动记事本，等编辑区出现。", "calls": [["open_app", { "target": "notepad" }], ["wait_for", { "text": "文本编辑器" }]] },
+      { "reasoning": "编辑区已就绪，一次输入整首诗。", "calls": [["type_text", { "element": 1, "text": "秋风起处叶辞枝，\n雁字南飞过旧时。\n一院桂香人不语，\n半窗明月照新诗。" }]] },
+      { "reasoning": "内容已经出现在编辑区。", "calls": [["task_done", { "summary": "已在记事本写好四行秋日短诗，没有保存。", "success": true }]] }
+    ]
+  },
+  {
+    "id": "calc",
+    "task": "打开计算器，计算 1284 × 37，并告诉我结果",
+    "trees": ["活动窗口: \"桌面\" [explorer]", "活动窗口: \"计算器\" [CalculatorApp]\n[1] Text \"显示为 0\" @(500,300)", "活动窗口: \"计算器\" [CalculatorApp]\n[1] Text \"显示为 47,508\" @(500,300)"],
+    "turns": [
+      { "reasoning": "启动计算器。", "calls": [["open_app", { "target": "calc" }]] },
+      { "reasoning": "直接用键盘输入算式。", "calls": [["type_text", { "text": "1284*37=" }]] },
+      { "reasoning": "无障碍树显示 47,508。", "calls": [["task_done", { "summary": "1284 × 37 = 47,508", "success": true }]] }
+    ]
+  },
+  {
+    "id": "files",
+    "task": "统计我的下载文件夹里各类型文件的数量和大小，只查看不要改动",
+    "trees": ["活动窗口: \"桌面\" [explorer]", "活动窗口: \"桌面\" [explorer]"],
+    "turns": [
+      { "reasoning": "只读统计用 PowerShell 最快。", "calls": [["run_powershell", { "command": "Get-ChildItem -LiteralPath $HOME\\Downloads -File | Group-Object Extension | Sort-Object Count -Descending" }]] },
+      { "reasoning": "根据命令结果汇报。", "calls": [["task_done", { "summary": "下载文件夹：.pdf 12 个、.zip 5 个、.jpg 31 个（虚拟数据）。未做任何改动。", "success": true }]] }
+    ],
+    "denyTurns": [
+      { "reasoning": "只读统计用 PowerShell 最快。", "calls": [["run_powershell", { "command": "Get-ChildItem -LiteralPath $HOME\\Downloads -File | Group-Object Extension | Sort-Object Count -Descending" }]] },
+      { "reasoning": "用户拒绝了命令，如实说明。", "calls": [["task_done", { "summary": "你拒绝了执行命令，所以没有完成统计。", "success": false }]] }
+    ]
+  },
+  { "id": "instant", "task": "打开记事本", "trees": [], "turns": [] },
+  { "id": "stuck", "task": "点一下那个没反应的按钮", "hidden": true,
+    "trees": ["活动窗口: \"测试\" [app]\n[1] Button \"确定\" @(500,500)"],
+    "turns": [
+      { "calls": [["click", { "element": 1 }]] },
+      { "calls": [["click", { "element": 1 }]] },
+      { "calls": [["click", { "element": 1 }]] },
+      { "calls": [["task_done", { "summary": "按钮没有反应。", "success": false }]] }
+    ]
+  }
+]
