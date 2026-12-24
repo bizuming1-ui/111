@@ -15,23 +15,47 @@ using System.Windows.Forms;
 
 namespace Nimbus.Workbench
 {
-    static class ScreenStream
+    // One per connection: bitmaps, encoder and stream are reused instead of reallocated every frame.
+    sealed class Capturer : IDisposable
     {
-        static byte[] Capture()
+        static readonly ImageCodecInfo Codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+        readonly EncoderParameters _options = new EncoderParameters(1);
+        readonly MemoryStream _stream = new MemoryStream();
+        Bitmap _full, _scaled;
+        Graphics _grab, _draw;
+
+        public Capturer() => _options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 70L);
+
+        public byte[] Capture()
         {
             var b = Screen.PrimaryScreen.Bounds;
-            using var full = new Bitmap(b.Width, b.Height);
-            using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-            int width = Math.Min(1600, b.Width);
-            using var scaled = new Bitmap(full, width, b.Height * width / b.Width);
-            var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-            using var options = new EncoderParameters(1);
-            options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 70L);
-            using var stream = new MemoryStream();
-            scaled.Save(stream, codec, options);
-            return stream.ToArray();
+            if (_full == null || _full.Size != b.Size)
+            {
+                Release();
+                _full = new Bitmap(b.Width, b.Height);
+                _grab = Graphics.FromImage(_full);
+                int width = Math.Min(1600, b.Width);
+                _scaled = new Bitmap(width, b.Height * width / b.Width);
+                _draw = Graphics.FromImage(_scaled);
+            }
+            _grab.CopyFromScreen(b.Location, Point.Empty, b.Size);
+            _draw.DrawImage(_full, 0, 0, _scaled.Width, _scaled.Height);
+            _stream.SetLength(0);
+            _scaled.Save(_stream, Codec, _options);
+            return _stream.ToArray();
         }
 
+        void Release()
+        {
+            _grab?.Dispose(); _draw?.Dispose(); _full?.Dispose(); _scaled?.Dispose();
+            _grab = _draw = null; _full = _scaled = null;
+        }
+
+        public void Dispose() { Release(); _options.Dispose(); _stream.Dispose(); }
+    }
+
+    static class ScreenStream
+    {
         static Task Send(WebSocket ws, byte type, byte[] payload, CancellationToken ct)
         {
             var frame = new byte[9 + payload.Length];
@@ -50,10 +74,13 @@ namespace Nimbus.Workbench
                 finally { cts.Cancel(); }
             });
             byte[] previous = null;
+            using var capturer = new Capturer();
+            var clock = new System.Diagnostics.Stopwatch();
             while (!cts.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
                 byte[] jpeg = null;
-                try { jpeg = Capture(); }
+                clock.Restart();
+                try { jpeg = capturer.Capture(); }
                 catch (Exception e) when (e is System.ComponentModel.Win32Exception || e is ExternalException || e is ArgumentException) { }
                 if (jpeg == null)
                 {
@@ -64,7 +91,8 @@ namespace Nimbus.Workbench
                 }
                 if (previous == null || !jpeg.AsSpan().SequenceEqual(previous)) await Send(ws, 1, jpeg, cts.Token);
                 previous = jpeg;
-                await Task.Delay(66, cts.Token);
+                // Target period of 66 ms (about 15 fps) including capture and send time.
+                await Task.Delay((int)Math.Max(10, 66 - clock.ElapsedMilliseconds), cts.Token);
             }
         }
     }
