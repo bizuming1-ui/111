@@ -1,6 +1,6 @@
 # Nimbus · Computer Use
 
-由阿里云百炼 **DeepSeek-V4.1-Flash-1214** 驱动的 Windows 电脑操作助手：说出任务，它观看屏幕、读界面结构、操作鼠标键盘完成工作，过程全程流式可见。
+由阿里云百炼 **Qwen3.8-Flash** 驱动的 Windows 电脑操作助手：说出任务，它观看屏幕、读界面结构、操作鼠标键盘完成工作，过程全程流式可见。
 
 ## 一键安装并启动（PowerShell 7）
 
@@ -21,7 +21,7 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/install.ps1 -Headers 
 只拉取最新代码（不安装）到当前目录的 `111` 文件夹：
 
 ```powershell
-irm https://api.github.com/repos/bizuming1-ui/111/contents/Get-Latest.ps1 -Headers @{ Accept = 'application/vnd.github.raw' } | iex
+git clone --depth 1 https://github.com/bizuming1-ui/111.git
 ```
 
 ### 没有弹出 App？
@@ -38,6 +38,8 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 - **画面感知**：每一步附全屏截图（带鼠标标记）；“均衡/深度”档另附期间画面发生变化的关键帧；界面内可实时观看、点击全屏
 - **双重感知**：UI Automation 无障碍树（按元素编号精准点击）+ 截图
+- **原生分辨率视觉**：最高发送 3840×2400 截图并开启 `vl_high_resolution_images`；放大图带全屏坐标刻度
+- **纯 GUI 动作**：悬停、ctrl/shift 多选点击、元素间拖拽、长按；控件树不变但画面在变时不误判卡死
 - **本地直达**：整句就是一个确定动作时（如“打开记事本”“按 ctrl+s”“显示桌面”“向下滚动”）不经模型直接在本地执行（按键、滚动通常百毫秒内；打开应用还取决于窗口出现速度）；确认策略照常生效，设置里可关闭
 - **并行竞速**：超过设定间隔无输出时并行追加请求（最多 4 路），首个输出者胜出、其余取消，只执行胜者的动作；支持多个 API Key 故障切换
 - **连接预热**：全进程共用 HTTP/2 连接池，启动时预先完成握手
@@ -57,15 +59,16 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 ## 模型
 
-`deepseek-v4.1-flash-1214`，OpenAI 兼容接口 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（其他地域把 `cn-beijing` 换掉）。
+`qwen3.8-flash`，OpenAI 兼容接口 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（其他地域把 `cn-beijing` 换掉）。
 
-| 界面档位 | 截图 | 思考 | 关键帧 |
+| 界面档位 | 当前截图上限 | 思考（reasoning_effort） | 关键帧 |
 | --- | --- | --- | --- |
-| 闪电 | 1280 宽 | 关闭 | 0 |
-| 快速（默认） | 1600 宽 | low | 0 |
-| 均衡 | 1600 宽 | high | 1 |
-| 深度 | 最高 2560×1600 | max | 3 |
+| 闪电 | 1600×1080 | 关闭 | 0 |
+| 快速（默认） | 2560×1600 | low | 0 |
+| 均衡 | 2560×1600 | medium | 1 |
+| 深度 | 3840×2400 | xhigh | 3 |
 
+分辨率越高，每张图消耗的 Token 越多（约 宽×高÷1024）。旧版保存的 DeepSeek 模型名会自动换成 `qwen3.8-flash`。
 从旧版 Qwen 配置升级时，百炼 API Key 与地域自动沿用；自定义代理地址无法换算，需要重新填写。
 
 ## 安全与隐私
@@ -99,12 +102,11 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/Verify-Nimbus.ps1 -He
 install.ps1          一键安装脚本
 Verify-Nimbus.ps1    拉取最新提交并自检
 Start-Nimbus.ps1     启动器
-src/                 Win32 · 桌面层 · 工具 · 技能 · 百炼 DeepSeek 客户端 · 实时画面 · Agent · 服务器
+src/                 Win32 · 桌面层 · 工具 · 技能 · 百炼 Qwen 客户端 · 实时画面 · Agent · 服务器
 skills/  agents/     内置技能与 Agent
 catalog/             推荐库（App 内一键安装）
 ui/                  App 界面
 tests/               Guard 单元测试（Pester 5）
-proof/               自证：模拟服务端 · 端到端测试 · C/Rust 差分测试（运行时不需要）
-Get-Latest.ps1       只拉取最新代码
+proof/               自证：模拟服务端 · 端到端测试（运行时不需要）
 workbench/           实时画面 / 标注 / 终端（C#，.NET 8）
 ```
