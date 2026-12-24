@@ -33,8 +33,8 @@ function ConvertTo-ScreenPoint([double]$x, [double]$y) {
 function ConvertTo-NormalizedPoint([double]$px, [double]$py) {
     $b = Get-NimbusBounds
     return @{
-        X = [int][Math]::Round(($px - $b.X) / $b.Width * 1000)
-        Y = [int][Math]::Round(($py - $b.Y) / $b.Height * 1000)
+        X = [int][Math]::Round(($px - $b.X) / [Math]::Max(1, $b.Width - 1) * 1000)
+        Y = [int][Math]::Round(($py - $b.Y) / [Math]::Max(1, $b.Height - 1) * 1000)
     }
 }
 
@@ -51,7 +51,24 @@ function ConvertTo-JpegBase64($bitmap, [int]$quality) {
     return $result
 }
 
-function Get-NimbusScreenshot {
+# 实时接口限制：JPEG、最高 1080p、Base64 后不超过 256 KB。先降质量，仍超限再缩小（坐标是归一化的，不受影响）
+function ConvertTo-NimbusModelJpeg($bitmap) {
+    $quality = 82
+    $current = $bitmap
+    try {
+        while ($true) {
+            $data = ConvertTo-JpegBase64 $current $quality
+            if ($data.Length -le 250000 -or $current.Width -le 640) { return $data }
+            if ($quality -gt 50) { $quality -= 12; continue }
+            $smaller = Resize-NimbusBitmap $current ([int]($current.Width * 0.85))
+            if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() }
+            $current = $smaller
+        }
+    }
+    finally { if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() } }
+}
+
+function Get-NimbusScreenshot([int]$maxWidth = 1600) {
     $b = Get-NimbusBounds
     $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -66,10 +83,11 @@ function Get-NimbusScreenshot {
     }
     finally { $g.Dispose() }
 
-    # 屏幕不超过 1600 宽时无需重采样；缩略图从缩小后的图生成，少处理一遍原始像素
-    $full = if ($bmp.Width -gt 1600) { Resize-NimbusBitmap $bmp 1600 } else { $bmp }
+    # 宽不超过 maxWidth 且高不超过 1080；缩略图从缩小后的图生成，少处理一遍原始像素
+    $width = [int][Math]::Min($maxWidth, [Math]::Floor($bmp.Width * [Math]::Min(1.0, 1080 / $bmp.Height)))
+    $full = if ($bmp.Width -gt $width) { Resize-NimbusBitmap $bmp $width } else { $bmp }
     $thumb = Resize-NimbusBitmap $full 560
-    $shot = @{ Full = (ConvertTo-JpegBase64 $full 82); Thumb = (ConvertTo-JpegBase64 $thumb 62) }
+    $shot = @{ Full = (ConvertTo-NimbusModelJpeg $full); Thumb = (ConvertTo-JpegBase64 $thumb 62) }
     if (-not [object]::ReferenceEquals($full, $bmp)) { $full.Dispose() }
     $thumb.Dispose(); $bmp.Dispose()
     return $shot
@@ -91,7 +109,7 @@ function Resize-NimbusBitmap($source, [int]$maxWidth) {
 $script:ShotRunspace = $null
 
 # 在独立运行空间里开始截图。任何失败都返回 $null，由 Receive 改为原来的同步截图
-function Start-NimbusScreenshot {
+function Start-NimbusScreenshot([int]$maxWidth = 1600) {
     try {
         if (-not $script:ShotRunspace -or $script:ShotRunspace.RunspaceStateInfo.State -ne 'Opened') {
             $runspace = [runspacefactory]::CreateRunspace()
@@ -108,8 +126,8 @@ function Start-NimbusScreenshot {
         }
         $shell = [powershell]::Create()
         $shell.Runspace = $script:ShotRunspace
-        [void]$shell.AddScript('$ErrorActionPreference = "Stop"; Get-NimbusScreenshot')
-        return @{ Shell = $shell; Handle = $shell.BeginInvoke() }
+        [void]$shell.AddScript('param($w) $ErrorActionPreference = "Stop"; Get-NimbusScreenshot $w').AddArgument($maxWidth)
+        return @{ Shell = $shell; Handle = $shell.BeginInvoke(); Width = $maxWidth }
     }
     catch { return $null }
 }
@@ -123,7 +141,7 @@ function Receive-NimbusScreenshot($pending) {
         catch {}
         finally { $pending.Shell.Dispose() }
     }
-    return Get-NimbusScreenshot
+    return Get-NimbusScreenshot $(if ($pending) { $pending.Width } else { 1600 })
 }
 
 # 按原始分辨率截取局部区域（0-1000 坐标），用于看清小图标和小字
@@ -138,7 +156,7 @@ function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         try { $g.CopyFromScreen($a.X, $a.Y, 0, 0, $bmp.Size) } finally { $g.Dispose() }
         # 小区域最多放大 2 倍，大区域限制在 1600 宽
-        $scale = [Math]::Min(2.0, 1600 / [Math]::Max($w, $h))
+        $scale = [Math]::Min(2.0, [Math]::Min(1600 / $w, 1080 / $h))
         $out = [System.Drawing.Bitmap]::new([int]($w * $scale), [int]($h * $scale))
         try {
             $g = [System.Drawing.Graphics]::FromImage($out)
@@ -147,7 +165,7 @@ function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
                 $g.DrawImage($bmp, 0, 0, $out.Width, $out.Height)
             }
             finally { $g.Dispose() }
-            return ConvertTo-JpegBase64 $out 90
+            return ConvertTo-NimbusModelJpeg $out
         }
         finally { $out.Dispose() }
     }
@@ -304,7 +322,8 @@ function Get-NimbusUiTree([int]$limit = 160) {
             $role = $item.Role
             $name = $item.Name
             $id++
-            $script:ElementMap[$id] = @{ X = [int]$item.X; Y = [int]$item.Y; Name = $name; Role = $role; Source = $el }
+            $rect = $info.BoundingRectangle
+            $script:ElementMap[$id] = @{ X = [int]$item.X; Y = [int]$item.Y; W = [int]$rect.Width; H = [int]$rect.Height; Name = $name; Role = $role; Source = $el }
             $n = ConvertTo-NormalizedPoint $item.X $item.Y
             if ($name.Length -gt 80) { $name = $name.Substring(0, 80) + '…' }
             $line = "[$id] $role `"$name`" @($($n.X),$($n.Y))"
@@ -347,6 +366,24 @@ function Get-NimbusLivePoint($el) {
         throw "元素「$($el.Name)」已移出屏幕，请根据新的观察重试"
     }
     return @{ X = $x; Y = $y }
+}
+
+# 模型给出的坐标常差几个像素：没落在任何可操作元素内、但紧挨着一个小按钮时，吸附到它的中心
+function Find-NimbusSnapElement([int]$x, [int]$y, [int]$reach = 10) {
+    $best = $null
+    $bestGap = [double]::MaxValue
+    foreach ($el in $script:ElementMap.Values) {
+        # Document 往往覆盖整个页面，Text 不可操作：都不参与判断
+        if (-not $el.W -or $el.Role -notmatch '^(Button|CheckBox|RadioButton|TabItem|MenuItem|SplitButton|Hyperlink|ListItem|TreeItem|Edit|ComboBox|DataItem|Slider)$') { continue }
+        $dx = [Math]::Max(0, [Math]::Abs($x - $el.X) - $el.W / 2)
+        $dy = [Math]::Max(0, [Math]::Abs($y - $el.Y) - $el.H / 2)
+        # 已经点在某个元素内部：按模型给的坐标执行
+        if ($dx -eq 0 -and $dy -eq 0) { return $null }
+        if ($el.W -gt 240 -or $el.H -gt 80 -or $el.Role -in 'Edit', 'Slider') { continue }
+        $gap = [Math]::Sqrt($dx * $dx + $dy * $dy)
+        if ($gap -le $reach -and $gap -lt $bestGap) { $best = $el; $bestGap = $gap }
+    }
+    return $best
 }
 
 # 点击处的蓝色光圈提示（鼠标穿透、不抢焦点）
