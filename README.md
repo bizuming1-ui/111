@@ -1,6 +1,6 @@
 # Nimbus · Computer Use
 
-由 **Qwen3.8-Omni-Flash-Realtime** 驱动的 Windows 电脑操作助手：说出任务，它实时观看屏幕、读界面结构、操作鼠标键盘完成工作，过程全程流式可见。
+由阿里云百炼 **DeepSeek-V4.1-Flash-1214** 驱动的 Windows 电脑操作助手：说出任务，它观看屏幕、读界面结构、操作鼠标键盘完成工作，过程全程流式可见。
 
 ## 一键安装并启动（PowerShell 7）
 
@@ -18,9 +18,10 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/install.ps1 -Headers 
 
 安装位置 `%LOCALAPPDATA%\Nimbus\app`，并创建桌面快捷方式。首次打开时在设置中填入 [百炼 API Key](https://bailian.console.aliyun.com/) 和同一地域的 **业务空间 ID（WorkspaceId）**。也可用环境变量 `DASHSCOPE_API_KEY`、`DASHSCOPE_WORKSPACE_ID`。
 
+只拉取最新代码（不安装）到当前目录的 `111` 文件夹：
+
 ```powershell
-# 只拉取代码查看（不安装）
-git clone https://github.com/bizuming1-ui/111.git; git -C 111 pull
+irm https://api.github.com/repos/bizuming1-ui/111/contents/Get-Latest.ps1 -Headers @{ Accept = 'application/vnd.github.raw' } | iex
 ```
 
 ### 没有弹出 App？
@@ -35,15 +36,17 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 ## 能力
 
-- **连续实时画面**：任务期间全屏画面按约 1 帧/秒持续推给模型（画面静止时自动降频），静音音频作为时间轴，模型能感知时间流逝与变化；界面内可实时观看、点击全屏
-- **双重感知**：UI Automation 无障碍树（按元素编号精准点击）+ 实时视频帧
+- **画面感知**：每一步附全屏截图（带鼠标标记）；“均衡/深度”档另附期间画面发生变化的关键帧；界面内可实时观看、点击全屏
+- **双重感知**：UI Automation 无障碍树（按元素编号精准点击）+ 截图
 - **本地直达**：整句就是一个确定动作时（如“打开记事本”“按 ctrl+s”“显示桌面”“向下滚动”）不经模型直接在本地执行（按键、滚动通常百毫秒内；打开应用还取决于窗口出现速度）；确认策略照常生效，设置里可关闭
-- **并行竞速**：超过设定间隔无输出时另开会话对冲（最多 4 路），首个输出者胜出、其余关闭，只执行胜者的动作；支持多个 API Key 故障切换（接口限 60 次请求/分钟；竞速会多消耗额度）
-- **常驻预热**：工作运行空间与 WebSocket 实时会话跨任务复用；断线自动重建并回放记录
-- **流式执行**：思考、回复、动作实时显示；一次回复批量执行多个动作，减少往返
+- **并行竞速**：超过设定间隔无输出时并行追加请求（最多 4 路），首个输出者胜出、其余取消，只执行胜者的动作；支持多个 API Key 故障切换
+- **连接预热**：全进程共用 HTTP/2 连接池，启动时预先完成握手
+- **缓存友好**：系统提示逐字节稳定、历史只追加；旧截图分批裁剪
+- **流式执行**：思考、回复、动作实时显示；一次回复并行给出多个动作，减少往返
+- **流式抢跑**：某个动作的参数一写完就执行，不等整段回复结束（需要确认的动作仍会停下来等你；设置里可关闭）
+- **卡死检测**：重复、来回切换、界面无变化时提示模型换方法，并临时提高一档思考强度
 - **精准点击**：按元素编号点击前读取实时位置；坐标点偏几个像素时吸附到紧邻的小按钮；控件过多时优先保留可操作元素；小目标可先放大（`zoom`）
 - **工具**：连续观看（`watch`）、放大查看、点击、输入（含中文）、快捷键、滚动、拖拽、启动应用、窗口切换、PowerShell、向你提问
-- **流式抢跑**：某个动作的参数一传完就执行，不等整段回复结束（需要确认的动作仍会停下来等你；设置里可关闭）
 - **自适应等待**：界面稳定立即继续，加载中则多等；`wait_for` 直接等目标文字出现
 - **技能与 Agent**：支持开放的 `SKILL.md` 格式，内置与推荐库一键安装，也可从 GitHub 链接或粘贴安装
 - **速度档**：闪电 / 极快 / 平衡 / 慢速演示
@@ -54,13 +57,22 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 ## 模型
 
-`qwen3.8-omni-flash-realtime`，WebSocket 接口 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime`。该模型没有推理强度参数，界面上的四档控制画面精度：闪电(1280·聚合) / 快速(1600·聚合) / 均衡(1600·精细) / 深度(1080p·精细)。
+`deepseek-v4.1-flash-1214`，OpenAI 兼容接口 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（其他地域把 `cn-beijing` 换掉）。
+
+| 界面档位 | 截图 | 思考 | 关键帧 |
+| --- | --- | --- | --- |
+| 闪电 | 1280 宽 | 关闭 | 0 |
+| 快速（默认） | 1600 宽 | low | 0 |
+| 均衡 | 1600 宽 | high | 1 |
+| 深度 | 最高 2560×1600 | max | 3 |
+
+从旧版 Qwen 配置升级时，百炼 API Key 与地域自动沿用；自定义代理地址无法换算，需要重新填写。
 
 ## 安全与隐私
 
 - 本地服务只监听 `localhost`，每次启动生成一次性令牌，并校验 Host 头
 - API Key 用 Windows DPAPI 加密保存在本机，**不要提交到仓库**
-- 执行任务时，**整个主屏幕的连续画面**和界面文字会发送给阿里云百炼。请关闭无关的敏感窗口（等待你确认或回答时暂停推送；设置里关闭“发送截图”则不推画面）
+- 执行任务时，**整个主屏幕的截图**和界面文字会发送给阿里云百炼。请关闭无关的敏感窗口（等待你确认或回答时暂停记录关键帧；设置里关闭“发送截图”则不发画面）
 - 模型可能出错。涉及金钱、账号、数据删除的任务请保持「智能」或「严格」确认
 
 ## 已知限制
@@ -75,7 +87,7 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 irm https://api.github.com/repos/bizuming1-ui/111/contents/Verify-Nimbus.ps1 -Headers @{ Accept = 'application/vnd.github.raw' } | iex
 ```
 
-依次执行：语法检查 → Guard 单元测试 → 编译 Workbench → 握手安全检查，全部通过后启动 Workbench。
+依次执行：语法检查 → Guard 单元测试 → 端到端测试（有 Python 3 时）→ 编译 Workbench → 握手安全检查，全部通过后启动 Workbench。
 
 - 缺少 Pester 5（Windows 自带的是 3.4）时脚本会自动下载到 `%LOCALAPPDATA%\Nimbus\tools\Pester`，无需手动安装；仍然拿不到时退回内置自检 `Invoke-NimbusGuardSelfTest`
 - 缺少 .NET 8 SDK 时会尝试 `winget install Microsoft.DotNet.SDK.8`
@@ -87,10 +99,12 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/Verify-Nimbus.ps1 -He
 install.ps1          一键安装脚本
 Verify-Nimbus.ps1    拉取最新提交并自检
 Start-Nimbus.ps1     启动器
-src/                 Win32 · 桌面层 · 工具 · 技能 · Qwen 实时客户端 · 实时画面 · Agent · 服务器
+src/                 Win32 · 桌面层 · 工具 · 技能 · 百炼 DeepSeek 客户端 · 实时画面 · Agent · 服务器
 skills/  agents/     内置技能与 Agent
 catalog/             推荐库（App 内一键安装）
 ui/                  App 界面
 tests/               Guard 单元测试（Pester 5）
+proof/               自证：模拟服务端 · 端到端测试 · C/Rust 差分测试（运行时不需要）
+Get-Latest.ps1       只拉取最新代码
 workbench/           实时画面 / 标注 / 终端（C#，.NET 8）
 ```
