@@ -65,15 +65,19 @@ function Get-NimbusToolSchema {
     $bool = @{ type = 'boolean' }
     $sensitive = @{ type = 'boolean'; description = '该动作会发送消息、付款、删除、提交表单或产生不可撤销后果时设为 true' }
     $xy = @{ type = 'integer'; description = '归一化坐标 0-1000' }
+    $mods = @{ type = 'array'; items = @{ type = 'string'; enum = @('ctrl', 'shift', 'alt', 'win') }; description = '动作期间按住的修饰键，如 ctrl 多选、shift 连选' }
     return @(
         New-NimbusTool 'observe' '重新截图并读取当前窗口的无障碍树' @{}
-        New-NimbusTool 'zoom' '按原始分辨率放大屏幕的一块区域。目标很小、很密或文字看不清时，先放大确认再点击' @{
+        New-NimbusTool 'zoom' '按原始分辨率放大屏幕的一块区域，图边的黄色刻度是全屏坐标。目标很小、很密或文字看不清时，先放大确认再点击' @{
             x1 = $xy; y1 = $xy; x2 = $xy; y2 = $xy
         } @('x1', 'y1', 'x2', 'y2')
         New-NimbusTool 'click' '点击元素。优先使用 element 编号（更精准），没有合适编号时才用 x,y。' @{
             element = @{ type = 'integer'; description = '无障碍树中的元素编号' }; x = $xy; y = $xy
             button = @{ type = 'string'; enum = @('left', 'right', 'middle') }
-            count = @{ type = 'integer'; description = '2 表示双击' }; sensitive = $sensitive
+            count = @{ type = 'integer'; description = '2 双击，3 三击（选中整行）' }; modifiers = $mods; sensitive = $sensitive
+        }
+        New-NimbusTool 'hover' '把鼠标停在元素或坐标上，用来展开悬停菜单、显示提示气泡或悬停才出现的按钮' @{
+            element = $int; x = $xy; y = $xy; ms = @{ type = 'integer'; description = '停留毫秒，默认 600，最大 5000' }
         }
         New-NimbusTool 'type_text' '输入文字（支持中文与多行）。给出 element 时会先点击它。' @{
             text = $str; element = $int; x = $xy; y = $xy
@@ -82,15 +86,16 @@ function Get-NimbusToolSchema {
         } @('text')
         New-NimbusTool 'press_keys' '按快捷键，如 enter、ctrl+s、alt+tab、win、win+r。可传多个依次执行。' @{
             keys = @{ type = 'array'; items = $str }; sensitive = $sensitive
+            hold_ms = @{ type = 'integer'; description = '长按毫秒，最大 5000，一般不用填' }
         } @('keys')
         New-NimbusTool 'scroll' '在指定位置滚动' @{
             x = $xy; y = $xy; element = $int
             direction = @{ type = 'string'; enum = @('up', 'down', 'left', 'right') }
-            amount = @{ type = 'integer'; description = '滚轮格数，默认 5' }
+            amount = @{ type = 'integer'; description = '滚轮格数，默认 5' }; modifiers = $mods
         } @('direction')
-        New-NimbusTool 'drag' '按住左键从起点拖到终点' @{
-            from_x = $xy; from_y = $xy; to_x = $xy; to_y = $xy; sensitive = $sensitive
-        } @('from_x', 'from_y', 'to_x', 'to_y')
+        New-NimbusTool 'drag' '按住左键从起点拖到终点（起点、终点各给元素编号或坐标）' @{
+            from_element = $int; to_element = $int; from_x = $xy; from_y = $xy; to_x = $xy; to_y = $xy; modifiers = $mods; sensitive = $sensitive
+        }
         New-NimbusTool 'open_app' '直接启动应用、打开网址或文件（比点开始菜单快得多）。例: notepad、calc、mspaint、explorer、msedge、https://…、ms-settings:' @{
             target = $str; arguments = $str
         } @('target')
@@ -114,7 +119,7 @@ function Get-NimbusToolSchema {
     )
 }
 
-$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|(\.|::)Delete\()'
+$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Remove-Partition|Initialize-Disk|Remove-LocalUser|Set-MpPreference|vssadmin|wbadmin|sdelete|fsutil|wmic|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|net1?(\.exe)?\s+(user|localgroup|stop)|-Verb\s+RunAs|(\.|::)Delete\()'
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
@@ -142,17 +147,29 @@ function Get-NimbusActionLabel([string]$name, $a) {
         if ($el -and $el.Name) { "「$($el.Name)」" } else { "元素 #$($a.element)" }
     }
     elseif ($null -ne $a.x) { "($($a.x), $($a.y))" } else { '' }
+    $mods = if ($a.modifiers) { "$(@($a.modifiers) -join '+')+" } else { '' }
     switch ($name) {
         'observe' { return '观察屏幕' }
         'zoom' { return "放大查看 ($($a.x1), $($a.y1)) - ($($a.x2), $($a.y2))" }
         'click' {
             $verb = if ($a.button -eq 'right') { '右键点击' } elseif ($a.count -ge 2) { '双击' } else { '点击' }
-            return "$verb $target"
+            return "$mods$verb $target"
         }
+        'hover' { return "悬停 $target" }
         'type_text' { $t = "$($a.text)"; if ($t.Length -gt 60) { $t = $t.Substring(0, 60) + '…' }; return "输入 「$t」" }
-        'press_keys' { return "按键 $(@($a.keys) -join ' → ')" }
-        'scroll' { return "向 $($a.direction) 滚动" }
-        'drag' { return "拖动 ($($a.from_x), $($a.from_y)) → ($($a.to_x), $($a.to_y))" }
+        'press_keys' { return "按键 $(@($a.keys) -join ' → ')$(if ($a.hold_ms) { "（长按 $($a.hold_ms) ms）" })" }
+        'scroll' { return "$($mods)向 $($a.direction) 滚动" }
+        'drag' {
+            $ends = foreach ($side in 'from', 'to') {
+                $id = $a."$($side)_element"
+                if ($id) {
+                    $el = $script:ElementMap[[int]$id]
+                    if ($el -and $el.Name) { "「$($el.Name)」" } else { "元素 #$id" }
+                }
+                else { "($($a."$($side)_x"), $($a."$($side)_y"))" }
+            }
+            return "$($mods)拖动 $($ends -join ' → ')"
+        }
         'open_app' { return "打开 $($a.target) $($a.arguments)".Trim() }
         'list_windows' { return '查看打开的窗口' }
         'focus_window' { return "切换到 $($a.title)" }
@@ -234,8 +251,16 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             [void](Hide-NimbusIfCovering $p.X $p.Y)
             $count = if ($a.count) { [int]$a.count } else { 1 }
             $button = if ($a.button) { $a.button } else { 'left' }
-            Invoke-NimbusClick $p.X $p.Y $button $count $speed
+            Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusClick $p.X $p.Y $button $count $speed }
             return '已点击'
+        }
+        'hover' {
+            $p = Resolve-NimbusPoint $a
+            [void](Hide-NimbusIfCovering $p.X $p.Y)
+            Move-NimbusCursor $p.X $p.Y $speed
+            $ms = if ($a.ms) { [Math]::Max(100, [Math]::Min(5000, [int]$a.ms)) } else { 600 }
+            Start-Sleep -Milliseconds $ms
+            return '已悬停'
         }
         'type_text' {
             if ($a.element -or $null -ne $a.x) {
@@ -253,21 +278,27 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         'press_keys' {
             Set-NimbusTargetFocus
             $gap = switch ($speed) { 'turbo' { 50 } 'fast' { 90 } default { 140 } }
-            foreach ($combo in @($a.keys)) { Send-NimbusKeys $combo; Start-Sleep -Milliseconds $gap }
+            foreach ($combo in @($a.keys)) {
+                $hold = [int]$a.hold_ms
+                # 长按 Esc 会被当成用户按停止键
+                if ($hold -gt 0 -and $combo -match '(?i)\besc(ape)?\b') { $hold = 0 }
+                Send-NimbusKeys $combo 10 $hold
+                Start-Sleep -Milliseconds $gap
+            }
             return '已按键'
         }
         'scroll' {
             $p = if ($a.element -or $null -ne $a.x) { Resolve-NimbusPoint $a } else { ConvertTo-ScreenPoint 500 500 }
             [void](Hide-NimbusIfCovering $p.X $p.Y)
             $amount = if ($a.amount) { [int]$a.amount } else { 5 }
-            Invoke-NimbusScroll $p.X $p.Y $a.direction $amount $speed
+            Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusScroll $p.X $p.Y $a.direction $amount $speed }
             return '已滚动'
         }
         'drag' {
-            $from = ConvertTo-ScreenPoint $a.from_x $a.from_y
-            $to = ConvertTo-ScreenPoint $a.to_x $a.to_y
+            $from = Resolve-NimbusPoint ([pscustomobject]@{ element = $a.from_element; x = $a.from_x; y = $a.from_y })
+            $to = Resolve-NimbusPoint ([pscustomobject]@{ element = $a.to_element; x = $a.to_x; y = $a.to_y })
             [void](Hide-NimbusIfCovering $from.X $from.Y)
-            Invoke-NimbusDrag $from $to $speed
+            Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusDrag $from $to $speed }
             return '已拖动'
         }
         'open_app' {
@@ -321,7 +352,7 @@ function Wait-NimbusElement([string]$text, [int]$timeoutMs) {
 
 # 同一批里前面的动作可能已经切换了窗口，此时旧编号的坐标会点错地方
 function Test-NimbusElementStale($a) {
-    if (-not $a.element -or -not $script:TargetHandle) { return $false }
+    if (-not ($a.element -or $a.from_element -or $a.to_element) -or -not $script:TargetHandle) { return $false }
     $window = Get-NimbusTargetWindow
     return [bool]($window -and $window.Handle -ne $script:TargetHandle)
 }
@@ -345,7 +376,7 @@ function Watch-NimbusScreen([int]$seconds) {
         if ([Nimbus.Native]::DiffCount($previous, $current, 24) -gt 6) { $moving++; $changed = $true }
         $previous = $current
         if ($changed -and $shotClock.ElapsedMilliseconds -ge 1000) {
-            $frames.Add((Get-NimbusScreenshot 960).Full)
+            $frames.Add((Get-NimbusScreenshot 1600).Full)
             if ($frames.Count -gt 4) { $frames.RemoveAt(0) }
             $shotClock.Restart()
             $changed = $false
