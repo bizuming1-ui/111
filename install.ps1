@@ -18,7 +18,9 @@
 
     $base = Join-Path $env:LOCALAPPDATA 'Nimbus'
     $app = Join-Path $base 'app'
-    $temp = Join-Path ([IO.Path]::GetTempPath()) "nimbus-$([Guid]::NewGuid().ToString('N'))"
+    # 解压到安装目录同一磁盘，避免 TEMP 在其他盘时无法移动文件夹
+    $temp = Join-Path $base "staging-$([Guid]::NewGuid().ToString('N'))"
+    $backup = Join-Path $base 'app.old'
     New-Item -ItemType Directory -Path $temp -Force | Out-Null
 
     try {
@@ -35,9 +37,21 @@
         }
 
         Write-Host '  ◆ 正在安装…' -ForegroundColor Cyan
-        if (Test-Path $app) { Remove-Item -Path $app -Recurse -Force }
-        New-Item -ItemType Directory -Path $base -Force | Out-Null
-        Move-Item -Path $source -Destination $app
+        # 正在运行的旧版本会占用安装目录，导致更新失败
+        $markers = "*$(Join-Path $app 'Start-Nimbus.ps1')*", "*$(Join-Path $base 'browser')*"
+        Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe' OR Name = 'msedge.exe' OR Name = 'chrome.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $line = $_.CommandLine; $_.ProcessId -ne $PID -and ($markers | Where-Object { $line -like $_ }) } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Wait-Process -Id $_.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }
+
+        # 先改名备份，新版本就位后再删除；任何一步失败都还原旧版本
+        if (Test-Path $backup) { Remove-Item -Path $backup -Recurse -Force }
+        if (Test-Path $app) { Move-Item -Path $app -Destination $backup }
+        try { Move-Item -Path $source -Destination $app }
+        catch {
+            if (Test-Path $backup) { Move-Item -Path $backup -Destination $app }
+            throw
+        }
+        Remove-Item -Path $backup -Recurse -Force -ErrorAction SilentlyContinue
         Get-ChildItem -Path $app -Recurse -File | Unblock-File
 
         $pwsh = (Get-Process -Id $PID).Path
