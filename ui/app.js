@@ -106,7 +106,7 @@
     const field = el('input');
     field.placeholder = isQuestion ? '输入回答…' : '可选：告诉它换个做法…';
     const actions = el('div', 'actions');
-    const reply = (approved) => api('/api/reply', { id: e.id, approved, text: field.value }).catch((err) => toast(err.message));
+    const reply = (approved) => api('/api/reply', { id: e.id, approved, text: field.value }).then(poll).catch((err) => toast(err.message));
     const no = el('button', 'button', isQuestion ? '跳过' : '拒绝');
     const yes = el('button', 'button accent', isQuestion ? '回答' : '允许');
     no.onclick = () => reply(false);
@@ -238,8 +238,16 @@
     error(e) { endStream(); append(result('error', e.text)); },
   };
 
+  // 提交任务、回应确认后立刻取事件，不必等空闲轮询的下一拍（最长 700 ms）
+  let pollTimer = 0;
+  let polling = false;
+  let pollAgain = false;
+
   async function poll() {
-    let delay = running ? 50 : 700;
+    clearTimeout(pollTimer);
+    if (polling) { pollAgain = true; return; }
+    polling = true;
+    let delay = 900;
     try {
       const since = cursor;
       const data = await api('/api/events?since=' + since);
@@ -261,11 +269,14 @@
         if (data.running !== running) setRunning(data.running);
       }
       offline = 0;
+      // 一批取满（服务端上限 400）说明还有积压，例如刷新页面后回放历史
+      delay = data.events.length >= 400 ? 0 : running ? 50 : 700;
     } catch (err) {
       if (++offline === 5) setStatus('与本地服务断开连接', 'warn');
-      delay = 900;
     }
-    setTimeout(poll, delay);
+    polling = false;
+    pollTimer = setTimeout(poll, pollAgain ? 0 : delay);
+    pollAgain = false;
   }
 
   async function submit(text) {
@@ -278,6 +289,7 @@
       resize();
       setRunning(true);
       setStatus('启动中', 'busy');
+      poll();
     } catch (err) {
       toast(err.message);
       if (err.message.includes('API Key')) openSettings();
