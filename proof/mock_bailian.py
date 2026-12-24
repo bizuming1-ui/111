@@ -72,6 +72,12 @@ def agent_script(key, request):
     turn = scenario_[branch][step]
     if turn.get("reasoning"):
         yield chunk({"reasoning_content": turn["reasoning"]})
+    if "text" in turn:
+        yield chunk({"content": turn["text"]})
+        yield chunk(finish="stop")
+        yield chunk(usage=USAGE)
+        yield "data: [DONE]\n\n"
+        return
     for i, (tool_name, args) in enumerate(turn["calls"]):
         yield from pieces(i, f"{name}_{step}_{i}", tool_name, json.dumps(args, ensure_ascii=False), 8)
     yield chunk(finish="tool_calls")
