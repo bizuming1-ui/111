@@ -8,10 +8,12 @@
 irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 ```
 
-同一条指令即可更新到最新版本。刚提交到 GitHub 后如需绕过缓存，用：
+同一条指令即可更新到最新版本。安装脚本会按最新提交号下载代码。
+
+要连安装脚本本身也绕过缓存（刚提交后推荐）：
 
 ```powershell
-irm "https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1?t=$(Get-Random)" | iex
+irm https://api.github.com/repos/bizuming1-ui/111/contents/install.ps1 -Headers @{ Accept = 'application/vnd.github.raw' } | iex
 ```
 
 安装位置 `%LOCALAPPDATA%\Nimbus\app`，并创建桌面快捷方式。首次打开时在设置中填入 [DeepSeek API Key](https://platform.deepseek.com/api_keys)。
@@ -25,7 +27,8 @@ irm "https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1?t=$(Get
 - **并行竞速**：同一请求最多 4 路对冲，首个出字者胜出、其余取消，只执行胜者的动作；支持多个 API Key 轮换与故障切换（DeepSeek 并发按账户计算，多 Key 不提高并发上限；竞速会多消耗 token）
 - **常驻预热**：工作运行空间与 HTTPS 连接跨任务复用
 - **流式执行**：思考、回复、动作实时显示；一次回复批量执行多个动作，减少往返
-- **工具**：点击、输入（含中文）、快捷键、滚动、拖拽、启动应用、窗口切换、PowerShell、向你提问
+- **精准点击**：按元素编号点击前读取实时位置；控件过多时优先保留可操作元素；小目标可先放大（`zoom`）
+- **工具**：放大查看、点击、输入（含中文）、快捷键、滚动、拖拽、启动应用、窗口切换、PowerShell、向你提问
 - **流式抢跑**：某个动作的参数一传完就执行，不等整段回复结束（需要确认的动作仍会停下来等你；设置里可关闭）
 - **自适应等待**：界面稳定立即继续，加载中则多等；`wait_for` 直接等目标文字出现
 - **技能与 Agent**：支持开放的 `SKILL.md` 格式，内置与推荐库一键安装，也可从 GitHub 链接或粘贴安装
