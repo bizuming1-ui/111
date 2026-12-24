@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1b1b1d">
+  <meta name="color-scheme" content="dark">
+  <title>Nimbus</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%2364d2ff'/%3E%3Cstop offset='.5' stop-color='%230a84ff'/%3E%3Cstop offset='1' stop-color='%23bf5af2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='15' fill='url(%23g)'/%3E%3Cpath d='M22 17l24 16-11 2-5 11z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="window">
+    <aside class="sidebar">
+      <div class="traffic">
+        <button class="light red" data-window="close" title="退出 Nimbus"></button>
+        <button class="light yellow" data-window="minimize" title="最小化"></button>
+        <button class="light green" data-window="zoom" title="缩放"></button>
+      </div>
+      <div class="brand">
+        <div class="logo"><svg viewBox="0 0 24 24"><path d="M7 4.5l12 8-5.6 1.1-2.5 5.6z" fill="currentColor"/></svg></div>
+        <div><strong>Nimbus</strong><span>Computer Use</span></div>
+      </div>
+      <button class="nav primary" id="newTask"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新任务</button>
+      <div class="section">最近任务</div>
+      <div class="history" id="history"></div>
+      <button class="nav" id="openSettings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>设置</button>
+    </aside>
+
+    <main class="main">
+      <header class="toolbar">
+        <div class="title">
+          <strong id="title">新任务</strong>
+          <span class="status" id="status"><i></i><b id="statusText">就绪</b></span>
+        </div>
+        <div class="segmented" id="effort" role="radiogroup" aria-label="推理强度">
+          <button data-value="none">闪电</button>
+          <button data-value="low">快速</button>
+          <button data-value="high">均衡</button>
+          <button data-value="max">深度</button>
+        </div>
+      </header>
+
+      <div class="timeline" id="timeline">
+        <div class="hero" id="hero">
+          <div class="orb"><span></span><span></span><span></span></div>
+          <h1>今天要我帮你做什么？</h1>
+          <p>DeepSeek V4.1 Flash · 看得见屏幕 · 会操作鼠标键盘</p>
+          <div class="suggestions">
+            <button data-task="打开记事本，写一首关于秋天的四行短诗，不要保存"><b>✍️ 写一首诗</b><span>打开记事本并输入内容</span></button>
+            <button data-task="打开计算器，计算 1284 × 37，并告诉我结果"><b>🧮 算一笔账</b><span>操作计算器并读取结果</span></button>
+            <button data-task="打开 Edge 浏览器搜索今天的科技新闻，总结前三条标题"><b>🌐 查新闻</b><span>浏览网页并总结</span></button>
+            <button data-task="统计我的下载文件夹里各类型文件的数量和大小，只查看不要改动"><b>📁 整理情报</b><span>分析下载文件夹</span></button>
+          </div>
+        </div>
+      </div>
+
+      <footer class="composer">
+        <div class="box">
+          <textarea id="input" rows="1" placeholder="描述一个任务…  Enter 发送 · Shift+Enter 换行"></textarea>
+          <button class="send" id="send" title="发送">
+            <svg class="up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            <svg class="square" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+          </button>
+        </div>
+        <div class="hint"><span id="meter">按住 Esc 可随时停止 · 移动鼠标即可接管</span></div>
+      </footer>
+    </main>
+  </div>
+
+  <div class="overlay" id="sheet" hidden>
+    <form class="sheet" id="settings">
+      <h2>设置</h2>
+      <label>DeepSeek API Key
+        <input type="password" name="apiKey" autocomplete="off" placeholder="sk-…">
+        <small id="keyState">使用 Windows DPAPI 加密保存在本机</small>
+      </label>
+      <div class="row">
+        <label>模型名称<input name="model" value="deepseek-flash" spellcheck="false"></label>
+        <label>接口地址<input name="baseUrl" value="https://api.deepseek.com" spellcheck="false"></label>
+      </div>
+      <label>确认策略
+        <select name="approval">
+          <option value="strict">严格：每个动作都确认</option>
+          <option value="smart">智能：敏感操作才确认（推荐）</option>
+          <option value="auto">自动：仅危险命令确认</option>
+        </select>
+      </label>
+      <div class="row">
+        <label>动作速度
+          <select name="speed">
+            <option value="fast">极快</option>
+            <option value="balanced">平衡</option>
+            <option value="deliberate">慢速演示</option>
+          </select>
+        </label>
+        <label>执行时窗口
+          <select name="hud">
+            <option value="mini">右下角悬浮窗</option>
+            <option value="minimize">最小化</option>
+            <option value="keep">保持不变</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>最大步数<input type="number" name="maxSteps" min="5" max="200" value="60"></label>
+        <label class="switch">发送截图（视觉）<input type="checkbox" name="vision" checked><i></i></label>
+      </div>
+      <div class="actions">
+        <button type="button" class="button" id="closeSettings">取消</button>
+        <button type="submit" class="button accent">保存</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="lightbox" id="lightbox" hidden><img alt="屏幕截图"></div>
+  <div class="toast" id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
