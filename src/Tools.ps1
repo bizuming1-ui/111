@@ -52,7 +52,7 @@ function Get-NimbusToolSchema {
             command = $str
         } @('command')
         New-NimbusTool 'wait' '等待界面加载' @{ ms = @{ type = 'integer'; description = '毫秒，最大 10000' } } @('ms')
-        New-NimbusTool 'watch' '持续观看实时画面一段时间（视频、动画、进度条、安装过程等动态内容），期间画面以视频帧连续传给你，结束后返回画面变化情况' @{
+        New-NimbusTool 'watch' '持续观看画面一段时间（视频、动画、进度条、安装过程等动态内容），结束后把期间的关键画面按时间顺序连同当前截图一起给你，并返回画面变化情况' @{
             seconds = @{ type = 'integer'; description = '观看秒数，1-15' }
         } @('seconds')
         New-NimbusTool 'wait_for' '等到当前窗口出现包含指定文字的元素（页面加载、对话框弹出时用它代替盲等）' @{
@@ -282,14 +282,25 @@ function Watch-NimbusScreen([int]$seconds) {
     $previous = Get-NimbusFrame
     $moving = 0
     $samples = 0
+    # 观看期间每约 1 秒留一张有变化的画面，最多保留最近 4 张
+    $frames = [System.Collections.Generic.List[string]]::new()
+    $shotClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $changed = $false
     while ($watch.ElapsedMilliseconds -lt $seconds * 1000) {
         if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
         Start-Sleep -Milliseconds 250
         $current = Get-NimbusFrame
         $samples++
-        if ([Nimbus.Native]::DiffCount($previous, $current, 24) -gt 6) { $moving++ }
+        if ([Nimbus.Native]::DiffCount($previous, $current, 24) -gt 6) { $moving++; $changed = $true }
         $previous = $current
+        if ($changed -and $shotClock.ElapsedMilliseconds -ge 1000) {
+            $frames.Add((Get-NimbusScreenshot 960).Full)
+            if ($frames.Count -gt 4) { $frames.RemoveAt(0) }
+            $shotClock.Restart()
+            $changed = $false
+        }
     }
+    $script:WatchFrames = $frames.ToArray()
     $ratio = if ($samples) { [int](100 * $moving / $samples) } else { 0 }
-    return "观看了 $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) 秒，其中 $ratio% 的时间画面在变化；$(if ($ratio -eq 0) { '画面静止' } else { '请结合视频帧判断进展' })"
+    return "观看了 $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) 秒，其中 $ratio% 的时间画面在变化；$(if ($ratio -eq 0) { '画面静止' } else { '请结合附带的画面判断进展' })"
 }
