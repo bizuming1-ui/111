@@ -42,6 +42,18 @@
         foreach ($required in 'src/Native.ps1', 'src/Desktop.ps1', 'src/Tools.ps1', 'src/Skills.ps1', 'src/Qwen.ps1', 'src/Live.ps1', 'src/Agent.ps1', 'src/Config.ps1', 'src/Server.ps1', 'ui/index.html', 'ui/app.css', 'ui/app.js') {
             if (-not (Test-Path (Join-Path $source $required))) { throw "仓库中缺少 $required" }
         }
+        # 替换旧版本之前先体检：上传时贴错文件、漏传模块都在这里拦下
+        foreach ($script in Get-ChildItem -Path $source -Recurse -Filter *.ps1) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { throw "$($script.Name) 第 $($errors[0].Extent.StartLineNumber) 行语法错误: $($errors[0].Message)" }
+        }
+        if ((Get-Content -LiteralPath (Join-Path $source 'src/Native.ps1') -Raw) -notmatch 'namespace Nimbus') { throw 'src/Native.ps1 内容不正确（应为 Win32 接口代码），请检查仓库' }
+        if ((Get-Content -LiteralPath $launcher -Raw) -notmatch "foreach \(\`$file in ([^)]+?)\)") { throw 'Start-Nimbus.ps1 内容不正确（缺少模块清单），请检查仓库' }
+        foreach ($module in $Matches[1] -split ',') {
+            $name = $module.Trim(" '")
+            if (-not (Test-Path (Join-Path $source "src/$name.ps1"))) { throw "Start-Nimbus.ps1 要加载的 src/$name.ps1 不存在，请检查仓库" }
+        }
 
         Write-Host '  ◆ 正在安装…' -ForegroundColor Cyan
         # 正在运行的旧版本会占用安装目录，导致更新失败
@@ -49,6 +61,9 @@
         Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe' OR Name = 'msedge.exe' OR Name = 'chrome.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $line = $_.CommandLine; $_.ProcessId -ne $PID -and ($markers | Where-Object { $line -like $_ }) } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Wait-Process -Id $_.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }
+
+        # 当前目录在安装目录内时无法改名
+        if ("$PWD".StartsWith($app, [StringComparison]::OrdinalIgnoreCase)) { Set-Location -LiteralPath $base }
 
         # 先改名备份，新版本就位后再删除；任何一步失败都还原旧版本
         if (Test-Path $backup) { Remove-Item -Path $backup -Recurse -Force }
@@ -72,8 +87,26 @@
         $link.IconLocation = 'imageres.dll,109'
         $link.Save()
 
-        Start-Process -FilePath $pwsh -ArgumentList $arguments -WindowStyle Hidden
-        Write-Host '  ✓ Nimbus 已启动，桌面快捷方式已创建' -ForegroundColor Green
+        # 等启动器回报结果，而不是假定启动成功
+        $ready = Join-Path $base 'ready.txt'
+        Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+        $process = Start-Process -FilePath $pwsh -ArgumentList "$arguments -ReadyFile `"$ready`"" -WindowStyle Hidden -PassThru
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $status = ''
+        while (-not $status -and $watch.Elapsed.TotalSeconds -lt 60) {
+            $exited = $process.HasExited
+            if (Test-Path -LiteralPath $ready) { $status = "$(Get-Content -LiteralPath $ready -Raw -ErrorAction SilentlyContinue)".Trim() }
+            if ($status -notmatch '^(ok$|error:)') { $status = '' }
+            if (-not $status -and $exited) { $status = "error: 启动进程已退出（退出码 $($process.ExitCode)）" }
+            if (-not $status) { Start-Sleep -Milliseconds 200 }
+        }
+        if ($status -eq 'ok') { Write-Host '  ✓ Nimbus 已启动，桌面快捷方式已创建' -ForegroundColor Green }
+        elseif ($status) {
+            Write-Host "  ✗ $($status -replace '^error:\s*', '')" -ForegroundColor Red
+            Write-Host "    日志: $(Join-Path $base 'launch.log')" -ForegroundColor DarkGray
+        }
+        else { Write-Host '  ! 启动超过 60 秒仍未就绪，请稍候或双击桌面快捷方式重试' -ForegroundColor Yellow }
+        Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     }
     catch {
         Write-Host "  ✗ 安装失败: $($_.Exception.Message)" -ForegroundColor Red
