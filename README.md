@@ -23,6 +23,14 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/install.ps1 -Headers 
 git clone https://github.com/bizuming1-ui/111.git; git -C 111 pull
 ```
 
+### 没有弹出 App？
+
+安装脚本会直接打印失败原因；双击快捷方式启动失败时会弹窗。详情见 `%LOCALAPPDATA%\Nimbus\launch.log`。也可以在前台运行查看报错：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps1"
+```
+
 需要：Windows 10/11、PowerShell 7（`winget install Microsoft.PowerShell`）、Edge 或 Chrome。无需 Node / Python。
 
 ## 能力
