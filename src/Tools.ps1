@@ -52,6 +52,9 @@ function Get-NimbusToolSchema {
             command = $str
         } @('command')
         New-NimbusTool 'wait' '等待界面加载' @{ ms = @{ type = 'integer'; description = '毫秒，最大 10000' } } @('ms')
+        New-NimbusTool 'watch' '持续观看实时画面一段时间（视频、动画、进度条、安装过程等动态内容），期间画面以视频帧连续传给你，结束后返回画面变化情况' @{
+            seconds = @{ type = 'integer'; description = '观看秒数，1-15' }
+        } @('seconds')
         New-NimbusTool 'wait_for' '等到当前窗口出现包含指定文字的元素（页面加载、对话框弹出时用它代替盲等）' @{
             text = $str; timeout_ms = @{ type = 'integer'; description = '最长等待毫秒，默认 5000，最大 15000' }
         } @('text')
@@ -67,7 +70,7 @@ $script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|era
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
-    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill'
+    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill', 'watch'
     if ($name -in $passive) { return $null }
 
     if ($name -eq 'run_powershell') {
@@ -108,6 +111,7 @@ function Get-NimbusActionLabel([string]$name, $a) {
         'run_powershell' { return "运行命令: $($a.command)" }
         'wait' { return "等待 $($a.ms) ms" }
         'wait_for' { return "等待出现「$($a.text)」" }
+        'watch' { return "观看画面 $($a.seconds) 秒" }
         'load_skill' { return "加载技能 $($a.name)" }
         'ask_user' { return '向你提问' }
         'task_done' { return '完成任务' }
@@ -172,6 +176,10 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         }
         'click' {
             $p = Resolve-NimbusPoint $a
+            if (-not $a.element -and $a.button -in $null, '', 'left' -and $script:TargetHandle -and [long](Get-NimbusForegroundHandle) -eq $script:TargetHandle) {
+                $near = Find-NimbusSnapElement $p.X $p.Y
+                if ($near) { $p = Get-NimbusLivePoint $near }
+            }
             [void](Hide-NimbusIfCovering $p.X $p.Y)
             $count = if ($a.count) { [int]$a.count } else { 1 }
             $button = if ($a.button) { $a.button } else { 'left' }
@@ -232,6 +240,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             return '等待结束'
         }
         'wait_for' { return Wait-NimbusElement "$($a.text)" ([int]$a.timeout_ms) }
+        'watch' { return Watch-NimbusScreen ([int]$a.seconds) }
         'load_skill' { return Get-NimbusSkillBody "$($a.name)" "$($config.root)" @($config.disabledSkills) }
         default { throw "未知工具: $name" }
     }
@@ -264,4 +273,23 @@ function Test-NimbusElementStale($a) {
     if (-not $a.element -or -not $script:TargetHandle) { return $false }
     $window = Get-NimbusTargetWindow
     return [bool]($window -and $window.Handle -ne $script:TargetHandle)
+}
+
+# 观看期间画面线程持续把帧推给模型；这里统计变化，并可被停止打断
+function Watch-NimbusScreen([int]$seconds) {
+    $seconds = [Math]::Max(1, [Math]::Min(15, $seconds))
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $previous = Get-NimbusFrame
+    $moving = 0
+    $samples = 0
+    while ($watch.ElapsedMilliseconds -lt $seconds * 1000) {
+        if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
+        Start-Sleep -Milliseconds 250
+        $current = Get-NimbusFrame
+        $samples++
+        if ([Nimbus.Native]::DiffCount($previous, $current, 24) -gt 6) { $moving++ }
+        $previous = $current
+    }
+    $ratio = if ($samples) { [int](100 * $moving / $samples) } else { 0 }
+    return "观看了 $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) 秒，其中 $ratio% 的时间画面在变化；$(if ($ratio -eq 0) { '画面静止' } else { '请结合视频帧判断进展' })"
 }
