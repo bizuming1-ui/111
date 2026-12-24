@@ -9,6 +9,8 @@ function Initialize-NimbusDesktop {
     # 无障碍组件加载失败时自动退化为纯视觉模式
     try { Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes } catch {}
     try { [void][Nimbus.Native]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch {}
+    # 把系统定时器精度提到 1ms，否则几毫秒的 Sleep 实际会睡约 15.6ms
+    try { [void][Nimbus.Native]::timeBeginPeriod(1) } catch {}
 }
 
 function Get-NimbusBounds {
@@ -35,8 +37,10 @@ function ConvertTo-NormalizedPoint([double]$px, [double]$py) {
     }
 }
 
+$script:JpegCodec = $null
 function ConvertTo-JpegBase64($bitmap, [int]$quality) {
-    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+    if (-not $script:JpegCodec) { $script:JpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg' }
+    $codec = $script:JpegCodec
     $params = [System.Drawing.Imaging.EncoderParameters]::new(1)
     $params.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]$quality)
     $ms = [System.IO.MemoryStream]::new()
@@ -89,6 +93,53 @@ function Wait-NimbusForegroundChange($before, [int]$maxMs = 900, [int]$settleMs 
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($watch.ElapsedMilliseconds -lt $maxMs -and (Get-NimbusForegroundHandle) -eq $before) { Start-Sleep -Milliseconds 30 }
     Start-Sleep -Milliseconds $settleMs
+}
+
+# 96x54 缩略帧（涂黑 Nimbus 悬浮窗，避免它自身的动画干扰判断）
+function Get-NimbusFrame {
+    $b = Get-NimbusBounds
+    $full = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+    $small = [System.Drawing.Bitmap]::new(96, 54)
+    $ms = [System.IO.MemoryStream]::new()
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($full)
+        try {
+            $g.CopyFromScreen($b.X, $b.Y, 0, 0, $full.Size)
+            $own = Get-NimbusOwnWindow
+            if ($own -and -not $own.Minimized) { $g.FillRectangle([System.Drawing.Brushes]::Black, $own.Left - $b.X, $own.Top - $b.Y, $own.Width, $own.Height) }
+        }
+        finally { $g.Dispose() }
+        $g = [System.Drawing.Graphics]::FromImage($small)
+        try { $g.DrawImage($full, 0, 0, 96, 54) } finally { $g.Dispose() }
+        $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+        return , $ms.ToArray()
+    }
+    finally { $ms.Dispose(); $small.Dispose(); $full.Dispose() }
+}
+
+# 自适应等待：界面稳定就立即继续，仍在变化（加载、动画）则最多等到上限
+function Wait-NimbusUiSettled([string]$speed = 'balanced') {
+    $min, $max, $fallback = switch ($speed) {
+        'turbo' { 90, 600, 180 } 'fast' { 150, 800, 250 } 'deliberate' { 500, 1500, 500 } default { 250, 1100, 500 }
+    }
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Milliseconds $min
+    try {
+        $previous = Get-NimbusFrame
+        while ($watch.ElapsedMilliseconds -lt $max) {
+            if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
+            Start-Sleep -Milliseconds 60
+            $current = Get-NimbusFrame
+            # 允许极少量像素变化（光标闪烁、时钟）
+            if ([Nimbus.Native]::DiffCount($previous, $current, 24) -le 6) { break }
+            $previous = $current
+        }
+    }
+    catch {
+        # 无法截图时退回固定等待
+        $rest = $fallback - $watch.ElapsedMilliseconds
+        if ($rest -gt 0) { Start-Sleep -Milliseconds $rest }
+    }
 }
 
 function Get-NimbusProcessName([int]$processId) {
@@ -219,15 +270,21 @@ function Get-NimbusCursor {
     return @{ X = $p.X; Y = $p.Y }
 }
 
-function Move-NimbusCursor([int]$x, [int]$y, [string]$speed = 'balanced') {
-    $steps = switch ($speed) { 'fast' { 4 } 'deliberate' { 30 } default { 12 } }
-    $from = Get-NimbusCursor
-    for ($i = 1; $i -le $steps; $i++) {
-        $t = $i / $steps
-        $ease = 1 - [Math]::Pow(1 - $t, 3)
-        [void][Nimbus.Native]::SetCursorPos([int]($from.X + ($x - $from.X) * $ease), [int]($from.Y + ($y - $from.Y) * $ease))
-        Start-Sleep -Milliseconds 9
+# 移动时长随距离增长；turbo 直接到位
+function Get-NimbusMoveDuration([double]$distance, [string]$speed) {
+    switch ($speed) {
+        'turbo' { return 0 }
+        'fast' { return [int][Math]::Min(130, 40 + $distance * 0.06) }
+        'deliberate' { return 450 }
+        default { return [int][Math]::Min(260, 110 + $distance * 0.1) }
     }
+}
+
+function Move-NimbusCursor([int]$x, [int]$y, [string]$speed = 'balanced', [switch]$Drag) {
+    $from = Get-NimbusCursor
+    $distance = [Math]::Sqrt([Math]::Pow($x - $from.X, 2) + [Math]::Pow($y - $from.Y, 2))
+    $duration = if ($distance -lt 2) { 0 } else { Get-NimbusMoveDuration $distance $speed }
+    [Nimbus.Native]::Glide($x, $y, $duration, [bool]$Drag)
     $script:LastCursor = @{ X = $x; Y = $y }
 }
 
@@ -240,13 +297,15 @@ function Test-NimbusUserTakeover {
 
 function Invoke-NimbusClick([int]$x, [int]$y, [string]$button = 'left', [int]$count = 1, [string]$speed = 'balanced') {
     Move-NimbusCursor $x $y $speed
-    Show-NimbusPulse $x $y $speed
+    if ($speed -ne 'turbo') { Show-NimbusPulse $x $y $speed }
+    else { Start-Sleep -Milliseconds 8 }
+    $hold, $gap = switch ($speed) { 'turbo' { 8, 30 } 'fast' { 15, 45 } default { 25, 60 } }
     $down, $up = switch ($button) { 'right' { 0x0008, 0x0010 } 'middle' { 0x0020, 0x0040 } default { 0x0002, 0x0004 } }
     for ($i = 0; $i -lt [Math]::Max(1, [Math]::Min(3, $count)); $i++) {
         [Nimbus.Native]::Mouse($down, 0)
-        Start-Sleep -Milliseconds 25
+        Start-Sleep -Milliseconds $hold
         [Nimbus.Native]::Mouse($up, 0)
-        Start-Sleep -Milliseconds 60
+        Start-Sleep -Milliseconds $gap
     }
 }
 
@@ -255,7 +314,8 @@ function Invoke-NimbusDrag($from, $to, [string]$speed = 'balanced') {
     [Nimbus.Native]::Mouse(0x0002, 0)
     try {
         Start-Sleep -Milliseconds 120
-        Move-NimbusCursor $to.X $to.Y 'deliberate'
+        # 拖拽需要应用持续收到移动事件，任何速度档都不瞬移
+        Move-NimbusCursor $to.X $to.Y 'deliberate' -Drag
         [Nimbus.Native]::Mouse(0x0001, 0)
         Start-Sleep -Milliseconds 120
     }
@@ -265,14 +325,14 @@ function Invoke-NimbusDrag($from, $to, [string]$speed = 'balanced') {
     }
 }
 
-function Invoke-NimbusScroll([int]$x, [int]$y, [string]$direction, [int]$amount) {
-    Move-NimbusCursor $x $y 'fast'
+function Invoke-NimbusScroll([int]$x, [int]$y, [string]$direction, [int]$amount, [string]$speed = 'fast') {
+    Move-NimbusCursor $x $y $(if ($speed -eq 'turbo') { 'turbo' } else { 'fast' })
     $amount = [Math]::Max(1, [Math]::Min(30, $amount))
     $flag = if ($direction -in 'left', 'right') { 0x1000 } else { 0x0800 }
     $delta = if ($direction -in 'down', 'left') { -120 } else { 120 }
     for ($i = 0; $i -lt $amount; $i++) {
         [Nimbus.Native]::Mouse($flag, $delta)
-        Start-Sleep -Milliseconds 20
+        Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 8 } else { 18 })
     }
 }
 
@@ -300,18 +360,18 @@ function ConvertTo-NimbusKeyCodes([string]$combo) {
     return , $codes.ToArray()
 }
 
-function Send-NimbusKeys([string]$combo) {
+function Send-NimbusKeys([string]$combo, [int]$holdMs = 10) {
     $codes = ConvertTo-NimbusKeyCodes $combo
     $extended = 0x2E, 0x2D, 0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x5B, 0x5D
     try {
-        foreach ($c in $codes) { [Nimbus.Native]::Key($c, $false, ($c -in $extended)); Start-Sleep -Milliseconds 15 }
+        foreach ($c in $codes) { [Nimbus.Native]::Key($c, $false, ($c -in $extended)); Start-Sleep -Milliseconds $holdMs }
     }
     finally {
         for ($i = $codes.Length - 1; $i -ge 0; $i--) { [Nimbus.Native]::Key($codes[$i], $true, ($codes[$i] -in $extended)) }
     }
 }
 
-function Send-NimbusText([string]$text) {
+function Send-NimbusText([string]$text, [string]$speed = 'balanced') {
     $text = $text -replace "`r`n", "`n"
     if ($text.Length -gt 40 -or $text.Contains("`n")) {
         # 长文本走剪贴板，速度快且不受输入法影响
@@ -324,9 +384,21 @@ function Send-NimbusText([string]$text) {
         if ($previous) { Set-Clipboard -Value $previous }
         return
     }
-    foreach ($ch in $text.ToCharArray()) {
-        [Nimbus.Native]::UnicodeChar($ch)
-        Start-Sleep -Milliseconds 6
+    if ($speed -eq 'deliberate') {
+        foreach ($ch in $text.ToCharArray()) {
+            [Nimbus.Native]::UnicodeChar($ch)
+            Start-Sleep -Milliseconds 30
+        }
+        return
+    }
+    # 短文本按小批提交；代理对（emoji）不能被拆到两批
+    $i = 0
+    while ($i -lt $text.Length) {
+        $n = [Math]::Min(12, $text.Length - $i)
+        if ([char]::IsHighSurrogate($text[$i + $n - 1]) -and ($i + $n) -lt $text.Length) { $n++ }
+        if (-not [Nimbus.Native]::TypeText($text.Substring($i, $n))) { throw '输入被系统拦截（目标窗口可能以管理员身份运行）' }
+        $i += $n
+        Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 4 } else { 10 })
     }
 }
 
