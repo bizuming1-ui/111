@@ -1,48 +1,69 @@
-# Nimbus · 全屏实时画面：独立运行空间持续截屏，一路推给模型，一路供界面观看
+# Nimbus · 全屏实时画面：独立运行空间持续截屏，一路供界面观看，一路为模型保留变化关键帧
 
 function New-NimbusLive {
     return [hashtable]::Synchronized(@{
-            Session = $null; Active = $false; Paused = $false; Quit = $false; Width = 1600
+            Active = $false; Paused = $false; Quit = $false; Width = 1600; History = 0
             ViewedAt = [DateTime]::MinValue; Latest = $null; Seq = 0
+            Keyframes = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+            Change = 0.0; Sent = 0
         })
 }
 
-# 模型侧节奏：接口建议每秒 1 帧。前 6 帧按秒发送，之后只在画面变化时发送，最多 16 帧
-function Test-NimbusFrameDue([int]$pending, [int]$sinceMs, [double]$change) {
-    if ($sinceMs -lt 1000 -or $pending -ge 16) { return $false }
-    return ($pending -lt 6 -or $change -ge 0.004)
+# 距上一关键帧至少 1 秒且画面确有变化才保留；光标闪烁、时钟跳动不算
+function Test-NimbusKeyframeDue([int]$sinceMs, [double]$change) {
+    return ($sinceMs -ge 1000 -and $change -ge 0.02)
+}
+
+# 只保留最近的 History 张
+function Add-NimbusKeyframe([hashtable]$Live, [string]$jpeg) {
+    [System.Threading.Monitor]::Enter($Live.Keyframes.SyncRoot)
+    try {
+        [void]$Live.Keyframes.Add($jpeg)
+        while ($Live.Keyframes.Count -gt $Live.History) { $Live.Keyframes.RemoveAt(0) }
+    }
+    finally { [System.Threading.Monitor]::Exit($Live.Keyframes.SyncRoot) }
+}
+
+# 取走并清空关键帧
+function Receive-NimbusKeyframes([hashtable]$Live) {
+    [System.Threading.Monitor]::Enter($Live.Keyframes.SyncRoot)
+    try {
+        $frames = @($Live.Keyframes.ToArray())
+        $Live.Keyframes.Clear()
+        return , $frames
+    }
+    finally { [System.Threading.Monitor]::Exit($Live.Keyframes.SyncRoot) }
 }
 
 function Invoke-NimbusLiveLoop([hashtable]$Live) {
     $previous = $null
     $shotClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $keyClock = [System.Diagnostics.Stopwatch]::StartNew()
     while (-not $Live.Quit) {
         $viewing = ([DateTime]::UtcNow - $Live.ViewedAt).TotalSeconds -lt 3
-        $session = $Live.Session
-        $feeding = $Live.Active -and -not $Live.Paused -and $session
-        # 没人看、也没有任务时完全不截屏
-        if (-not $viewing -and -not $feeding) { $previous = $null; Start-Sleep -Milliseconds 150; continue }
+        $feeding = $Live.Active -and -not $Live.Paused
+        # 没人看、也不需要关键帧时完全不截屏
+        if (-not $viewing -and -not ($feeding -and $Live.History -gt 0)) { $previous = $null; Start-Sleep -Milliseconds 150; continue }
         try {
             # 96x54 缩略帧用于变化检测，开销远小于完整截图
             $current = Get-NimbusFrame
             $change = if ($previous) { [Nimbus.Native]::DiffCount($previous, $current, 24) / [double]$current.Length } else { 1.0 }
             $previous = $current
-            if ($feeding) { $session.Change = [Math]::Min(1.0, $session.Change + $change) }
-            $due = $feeding -and (Test-NimbusFrameDue $session.PendingFrames ([int]$session.FrameClock.ElapsedMilliseconds) $change)
+            if ($feeding) { $Live.Change = [Math]::Min(1.0, $Live.Change + $change) }
+            $due = $feeding -and $Live.History -gt 0 -and (Test-NimbusKeyframeDue ([int]$keyClock.ElapsedMilliseconds) $change)
             if ($due -or ($viewing -and ($change -gt 0 -or $shotClock.ElapsedMilliseconds -ge 1000))) {
                 $shot = Get-NimbusScreenshot $Live.Width
                 $shotClock.Restart()
                 $Live.Seq++
                 $Live.Latest = @{ seq = $Live.Seq; full = $shot.Full; thumb = $shot.Thumb; change = [Math]::Round($change * 100, 1); at = [DateTime]::UtcNow }
-                # 提交进行中时拿不到锁就跳过本帧，绝不阻塞
-                if ($due -and [System.Threading.Monitor]::TryEnter($session.SendLock)) {
-                    try { if ($Live.Active -and -not $Live.Paused) { Send-NimbusFrame $session $shot.Full } }
-                    finally { [System.Threading.Monitor]::Exit($session.SendLock) }
+                if ($due -and $Live.Active -and -not $Live.Paused) {
+                    Add-NimbusKeyframe $Live $shot.Full
+                    $keyClock.Restart()
                 }
             }
         }
         catch {
-            # 锁屏、会话断开等：稍后重试，任务线程负责重连
+            # 锁屏、会话断开等：稍后重试
             Start-Sleep -Milliseconds 800
         }
         Start-Sleep -Milliseconds 200
@@ -57,7 +78,7 @@ function Start-NimbusLiveFeed([hashtable]$Live, [string]$Root) {
     [void]$shell.AddScript({
             param($Root, $Live)
             $ErrorActionPreference = 'Stop'
-            foreach ($file in 'Native', 'Desktop', 'Qwen', 'Live') { . (Join-Path $Root "src/$file.ps1") }
+            foreach ($file in 'Native', 'Desktop', 'Live') { . (Join-Path $Root "src/$file.ps1") }
             Initialize-NimbusDesktop
             Invoke-NimbusLiveLoop $Live
         }.ToString()).AddArgument($Root).AddArgument($Live)
