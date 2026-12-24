@@ -34,6 +34,17 @@ function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, 
     $State.Reply = $null
     Add-NimbusEvent $State 'user' @{ text = $task }
 
+    # 释放上一个任务的运行空间，避免长时间使用后内存持续增长
+    if ($script:Worker) {
+        try {
+            $previous = $script:Worker.Runspace
+            $script:Worker.Dispose()
+            $previous.Dispose()
+        }
+        catch {}
+        $script:Worker = $null
+    }
+
     $runspace = [runspacefactory]::CreateRunspace()
     if ($IsWindows) { $runspace.ApartmentState = 'STA' }
     $runspace.Open()
@@ -80,19 +91,21 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
     if ($req.HttpMethod -eq 'POST') {
         $reader = [System.IO.StreamReader]::new($req.InputStream, [Text.Encoding]::UTF8)
         $raw = $reader.ReadToEnd()
-        if ($raw) { $body = $raw | ConvertFrom-Json }
+        if ($raw) { $body = ConvertFrom-NimbusJson $raw }
     }
 
     switch ("$($req.HttpMethod) $path") {
         'GET /api/events' {
             $since = [int]$req.QueryString['since']
+            # 先读运行状态再取事件，保证 running=false 时结束事件一定已在本批或之前
+            $running = [bool]$State.Running
             [System.Threading.Monitor]::Enter($State.Events.SyncRoot)
             try {
                 $count = $State.Events.Count
                 $slice = @(if ($since -lt $count) { $State.Events.GetRange($since, [Math]::Min(400, $count - $since)) })
             }
             finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
-            Send-NimbusJson $context @{ events = $slice; running = [bool]$State.Running }
+            Send-NimbusJson $context @{ events = $slice; running = $running }
         }
         'GET /api/config' {
             $c = Get-NimbusConfig
