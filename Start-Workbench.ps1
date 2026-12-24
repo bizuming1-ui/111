@@ -11,9 +11,20 @@ if (-not $IsWindows) { throw 'Windows only' }
 
 $out = Join-Path $env:LOCALAPPDATA 'Nimbus\workbench-bin'
 $exe = Join-Path $out 'Nimbus.Workbench.exe'
-if (-not (Get-Command dotnet -ErrorAction Ignore)) { throw 'Install the .NET 8 SDK: winget install Microsoft.DotNet.SDK.8' }
-& dotnet build (Join-Path $PSScriptRoot 'workbench\Nimbus.Workbench.csproj') -c Release -o $out --nologo
-if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+$project = Join-Path $PSScriptRoot 'workbench'
+$stampFile = Join-Path $out 'source.stamp'
+# Content hash, not timestamps: files unpacked from a zip keep their commit time.
+$stamp = (Get-ChildItem -LiteralPath $project -Recurse -File |
+    Where-Object { $_.FullName.Substring($project.Length) -notmatch '^[\\/](bin|obj)[\\/]' } |
+    Sort-Object FullName | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash }) -join ''
+$upToDate = -not $BuildOnly -and (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $stampFile) -and
+    "$(Get-Content -LiteralPath $stampFile -Raw)".Trim() -ceq $stamp
+if (-not $upToDate) {
+    if (-not (Get-Command dotnet -ErrorAction Ignore)) { throw 'Install the .NET 8 SDK: winget install Microsoft.DotNet.SDK.8' }
+    & dotnet build (Join-Path $project 'Nimbus.Workbench.csproj') -c Release -o $out --nologo
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+    Set-Content -LiteralPath $stampFile -Value $stamp
+}
 if ($BuildOnly) { return }
 
 $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -31,8 +42,17 @@ try { $server = Start-Process -FilePath $exe -ArgumentList $arguments -WindowSty
 finally { Remove-Item Env:NIMBUS_WB_TOKEN -ErrorAction SilentlyContinue }
 
 try {
-    Start-Sleep -Milliseconds 800
+    # Open the browser as soon as the port answers; a cold .NET start can take several seconds.
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $ready = $false
+    while (-not $ready -and -not $server.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+        $client = [System.Net.Sockets.TcpClient]::new()
+        try { $client.Connect([System.Net.IPAddress]::Loopback, $port); $ready = $true }
+        catch { Start-Sleep -Milliseconds 50 }
+        finally { $client.Dispose() }
+    }
     if ($server.HasExited) { throw "Workbench exited with code $($server.ExitCode)" }
+    if (-not $ready) { throw 'Workbench did not start listening within 15 seconds' }
     $url = "http://127.0.0.1:$port/#t=$token"
     $browser = @(
         "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
