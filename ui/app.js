@@ -40,6 +40,8 @@
     scroll: '<path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/>',
     open_app: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M10 14l5-5M10 9h5v5"/>',
     run_powershell: '<path d="M5 7l5 5-5 5M13 17h6"/>',
+    wait_for: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
+    load_skill: '<path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4"/>',
     default: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/>',
   };
 
@@ -200,7 +202,7 @@
   };
 
   async function poll() {
-    let delay = running ? 90 : 700;
+    let delay = running ? 50 : 700;
     try {
       const since = cursor;
       const data = await api('/api/events?since=' + since);
@@ -259,6 +261,7 @@
     const form = $('#settings');
     for (const name of ['model', 'baseUrl', 'approval', 'speed', 'hud', 'maxSteps']) form.elements[name].value = config[name];
     form.elements.vision.checked = config.vision;
+    form.elements.eager.checked = config.eager !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
       : config.keySource === 'env' ? '✓ 来自环境变量 DEEPSEEK_API_KEY' : '使用 Windows DPAPI 加密保存在本机';
   }
@@ -301,6 +304,95 @@
       input.focus();
     } catch (err) { toast(err.message); }
   };
+  // ── 技能与 Agent ──
+  let library = { skills: [], agents: [], skillCatalog: [], agentCatalog: [], disabledSkills: [], agent: 'general' };
+  let libKind = 'skill';
+
+  async function loadLibrary() {
+    library = await api('/api/library');
+    const select = $('#agent');
+    select.textContent = '';
+    for (const a of [{ name: 'general', title: '通用助手' }, ...library.agents]) {
+      const option = el('option', '', a.title);
+      option.value = a.name;
+      select.append(option);
+    }
+    select.value = library.agents.some((a) => a.name === library.agent) ? library.agent : 'general';
+    renderLibrary();
+  }
+
+  async function libraryAction(path, body, done) {
+    try { await api(path, body); await loadLibrary(); if (done) toast(done); }
+    catch (err) { toast(err.message); }
+  }
+
+  function renderLibrary() {
+    const list = $('#libList');
+    list.textContent = '';
+    const row = (item, note, buttons) => {
+      const box = el('div', 'lib-item');
+      const info = el('div');
+      info.append(el('b', '', item.title), el('em', '', note), el('span', '', item.description));
+      box.append(info, ...buttons);
+      list.append(box);
+    };
+    const button = (text, onclick, accent) => {
+      const b = el('button', accent ? 'button accent' : 'button', text);
+      b.type = 'button';
+      b.onclick = onclick;
+      return b;
+    };
+    for (const item of library[libKind + 's']) {
+      const buttons = [];
+      if (libKind === 'skill') {
+        const off = library.disabledSkills.includes(item.name);
+        buttons.push(button(off ? '启用' : '停用', () => libraryAction('/api/config', {
+          disabledSkills: off ? library.disabledSkills.filter((n) => n !== item.name) : [...library.disabledSkills, item.name],
+        })));
+      }
+      if (item.source === 'user') buttons.push(button('删除', () => libraryAction('/api/library/remove', { kind: libKind, name: item.name }, '已删除')));
+      row(item, item.source === 'user' ? '已安装' : '内置', buttons);
+    }
+    for (const item of library[libKind + 'Catalog']) {
+      row(item, '推荐', [button('安装', () => libraryAction('/api/library/install', { kind: libKind, catalog: item.name }, '已安装 ' + item.title), true)]);
+    }
+  }
+
+  const openLibrary = () => { $('#library').hidden = false; loadLibrary().catch((e) => toast(e.message)); };
+  const closeLibrary = () => { $('#library').hidden = true; };
+  $('#openLibrary').onclick = openLibrary;
+  $('#closeLibrary').onclick = closeLibrary;
+  document.querySelectorAll('#libTabs button').forEach((b) => {
+    b.onclick = () => {
+      libKind = b.dataset.kind;
+      document.querySelectorAll('#libTabs button').forEach((o) => o.classList.toggle('on', o === b));
+      renderLibrary();
+    };
+  });
+  $('#libPreview').onclick = async () => {
+    const url = $('#libUrl').value.trim();
+    if (!url) return toast('请先填写链接');
+    try {
+      const { content } = await api('/api/library/install', { kind: libKind, url, preview: true });
+      $('#libContent').value = content;
+      $('#libUrl').value = '';
+      toast('请检查内容，确认后点安装');
+    } catch (err) { toast(err.message); }
+  };
+  $('#libInstall').onclick = async () => {
+    // 链接内容必须先预览，避免装入没看过的指令
+    if ($('#libUrl').value.trim()) return $('#libPreview').click();
+    const content = $('#libContent').value;
+    if (!content.trim()) return toast('请先填写链接或内容');
+    try {
+      const { name } = await api('/api/library/install', { kind: libKind, content });
+      $('#libContent').value = '';
+      await loadLibrary();
+      toast('已安装 ' + name);
+    } catch (err) { toast(err.message); }
+  };
+  $('#agent').onchange = (e) => libraryAction('/api/config', { agent: e.target.value }, '下一个任务起生效');
+
   $('#openSettings').onclick = openSettings;
   $('#closeSettings').onclick = closeSettings;
   $('#settings').onsubmit = async (ev) => {
@@ -309,7 +401,7 @@
     try {
       await api('/api/config', {
         apiKey: f.apiKey.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
-        speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked,
+        speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
       });
       f.apiKey.value = '';
       closeSettings();
@@ -321,6 +413,7 @@
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     closeSettings();
+    closeLibrary();
     $('#lightbox').hidden = true;
     if (running) api('/api/stop', {}).catch(() => {});
   });
@@ -331,5 +424,6 @@
   resize();
   loadConfig().then(() => { if (!config.hasKey) openSettings(); }).catch((e) => toast(e.message));
   loadHistory();
+  loadLibrary().catch(() => {});
   poll();
 })();
