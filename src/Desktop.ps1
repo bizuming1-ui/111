@@ -65,10 +65,12 @@ function Get-NimbusScreenshot {
     }
     finally { $g.Dispose() }
 
-    $full = Resize-NimbusBitmap $bmp 1600
-    $thumb = Resize-NimbusBitmap $bmp 560
+    # 屏幕不超过 1600 宽时无需重采样；缩略图从缩小后的图生成，少处理一遍原始像素
+    $full = if ($bmp.Width -gt 1600) { Resize-NimbusBitmap $bmp 1600 } else { $bmp }
+    $thumb = Resize-NimbusBitmap $full 560
     $shot = @{ Full = (ConvertTo-JpegBase64 $full 82); Thumb = (ConvertTo-JpegBase64 $thumb 62) }
-    $full.Dispose(); $thumb.Dispose(); $bmp.Dispose()
+    if (-not [object]::ReferenceEquals($full, $bmp)) { $full.Dispose() }
+    $thumb.Dispose(); $bmp.Dispose()
     return $shot
 }
 
@@ -95,11 +97,20 @@ function Wait-NimbusForegroundChange($before, [int]$maxMs = 900, [int]$settleMs 
     Start-Sleep -Milliseconds $settleMs
 }
 
+# 稳定性检测每 60ms 截一次屏，复用位图避免反复分配数十 MB
+$script:FrameFull = $null
+$script:FrameSmall = $null
+
 # 96x54 缩略帧（涂黑 Nimbus 悬浮窗，避免它自身的动画干扰判断）
 function Get-NimbusFrame {
     $b = Get-NimbusBounds
-    $full = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
-    $small = [System.Drawing.Bitmap]::new(96, 54)
+    if (-not $script:FrameFull -or $script:FrameFull.Width -ne $b.Width -or $script:FrameFull.Height -ne $b.Height) {
+        if ($script:FrameFull) { $script:FrameFull.Dispose() }
+        $script:FrameFull = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+    }
+    if (-not $script:FrameSmall) { $script:FrameSmall = [System.Drawing.Bitmap]::new(96, 54) }
+    $full = $script:FrameFull
+    $small = $script:FrameSmall
     $ms = [System.IO.MemoryStream]::new()
     try {
         $g = [System.Drawing.Graphics]::FromImage($full)
@@ -114,7 +125,7 @@ function Get-NimbusFrame {
         $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
         return , $ms.ToArray()
     }
-    finally { $ms.Dispose(); $small.Dispose(); $full.Dispose() }
+    finally { $ms.Dispose() }
 }
 
 # 自适应等待：界面稳定就立即继续，仍在变化（加载、动画）则最多等到上限
@@ -175,6 +186,27 @@ function Set-NimbusTargetFocus {
     if ($handle) { [void][Nimbus.Native]::Focus([IntPtr]$handle); Start-Sleep -Milliseconds 150 }
 }
 
+# 让无障碍接口在目标进程侧就过滤掉用不到的控件类型，大页面读取明显更快
+$script:TreeCondition = $null
+function Get-NimbusTreeCondition {
+    if (-not $script:TreeCondition) {
+        $AE = [System.Windows.Automation.AutomationElement]
+        $parts = @(
+            [System.Windows.Automation.PropertyCondition]::new($AE::IsOffscreenProperty, $false)
+            [System.Windows.Automation.Automation]::ControlViewCondition
+        )
+        try {
+            $types = foreach ($t in 'Button', 'Edit', 'ComboBox', 'CheckBox', 'RadioButton', 'Hyperlink', 'ListItem', 'MenuItem', 'TabItem', 'TreeItem', 'Slider', 'SplitButton', 'DataItem', 'Document', 'Text') {
+                [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::$t)
+            }
+            $parts += [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]@($types))
+        }
+        catch {}
+        $script:TreeCondition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]$parts)
+    }
+    return $script:TreeCondition
+}
+
 function Get-NimbusUiTree([int]$limit = 160) {
     $script:ElementMap = @{}
     $window = Get-NimbusTargetWindow
@@ -189,9 +221,7 @@ function Get-NimbusUiTree([int]$limit = 160) {
         foreach ($prop in @($AE::NameProperty, $AE::ControlTypeProperty, $AE::BoundingRectangleProperty, $AE::IsEnabledProperty, $AE::IsPasswordProperty, $AE::HasKeyboardFocusProperty, [System.Windows.Automation.ValuePattern]::ValueProperty)) {
             $cache.Add($prop)
         }
-        $condition = [System.Windows.Automation.AndCondition]::new(
-            [System.Windows.Automation.PropertyCondition]::new($AE::IsOffscreenProperty, $false),
-            [System.Windows.Automation.Automation]::ControlViewCondition)
+        $condition = Get-NimbusTreeCondition
         $scope = $cache.Activate()
         try { $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) }
         finally { $scope.Dispose() }
