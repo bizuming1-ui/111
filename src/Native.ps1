@@ -124,8 +124,27 @@ namespace Nimbus
         public static int DiffCount(byte[] a, byte[] b, int threshold)
         {
             if (a == null || b == null || a.Length != b.Length) return int.MaxValue;
-            int count = 0;
-            for (int i = 0; i < a.Length; i++) if (Math.Abs(a[i] - b[i]) > threshold) count++;
+            int count = 0, i = 0;
+            int width = System.Numerics.Vector<byte>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && threshold >= 0 && threshold < 255)
+            {
+                var limit = new System.Numerics.Vector<byte>((byte)threshold);
+                var one = System.Numerics.Vector<byte>.One;
+                while (i <= a.Length - width)
+                {
+                    // 每个字节通道最多累加 255 次再汇总，避免溢出
+                    var lanes = System.Numerics.Vector<byte>.Zero;
+                    for (int round = 0; round < 255 && i <= a.Length - width; round++, i += width)
+                    {
+                        var x = new System.Numerics.Vector<byte>(a, i);
+                        var y = new System.Numerics.Vector<byte>(b, i);
+                        var diff = System.Numerics.Vector.Max(x, y) - System.Numerics.Vector.Min(x, y);
+                        lanes += System.Numerics.Vector.GreaterThan(diff, limit) & one;
+                    }
+                    for (int k = 0; k < width; k++) count += lanes[k];
+                }
+            }
+            for (; i < a.Length; i++) if (Math.Abs(a[i] - b[i]) > threshold) count++;
             return count;
         }
 
