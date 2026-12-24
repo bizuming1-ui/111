@@ -20,12 +20,12 @@ function New-NimbusState {
     return [hashtable]::Synchronized(@{
             Events   = [System.Collections.ArrayList]::new()
             Messages = [System.Collections.ArrayList]::new()
-            Signature = ''
             Running  = $false
             Stop     = $false
             Pending  = $null
             Reply    = $null
             Quit     = $false
+            Live     = New-NimbusLive
         })
 }
 
@@ -56,18 +56,26 @@ function Get-NimbusWorkerRunspace([string]$Root) {
 
 $script:WorkerLoader = {
     param($Root)
-    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'DeepSeek', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
+    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'Qwen', 'Live', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
 }
 
-# 启动服务时在后台预热：加载脚本、无障碍组件，并提前完成与接口的 TLS 握手
-function Start-NimbusWarmup([string]$Root) {
+# 启动服务时在后台预热：加载脚本、无障碍组件，并提前建立实时会话
+function Start-NimbusWarmup([string]$Root, [hashtable]$State) {
     $worker = [powershell]::Create()
     $worker.Runspace = Get-NimbusWorkerRunspace $Root
     [void]$worker.AddScript({
-            param($Root, $Loader)
+            param($Root, $Loader, $State)
             . ([scriptblock]::Create($Loader)) $Root
-            try { Initialize-NimbusDesktop; Start-NimbusPrewarm (Get-NimbusConfig) } catch {}
-        }.ToString()).AddArgument($Root).AddArgument($script:WorkerLoader.ToString())
+            try {
+                Initialize-NimbusDesktop
+                $config = Get-NimbusConfig
+                if ($config.apiKey) {
+                    $session = Open-NimbusRealtime -Config $config -Instructions '等待任务。' -Tools (Get-NimbusToolSchema) -ShouldStop { $State.Stop -or $State.Running }
+                    if ($State.Running -or $State.Live.Session) { Close-NimbusRealtime $session } else { $State.Live.Session = $session }
+                }
+            }
+            catch {}
+        }.ToString()).AddArgument($Root).AddArgument($script:WorkerLoader.ToString()).AddArgument($State)
     $script:Worker = $worker
     $script:WorkerHandle = $worker.BeginInvoke()
 }
@@ -141,6 +149,20 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
             Send-NimbusJson $context @{ events = $slice; running = $running }
         }
+        'GET /api/live' {
+            # 有人在看时画面线程才截屏；since 相同则不重复传图
+            $live = $State.Live
+            $live.ViewedAt = [DateTime]::UtcNow
+            $frame = $live.Latest
+            $data = @{ seq = 0; streaming = [bool]($live.Active -and -not $live.Paused); frames = $(if ($live.Session) { $live.Session.Frames } else { 0 }) }
+            if ($frame) {
+                $data.seq = $frame.seq
+                $data.change = $frame.change
+                $data.ageMs = [int]([DateTime]::UtcNow - $frame.at).TotalMilliseconds
+                if ($frame.seq -ne [int]$req.QueryString['since']) { $data.image = $(if ($req.QueryString['full'] -eq '1') { $frame.full } else { $frame.thumb }) }
+            }
+            Send-NimbusJson $context $data
+        }
         'GET /api/config' {
             $c = Get-NimbusConfig
             $c.hasKey = [bool]$c.apiKey
@@ -179,7 +201,9 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             if ($State.Running) { Send-NimbusJson $context @{ error = '已有任务在执行' } 409; return }
             $config = Get-NimbusConfig
             $config.root = $Root
-            if (-not $config.apiKey) { Send-NimbusJson $context @{ error = '请先在设置中填写 DeepSeek API Key' } 400; return }
+            if (-not $config.apiKey) { Send-NimbusJson $context @{ error = '请先在设置中填写 DashScope API Key' } 400; return }
+            try { [void](Get-NimbusRealtimeUri $config) }
+            catch { Send-NimbusJson $context @{ error = "$($_.Exception.Message)（请在 API Key 设置页填写）" } 400; return }
             $script:Worker = Start-NimbusTask $task $State $config $Root
             Send-NimbusJson $context @{ ok = $true }
         }
@@ -194,6 +218,8 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
             $State.Messages.Clear()
             $State.Events.Clear()
+            Close-NimbusRealtime $State.Live.Session
+            $State.Live.Session = $null
             Send-NimbusJson $context @{ ok = $true }
         }
         'POST /api/window' {
@@ -214,7 +240,8 @@ function Start-NimbusServer {
     try { [void][Nimbus.Native]::timeBeginPeriod(1) } catch {}
     $state = New-NimbusState
     $lastSeen = [DateTime]::UtcNow
-    try { Start-NimbusWarmup $Root } catch {}
+    try { Start-NimbusWarmup $Root $state } catch {}
+    try { Start-NimbusLiveFeed $state.Live $Root } catch {}
     $pending = $null
 
     try {
@@ -235,7 +262,9 @@ function Start-NimbusServer {
     }
     finally {
         $state.Stop = $true
+        $state.Live.Quit = $true
         Start-Sleep -Milliseconds 300
+        Close-NimbusRealtime $state.Live.Session
         $listener.Stop()
         $listener.Close()
         if ($Browser -and -not $Browser.HasExited) { try { [void]$Browser.CloseMainWindow() } catch {} }
