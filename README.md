@@ -8,13 +8,22 @@
 irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 ```
 
-同一条指令即可更新到最新版本。安装位置 `%LOCALAPPDATA%\Nimbus\app`，并创建桌面快捷方式。首次打开时在设置中填入 [DeepSeek API Key](https://platform.deepseek.com/api_keys)。
+同一条指令即可更新到最新版本。刚提交到 GitHub 后如需绕过缓存，用：
+
+```powershell
+irm "https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1?t=$(Get-Random)" | iex
+```
+
+安装位置 `%LOCALAPPDATA%\Nimbus\app`，并创建桌面快捷方式。首次打开时在设置中填入 [DeepSeek API Key](https://platform.deepseek.com/api_keys)。
 
 需要：Windows 10/11、PowerShell 7（`winget install Microsoft.PowerShell`）、Edge 或 Chrome。无需 Node / Python。
 
 ## 能力
 
 - **双重感知**：UI Automation 无障碍树（按元素编号精准点击）+ 屏幕截图（视觉）
+- **本地直达**：整句就是一个确定动作时（如“打开记事本”“按 ctrl+s”“显示桌面”“向下滚动”）不经模型直接在本地执行（按键、滚动通常百毫秒内；打开应用还取决于窗口出现速度）；确认策略照常生效，设置里可关闭
+- **并行竞速**：同一请求最多 4 路对冲，首个出字者胜出、其余取消，只执行胜者的动作；支持多个 API Key 轮换与故障切换（DeepSeek 并发按账户计算，多 Key 不提高并发上限；竞速会多消耗 token）
+- **常驻预热**：工作运行空间与 HTTPS 连接跨任务复用
 - **流式执行**：思考、回复、动作实时显示；一次回复批量执行多个动作，减少往返
 - **工具**：点击、输入（含中文）、快捷键、滚动、拖拽、启动应用、窗口切换、PowerShell、向你提问
 - **流式抢跑**：某个动作的参数一传完就执行，不等整段回复结束（需要确认的动作仍会停下来等你；设置里可关闭）
