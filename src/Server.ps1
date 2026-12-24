@@ -232,7 +232,7 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
 }
 
 function Start-NimbusServer {
-    param([string]$Root, [int]$Port, [string]$Token, $Browser)
+    param([string]$Root, [int]$Port, [string]$Token, $Browser, [scriptblock]$OnReady)
 
     $listener = [System.Net.HttpListener]::new()
     $listener.Prefixes.Add("http://localhost:$Port/")
@@ -245,9 +245,17 @@ function Start-NimbusServer {
     $pending = $null
 
     try {
+        if ($OnReady) { & $OnReady }
         while (-not $state.Quit) {
             if (-not $pending) { $pending = $listener.GetContextAsync() }
-            if ($pending.Wait(200)) {
+            $arrived = $false
+            # 单个连接异常（客户端中途断开）不能让整个服务退出
+            try { $arrived = $pending.Wait(200) }
+            catch {
+                if (-not $listener.IsListening) { throw }
+                $pending = $null
+            }
+            if ($arrived) {
                 $context = $pending.Result
                 $pending = $null
                 $lastSeen = [DateTime]::UtcNow
