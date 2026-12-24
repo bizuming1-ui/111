@@ -51,14 +51,14 @@ function ConvertTo-JpegBase64($bitmap, [int]$quality) {
     return $result
 }
 
-# 实时接口限制：JPEG、最高 1080p、Base64 后不超过 256 KB。先降质量，仍超限再缩小（坐标是归一化的，不受影响）
+# 控制上传体积（每步都要发一张）：Base64 超过约 1 MB 时先降质量，仍超限再缩小（坐标是归一化的，不受影响）
 function ConvertTo-NimbusModelJpeg($bitmap) {
     $quality = 82
     $current = $bitmap
     try {
         while ($true) {
             $data = ConvertTo-JpegBase64 $current $quality
-            if ($data.Length -le 250000 -or $current.Width -le 640) { return $data }
+            if ($data.Length -le 1000000 -or $current.Width -le 640) { return $data }
             if ($quality -gt 50) { $quality -= 12; continue }
             $smaller = Resize-NimbusBitmap $current ([int]($current.Width * 0.85))
             if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() }
@@ -68,7 +68,7 @@ function ConvertTo-NimbusModelJpeg($bitmap) {
     finally { if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() } }
 }
 
-function Get-NimbusScreenshot([int]$maxWidth = 1600) {
+function Get-NimbusScreenshot([int]$maxWidth = 1600, [int]$maxHeight = 1080) {
     $b = Get-NimbusBounds
     $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -83,8 +83,8 @@ function Get-NimbusScreenshot([int]$maxWidth = 1600) {
     }
     finally { $g.Dispose() }
 
-    # 宽不超过 maxWidth 且高不超过 1080；缩略图从缩小后的图生成，少处理一遍原始像素
-    $width = [int][Math]::Min($maxWidth, [Math]::Floor($bmp.Width * [Math]::Min(1.0, 1080 / $bmp.Height)))
+    # 宽不超过 maxWidth 且高不超过 maxHeight；缩略图从缩小后的图生成，少处理一遍原始像素
+    $width = [int][Math]::Min($maxWidth, [Math]::Floor($bmp.Width * [Math]::Min(1.0, $maxHeight / $bmp.Height)))
     $full = if ($bmp.Width -gt $width) { Resize-NimbusBitmap $bmp $width } else { $bmp }
     $thumb = Resize-NimbusBitmap $full 560
     $shot = @{ Full = (ConvertTo-NimbusModelJpeg $full); Thumb = (ConvertTo-JpegBase64 $thumb 62) }
@@ -109,7 +109,7 @@ function Resize-NimbusBitmap($source, [int]$maxWidth) {
 $script:ShotRunspace = $null
 
 # 在独立运行空间里开始截图。任何失败都返回 $null，由 Receive 改为原来的同步截图
-function Start-NimbusScreenshot([int]$maxWidth = 1600) {
+function Start-NimbusScreenshot([int]$maxWidth = 1600, [int]$maxHeight = 1080) {
     try {
         if (-not $script:ShotRunspace -or $script:ShotRunspace.RunspaceStateInfo.State -ne 'Opened') {
             $runspace = [runspacefactory]::CreateRunspace()
@@ -126,8 +126,8 @@ function Start-NimbusScreenshot([int]$maxWidth = 1600) {
         }
         $shell = [powershell]::Create()
         $shell.Runspace = $script:ShotRunspace
-        [void]$shell.AddScript('param($w) $ErrorActionPreference = "Stop"; Get-NimbusScreenshot $w').AddArgument($maxWidth)
-        return @{ Shell = $shell; Handle = $shell.BeginInvoke(); Width = $maxWidth }
+        [void]$shell.AddScript('param($w, $h) $ErrorActionPreference = "Stop"; Get-NimbusScreenshot $w $h').AddArgument($maxWidth).AddArgument($maxHeight)
+        return @{ Shell = $shell; Handle = $shell.BeginInvoke(); Width = $maxWidth; Height = $maxHeight }
     }
     catch { return $null }
 }
@@ -141,7 +141,8 @@ function Receive-NimbusScreenshot($pending) {
         catch {}
         finally { $pending.Shell.Dispose() }
     }
-    return Get-NimbusScreenshot $(if ($pending) { $pending.Width } else { 1600 })
+    if ($pending) { return Get-NimbusScreenshot $pending.Width $pending.Height }
+    return Get-NimbusScreenshot
 }
 
 # 按原始分辨率截取局部区域（0-1000 坐标），用于看清小图标和小字
