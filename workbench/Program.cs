@@ -129,8 +129,7 @@ namespace Nimbus.Workbench
             var pump = Task.Run(async () =>
             {
                 if (replay.Length > 0) await ws.SendAsync(new ArraySegment<byte>(replay), WebSocketMessageType.Binary, true, cts.Token);
-                await foreach (var chunk in sink.Reader.ReadAllAsync(cts.Token))
-                    await ws.SendAsync(new ArraySegment<byte>(chunk), WebSocketMessageType.Binary, true, cts.Token);
+                await PtySession.Forward(sink.Reader, data => ws.SendAsync(data, WebSocketMessageType.Binary, true, cts.Token), cts.Token);
                 await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "detached", cts.Token);
             });
             try
