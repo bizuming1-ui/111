@@ -20,6 +20,7 @@ function New-NimbusState {
     return [hashtable]::Synchronized(@{
             Events   = [System.Collections.ArrayList]::new()
             Messages = [System.Collections.ArrayList]::new()
+            Signature = ''
             Running  = $false
             Stop     = $false
             Pending  = $null
@@ -54,7 +55,7 @@ function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, 
             param($Root, $Task, $State, $Config)
             $ErrorActionPreference = 'Stop'
             try {
-                foreach ($file in 'Native', 'Desktop', 'Tools', 'DeepSeek', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
+                foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'DeepSeek', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
                 Initialize-NimbusDesktop
                 Invoke-NimbusAgent -Task $Task -State $State -Config $Config
             }
@@ -117,12 +118,32 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             Save-NimbusConfig $body
             Send-NimbusJson $context @{ ok = $true }
         }
+        'GET /api/library' { Send-NimbusJson $context (Get-NimbusLibrary (Get-NimbusConfig) $Root) }
+        'POST /api/library/install' {
+            $kind = "$($body.kind)"
+            $content = if ($body.catalog) {
+                $name = "$($body.catalog)"
+                if ($name -cnotmatch '^[a-z0-9-]+$') { throw '名称不合法' }
+                Get-Content -LiteralPath (Join-Path $Root "catalog/${kind}s/$name/$(Get-NimbusItemFileName $kind)") -Raw -Encoding utf8
+            }
+            elseif ($body.url) { Get-NimbusRemoteItem "$($body.url)" $kind }
+            else { "$($body.content)" }
+            # preview：只返回内容给用户审阅，确认后再安装
+            if ($body.preview) { Send-NimbusJson $context @{ content = $content }; return }
+            Send-NimbusJson $context @{ ok = $true; name = (Install-NimbusItem $kind $content $Root) }
+        }
+        'POST /api/library/remove' {
+            if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
+            Remove-NimbusItem "$($body.kind)" "$($body.name)"
+            Send-NimbusJson $context @{ ok = $true }
+        }
         'GET /api/history' { Send-NimbusJson $context @{ items = @(Get-NimbusHistory) } }
         'POST /api/task' {
             $task = "$($body.task)".Trim()
             if (-not $task) { Send-NimbusJson $context @{ error = '任务为空' } 400; return }
             if ($State.Running) { Send-NimbusJson $context @{ error = '已有任务在执行' } 409; return }
             $config = Get-NimbusConfig
+            $config.root = $Root
             if (-not $config.apiKey) { Send-NimbusJson $context @{ error = '请先在设置中填写 DeepSeek API Key' } 400; return }
             $script:Worker = Start-NimbusTask $task $State $config $Root
             Send-NimbusJson $context @{ ok = $true }
@@ -155,6 +176,7 @@ function Start-NimbusServer {
     $listener = [System.Net.HttpListener]::new()
     $listener.Prefixes.Add("http://localhost:$Port/")
     $listener.Start()
+    try { [void][Nimbus.Native]::timeBeginPeriod(1) } catch {}
     $state = New-NimbusState
     $lastSeen = [DateTime]::UtcNow
     $pending = $null
