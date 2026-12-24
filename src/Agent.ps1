@@ -339,6 +339,8 @@ function Invoke-NimbusAgent {
         }
 
         Add-NimbusEvent $State 'status' @{ text = '正在观察屏幕' }
+        # 观察屏幕的同时完成握手：空闲超过 5 分钟后连接池里的连接已回收
+        try { [Nimbus.ChatLane]::Warm("$(Get-NimbusModelBase $Config)/models", "$($Config.apiKey)") } catch {}
         if ($Config.hud -eq 'mini') { Set-NimbusWindowState 'mini' }
         elseif ($Config.hud -eq 'minimize') { Set-NimbusWindowState 'minimize' }
         Set-NimbusTargetFocus
