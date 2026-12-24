@@ -131,7 +131,9 @@ function Open-NimbusStream {
                 $lane = $alive[$i]
                 if ($lane.task.IsFaulted -or $lane.task.IsCanceled) {
                     $lane.dead = $true
-                    $failure = @{ status = 0; detail = "$($lane.task.Exception.GetBaseException().Message)"; key = $lane.key }
+                    # 超时导致的取消没有 Exception 对象
+                    $detail = if ($lane.task.Exception) { "$($lane.task.Exception.GetBaseException().Message)" } else { '请求超时' }
+                    $failure = @{ status = 0; detail = $detail; key = $lane.key }
                 }
                 elseif (-not $lane.response) {
                     $lane.response = $lane.task.Result
