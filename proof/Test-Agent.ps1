@@ -139,6 +139,17 @@ try {
     Assert '原地打转触发 Guard 提示' ((ConvertTo-Json $last.messages[-1] -Depth 6) -match '【提示】')
     Assert '卡住后思考强度升一档' ($last.reasoning_effort -eq 'high' -and $stuck.requests[0].reasoning_effort -eq 'low')
 
+    # ── run_powershell：后台子进程、海量输出、错误文本 ──
+    $script:ShouldStop = $null
+    $held = '$i = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path, ''-NoProfile -Command Start-Sleep 8''); $i.UseShellExecute = $false; [void][Diagnostics.Process]::Start($i); ''hi'''
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $output = Invoke-NimbusShell $held 30
+    Assert "后台子进程不阻塞命令返回（$($timer.ElapsedMilliseconds) ms）" ($output -ceq 'hi' -and $timer.ElapsedMilliseconds -lt 6000)
+    $output = Invoke-NimbusShell '$s = ''x'' * 1000; foreach ($i in 1..20000) { $s }'
+    Assert '海量输出只保留前 8000 字' ($output.Length -lt 8100 -and $output.EndsWith('…(输出已截断)'))
+    $output = Invoke-NimbusShell 'Write-Error boom; exit 3'
+    Assert '错误以纯文本返回（不是 CLIXML）' ($output -match '退出码 3' -and $output -match 'boom' -and $output -notmatch 'CLIXML')
+
     # ── 配置迁移与安全 ──
     $file = Join-Path $env:NIMBUS_HOME 'config.json'
     $secret = ConvertFrom-SecureString (ConvertTo-SecureString 'sk-old' -AsPlainText -Force)
