@@ -69,6 +69,66 @@ namespace Nimbus
         [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int index, int value);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
 
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+        [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
+
+        // 整串文字一次提交给系统：比逐字符调用快得多，且中间不会被其他输入插入
+        public static bool TypeText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return true;
+            INPUT[] batch = new INPUT[text.Length * 2];
+            for (int n = 0; n < text.Length; n++)
+            {
+                batch[n * 2].type = 1;
+                batch[n * 2].U.ki.wScan = text[n];
+                batch[n * 2].U.ki.dwFlags = 4;
+                batch[n * 2 + 1] = batch[n * 2];
+                batch[n * 2 + 1].U.ki.dwFlags = 6;
+            }
+            return SendInput((uint)batch.Length, batch, Marshal.SizeOf(typeof(INPUT))) == batch.Length;
+        }
+
+        // 绝对坐标移动事件（覆盖整个虚拟桌面），拖拽时应用能收到连续的移动消息
+        public static void MoveAbsolute(int x, int y)
+        {
+            int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+            INPUT i = new INPUT();
+            i.type = 0;
+            i.U.mi.dx = (int)Math.Round((x - vx) * 65535.0 / Math.Max(1, vw - 1));
+            i.U.mi.dy = (int)Math.Round((y - vy) * 65535.0 / Math.Max(1, vh - 1));
+            i.U.mi.dwFlags = 0x0001 | 0x8000 | 0x4000;
+            Send(i);
+        }
+
+        // 按真实时间插值的最小急动度轨迹：掉帧也不会拖长总时长
+        public static void Glide(int x, int y, int durationMs, bool dragging)
+        {
+            POINT from;
+            GetCursorPos(out from);
+            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+            while (durationMs > 0)
+            {
+                double t = Math.Min(1.0, watch.Elapsed.TotalMilliseconds / durationMs);
+                if (t >= 1.0) break;
+                double e = t * t * t * (t * (t * 6 - 15) + 10);
+                int cx = (int)Math.Round(from.X + (x - from.X) * e);
+                int cy = (int)Math.Round(from.Y + (y - from.Y) * e);
+                if (dragging) MoveAbsolute(cx, cy); else SetCursorPos(cx, cy);
+                System.Threading.Thread.Sleep(7);
+            }
+            if (dragging) MoveAbsolute(x, y);
+            SetCursorPos(x, y);
+        }
+
+        // 两帧缩略图中明显变化的字节数，用于判断界面是否已经稳定
+        public static int DiffCount(byte[] a, byte[] b, int threshold)
+        {
+            if (a == null || b == null || a.Length != b.Length) return int.MaxValue;
+            int count = 0;
+            for (int i = 0; i < a.Length; i++) if (Math.Abs(a[i] - b[i]) > threshold) count++;
+            return count;
+        }
+
         static void Send(INPUT input)
         {
             SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT)));
