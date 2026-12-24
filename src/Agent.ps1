@@ -191,6 +191,41 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
     $Turn.calls[$call.id] = $call
 }
 
+# ── 本地直达：整句就是一个确定动作时不经模型，毫秒级执行 ──
+$script:NimbusInstantApps = @{
+    '记事本' = 'notepad'; 'notepad' = 'notepad'; '计算器' = 'calc'; 'calc' = 'calc'
+    '画图' = 'mspaint'; 'mspaint' = 'mspaint'; '资源管理器' = 'explorer'; '文件资源管理器' = 'explorer'
+    '任务管理器' = 'taskmgr'; '设置' = 'ms-settings:'; 'windows设置' = 'ms-settings:'
+    'edge' = 'msedge'; 'edge浏览器' = 'msedge'
+}
+
+# 只做整句匹配；任何多余内容（如“打开记事本，写一首诗”）都交给模型。返回工具调用或 $null
+function Resolve-NimbusInstant([string]$task) {
+    $text = $task.Trim().TrimEnd([char[]]'。.!！ ')
+    $name = ''; $toolArgs = $null
+    if ($text -match '^(?:请|帮我)?\s*(?:打开|启动|open\s)\s*(.+)$') {
+        $target = $Matches[1].Trim()
+        $key = ($target -replace '\s+', '').ToLower()
+        if ($script:NimbusInstantApps.ContainsKey($key)) { $name = 'open_app'; $toolArgs = @{ target = $script:NimbusInstantApps[$key] } }
+        elseif ($target -cmatch '^https?://[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+$') { $name = 'open_app'; $toolArgs = @{ target = $target } }
+    }
+    elseif ($text -match '^(?:按下|按|press\s)\s*([a-z0-9]+(?:\s*\+\s*[a-z0-9]+)*)$') {
+        $combo = $Matches[1] -replace '\s', ''
+        try { [void](ConvertTo-NimbusKeyCodes $combo) } catch { return $null }
+        $name = 'press_keys'; $toolArgs = @{ keys = @($combo) }
+        if ($combo -match '(?i)alt\+f4|(^|\+)del(ete)?$') { $toolArgs.sensitive = $true }
+    }
+    elseif ($text -match '^(?:显示桌面|最小化所有窗口)$') { $name = 'press_keys'; $toolArgs = @{ keys = @('win+d') } }
+    elseif ($text -match '^(?:向|往)?(上|下)(?:滚动|翻页|滚)$') {
+        $name = 'scroll'; $toolArgs = @{ direction = $(if ($Matches[1] -eq '上') { 'up' } else { 'down' }) }
+    }
+    if (-not $name) { return $null }
+    return @{
+        id       = "call_local_$([Guid]::NewGuid().ToString('N'))"; type = 'function'
+        function = @{ name = $name; arguments = (ConvertTo-Json -InputObject $toolArgs -Compress) }
+    }
+}
+
 function Invoke-NimbusAgent {
     param([string]$Task, [hashtable]$State, [hashtable]$Config)
 
@@ -199,6 +234,7 @@ function Invoke-NimbusAgent {
     $success = $false
     $tokens = 0
     $messages = $State.Messages
+    $restoreWindow = $true
 
     $shouldStop = {
         if (([Nimbus.Native]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0) { $State.Stop = $true }
@@ -226,6 +262,34 @@ function Invoke-NimbusAgent {
         if ($messages.Count -eq 0) { [void]$messages.Add(@{ role = 'system'; content = (Get-NimbusSystemPrompt $Config) }) }
         elseif ($State.Signature -cne $signature) { $messages[0] = @{ role = 'system'; content = (Get-NimbusSystemPrompt $Config) } }
         $State.Signature = $signature
+
+        $note = ''
+        $local = if ($Config.instant) { Resolve-NimbusInstant $Task }
+        if ($local -and (-not $allowedTools -or $local.function.name -in $allowedTools)) {
+            $firstEvent = $State.Events.Count
+            $script:LastCursor = $null
+            $script:TargetHandle = 0
+            $turn = @{ results = [ordered]@{}; calls = @{}; skipReason = $null; needObserve = $false; acted = $false; done = $false; summary = ''; success = $false; deferred = $false; allowedTools = $allowedTools }
+            $ms = [System.Diagnostics.Stopwatch]::StartNew()
+            # 单步指令没有后续动作要等，用最短间隔执行；确认策略等其余设置不变
+            $direct = $Config.Clone()
+            $direct.speed = 'turbo'
+            Invoke-NimbusCall $local $turn $State $direct $shouldStop
+            $elapsed = [int]$ms.ElapsedMilliseconds
+            $result = "$($turn.results[$local.id])"
+            # 没弹过确认框就不动 Nimbus 窗口，避免把焦点从刚打开的应用抢回来
+            $restoreWindow = [bool]@($State.Events | Select-Object -Skip $firstEvent | Where-Object { $_.type -eq 'confirm' }).Count
+            if (-not $result.StartsWith('执行失败')) {
+                $success = -not $result.StartsWith('未执行')
+                $summary = if ($success) { "本地直达：$result" } else { $result }
+                [void]$messages.Add(@{ role = 'user'; content = "任务: $Task" })
+                [void]$messages.Add(@{ role = 'assistant'; content = $summary; reasoning_content = '' })
+                Add-NimbusEvent $State 'done' @{ summary = $summary; success = $success; seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1); ms = $elapsed; tokens = 0 }
+                return
+            }
+            $restoreWindow = $true
+            $note = "`n（本地直达尝试失败：$result。请换一种方法完成。）"
+        }
         Start-NimbusPrewarm $Config
 
         Add-NimbusEvent $State 'status' @{ text = '正在观察屏幕' }
@@ -235,7 +299,7 @@ function Invoke-NimbusAgent {
         Start-Sleep -Milliseconds $(if ($Config.speed -in 'fast', 'turbo') { 200 } else { 350 })
         $script:LastCursor = $null
 
-        $first = @(@{ type = 'text'; text = "任务: $Task" }) + (Get-NimbusObservation $State $Config)
+        $first = @(@{ type = 'text'; text = "任务: $Task$note" }) + (Get-NimbusObservation $State $Config)
         [void]$messages.Add(@{ role = 'user'; content = $first; observed = $true })
 
         $onToolCall = {
@@ -266,7 +330,7 @@ function Invoke-NimbusAgent {
             }
             if ($reply.usage) {
                 $tokens += [int]$reply.usage.total_tokens
-                Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds }
+                Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes }
             }
 
             $assistant = @{ role = 'assistant'; content = $reply.content }
@@ -317,7 +381,7 @@ function Invoke-NimbusAgent {
         }
     }
     finally {
-        if ($Config.hud -ne 'keep') { try { Set-NimbusWindowState 'restore' } catch {} }
+        if ($Config.hud -ne 'keep' -and $restoreWindow) { try { Set-NimbusWindowState 'restore' } catch {} }
         try { Save-NimbusHistory $Task $summary $success } catch {}
         $State.Running = $false
     }
