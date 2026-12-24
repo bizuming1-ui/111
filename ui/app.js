@@ -192,10 +192,13 @@
       box.querySelector('.actions').textContent = (e.approved ? '已允许' : '已拒绝') + (e.text ? '：' + e.text : '');
       setStatus('继续执行', 'busy');
     },
-    usage(e) { $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens`; },
+    usage(e) {
+      const speed = e.ttft ? ` · 首字 ${e.ttft} ms${e.lanes > 1 ? `（${e.lanes} 路竞速）` : ''}` : '';
+      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}`;
+    },
     done(e) {
       endStream();
-      append(result(e.success ? '' : 'bad', e.summary, `用时 ${e.seconds} 秒 · ${Number(e.tokens).toLocaleString()} tokens`));
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `本地执行 ${e.ms} ms · 0 tokens` : `用时 ${e.seconds} 秒 · ${Number(e.tokens).toLocaleString()} tokens`));
       loadHistory();
     },
     error(e) { endStream(); append(result('error', e.text)); },
@@ -262,8 +265,12 @@
     for (const name of ['model', 'baseUrl', 'approval', 'speed', 'hud', 'maxSteps']) form.elements[name].value = config[name];
     form.elements.vision.checked = config.vision;
     form.elements.eager.checked = config.eager !== false;
+    form.elements.instant.checked = config.instant !== false;
+    form.elements.race.value = config.race || 1;
+    form.elements.hedgeMs.value = config.hedgeMs ?? 800;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
       : config.keySource === 'env' ? '✓ 来自环境变量 DEEPSEEK_API_KEY' : '使用 Windows DPAPI 加密保存在本机';
+    if (config.keyCount > 1) $('#keyState').textContent += ` · 共 ${config.keyCount} 个 Key`;
   }
 
   const openSettings = () => { $('#sheet').hidden = false; };
@@ -402,8 +409,10 @@
       await api('/api/config', {
         apiKey: f.apiKey.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
+        extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
       });
       f.apiKey.value = '';
+      f.extraKeys.value = '';
       closeSettings();
       await loadConfig();
       toast('设置已保存');
