@@ -12,6 +12,7 @@ function Get-NimbusConfig {
         apiKey = ''; baseUrl = 'https://api.deepseek.com'; model = 'deepseek-flash'
         effort = 'high'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
         agent = 'general'; eager = $true; disabledSkills = @()
+        race = 1; hedgeMs = 800; instant = $true
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -21,6 +22,11 @@ function Get-NimbusConfig {
         foreach ($name in @($config.Keys)) {
             if ($name -ne 'apiKey' -and $null -ne $saved.$name) { $config[$name] = $saved.$name }
         }
+        $extra = @(foreach ($item in @($saved.extraSecrets)) {
+                if (-not $item) { continue }
+                try { [System.Net.NetworkCredential]::new('', (ConvertTo-SecureString $item)).Password } catch {}
+            })
+        $config.extraKeys = $extra
         if ($saved.secret) {
             try {
                 $secure = ConvertTo-SecureString $saved.secret
@@ -51,6 +57,9 @@ function Save-NimbusConfig($incoming) {
     }
     foreach ($name in $allowed.Keys) { if ($incoming.$name -in $allowed[$name]) { $saved[$name] = $incoming.$name } }
     if ($null -ne $incoming.eager) { $saved.eager = [bool]$incoming.eager }
+    if ($null -ne $incoming.instant) { $saved.instant = [bool]$incoming.instant }
+    if ($null -ne $incoming.race -and [int]$incoming.race -in 1, 2, 3, 4) { $saved.race = [int]$incoming.race }
+    if ($null -ne $incoming.hedgeMs -and [int]$incoming.hedgeMs -in 0, 300, 800, 2000) { $saved.hedgeMs = [int]$incoming.hedgeMs }
     if ($incoming.agent -and "$($incoming.agent)" -cmatch '^[a-z0-9-]{1,64}$') { $saved.agent = "$($incoming.agent)" }
     if ($null -ne $incoming.disabledSkills) { $saved.disabledSkills = @($incoming.disabledSkills | ForEach-Object { "$_" }) }
     if ($incoming.model) { $saved.model = "$($incoming.model)".Trim() }
@@ -60,6 +69,7 @@ function Save-NimbusConfig($incoming) {
         # 更换接口地址时必须重新输入 Key，避免 Key 被发往别处
         $current = if ($saved.baseUrl) { $saved.baseUrl } else { 'https://api.deepseek.com' }
         if ($url -ne $current -and -not $incoming.apiKey) { $saved.Remove('secret') }
+        if ($url -ne $current) { $saved.Remove('extraSecrets') }
         $saved.baseUrl = $url
     }
     if ($null -ne $incoming.vision) { $saved.vision = [bool]$incoming.vision }
@@ -67,6 +77,13 @@ function Save-NimbusConfig($incoming) {
     if ($incoming.apiKey) {
         $secure = ConvertTo-SecureString "$($incoming.apiKey)".Trim() -AsPlainText -Force
         $saved.secret = ConvertFrom-SecureString $secure
+    }
+    # 备用 Key：每行一个；留空保持不变，填 - 清空
+    $extraText = "$($incoming.extraKeys)".Trim()
+    if ($extraText -eq '-') { $saved.Remove('extraSecrets') }
+    elseif ($extraText) {
+        $saved.extraSecrets = @($extraText -split '[\s,;]+' | Where-Object { $_ } | Select-Object -Unique -First 8 |
+                ForEach-Object { ConvertFrom-SecureString (ConvertTo-SecureString $_ -AsPlainText -Force) })
     }
     $saved | ConvertTo-Json | Set-Content -Path $file -Encoding utf8
 }
