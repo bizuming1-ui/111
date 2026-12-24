@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Channels;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace Nimbus.Workbench
@@ -96,6 +97,18 @@ namespace Nimbus.Workbench
                 var replay = new MemoryStream();
                 foreach (var chunk in _ring) replay.Write(chunk, 0, chunk.Length);
                 return (replay.ToArray(), _sink);
+            }
+        }
+
+        // Merge whatever is already queued into one message: adds no delay, sends far fewer frames under heavy output.
+        public static async Task Forward(ChannelReader<byte[]> reader, Func<ArraySegment<byte>, Task> send, CancellationToken ct)
+        {
+            var batch = new MemoryStream();
+            while (await reader.WaitToReadAsync(ct))
+            {
+                batch.SetLength(0);
+                while (batch.Length < 65536 && reader.TryRead(out var chunk)) batch.Write(chunk, 0, chunk.Length);
+                if (batch.Length > 0) await send(new ArraySegment<byte>(batch.GetBuffer(), 0, (int)batch.Length));
             }
         }
 
