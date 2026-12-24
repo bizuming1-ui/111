@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Nimbus Workbench</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
+<style>
+body{margin:0;height:100vh;display:grid;grid-template-rows:auto minmax(0,3fr) minmax(0,2fr);background:#141519;color:#eee;font:13px "Segoe UI",sans-serif}
+header{display:flex;gap:8px;padding:8px;align-items:center}
+#view{justify-self:center;max-width:100%;max-height:100%;cursor:crosshair}
+#term{padding:6px;overflow:hidden}
+</style>
+</head>
+<body>
+<header>
+  <b>Nimbus Workbench</b>
+  <select id="kind"><option value="circle">圈选</option><option value="rect">框选</option><option value="arrow">箭头</option><option value="number">编号</option><option value="text">文字</option></select>
+  <button id="clear">清除批注</button>
+  <span id="status">连接中</span>
+</header>
+<canvas id="view"></canvas>
+<div id="term"></div>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.js"></script>
+<script>
+'use strict';
+const token = new URLSearchParams(location.hash.slice(1)).get('t') || sessionStorage.getItem('wb') || '';
+sessionStorage.setItem('wb', token);
+history.replaceState(null, '', '/');
+const open = (path) => new WebSocket(`ws://${location.host}${path}`, 'nimbus.' + token);
+const $ = (id) => document.getElementById(id);
+
+const view = $('view');
+const ctx = view.getContext('2d');
+let decoding = false;
+function video() {
+  const ws = open('/ws/video');
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = async (e) => {
+    const type = new DataView(e.data).getUint8(8);
+    const payload = new Uint8Array(e.data, 9);
+    if (type === 2) { $('status').textContent = new TextDecoder().decode(payload); return; }
+    if (decoding) return;
+    decoding = true;
+    try {
+      const image = await createImageBitmap(new Blob([payload], { type: 'image/jpeg' }));
+      if (view.width !== image.width) { view.width = image.width; view.height = image.height; }
+      ctx.drawImage(image, 0, 0);
+      image.close();
+      $('status').textContent = '实时';
+    } finally { decoding = false; }
+  };
+  ws.onclose = () => { $('status').textContent = '画面断开，重连中'; setTimeout(video, 1000); };
+}
+video();
+
+let overlay;
+function annotate() {
+  overlay = open('/ws/overlay');
+  overlay.onclose = () => setTimeout(annotate, 1000);
+}
+annotate();
+const send = (m) => { if (overlay.readyState === 1) overlay.send(JSON.stringify(m)); };
+const point = (e) => {
+  const r = view.getBoundingClientRect();
+  return [(e.clientX - r.left) / r.width * 1000, (e.clientY - r.top) / r.height * 1000];
+};
+let start = null;
+let number = 0;
+view.onpointerdown = (e) => { start = point(e); view.setPointerCapture(e.pointerId); };
+view.onpointerup = (e) => {
+  if (!start) return;
+  const [x2, y2] = point(e);
+  const [x, y] = start;
+  const kind = $('kind').value;
+  let text = '';
+  if (kind === 'number') text = String(++number);
+  if (kind === 'text') text = prompt('文字内容') || '';
+  send({ kind, x, y, x2, y2, text, ttl: 5000 });
+  start = null;
+};
+$('clear').onclick = () => { number = 0; send({ kind: 'clear' }); };
+
+const term = new Terminal({ cursorBlink: true, fontFamily: 'Cascadia Code, Consolas, monospace' });
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.loadAddon(new WebLinksAddon.WebLinksAddon());
+term.open($('term'));
+let shell;
+const tx = (m) => { if (shell && shell.readyState === 1) shell.send(JSON.stringify(m)); };
+const resize = () => { fit.fit(); tx({ t: 'resize', cols: term.cols, rows: term.rows }); };
+function terminal() {
+  shell = open('/ws/term');
+  shell.binaryType = 'arraybuffer';
+  let opened = false;
+  shell.onopen = () => { opened = true; term.reset(); resize(); };
+  shell.onmessage = (e) => term.write(new Uint8Array(e.data));
+  shell.onclose = () => {
+    if (opened) setTimeout(terminal, 1000);
+    else term.writeln('终端未启用。需要时用 Start-Workbench.ps1 -Terminal 启动。');
+  };
+}
+term.onData((d) => tx({ t: 'in', d }));
+window.addEventListener('resize', resize);
+terminal();
+</script>
+</body>
+</html>
