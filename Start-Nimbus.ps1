@@ -2,25 +2,66 @@
 <#
   Nimbus 启动器：启动本地服务并弹出 App 窗口
   用法: pwsh -File .\Start-Nimbus.ps1
+  启动失败时会弹窗提示，详情写入 %LOCALAPPDATA%\Nimbus\launch.log
 #>
 param(
     [int]$Port = 0,
-    [switch]$NoWindow
+    [switch]$NoWindow,
+    # 安装脚本用：服务就绪时写入 ok，失败时写入 error
+    [string]$ReadyFile
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'DeepSeek', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
+$dataDir = Join-Path ($env:LOCALAPPDATA ?? [System.IO.Path]::GetTempPath()) 'Nimbus'
 
-function Show-NimbusError([string]$message) {
+function Write-NimbusLaunchStatus([string]$status) {
+    if ($ReadyFile) { try { Set-Content -LiteralPath $ReadyFile -Value $status -Encoding utf8 } catch {} }
+}
+
+function Show-NimbusError([string]$message, [string]$detail) {
     try {
-        Add-Type -AssemblyName System.Windows.Forms
-        [void][System.Windows.Forms.MessageBox]::Show($message, 'Nimbus', 'OK', 'Error')
+        [void](New-Item -ItemType Directory -Path $dataDir -Force)
+        Set-Content -LiteralPath (Join-Path $dataDir 'launch.log') -Value "$(Get-Date -Format s)`n$message`n$detail" -Encoding utf8
     }
-    catch { Write-Host $message -ForegroundColor Red }
+    catch {}
+    # 先回传状态：弹窗会一直阻塞到用户点掉
+    Write-NimbusLaunchStatus "error: $message"
+    if ($IsWindows -and -not $NoWindow) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [void][System.Windows.Forms.MessageBox]::Show($message, 'Nimbus', 'OK', 'Error')
+            return
+        }
+        catch {}
+    }
+    Write-Host $message -ForegroundColor Red
+}
+
+# 按固定位置与注册表查找 Edge / Chrome
+function Find-NimbusBrowser {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+    )
+    if ($IsWindows) {
+        foreach ($hive in 'HKCU:', 'HKLM:') {
+            foreach ($name in 'msedge.exe', 'chrome.exe') {
+                $candidates += (Get-ItemProperty -Path "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$name" -ErrorAction Ignore).'(default)'
+            }
+        }
+    }
+    return $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 }
 
 try {
+    # 模块加载放在 try 内：任何一个文件缺失或损坏都能让用户看到原因
+    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'Qwen', 'Live', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
+    if (-not ('Nimbus.Native' -as [type])) { throw 'src/Native.ps1 内容不正确（没有定义 Nimbus.Native），请重新安装' }
+
     if ($IsWindows) { Initialize-NimbusDesktop }
 
     if (-not $Port) {
@@ -36,28 +77,26 @@ try {
 
     $browser = $null
     if (-not $NoWindow) {
-        $candidates = @(
-            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
-            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
-            "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
-        )
-        $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $exe = Find-NimbusBrowser
         if ($exe) {
             $profileDir = Join-Path $env:LOCALAPPDATA 'Nimbus\browser'
-            # 浏览器工作目录不要落在安装目录内，否则更新时无法替换
-            $browser = Start-Process -FilePath $exe -WorkingDirectory $env:LOCALAPPDATA -PassThru -ArgumentList @(
-                "--app=$url", "--user-data-dir=`"$profileDir`"", '--window-size=1240,840',
-                '--no-first-run', '--no-default-browser-check', '--disable-background-mode', '--disable-background-timer-throttling', '--disable-renderer-backgrounding'
-            )
+            try {
+                # 浏览器工作目录不要落在安装目录内，否则更新时无法替换
+                $browser = Start-Process -FilePath $exe -WorkingDirectory $env:LOCALAPPDATA -PassThru -ArgumentList @(
+                    "--app=$url", "--user-data-dir=`"$profileDir`"", '--window-size=1240,840',
+                    '--no-first-run', '--no-default-browser-check', '--disable-background-mode', '--disable-background-timer-throttling', '--disable-renderer-backgrounding'
+                )
+            }
+            # Edge / Chrome 启动被拦截时退回默认浏览器
+            catch { Start-Process $url }
         }
         else { Start-Process $url }
     }
     else { Write-Host "Nimbus: $url" }
 
-    Start-NimbusServer -Root $root -Port $Port -Token $token -Browser $browser
+    Start-NimbusServer -Root $root -Port $Port -Token $token -Browser $browser -OnReady { Write-NimbusLaunchStatus 'ok' }
 }
 catch {
-    Show-NimbusError "Nimbus 启动失败: $($_.Exception.Message)"
+    Show-NimbusError "Nimbus 启动失败: $($_.Exception.Message)" "$($_.ScriptStackTrace)"
     exit 1
 }
