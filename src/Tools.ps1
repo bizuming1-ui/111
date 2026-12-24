@@ -56,7 +56,7 @@ function Get-NimbusToolSchema {
     )
 }
 
-$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|\.Delete\()'
+$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|(\.|::)Delete\()'
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
@@ -130,9 +130,16 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     $process = [System.Diagnostics.Process]::Start($info)
     $out = $process.StandardOutput.ReadToEndAsync()
     $err = $process.StandardError.ReadToEndAsync()
-    if (-not $process.WaitForExit($timeoutSeconds * 1000)) {
-        $process.Kill($true)
-        return "命令超时（$timeoutSeconds 秒），已终止"
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $process.WaitForExit(100)) {
+        if ($script:ShouldStop -and (& $script:ShouldStop)) {
+            $process.Kill($true)
+            return '用户停止了任务，命令已终止'
+        }
+        if ($watch.Elapsed.TotalSeconds -ge $timeoutSeconds) {
+            $process.Kill($true)
+            return "命令超时（$timeoutSeconds 秒），已终止"
+        }
     }
     $text = "$($out.Result)"
     if ($process.ExitCode -ne 0) { $text += "`n[退出码 $($process.ExitCode)] $($err.Result)" }
@@ -186,9 +193,10 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             return '已拖动'
         }
         'open_app' {
+            $before = Get-NimbusForegroundHandle
             if ($a.arguments) { Start-Process -FilePath $a.target -ArgumentList $a.arguments }
             else { Start-Process -FilePath $a.target }
-            Start-Sleep -Milliseconds 1100
+            Wait-NimbusForegroundChange $before
             $script:TargetHandle = 0
             return "已启动 $($a.target)"
         }
@@ -196,7 +204,12 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         'focus_window' { return Set-NimbusWindowFocus $a.title }
         'run_powershell' { return Invoke-NimbusShell "$($a.command)" }
         'wait' {
-            Start-Sleep -Milliseconds ([Math]::Max(100, [Math]::Min(10000, [int]$a.ms)))
+            $ms = [Math]::Max(100, [Math]::Min(10000, [int]$a.ms))
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($watch.ElapsedMilliseconds -lt $ms) {
+                if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
+                Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min(100, $ms - $watch.ElapsedMilliseconds)))
+            }
             return '等待结束'
         }
         default { throw "未知工具: $name" }
