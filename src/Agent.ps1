@@ -21,6 +21,7 @@ function Get-NimbusSystemPrompt([hashtable]$Config) {
 - 每一步你会收到主屏幕截图（红色圆圈是鼠标位置）、当前活动窗口的无障碍树（元素带编号和坐标）和时间信息。
 - 一条消息里有多张图时按时间先后排列，最后一张是现在。对比前后判断变化：加载进度、动画、弹窗出现、内容滚动，据此确认动作是否生效、是否还需等待。
 - 坐标一律用 0-1000 归一化坐标（左上角 0,0，右下角 1000,1000），以最新的全屏截图为准。
+- 无障碍树缺失或不完整时（画布、游戏、远程桌面、自绘界面），完全依靠截图：看清目标的外框，点它的中心。
 
 【行动】
 1. 走最短路径：用 open_app 打开应用或网址，用快捷键代替菜单，纯文件或系统查询用 run_powershell。
@@ -28,7 +29,8 @@ function Get-NimbusSystemPrompt([hashtable]$Config) {
 3. 浏览器任务：open_app 直接传完整网址，搜索也直接拼搜索网址。已在浏览器中时用 ctrl+l 输入网址、ctrl+t 新标签、alt+left 后退、ctrl+f 查找。
 4. 后续动作不依赖界面变化时，在一次回复里按顺序并行给出多个工具调用（例如：点击输入框、输入、回车）。动作边生成边执行，确定的动作尽早发出。
 5. 页面加载时用 wait_for 等目标文字出现；视频、动画、进度条等动态过程用 watch 连续观看；不知道在等什么时才用 wait。不要盲目点击。
-6. 目标很小、很密或看不清时，先用 zoom 放大确认，不要凭猜测点击。
+6. 目标很小、很密或看不清时，先用 zoom 放大确认，按放大图边缘的刻度读出坐标再点击，不要凭猜测点击。
+7. 纯界面操作：菜单或按钮要悬停才出现时用 hover；多选用 click 的 modifiers（ctrl 逐个、shift 连选）；移动文件、排序、调整滑块和选区用 drag；目标不在画面内时先 scroll 找到它。
 
 【验证与收尾】
 - 每批动作后检查新的观察结果，确认确实生效。没有生效就换一种方法：换元素、改用快捷键、zoom 看清目标。不要重复同样的失败动作；换法后仍失败，用 ask_user 询问用户。
@@ -82,6 +84,12 @@ function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable
     }
     $Clock.last = $now
     if ($live) { $live.Change = 0.0; $live.Sent += $frames.Count }
+    try {
+        $c = Get-NimbusCursor
+        $m = ConvertTo-NormalizedPoint $c.X $c.Y
+        $time += "；鼠标位于 ($($m.X),$($m.Y))"
+    }
+    catch {}
     return @{ text = "$time`n【当前观察】`n$tree$note"; tree = $tree; frames = $frames.ToArray() }
 }
 
@@ -157,7 +165,7 @@ function Wait-NimbusReply([hashtable]$State, [hashtable]$Config, [string]$type, 
 function Test-NimbusEagerSafe($call, [hashtable]$Config) {
     $name = $call.function.name
     # 耗时工具不抢跑：让回复先完整到达，停止与确认逻辑按顺序处理
-    if ($name -in 'ask_user', 'task_done', 'run_powershell', 'wait', 'wait_for', 'watch') { return $false }
+    if ($name -in 'ask_user', 'task_done', 'run_powershell', 'wait', 'wait_for', 'watch', 'hover') { return $false }
     try {
         $a = if ($call.function.arguments.Trim()) { ConvertFrom-NimbusJson $call.function.arguments } else { [pscustomobject]@{} }
         $window = Get-NimbusTargetWindow
@@ -249,14 +257,15 @@ $script:NimbusInstantApps = @{
     '记事本' = 'notepad'; 'notepad' = 'notepad'; '计算器' = 'calc'; 'calc' = 'calc'
     '画图' = 'mspaint'; 'mspaint' = 'mspaint'; '资源管理器' = 'explorer'; '文件资源管理器' = 'explorer'
     '任务管理器' = 'taskmgr'; '设置' = 'ms-settings:'; 'windows设置' = 'ms-settings:'
-    'edge' = 'msedge'; 'edge浏览器' = 'msedge'
+    'edge' = 'msedge'; 'edge浏览器' = 'msedge'; '浏览器' = 'msedge'
+    '控制面板' = 'control'; '截图工具' = 'ms-screenclip:'
 }
 
 # 只做整句匹配；任何多余内容（如“打开记事本，写一首诗”）都交给模型。返回工具调用或 $null
 function Resolve-NimbusInstant([string]$task) {
     $text = $task.Trim().TrimEnd([char[]]'。.!！ ')
     $name = ''; $toolArgs = $null
-    if ($text -match '^(?:请|帮我)?\s*(?:打开|启动|open\s)\s*(.+)$') {
+    if ($text -match '^(?:请)?(?:帮我)?\s*(?:打开一下|打开|启动|open\s)\s*(.+)$') {
         $target = $Matches[1].Trim()
         $key = ($target -replace '\s+', '').ToLower()
         if ($script:NimbusInstantApps.ContainsKey($key)) { $name = 'open_app'; $toolArgs = @{ target = $script:NimbusInstantApps[$key] } }
@@ -269,6 +278,7 @@ function Resolve-NimbusInstant([string]$task) {
         if ($combo -match '(?i)alt\+f4|(^|\+)del(ete)?$') { $toolArgs.sensitive = $true }
     }
     elseif ($text -match '^(?:显示桌面|最小化所有窗口)$') { $name = 'press_keys'; $toolArgs = @{ keys = @('win+d') } }
+    elseif ($text -match '^(?:最大化(?:当前)?窗口)$') { $name = 'press_keys'; $toolArgs = @{ keys = @('win+up') } }
     elseif ($text -match '^(?:向|往)?(上|下)(?:滚动|翻页|滚)$') {
         $name = 'scroll'; $toolArgs = @{ direction = $(if ($Matches[1] -eq '上') { 'up' } else { 'down' }) }
     }
@@ -350,7 +360,7 @@ function Invoke-NimbusAgent {
         # 实时画面开始：画面线程为模型保留变化关键帧
         $video = Get-NimbusVideoProfile $Config.effort
         $live = $State.Live
-        $live.Width = $video.Width
+        $live.Width = $video.LiveWidth
         $live.History = $video.History
         $live.Keyframes.Clear()
         $live.Change = 0.0
@@ -360,12 +370,14 @@ function Invoke-NimbusAgent {
         $script:ZoomImage = $null
         $script:WatchFrames = $null
         $guard = New-NimbusGuard
+        $seenFrames = [System.Collections.Generic.List[object]]::new()
+        $nudged = $false
         $boost = $false
         $clock = @{ task = $watch; last = 0 }
         $chat = [System.Collections.Generic.List[object]]::new()
         $chat.Add(@{ role = 'system'; content = (Get-NimbusSystemPrompt $Config) })
         $observation = Get-NimbusObservation $State $Config $clock
-        $first = New-NimbusUserMessage (Get-NimbusTaskText $messages "$Task$note" $observation.text) $observation.frames $video.Detail
+        $first = New-NimbusUserMessage (Get-NimbusTaskText $messages "$Task$note" $observation.text) $observation.frames
         $first.observation = $true
         $chat.Add($first)
         Add-NimbusRecord $messages 'user' "$Task$note"
@@ -387,8 +399,8 @@ function Invoke-NimbusAgent {
             $stepConfig = $Config
             if ($boost) {
                 $stepConfig = $Config.Clone()
-                # 闪电档不提档：此前轮次没有思考内容，中途开启思考会让接口拒绝历史
-                $stepConfig.effort = switch ($Config.effort) { 'none' { 'none' } 'low' { 'high' } default { 'max' } }
+                # Qwen 允许历史里没有思考内容，所以闪电档卡住时也能临时开启思考
+                $stepConfig.effort = switch ($Config.effort) { 'none' { 'low' } 'low' { 'high' } default { 'max' } }
                 $boost = $false
             }
             [void](Limit-NimbusContext $chat)
@@ -420,7 +432,14 @@ function Invoke-NimbusAgent {
                     $chat.Add(@{ role = 'user'; content = '上次输出被截断，请继续并直接调用工具。' })
                     continue
                 }
-                $summary = $reply.content
+                # 只用文字说“我来点击…”却没有调用工具时，提醒一次而不是直接当作完成
+                if ($reply.finish -eq 'stop' -and -not $nudged) {
+                    $nudged = $true
+                    $summary = $reply.content
+                    $chat.Add(@{ role = 'user'; content = '（系统提示）这条回复没有调用任何工具。任务已完成就调用 task_done 汇报；没完成就直接调用工具继续。' })
+                    continue
+                }
+                $summary = if ($reply.content) { $reply.content } else { $summary }
                 $success = $reply.finish -notin 'interrupted', 'content_filter'
                 break
             }
@@ -433,15 +452,17 @@ function Invoke-NimbusAgent {
                 # 每个 tool_call 都必须有对应回复
                 $chat.Add(@{ role = 'tool'; tool_call_id = $call.id; content = "$($turn.results[$call.id])" })
             }
+            $summary = ''
             if ($turn.done) { $done = $true; $summary = $turn.summary; $success = $turn.success }
 
             if (-not $done -and -not (& $shouldStop) -and $turn.needObserve) {
                 Wait-NimbusUiSettled $Config.speed
                 $observation = Get-NimbusObservation $State $Config $clock
-                $hint = Get-NimbusStallHint $guard $reply.toolCalls $observation.tree
+                $visual = try { Get-NimbusStateId $seenFrames (Get-NimbusFrame) } catch { 0 }
+                $hint = Get-NimbusStallHint $guard $reply.toolCalls "$($observation.tree)`n#画面$visual"
                 if ($hint) { $boost = $true }
                 $text = "$($observation.text)$(if ($hint) { "`n$hint" })"
-                $next = New-NimbusUserMessage $text $observation.frames $video.Detail
+                $next = New-NimbusUserMessage $text $observation.frames
                 $next.observation = $true
                 $chat.Add($next)
             }
