@@ -1,0 +1,172 @@
+# Nimbus · 本地 HTTP 服务（仅监听 localhost，所有接口需要一次性令牌）
+
+function Send-NimbusResponse($context, [int]$status, [string]$type, [byte[]]$bytes) {
+    $res = $context.Response
+    $res.StatusCode = $status
+    $res.ContentType = $type
+    $res.Headers['Cache-Control'] = 'no-store'
+    $res.Headers['X-Content-Type-Options'] = 'nosniff'
+    $res.ContentLength64 = $bytes.Length
+    $res.OutputStream.Write($bytes, 0, $bytes.Length)
+    $res.Close()
+}
+
+function Send-NimbusJson($context, $data, [int]$status = 200) {
+    $json = ConvertTo-Json -InputObject $data -Depth 8 -Compress
+    Send-NimbusResponse $context $status 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($json))
+}
+
+function New-NimbusState {
+    return [hashtable]::Synchronized(@{
+            Events   = [System.Collections.ArrayList]::new()
+            Messages = [System.Collections.ArrayList]::new()
+            Running  = $false
+            Stop     = $false
+            Pending  = $null
+            Reply    = $null
+            Quit     = $false
+        })
+}
+
+function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, [string]$Root) {
+    $State.Running = $true
+    $State.Stop = $false
+    $State.Reply = $null
+    Add-NimbusEvent $State 'user' @{ text = $task }
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    if ($IsWindows) { $runspace.ApartmentState = 'STA' }
+    $runspace.Open()
+    $worker = [powershell]::Create()
+    $worker.Runspace = $runspace
+    [void]$worker.AddScript({
+            param($Root, $Task, $State, $Config)
+            $ErrorActionPreference = 'Stop'
+            try {
+                foreach ($file in 'Native', 'Desktop', 'Tools', 'DeepSeek', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
+                Initialize-NimbusDesktop
+                Invoke-NimbusAgent -Task $Task -State $State -Config $Config
+            }
+            catch {
+                [void]$State.Events.Add(@{ type = 'error'; text = "$($_.Exception.Message)"; seq = $State.Events.Count + 1 })
+                $State.Running = $false
+            }
+        }).AddArgument($Root).AddArgument($task).AddArgument($State).AddArgument($Config)
+    [void]$worker.BeginInvoke()
+    return $worker
+}
+
+function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string]$Root, [int]$Port) {
+    $req = $context.Request
+    $path = $req.Url.AbsolutePath
+
+    # 防 DNS 重绑定
+    if ($req.Headers['Host'] -notin "localhost:$Port", "127.0.0.1:$Port") { Send-NimbusJson $context @{ error = 'forbidden' } 403; return }
+
+    $static = @{
+        '/'        = 'index.html', 'text/html; charset=utf-8'
+        '/app.css' = 'app.css', 'text/css; charset=utf-8'
+        '/app.js'  = 'app.js', 'text/javascript; charset=utf-8'
+    }
+    if ($req.HttpMethod -eq 'GET' -and $static.ContainsKey($path)) {
+        $file, $type = $static[$path]
+        Send-NimbusResponse $context 200 $type ([System.IO.File]::ReadAllBytes((Join-Path $Root "ui/$file")))
+        return
+    }
+    if (-not $path.StartsWith('/api/')) { Send-NimbusJson $context @{ error = 'not found' } 404; return }
+    if ($req.Headers['X-Nimbus-Token'] -cne $Token) { Send-NimbusJson $context @{ error = 'unauthorized' } 401; return }
+
+    $body = $null
+    if ($req.HttpMethod -eq 'POST') {
+        $reader = [System.IO.StreamReader]::new($req.InputStream, [Text.Encoding]::UTF8)
+        $raw = $reader.ReadToEnd()
+        if ($raw) { $body = $raw | ConvertFrom-Json }
+    }
+
+    switch ("$($req.HttpMethod) $path") {
+        'GET /api/events' {
+            $since = [int]$req.QueryString['since']
+            [System.Threading.Monitor]::Enter($State.Events.SyncRoot)
+            try {
+                $count = $State.Events.Count
+                $slice = @(if ($since -lt $count) { $State.Events.GetRange($since, [Math]::Min(400, $count - $since)) })
+            }
+            finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
+            Send-NimbusJson $context @{ events = $slice; running = [bool]$State.Running }
+        }
+        'GET /api/config' {
+            $c = Get-NimbusConfig
+            $c.hasKey = [bool]$c.apiKey
+            $c.Remove('apiKey')
+            Send-NimbusJson $context $c
+        }
+        'POST /api/config' {
+            Save-NimbusConfig $body
+            Send-NimbusJson $context @{ ok = $true }
+        }
+        'GET /api/history' { Send-NimbusJson $context @{ items = @(Get-NimbusHistory) } }
+        'POST /api/task' {
+            $task = "$($body.task)".Trim()
+            if (-not $task) { Send-NimbusJson $context @{ error = '任务为空' } 400; return }
+            if ($State.Running) { Send-NimbusJson $context @{ error = '已有任务在执行' } 409; return }
+            $config = Get-NimbusConfig
+            if (-not $config.apiKey) { Send-NimbusJson $context @{ error = '请先在设置中填写 DeepSeek API Key' } 400; return }
+            $script:Worker = Start-NimbusTask $task $State $config $Root
+            Send-NimbusJson $context @{ ok = $true }
+        }
+        'POST /api/stop' { $State.Stop = $true; Send-NimbusJson $context @{ ok = $true } }
+        'POST /api/reply' {
+            if ($body.id -and $body.id -eq $State.Pending) {
+                $State.Reply = @{ id = $body.id; approved = [bool]$body.approved; text = "$($body.text)" }
+            }
+            Send-NimbusJson $context @{ ok = $true }
+        }
+        'POST /api/reset' {
+            if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
+            $State.Messages.Clear()
+            $State.Events.Clear()
+            Send-NimbusJson $context @{ ok = $true }
+        }
+        'POST /api/window' {
+            if ($body.action -eq 'close') { $State.Stop = $true; $State.Quit = $true }
+            elseif ($body.action -in 'minimize', 'zoom') { Set-NimbusWindowState $body.action }
+            Send-NimbusJson $context @{ ok = $true }
+        }
+        default { Send-NimbusJson $context @{ error = 'not found' } 404 }
+    }
+}
+
+function Start-NimbusServer {
+    param([string]$Root, [int]$Port, [string]$Token, $Browser)
+
+    $listener = [System.Net.HttpListener]::new()
+    $listener.Prefixes.Add("http://localhost:$Port/")
+    $listener.Start()
+    $state = New-NimbusState
+    $lastSeen = [DateTime]::UtcNow
+    $pending = $null
+
+    try {
+        while (-not $state.Quit) {
+            if (-not $pending) { $pending = $listener.GetContextAsync() }
+            if ($pending.Wait(200)) {
+                $context = $pending.Result
+                $pending = $null
+                $lastSeen = [DateTime]::UtcNow
+                try { Invoke-NimbusRoute $context $state $Token $Root $Port }
+                catch {
+                    try { Send-NimbusJson $context @{ error = "$($_.Exception.Message)" } 500 } catch {}
+                }
+            }
+            # 窗口关闭且不再轮询时自动退出
+            if ($Browser -and $Browser.HasExited -and ([DateTime]::UtcNow - $lastSeen).TotalSeconds -gt 75) { break }
+        }
+    }
+    finally {
+        $state.Stop = $true
+        Start-Sleep -Milliseconds 300
+        $listener.Stop()
+        $listener.Close()
+        if ($Browser -and -not $Browser.HasExited) { try { [void]$Browser.CloseMainWindow() } catch {} }
+    }
+}
