@@ -45,7 +45,8 @@ try {
         $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
         if ($exe) {
             $profileDir = Join-Path $env:LOCALAPPDATA 'Nimbus\browser'
-            $browser = Start-Process -FilePath $exe -PassThru -ArgumentList @(
+            # 浏览器工作目录不要落在安装目录内，否则更新时无法替换
+            $browser = Start-Process -FilePath $exe -WorkingDirectory $env:LOCALAPPDATA -PassThru -ArgumentList @(
                 "--app=$url", "--user-data-dir=`"$profileDir`"", '--window-size=1240,840',
                 '--no-first-run', '--no-default-browser-check', '--disable-background-mode', '--disable-background-timer-throttling', '--disable-renderer-backgrounding'
             )
