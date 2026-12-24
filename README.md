@@ -69,13 +69,28 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 - 以管理员身份运行的窗口需要同样以管理员身份启动 Nimbus 才能操作
 - 游戏等不提供无障碍信息的界面只能依靠截图定位
 
+## 验证（拉取最新提交并自检）
+
+```powershell
+irm https://api.github.com/repos/bizuming1-ui/111/contents/Verify-Nimbus.ps1 -Headers @{ Accept = 'application/vnd.github.raw' } | iex
+```
+
+依次执行：语法检查 → Guard 单元测试 → 编译 Workbench → 握手安全检查，全部通过后启动 Workbench。
+
+- 缺少 Pester 5（Windows 自带的是 3.4）时脚本会自动下载到 `%LOCALAPPDATA%\Nimbus\tools\Pester`，无需手动安装；仍然拿不到时退回内置自检 `Invoke-NimbusGuardSelfTest`
+- 缺少 .NET 8 SDK 时会尝试 `winget install Microsoft.DotNet.SDK.8`
+- `NIMBUS_VERIFY_NOLAUNCH=1` 只验证不启动；`NIMBUS_VERIFY_NOINSTALL=1` 禁止自动安装任何东西
+
 ## 目录
 
 ```
 install.ps1          一键安装脚本
+Verify-Nimbus.ps1    拉取最新提交并自检
 Start-Nimbus.ps1     启动器
 src/                 Win32 · 桌面层 · 工具 · 技能 · Qwen 实时客户端 · 实时画面 · Agent · 服务器
 skills/  agents/     内置技能与 Agent
 catalog/             推荐库（App 内一键安装）
 ui/                  App 界面
+tests/               Guard 单元测试（Pester 5）
+workbench/           实时画面 / 标注 / 终端（C#，.NET 8）
 ```
