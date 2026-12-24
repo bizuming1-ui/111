@@ -129,6 +129,62 @@ namespace Nimbus
             return count;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER { public int biSize; public int biWidth; public int biHeight; public short biPlanes; public short biBitCount; public int biCompression; public int biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter; public int biClrUsed; public int biClrImportant; }
+
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc, int mode);
+        [DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr previous);
+        [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, uint rop);
+
+        // 稳定性检测用：屏幕一步缩放到小位图，不再先复制整屏。mask 区域（Nimbus 悬浮窗）按屏幕内相对坐标涂黑
+        public static byte[] CaptureFrame(int x, int y, int w, int h, int outW, int outH, int maskX, int maskY, int maskW, int maskH)
+        {
+            IntPtr screen = GetDC(IntPtr.Zero);
+            if (screen == IntPtr.Zero) throw new InvalidOperationException("无法访问屏幕");
+            IntPtr memory = IntPtr.Zero, bitmap = IntPtr.Zero, previous = IntPtr.Zero;
+            try
+            {
+                memory = CreateCompatibleDC(screen);
+                BITMAPINFOHEADER info = new BITMAPINFOHEADER();
+                info.biSize = 40; info.biWidth = outW; info.biHeight = -outH; info.biPlanes = 1; info.biBitCount = 32;
+                IntPtr bits;
+                bitmap = CreateDIBSection(screen, ref info, 0, out bits, IntPtr.Zero, 0);
+                if (bitmap == IntPtr.Zero) throw new InvalidOperationException("无法创建位图");
+                previous = SelectObject(memory, bitmap);
+                SetStretchBltMode(memory, 4); // HALFTONE：按区域平均，细小变化不会被漏采
+                SetBrushOrgEx(memory, 0, 0, IntPtr.Zero);
+                if (!StretchBlt(memory, 0, 0, outW, outH, screen, x, y, w, h, 0x00CC0020)) throw new InvalidOperationException("截屏失败");
+                byte[] pixels = new byte[outW * outH * 4];
+                Marshal.Copy(bits, pixels, 0, pixels.Length);
+                MaskFrame(pixels, w, h, outW, outH, maskX, maskY, maskW, maskH);
+                return pixels;
+            }
+            finally
+            {
+                if (previous != IntPtr.Zero) SelectObject(memory, previous);
+                if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                if (memory != IntPtr.Zero) DeleteDC(memory);
+                ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+
+        // 向外取整：任何沾到遮挡区域的像素都清零
+        public static void MaskFrame(byte[] pixels, int w, int h, int outW, int outH, int maskX, int maskY, int maskW, int maskH)
+        {
+            if (maskW <= 0 || maskH <= 0 || w <= 0 || h <= 0) return;
+            int left = Math.Max(0, (int)Math.Floor(maskX * (double)outW / w)), top = Math.Max(0, (int)Math.Floor(maskY * (double)outH / h));
+            int right = Math.Min(outW, (int)Math.Ceiling((maskX + maskW) * (double)outW / w)), bottom = Math.Min(outH, (int)Math.Ceiling((maskY + maskH) * (double)outH / h));
+            for (int row = top; row < bottom; row++)
+                if (right > left) Array.Clear(pixels, (row * outW + left) * 4, (right - left) * 4);
+        }
+
         static void Send(INPUT input)
         {
             SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT)));
