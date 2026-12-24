@@ -24,7 +24,7 @@ namespace Nimbus.Workbench
         Bitmap _full, _scaled;
         Graphics _grab, _draw;
 
-        public Capturer() => _options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 70L);
+        public Capturer() => _options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 80L);
 
         public byte[] Capture()
         {
@@ -34,9 +34,10 @@ namespace Nimbus.Workbench
                 Release();
                 _full = new Bitmap(b.Width, b.Height);
                 _grab = Graphics.FromImage(_full);
-                int width = Math.Min(1600, b.Width);
+                int width = Math.Min(2560, b.Width);
                 _scaled = new Bitmap(width, b.Height * width / b.Width);
                 _draw = Graphics.FromImage(_scaled);
+                _draw.InterpolationMode = InterpolationMode.HighQualityBilinear;
             }
             _grab.CopyFromScreen(b.Location, Point.Empty, b.Size);
             _draw.DrawImage(_full, 0, 0, _scaled.Width, _scaled.Height);
