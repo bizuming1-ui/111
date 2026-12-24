@@ -36,13 +36,30 @@ function Get-NimbusHttpClient {
     return $script:NimbusHttp
 }
 
+# 在读取屏幕的同时提前完成 TLS 握手，首个请求少等一次往返。失败无影响
+function Start-NimbusPrewarm([hashtable]$Config) {
+    try {
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Head, $Config.baseUrl)
+        [void](Get-NimbusHttpClient).SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+    }
+    catch {}
+}
+
+# 参数只有是一段完整 JSON 时才算传输完毕
+function Test-NimbusJsonComplete([string]$json) {
+    if (-not $json.TrimEnd().EndsWith('}')) { return $false }
+    try { [System.Text.Json.JsonDocument]::Parse($json).Dispose(); return $true } catch { return $false }
+}
+
 function Invoke-DeepSeekStream {
     param(
         [Parameter(Mandatory)] $Messages,
         [Parameter(Mandatory)] $Tools,
         [Parameter(Mandatory)] [hashtable]$Config,
         [Parameter(Mandatory)] [scriptblock]$OnDelta,
-        [Parameter(Mandatory)] [scriptblock]$ShouldStop
+        [Parameter(Mandatory)] [scriptblock]$ShouldStop,
+        # 可选：某个工具调用的参数传完后立即回调（按 index 顺序，每个只回调一次）
+        [scriptblock]$OnToolCall
     )
 
     $body = @{
@@ -99,6 +116,7 @@ function Invoke-DeepSeekStream {
         $calls = [System.Collections.Generic.SortedDictionary[int, hashtable]]::new()
         $usage = $null
         $finish = $null
+        $dispatched = 0
 
         while ($true) {
             $lineTask = $reader.ReadLineAsync()
@@ -130,11 +148,22 @@ function Invoke-DeepSeekStream {
                 $index = [int]$part.index
                 if (-not $calls.ContainsKey($index)) { $calls[$index] = @{ id = ''; name = ''; args = [Text.StringBuilder]::new() } }
                 if ($part.id) { $calls[$index].id = $part.id }
+                # 个别兼容接口不给 id；结果按 id 归档，必须唯一
+                elseif (-not $calls[$index].id -and $part.function.name) { $calls[$index].id = "call_$([Guid]::NewGuid().ToString('N'))" }
                 if ($part.function.name) {
                     $calls[$index].name = $part.function.name
                     & $OnDelta 'tool_pending' $part.function.name
                 }
                 if ($part.function.arguments) { [void]$calls[$index].args.Append($part.function.arguments) }
+            }
+            if ($OnToolCall -and $delta.tool_calls) {
+                $keys = @($calls.Keys)
+                while ($dispatched -lt $keys.Count) {
+                    $ready = $calls[$keys[$dispatched]]
+                    if (-not $ready.id -or -not $ready.name -or -not (Test-NimbusJsonComplete $ready.args.ToString())) { break }
+                    $dispatched++
+                    & $OnToolCall @{ id = $ready.id; type = 'function'; function = @{ name = $ready.name; arguments = $ready.args.ToString() } }
+                }
             }
         }
 
