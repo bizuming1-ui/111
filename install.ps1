@@ -26,7 +26,14 @@
     try {
         Write-Host "  ◆ 正在从 github.com/$repo 拉取代码…" -ForegroundColor Cyan
         $zip = Join-Path $temp 'source.zip'
-        Invoke-WebRequest -Uri "https://github.com/$repo/archive/refs/heads/$branch.zip" -OutFile $zip
+        # 先查最新提交号再按提交下载，避免分支压缩包的缓存拿到旧代码；查询失败则退回分支下载
+        $ref = "refs/heads/$branch"
+        try {
+            $sha = "$(Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/commits/$branch" -Headers @{ Accept = 'application/vnd.github.sha'; 'User-Agent' = 'Nimbus' } -TimeoutSec 10)".Trim()
+            if ($sha -match '^[0-9a-f]{40}$') { $ref = $sha; Write-Host "  ◆ 最新提交 $($sha.Substring(0, 7))" -ForegroundColor DarkGray }
+        }
+        catch {}
+        Invoke-WebRequest -Uri "https://github.com/$repo/archive/$ref.zip" -OutFile $zip
         Expand-Archive -Path $zip -DestinationPath $temp -Force
         $source = (Get-ChildItem -Path $temp -Directory | Select-Object -First 1).FullName
 
