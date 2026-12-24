@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-foreach ($file in 'Native', 'Desktop', 'Tools', 'DeepSeek', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
+foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'DeepSeek', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
 
 function Show-NimbusError([string]$message) {
     try {
