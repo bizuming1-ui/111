@@ -15,7 +15,8 @@ function Get-NimbusConfig {
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
     if (Test-Path $file) {
-        $saved = Get-Content $file -Raw | ConvertFrom-Json
+        # 配置文件损坏时使用默认值，而不是让设置页和任务全部报错
+        $saved = try { Get-Content $file -Raw | ConvertFrom-Json } catch { $null }
         foreach ($name in @($config.Keys)) {
             if ($name -ne 'apiKey' -and $null -ne $saved.$name) { $config[$name] = $saved.$name }
         }
@@ -40,7 +41,8 @@ function Save-NimbusConfig($incoming) {
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $saved = @{}
     if (Test-Path $file) {
-        (Get-Content $file -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value }
+        try { (Get-Content $file -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value } }
+        catch { Copy-Item -Path $file -Destination "$file.bak" -Force }
     }
     $allowed = @{
         effort = 'none', 'low', 'high', 'max'; approval = 'strict', 'smart', 'auto'
