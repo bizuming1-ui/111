@@ -1,4 +1,4 @@
-# Nimbus · DeepSeek-V4.1-Flash-1214（阿里云百炼，OpenAI 兼容接口，HTTP/2 + SSE 流式）
+# Nimbus · Qwen3.8-Flash（阿里云百炼，OpenAI 兼容接口，HTTP/2 + SSE 流式）
 # 网络读取与解析在 .NET 后台线程进行：PowerShell 执行动作时回复流照常接收，不会积压或断开
 
 if (-not ('Nimbus.ChatLane' -as [type])) {
@@ -290,14 +290,20 @@ function Wait-NimbusBackoff([int]$ms, [scriptblock]$ShouldStop) {
     }
 }
 
-# 界面四档：同时决定截图精度、历史关键帧数量和思考强度
+# 界面四档：同时决定截图精度、历史关键帧数量和思考强度。
+# Width/Height 是发给模型的当前屏幕上限（从不放大）；LiveWidth 是实时画面与关键帧宽度
 function Get-NimbusVideoProfile([string]$effort) {
     switch ($effort) {
-        'none' { return @{ Width = 1280; Height = 1080; History = 0; Detail = 'auto' } }
-        'high' { return @{ Width = 1600; Height = 1080; History = 1; Detail = 'high' } }
-        'max' { return @{ Width = 2560; Height = 1600; History = 3; Detail = 'high' } }
-        default { return @{ Width = 1600; Height = 1080; History = 0; Detail = 'high' } }
+        'none' { return @{ Width = 1600; Height = 1080; LiveWidth = 1280; History = 0 } }
+        'high' { return @{ Width = 2560; Height = 1600; LiveWidth = 1600; History = 1 } }
+        'max' { return @{ Width = 3840; Height = 2400; LiveWidth = 2560; History = 3 } }
+        default { return @{ Width = 2560; Height = 1600; LiveWidth = 1600; History = 0 } }
     }
+}
+
+# Qwen3.8 只认 low / medium / xhigh（high、max 会被服务端都当成 xhigh），界面档位需要换算
+function ConvertTo-NimbusReasoningEffort([string]$effort) {
+    switch ($effort) { 'high' { 'medium' } 'max' { 'xhigh' } default { 'low' } }
 }
 
 function Get-NimbusModelBase([hashtable]$Config) {
@@ -321,9 +327,16 @@ function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) 
         stream_options      = @{ include_usage = $true }
         max_tokens          = 32768
         enable_thinking     = $Config.effort -ne 'none'
+        # 默认每张图最多约 262 万像素，超出会被服务端缩小；开启后上限约 1677 万像素
+        vl_high_resolution_images = $true
     }
     if ($Config.effort -eq 'none') { $body.temperature = 0.2 }
-    else { $body.reasoning_effort = if ($Config.effort -in 'low', 'high', 'max') { "$($Config.effort)" } else { 'low' } }
+    else {
+        # 不能与 thinking_budget 同时设置
+        $body.reasoning_effort = ConvertTo-NimbusReasoningEffort "$($Config.effort)"
+        # 历史思考内容原样回传，多步任务的决策前后一致
+        $body.preserve_thinking = $true
+    }
     if (@($Tools).Count -gt 0) {
         $body.tools = @($Tools)
         $body.tool_choice = 'auto'
@@ -333,12 +346,16 @@ function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) 
 }
 
 # 文字加若干张图片的用户消息；没有图片时用纯文字
-function New-NimbusUserMessage([string]$text, [string[]]$frames = @(), [string]$detail = 'high') {
+function New-NimbusUserMessage([string]$text, [string[]]$frames = @()) {
     $images = @($frames | Where-Object { $_ })
     if ($images.Count -eq 0) { return @{ role = 'user'; content = $text } }
     $parts = [System.Collections.Generic.List[object]]::new()
     $parts.Add(@{ type = 'text'; text = $text })
-    foreach ($frame in $images) { $parts.Add(@{ type = 'image_url'; image_url = @{ url = "data:image/jpeg;base64,$frame"; detail = $detail } }) }
+    foreach ($frame in $images) {
+        # 放大图可能是无损 PNG，按文件头区分
+        $mime = if ($frame.StartsWith('iVBOR')) { 'image/png' } else { 'image/jpeg' }
+        $parts.Add(@{ type = 'image_url'; image_url = @{ url = "data:$mime;base64,$frame" } })
+    }
     return @{ role = 'user'; content = $parts.ToArray() }
 }
 
