@@ -106,7 +106,7 @@ try {
     }
 
     $default = Get-NimbusConfig
-    Assert '默认模型与地址' ($default.model -ceq 'deepseek-v4.1-flash-1214' -and $default.baseUrl -match 'compatible-mode/v1$' -and $default.effort -eq 'low')
+    Assert '默认模型与地址' ($default.model -ceq 'qwen3.8-flash' -and $default.baseUrl -match 'compatible-mode/v1$' -and $default.effort -eq 'low')
 
     $traces = [ordered]@{}
     $poem = Invoke-Scenario 'poem'
@@ -117,7 +117,9 @@ try {
     $second = $poem.requests[1].messages
     Assert '思考内容回传 + 每个调用有对应结果' ($second[2].reasoning_content -and $second[2].tool_calls.Count -eq 2 -and $second[3].tool_call_id -ceq $second[2].tool_calls[0].id -and $second[4].role -eq 'tool' -and $second[5].role -eq 'user')
     Assert '系统提示逐字节稳定（可命中缓存）' ($poem.requests[0].messages[0].content -ceq $poem.requests[2].messages[0].content)
-    Assert '工具清单与原版一致（17 个）' ($poem.requests[0].tools.Count -eq 17)
+    $names = $poem.requests[0].tools.function.name
+    $old = 'observe zoom click type_text press_keys scroll drag open_app list_windows focus_window run_powershell wait watch wait_for load_skill ask_user task_done' -split ' '
+    Assert '原有 17 个工具全部保留，新增 hover' ($names.Count -eq 18 -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names)
     Assert '首条消息带图片' ($poem.requests[0].messages[1].content[1].type -eq 'image_url')
 
     $calc = Invoke-Scenario 'calc'
@@ -137,7 +139,11 @@ try {
     $stuck = Invoke-Scenario 'stuck'
     $last = $stuck.requests[3]
     Assert '原地打转触发 Guard 提示' ((ConvertTo-Json $last.messages[-1] -Depth 6) -match '【提示】')
-    Assert '卡住后思考强度升一档' ($last.reasoning_effort -eq 'high' -and $stuck.requests[0].reasoning_effort -eq 'low')
+    Assert '卡住后思考强度升一档' ($last.reasoning_effort -eq 'medium' -and $stuck.requests[0].reasoning_effort -eq 'low')
+
+    $chatty = Invoke-Scenario 'chatty'
+    $traces.chatty = @{ task = $script:scenario.task; approve = $chatty.events }
+    Assert '只说不做时提醒一次，然后真正执行' ($chatty.acted -contains 'drag' -and $chatty.requests.Count -eq 3 -and ($chatty.events | Where-Object { $_.type -eq 'done' }).summary -ceq '已拖到回收区。')
 
     # ── run_powershell：后台子进程、海量输出、错误文本 ──
     $script:ShouldStop = $null
@@ -155,13 +161,33 @@ try {
     $secret = ConvertFrom-SecureString (ConvertTo-SecureString 'sk-old' -AsPlainText -Force)
     @{ provider = 'qwen'; secret = $secret; baseUrl = 'wss://{workspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime'; model = 'qwen3.8-omni-flash-realtime'; effort = 'high' } | ConvertTo-Json | Set-Content $file
     $c = Get-NimbusConfig
-    Assert 'Qwen 配置迁移：保留 Key 与地域，换新模型' ($c.apiKey -ceq 'sk-old' -and $c.baseUrl -ceq 'https://{workspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1' -and $c.model -ceq 'deepseek-v4.1-flash-1214' -and $c.effort -eq 'high')
+    Assert 'Qwen 配置迁移：保留 Key 与地域，换新模型' ($c.apiKey -ceq 'sk-old' -and $c.baseUrl -ceq 'https://{workspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1' -and $c.model -ceq 'qwen3.8-flash' -and $c.effort -eq 'high')
     @{ provider = 'qwen'; secret = $secret; baseUrl = 'wss://proxy.example.com/api-ws/v1/realtime' } | ConvertTo-Json | Set-Content $file
     Assert '自定义代理地址：丢弃旧 Key' (-not (Get-NimbusConfig).apiKey)
     @{ secret = $secret; baseUrl = 'https://api.deepseek.com' } | ConvertTo-Json | Set-Content $file
     $c = Get-NimbusConfig
     Assert '遗留官方配置：Key 与地址都不沿用' (-not $c.apiKey -and $c.baseUrl -match 'aliyuncs')
+    @{ provider = 'bailian'; secret = $secret; model = 'deepseek-v4.1-flash-1214'; workspaceId = 'ws-9' } | ConvertTo-Json | Set-Content $file
+    $c = Get-NimbusConfig
+    Assert 'DeepSeek 配置自动换成 Qwen3.8-Flash，Key 与业务空间保留' ($c.model -ceq 'qwen3.8-flash' -and $c.apiKey -ceq 'sk-old' -and $c.workspaceId -ceq 'ws-9')
     Remove-Item $file
+
+    # ── 纯 GUI 能力（真实 Desktop.ps1 的纯计算部分）──
+    . (Join-Path $root 'src/Desktop.ps1')
+    function Get-NimbusBounds { @{ X = 0; Y = 0; Width = 3840; Height = 2160 } }
+    $ticks = @(Get-NimbusRulerTicks 100 200)
+    Assert '放大图刻度是全屏坐标' (($ticks.Value -join ',') -ceq '100,120,140,160,180,200')
+    $seen = [System.Collections.Generic.List[object]]::new()
+    $id = Get-NimbusStateId $seen ([byte[]]@(1, 2, 3))
+    Assert '相同画面沿用状态编号' ($id -eq 1 -and (Get-NimbusStateId $seen ([byte[]]@(1, 2, 3))) -eq 1)
+    $script:ElementMap = @{ 1 = @{ X = 500; Y = 500; W = 40; H = 40; Role = 'Button'; Name = 'b' } }
+    Assert '4K 屏吸附距离随分辨率放大' ((Find-NimbusSnapElement 537 500).Name -ceq 'b' -and -not (Find-NimbusSnapElement 560 500))
+    Assert '拖拽标签支持元素编号' ((Get-NimbusActionLabel 'drag' ([pscustomobject]@{ from_element = 1; to_x = 9; to_y = 8; modifiers = @('ctrl') })) -ceq 'ctrl+拖动 「b」 → (9, 8)')
+    foreach ($cmd in 'vssadmin delete shadows', 'net user x /add', 'Start-Process pwsh -Verb RunAs') {
+        Assert "危险命令在自动模式下仍需确认: $cmd" ([bool](Get-NimbusRisk 'run_powershell' ([pscustomobject]@{ command = $cmd }) 'auto'))
+    }
+    Assert '本地直达识别“打开一下记事本”“最大化窗口”' ((Resolve-NimbusInstant '请帮我打开一下记事本') -and (Resolve-NimbusInstant '最大化窗口') -and -not (Resolve-NimbusInstant '打开记事本，写一首诗'))
+    Remove-Item $file -ErrorAction Ignore
     Save-NimbusConfig ([pscustomobject]@{ apiKey = 'sk-a'; workspaceId = 'ws-1' })
     Save-NimbusConfig ([pscustomobject]@{ baseUrl = 'https://evil.example/v1' })
     Assert '更换接口地址必须重新输入 Key' (-not (Get-NimbusConfig).apiKey)
