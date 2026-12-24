@@ -91,7 +91,8 @@
     send.classList.toggle('stop', value);
     send.title = value ? '停止' : '发送';
     send.disabled = !value && !input.value.trim();
-    if (!value) { endStream(); setStatus('就绪'); }
+    // 历史记录在 running 变为 false 前才写盘，这里再刷新一次避免漏掉刚完成的任务
+    if (!value) { endStream(); setStatus('就绪'); loadHistory(); }
   }
 
   function card(e, isQuestion) {
@@ -278,7 +279,9 @@
   send.onclick = () => (running ? api('/api/stop', {}).catch((e) => toast(e.message)) : submit());
   document.querySelectorAll('.suggestions button').forEach((b) => { b.onclick = () => submit(b.dataset.task); });
   document.querySelectorAll('#effort button').forEach((b) => {
-    b.onclick = async () => { await api('/api/config', { effort: b.dataset.value }); await loadConfig(); };
+    b.onclick = async () => {
+      try { await api('/api/config', { effort: b.dataset.value }); await loadConfig(); } catch (err) { toast(err.message); }
+    };
   });
   document.querySelectorAll('[data-window]').forEach((b) => {
     b.onclick = async () => {
