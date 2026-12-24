@@ -1,7 +1,7 @@
 # Nimbus · 本地配置与任务历史（API Key 使用 Windows DPAPI 加密，不会进入代码仓库）
 
 $script:NimbusDefaultEndpoint = 'https://{workspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'
-$script:NimbusDefaultModel = 'deepseek-v4.1-flash-1214'
+$script:NimbusDefaultModel = 'qwen3.8-flash'
 
 # Qwen Realtime 版配置与本版同属百炼：Key 通用。只有阿里云官方域名才换算地址并保留 Key，
 # 自定义代理地址无法换算，丢弃地址和 Key，避免 Key 被发往别处
@@ -63,6 +63,8 @@ function Get-NimbusConfig {
             catch {}
         }
     }
+    # 旧版保存过的 DeepSeek 模型名自动换成当前模型；Key、业务空间与偏好原样保留
+    if ("$($config.model)" -match '^deepseek') { $config.model = $script:NimbusDefaultModel }
     if (-not $config.apiKey -and $env:DASHSCOPE_API_KEY) {
         $config.apiKey = $env:DASHSCOPE_API_KEY
         $keySource = 'env'
@@ -84,6 +86,7 @@ function Save-NimbusConfig($incoming) {
         foreach ($old in 'secret', 'extraSecrets', 'baseUrl', 'model') { $saved.Remove($old) }
         $saved.provider = 'bailian'
     }
+    if ("$($saved.model)" -match '^deepseek') { $saved.Remove('model') }
     if ($null -ne $incoming.workspaceId) {
         $workspace = "$($incoming.workspaceId)".Trim()
         # 会拼进域名，只允许安全字符
