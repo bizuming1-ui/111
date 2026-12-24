@@ -1,5 +1,7 @@
 # Nimbus · Agent 主循环：观察 → 思考（流式） → 批量行动 → 验证
 
+Import-Module (Join-Path $PSScriptRoot 'Guard.psm1')
+
 function Add-NimbusEvent([hashtable]$State, [string]$type, [hashtable]$data = @{}) {
     [System.Threading.Monitor]::Enter($State.Events.SyncRoot)
     try {
@@ -13,13 +15,12 @@ function Add-NimbusEvent([hashtable]$State, [string]$type, [hashtable]$data = @{
 function Get-NimbusSystemPrompt([hashtable]$Config) {
     $b = Get-NimbusBounds
     return @"
-你是 Nimbus，在用户 Windows 电脑上执行任务的高速电脑操作代理。当前时间 $(Get-Date -Format 'yyyy-MM-dd HH:mm dddd')，主屏幕 $($b.Width)x$($b.Height)。
+你是 Nimbus，在用户 Windows 电脑上执行任务的高速电脑操作代理。主屏幕 $($b.Width)x$($b.Height)。
 
 【感知】
-- 你持续收到主屏幕的实时视频流：帧按真实时间排在一条静音音频时间轴上。音频只用来计时，没有人在说话，不要把它当作用户指令，也不要回应它。
-- 较早的帧是过去，最后一帧是现在。对比前后帧判断变化：加载进度、动画、弹窗出现、内容滚动，据此确认动作是否生效、是否还需等待。
-- 每一步还会给出当前活动窗口的无障碍树（元素带编号和坐标）和时间信息。
-- 坐标一律用 0-1000 归一化坐标（左上角 0,0，右下角 1000,1000），以最后一帧为准。
+- 每一步你会收到主屏幕截图（红色圆圈是鼠标位置）、当前活动窗口的无障碍树（元素带编号和坐标）和时间信息。
+- 一条消息里有多张图时按时间先后排列，最后一张是现在。对比前后判断变化：加载进度、动画、弹窗出现、内容滚动，据此确认动作是否生效、是否还需等待。
+- 坐标一律用 0-1000 归一化坐标（左上角 0,0，右下角 1000,1000），以最新的全屏截图为准。
 
 【行动】
 1. 走最短路径：用 open_app 打开应用或网址，用快捷键代替菜单，纯文件或系统查询用 run_powershell。
@@ -46,44 +47,60 @@ $(Get-NimbusPromptExtras $Config)
 
 function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable]$Clock) {
     # 先发起截图，再在本线程读取无障碍树，两者同时进行
-    $pending = Start-NimbusScreenshot (Get-NimbusVideoProfile $Config.effort).Width
+    $video = Get-NimbusVideoProfile $Config.effort
+    $pending = Start-NimbusScreenshot $video.Width $video.Height
     $tree = Get-NimbusUiTree
     $frames = [System.Collections.Generic.List[string]]::new()
     $note = ''
+    $live = $State.Live
     try {
         $shot = Receive-NimbusScreenshot $pending
-        if ($Config.vision) { $frames.Add($shot.Full) }
+        if ($Config.vision) {
+            # 依次为：上次观察以来的变化关键帧、watch 期间的画面、当前全屏、放大图
+            if ($live) { foreach ($f in (Receive-NimbusKeyframes $live)) { $frames.Add($f) } }
+            foreach ($f in @($script:WatchFrames)) { if ($f) { $frames.Add($f) } }
+            $frames.Add($shot.Full)
+            if ($frames.Count -gt 1) { $note += "`n（附图按时间先后排列，最后一张全屏图是现在）" }
+        }
         Add-NimbusEvent $State 'screenshot' @{ image = $shot.Thumb }
     }
     catch {
         $note += "`n（截图失败: $($_.Exception.Message)。屏幕可能已锁定。）"
     }
+    $script:WatchFrames = $null
     if ($script:ZoomImage) {
-        $note += "`n$($script:ZoomImage.label)（视频的最后一帧就是放大图）"
+        $note += "`n$($script:ZoomImage.label)（最后一张图就是放大图）"
         $frames.Add($script:ZoomImage.data)
         $script:ZoomImage = $null
     }
     # 时间感知：任务进行了多久、距上次观察多久、期间画面变化多大
     $now = $Clock.task.Elapsed.TotalSeconds
-    $session = $State.Live.Session
     $time = "【时间】任务开始后 $([Math]::Round($now, 1)) 秒"
     if ($Clock.last) {
         $time += "，距上次观察 $([Math]::Round($now - $Clock.last, 1)) 秒"
-        if ($session) { $time += "，期间发送 $($session.PendingFrames) 帧，累计画面变化 $([int]($session.Change * 100))%" }
+        if ($live -and $live.Active -and $live.History -gt 0) { $time += "，期间累计画面变化 $([int]($live.Change * 100))%" }
     }
     $Clock.last = $now
+    if ($live) { $live.Change = 0.0; $live.Sent += $frames.Count }
     return @{ text = "$time`n【当前观察】`n$tree$note"; tree = $tree; frames = $frames.ToArray() }
 }
 
-# 同样的动作连续第 3 次、且界面文字毫无变化时返回提示，避免原地打转
-function Get-NimbusStallHint([hashtable]$Stall, $calls, [string]$tree) {
-    $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for' } | ForEach-Object { "$($_.function.name) $($_.function.arguments)" })
+# 用 Guard 模块判断是否原地打转（重复、来回切换、界面毫无变化），逐级加强提示
+function Get-NimbusStallHint($Guard, $calls, [string]$tree) {
+    $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for', 'watch', 'observe', 'zoom' })
     if ($actions.Count -eq 0) { return $null }
-    $signature = ($actions -join "`n") + "`n" + $tree
-    if ($Stall.signature -ceq $signature) { $Stall.count++ }
-    else { $Stall.signature = $signature; $Stall.count = 1 }
-    if ($Stall.count -lt 3) { return $null }
-    return '【提示】同样的动作已连续 3 次且界面没有变化。请换一种方法：换一个元素、改用快捷键、用 zoom 看清目标，或用 ask_user 询问用户。'
+    $names = @($actions | ForEach-Object { $_.function.name } | Select-Object -Unique)
+    $tool = if ($names.Count -eq 1) { $names[0] } else { 'batch' }
+    $signature = @($actions | ForEach-Object { "$($_.function.name) $($_.function.arguments)" }) -join "`n"
+    $found = Add-NimbusGuardStep $Guard $tool $signature $tree
+    if (-not $found) { return $null }
+    $what = switch ($found.Kind) { 'repeat' { '同样的动作已连续多次' } 'pingpong' { '你在两个状态之间来回切换' } default { '连续几步界面没有任何变化' } }
+    $advice = switch ($found.Level) {
+        'hint' { '请换一种方法：换一个元素、改用快捷键、用 zoom 看清目标，或用 ask_user 询问用户。' }
+        'disable' { "不要再用刚才的方式调用 $($found.Tool)，改用完全不同的途径（快捷键、open_app 直达、run_powershell）。" }
+        default { '多次尝试仍无进展：立即用 ask_user 向用户说明情况，或用 task_done 如实报告无法完成。' }
+    }
+    return "【提示】$what。$advice"
 }
 
 # 本地只保留文字记录：画面历史由实时会话管理；记录用于新建或重连会话时回放
@@ -93,11 +110,16 @@ function Add-NimbusRecord([System.Collections.ArrayList]$messages, [string]$role
     while ($messages.Count -gt 60) { $messages.RemoveAt(0) }
 }
 
-function Get-NimbusReplay([string]$system, [System.Collections.ArrayList]$messages, [string]$task, [string]$observation) {
+# 新任务的首条消息：此前任务的文字记录（不含图片）+ 当前任务 + 首次观察
+function Get-NimbusTaskText([System.Collections.ArrayList]$messages, [string]$task, [string]$observation) {
     $names = @{ user = '用户'; assistant = '你'; tool = '动作结果' }
-    $log = @($messages | ForEach-Object { "$($names[$_.role]): $($_.content)" }) -join "`n"
-    if ($messages.Count -eq 0) { return "$system`n`n【当前任务】$task`n$observation" }
-    return "$system`n`n【本次会话记录】（已完成的动作不要重复）`n$log`n`n【当前任务】$task`n$observation"
+    $now = Get-Date -Format 'yyyy-MM-dd HH:mm dddd'
+    $head = "当前时间 $now`n"
+    if ($messages.Count -gt 0) {
+        $log = @($messages | ForEach-Object { "$($names[$_.role]): $($_.content)" }) -join "`n"
+        $head += "`n【本次会话记录】（已完成的动作不要重复）`n$log`n"
+    }
+    return "$head`n【当前任务】$task`n$observation"
 }
 
 # 阻塞等待用户在界面上回应
@@ -119,10 +141,7 @@ function Wait-NimbusReply([hashtable]$State, [hashtable]$Config, [string]$type, 
         $reply = $State.Reply
         if ($reply -and $reply.id -eq $id) {
             $State.Pending = $null
-            if ($State.Live) {
-                $State.Live.Paused = $false
-                if ($State.Live.Session) { $State.Live.Session.AudioClock.Restart() }
-            }
+            if ($State.Live) { $State.Live.Paused = $false }
             Add-NimbusEvent $State 'replied' @{ id = $id; approved = [bool]$reply.approved; text = "$($reply.text)" }
             if ($Config.hud -eq 'minimize') { Set-NimbusWindowState 'minimize'; Start-Sleep -Milliseconds 300 }
             $script:LastCursor = $null
@@ -137,7 +156,7 @@ function Wait-NimbusReply([hashtable]$State, [hashtable]$Config, [string]$type, 
 # 流式抢跑的前提：执行它不需要停下来问用户，也不会结束任务
 function Test-NimbusEagerSafe($call, [hashtable]$Config) {
     $name = $call.function.name
-    # 耗时工具也不抢跑：执行期间不读取回复流，拖太久连接可能被服务端断开
+    # 耗时工具不抢跑：让回复先完整到达，停止与确认逻辑按顺序处理
     if ($name -in 'ask_user', 'task_done', 'run_powershell', 'wait', 'wait_for', 'watch') { return $false }
     try {
         $a = if ($call.function.arguments.Trim()) { ConvertFrom-NimbusJson $call.function.arguments } else { [pscustomobject]@{} }
@@ -326,25 +345,28 @@ function Invoke-NimbusAgent {
         Start-Sleep -Milliseconds $(if ($Config.speed -in 'fast', 'turbo') { 200 } else { 350 })
         $script:LastCursor = $null
 
-        # 实时推流开始：画面线程把帧持续写进当前会话
+        # 实时画面开始：画面线程为模型保留变化关键帧
+        $video = Get-NimbusVideoProfile $Config.effort
         $live = $State.Live
-        $live.Width = (Get-NimbusVideoProfile $Config.effort).Width
+        $live.Width = $video.Width
+        $live.History = $video.History
+        $live.Keyframes.Clear()
+        $live.Change = 0.0
         $live.Paused = $false
         $live.Active = [bool]$Config.vision
-        if ($live.Session) {
-            $live.Session.AudioClock.Restart()
-            $live.Session.Change = 0.0
-        }
 
         $script:ZoomImage = $null
-        $stall = @{ signature = ''; count = 0 }
+        $script:WatchFrames = $null
+        $guard = New-NimbusGuard
+        $boost = $false
         $clock = @{ task = $watch; last = 0 }
-        $system = Get-NimbusSystemPrompt $Config
+        $chat = [System.Collections.Generic.List[object]]::new()
+        $chat.Add(@{ role = 'system'; content = (Get-NimbusSystemPrompt $Config) })
         $observation = Get-NimbusObservation $State $Config $clock
-        $replay = Get-NimbusReplay $system $messages "$Task$note" $observation.text
-        $instructions = $replay
+        $first = New-NimbusUserMessage (Get-NimbusTaskText $messages "$Task$note" $observation.text) $observation.frames $video.Detail
+        $first.observation = $true
+        $chat.Add($first)
         Add-NimbusRecord $messages 'user' "$Task$note"
-        $outputs = @()
 
         $onToolCall = {
             param($call)
@@ -359,12 +381,20 @@ function Invoke-NimbusAgent {
             Add-NimbusEvent $State 'status' @{ text = "第 $step 步 · 思考中" }
 
             $turn = @{ results = [ordered]@{}; calls = @{}; skipReason = $null; needObserve = $false; acted = $false; done = $false; summary = ''; success = $false; deferred = $false; allowedTools = $allowedTools }
+            # 卡住之后的这一步提高一档思考强度，之后恢复用户设置
+            $stepConfig = $Config
+            if ($boost) {
+                $stepConfig = $Config.Clone()
+                # 闪电档不提档：此前轮次没有思考内容，中途开启思考会让接口拒绝历史
+                $stepConfig.effort = switch ($Config.effort) { 'none' { 'none' } 'low' { 'high' } default { 'max' } }
+                $boost = $false
+            }
+            [void](Limit-NimbusContext $chat)
             $request = @{
-                Live = $live; Config = $Config; OnDelta = $onDelta; ShouldStop = $shouldStop
-                Request = @{ Instructions = $instructions; Replay = $replay; Tools = $tools; Outputs = $outputs; Frames = $observation.frames }
+                Config = $stepConfig; Messages = (Get-NimbusWireMessages $chat); Tools = $tools; OnDelta = $onDelta; ShouldStop = $shouldStop
             }
             if ($Config.eager) { $request.OnToolCall = $onToolCall }
-            try { $reply = Invoke-NimbusRealtimeTurn @request }
+            try { $reply = Invoke-NimbusModelTurn @request }
             catch {
                 # 回复中途断开时，已经执行过的动作必须留在记录里，避免下次重复执行
                 foreach ($id in $turn.results.Keys) {
@@ -374,43 +404,47 @@ function Invoke-NimbusAgent {
                 throw
             }
             if ($reply.usage) { $tokens += [int]$reply.usage.total_tokens }
-            Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $(if ($live.Session) { $live.Session.Frames } else { 0 }) }
-            $instructions = $null
+            Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent }
 
             if ($reply.content) { Add-NimbusRecord $messages 'assistant' $reply.content }
+            $assistant = @{ role = 'assistant'; content = "$($reply.content)" }
+            # 思考模式下，带工具调用的轮次必须原样回传思考内容
+            if ($reply.reasoning) { $assistant.reasoning_content = $reply.reasoning }
+            if ($reply.toolCalls.Count -gt 0) { $assistant.tool_calls = @($reply.toolCalls) }
+            $chat.Add($assistant)
+
             if ($reply.toolCalls.Count -eq 0) {
                 if ($reply.finish -eq 'length') {
-                    $outputs = @()
-                    $replay = Get-NimbusReplay $system $messages "$Task（上次输出被截断，请继续并直接调用工具）" $observation.text
-                    $instructions = $replay
+                    $chat.Add(@{ role = 'user'; content = '上次输出被截断，请继续并直接调用工具。' })
                     continue
                 }
                 $summary = $reply.content
-                $success = $reply.finish -notin 'interrupted', 'cancelled', 'incomplete'
+                $success = $reply.finish -notin 'interrupted', 'content_filter'
                 break
             }
 
-            $outputs = @(foreach ($call in $reply.toolCalls) {
-                    if (-not $turn.results.Contains($call.id)) { Invoke-NimbusCall $call $turn $State $Config $shouldStop }
-                    Add-NimbusRecord $messages 'tool' "$($call.function.name) $($call.function.arguments) → $($turn.results[$call.id])"
-                    # 每个 tool_call 都必须有对应回复
-                    @{ call_id = $call.id; output = "$($turn.results[$call.id])" }
-                })
+            foreach ($call in $reply.toolCalls) {
+                if (-not $turn.results.Contains($call.id)) { Invoke-NimbusCall $call $turn $State $Config $shouldStop }
+                Add-NimbusRecord $messages 'tool' "$($call.function.name) $($call.function.arguments) → $($turn.results[$call.id])"
+                # 非法 JSON 参数原样回传会让下一次请求被拒；错误原因已写在工具结果里
+                if (-not (Test-Json -Json $call.function.arguments -ErrorAction Ignore)) { $call.function.arguments = '{}' }
+                # 每个 tool_call 都必须有对应回复
+                $chat.Add(@{ role = 'tool'; tool_call_id = $call.id; content = "$($turn.results[$call.id])" })
+            }
             if ($turn.done) { $done = $true; $summary = $turn.summary; $success = $turn.success }
 
-            if (-not $done -and -not (& $shouldStop)) {
-                if ($turn.needObserve) {
-                    Wait-NimbusUiSettled $Config.speed
-                    $observation = Get-NimbusObservation $State $Config $clock
-                    $hint = Get-NimbusStallHint $stall $reply.toolCalls $observation.tree
-                    $outputs[-1].output += "`n$($observation.text)$(if ($hint) { "`n$hint" })"
-                }
-                else { $observation = @{ text = $observation.text; tree = $observation.tree; frames = @() } }
-                $replay = Get-NimbusReplay $system $messages "$Task$note" $observation.text
+            if (-not $done -and -not (& $shouldStop) -and $turn.needObserve) {
+                Wait-NimbusUiSettled $Config.speed
+                $observation = Get-NimbusObservation $State $Config $clock
+                $hint = Get-NimbusStallHint $guard $reply.toolCalls $observation.tree
+                if ($hint) { $boost = $true }
+                $text = "$($observation.text)$(if ($hint) { "`n$hint" })"
+                $next = New-NimbusUserMessage $text $observation.frames $video.Detail
+                $next.observation = $true
+                $chat.Add($next)
             }
         }
         $live.Active = $false
-        Complete-NimbusOutputs $live.Session $outputs
 
         if ($State.Stop) { $summary = '任务已停止'; $success = $false }
         elseif (-not $summary -and -not $done) { $summary = "已达到最大步数 $($Config.maxSteps)，可发送「继续」接着做" }
@@ -427,11 +461,7 @@ function Invoke-NimbusAgent {
         }
     }
     finally {
-        if ($State.Live) {
-            $State.Live.Active = $false
-            # 中断或出错时会话里可能残留未回复的调用，丢弃后下次用文字记录重建
-            if (-not $success) { Close-NimbusRealtime $State.Live.Session; $State.Live.Session = $null }
-        }
+        if ($State.Live) { $State.Live.Active = $false }
         if ($Config.hud -ne 'keep' -and $restoreWindow) { try { Set-NimbusWindowState 'restore' } catch {} }
         try { Save-NimbusHistory $Task $summary $success } catch {}
         $State.Running = $false
