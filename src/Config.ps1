@@ -11,6 +11,7 @@ function Get-NimbusConfig {
     $config = @{
         apiKey = ''; baseUrl = 'https://api.deepseek.com'; model = 'deepseek-flash'
         effort = 'high'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
+        agent = 'general'; eager = $true; disabledSkills = @()
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -46,9 +47,12 @@ function Save-NimbusConfig($incoming) {
     }
     $allowed = @{
         effort = 'none', 'low', 'high', 'max'; approval = 'strict', 'smart', 'auto'
-        speed = 'fast', 'balanced', 'deliberate'; hud = 'mini', 'minimize', 'keep'
+        speed = 'turbo', 'fast', 'balanced', 'deliberate'; hud = 'mini', 'minimize', 'keep'
     }
     foreach ($name in $allowed.Keys) { if ($incoming.$name -in $allowed[$name]) { $saved[$name] = $incoming.$name } }
+    if ($null -ne $incoming.eager) { $saved.eager = [bool]$incoming.eager }
+    if ($incoming.agent -and "$($incoming.agent)" -cmatch '^[a-z0-9-]{1,64}$') { $saved.agent = "$($incoming.agent)" }
+    if ($null -ne $incoming.disabledSkills) { $saved.disabledSkills = @($incoming.disabledSkills | ForEach-Object { "$_" }) }
     if ($incoming.model) { $saved.model = "$($incoming.model)".Trim() }
     if ($incoming.baseUrl) {
         $url = "$($incoming.baseUrl)".Trim()
