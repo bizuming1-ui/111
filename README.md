@@ -17,8 +17,14 @@ irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 - **双重感知**：UI Automation 无障碍树（按元素编号精准点击）+ 屏幕截图（视觉）
 - **流式执行**：思考、回复、动作实时显示；一次回复批量执行多个动作，减少往返
 - **工具**：点击、输入（含中文）、快捷键、滚动、拖拽、启动应用、窗口切换、PowerShell、向你提问
+- **流式抢跑**：某个动作的参数一传完就执行，不等整段回复结束（需要确认的动作仍会停下来等你；设置里可关闭）
+- **自适应等待**：界面稳定立即继续，加载中则多等；`wait_for` 直接等目标文字出现
+- **技能与 Agent**：支持开放的 `SKILL.md` 格式，内置与推荐库一键安装，也可从 GitHub 链接或粘贴安装
+- **速度档**：闪电 / 极快 / 平衡 / 慢速演示
 - **人在回路**：敏感操作需确认；移动鼠标即暂停接管；按住 `Esc` 停止
 - **苹果风格深色界面**：任务时自动缩为右下角悬浮窗
+
+用户安装的技能与 Agent 保存在 `%APPDATA%\Nimbus\skills` 和 `agents`，更新程序不会丢失。
 
 ## 模型
 
@@ -42,6 +48,8 @@ API 模型名 `deepseek-flash`（DeepSeek 文档：当前由 DeepSeek-V4.1-Flash
 ```
 install.ps1          一键安装脚本
 Start-Nimbus.ps1     启动器
-src/                 Win32 · 桌面层 · 工具 · DeepSeek 流式 · Agent · 服务器
+src/                 Win32 · 桌面层 · 工具 · 技能 · DeepSeek 流式 · Agent · 服务器
+skills/  agents/     内置技能与 Agent
+catalog/             推荐库（App 内一键安装）
 ui/                  App 界面
 ```
