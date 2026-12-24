@@ -90,6 +90,7 @@
   }
 
   function setRunning(value) {
+    if (value !== running) livePref = livePref === true ? true : null;
     running = value;
     send.classList.toggle('stop', value);
     send.title = value ? '停止' : '发送';
@@ -124,6 +125,38 @@
     box.append(el('span', '', kind === 'error' ? '⚠️' : kind === 'bad' ? '◐' : '✅'), body);
     return box;
   }
+
+  // ── 实时画面：任务执行时自动显示，也可手动开关；点击全屏 ──
+  let livePref = null; // null = 跟随任务
+  let liveSeq = 0;
+  let liveBusy = false;
+  const livePanel = $('#live');
+  const liveFull = $('#liveFull');
+
+  async function liveTick() {
+    const show = livePref ?? running;
+    livePanel.hidden = !show;
+    $('#liveToggle').classList.toggle('on', show);
+    const full = !liveFull.hidden;
+    if ((show || full) && !liveBusy) {
+      liveBusy = true;
+      try {
+        const data = await api(`/api/live?since=${liveSeq}${full ? '&full=1' : ''}`);
+        if (data.image) {
+          liveSeq = data.seq;
+          const src = data.image.startsWith('data:') ? data.image : 'data:image/jpeg;base64,' + data.image;
+          (full ? liveFull.querySelector('img') : $('#liveImage')).src = src;
+        }
+        $('#liveInfo').textContent = !data.seq ? '正在连接画面…'
+          : `${data.streaming ? '● 正在推送给模型' : '○ 仅本地预览'} · 已发送 ${data.frames} 帧 · 变化 ${data.change ?? 0}%`;
+      } catch { /* 下次再试 */ }
+      liveBusy = false;
+    }
+    setTimeout(liveTick, show || full ? 250 : 500);
+  }
+  $('#liveToggle').onclick = () => { livePref = !(livePref ?? running); liveSeq = 0; };
+  $('#liveImage').onclick = () => { liveFull.querySelector('img').src = $('#liveImage').src; liveSeq = 0; liveFull.hidden = false; };
+  liveFull.onclick = () => { liveFull.hidden = true; liveSeq = 0; };
 
   const handlers = {
     user(e) {
@@ -195,7 +228,7 @@
     },
     usage(e) {
       const speed = e.ttft ? ` · 首字 ${e.ttft} ms${e.lanes > 1 ? `（${e.lanes} 路竞速）` : ''}` : '';
-      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}`;
+      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}${e.frames ? ` · ${e.frames} 帧画面` : ''}`;
     },
     done(e) {
       endStream();
@@ -272,14 +305,14 @@
     config = await api('/api/config');
     document.querySelectorAll('#effort button').forEach((b) => b.classList.toggle('on', b.dataset.value === config.effort));
     const form = $('#settings');
-    for (const name of ['model', 'baseUrl', 'approval', 'speed', 'hud', 'maxSteps']) form.elements[name].value = config[name];
+    for (const name of ['model', 'baseUrl', 'workspaceId', 'approval', 'speed', 'hud', 'maxSteps']) form.elements[name].value = config[name] ?? '';
     form.elements.vision.checked = config.vision;
     form.elements.eager.checked = config.eager !== false;
     form.elements.instant.checked = config.instant !== false;
     form.elements.race.value = config.race || 1;
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
-      : config.keySource === 'env' ? '✓ 来自环境变量 DEEPSEEK_API_KEY' : '使用 Windows DPAPI 加密保存在本机';
+      : config.keySource === 'env' ? '✓ 来自环境变量 DASHSCOPE_API_KEY' : '使用 Windows DPAPI 加密保存在本机';
     if (config.keyCount > 1) $('#keyState').textContent += ` · 共 ${config.keyCount} 个 Key`;
   }
 
@@ -417,7 +450,7 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
+        apiKey: f.apiKey.value, workspaceId: f.workspaceId.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
       });
@@ -434,6 +467,7 @@
     closeSettings();
     closeLibrary();
     $('#lightbox').hidden = true;
+    liveFull.hidden = true;
     if (running) api('/api/stop', {}).catch(() => {});
   });
 
@@ -445,4 +479,5 @@
   loadHistory();
   loadLibrary().catch(() => {});
   poll();
+  liveTick();
 })();
