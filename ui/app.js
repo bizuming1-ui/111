@@ -1,102 +1,483 @@
-#Requires -Version 7.0
-<#
-  Nimbus 启动器：启动本地服务并弹出 App 窗口
-  用法: pwsh -File .\Start-Nimbus.ps1
-  启动失败时会弹窗提示，详情写入 %LOCALAPPDATA%\Nimbus\launch.log
-#>
-param(
-    [int]$Port = 0,
-    [switch]$NoWindow,
-    # 安装脚本用：服务就绪时写入 ok，失败时写入 error
-    [string]$ReadyFile
-)
+(() => {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  const timeline = $('#timeline');
+  const hero = $('#hero');
+  const input = $('#input');
+  const send = $('#send');
 
-$ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
-$dataDir = Join-Path ($env:LOCALAPPDATA ?? [System.IO.Path]::GetTempPath()) 'Nimbus'
+  // 令牌放在 URL 片段中，不会发送到任何服务器
+  let token = '';
+  try {
+    token = new URLSearchParams(location.hash.slice(1)).get('t') || sessionStorage.getItem('nimbus-token') || '';
+    if (token) sessionStorage.setItem('nimbus-token', token);
+    if (location.hash) history.replaceState(null, '', location.pathname);
+  } catch { /* 模拟器沙箱中不可用 */ }
 
-function Write-NimbusLaunchStatus([string]$status) {
-    if ($ReadyFile) { try { Set-Content -LiteralPath $ReadyFile -Value $status -Encoding utf8 } catch {} }
-}
+  async function realApi(path, body) {
+    const res = await fetch(path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'X-Nimbus-Token': token, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    return data;
+  }
+  const api = window.NIMBUS_MOCK || realApi;
 
-function Show-NimbusError([string]$message, [string]$detail) {
+  let cursor = 0;
+  let running = false;
+  let thinking = null;
+  let answer = null;
+  const steps = new Map();
+  let offline = 0;
+
+  const icons = {
+    click: '<path d="M8 4l11 7-5 1.2L11.5 17z"/>',
+    type_text: '<path d="M5 6h14M12 6v12M9 18h6"/>',
+    press_keys: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M12 10h.01M17 10h.01M8 14h8"/>',
+    scroll: '<path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/>',
+    open_app: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M10 14l5-5M10 9h5v5"/>',
+    run_powershell: '<path d="M5 7l5 5-5 5M13 17h6"/>',
+    wait_for: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
+    load_skill: '<path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4"/>',
+    zoom: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5M11 8v6M8 11h6"/>',
+    default: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/>',
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function toast(text) {
+    const t = $('#toast');
+    t.textContent = text;
+    t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.hidden = true; }, 3200);
+  }
+
+  // 用户停留在底部时自动跟随；向上翻阅时不打扰
+  let pinned = true;
+  const follow = () => { if (pinned) timeline.scrollTop = timeline.scrollHeight; };
+  timeline.addEventListener('scroll', () => {
+    pinned = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80;
+  });
+
+  function append(node) {
+    hero.hidden = true;
+    node.classList.add('entry');
+    timeline.appendChild(node);
+  }
+
+  function endStream() {
+    if (thinking) {
+      thinking.box.classList.remove('live');
+      thinking.summary.textContent = '思考过程';
+      thinking.box.open = false;
+    }
+    thinking = null;
+    answer = null;
+  }
+
+  function setStatus(text, kind = '') {
+    $('#statusText').textContent = text;
+    $('#status').className = 'status ' + kind;
+  }
+
+  function setRunning(value) {
+    if (value !== running) livePref = livePref === true ? true : null;
+    running = value;
+    send.classList.toggle('stop', value);
+    send.title = value ? '停止' : '发送';
+    send.disabled = !value && !input.value.trim();
+    // 历史记录在 running 变为 false 前才写盘，这里再刷新一次避免漏掉刚完成的任务
+    if (!value) { endStream(); setStatus('就绪'); loadHistory(); }
+  }
+
+  function card(e, isQuestion) {
+    const box = el('div', 'card');
+    box.id = 'req-' + e.id;
+    box.append(el('h3', '', isQuestion ? 'Nimbus 想问你' : '需要你的确认 · ' + e.title), el('p', '', e.text));
+    const field = el('input');
+    field.placeholder = isQuestion ? '输入回答…' : '可选：告诉它换个做法…';
+    const actions = el('div', 'actions');
+    const reply = (approved) => api('/api/reply', { id: e.id, approved, text: field.value }).catch((err) => toast(err.message));
+    const no = el('button', 'button', isQuestion ? '跳过' : '拒绝');
+    const yes = el('button', 'button accent', isQuestion ? '回答' : '允许');
+    no.onclick = () => reply(false);
+    yes.onclick = () => reply(true);
+    field.onkeydown = (ev) => { if (ev.key === 'Enter' && !ev.isComposing) reply(true); };
+    actions.append(no, yes);
+    box.append(field, actions);
+    return box;
+  }
+
+  function result(kind, text, meta) {
+    const box = el('div', 'result ' + kind);
+    const body = el('div');
+    body.append(el('p', '', text || '完成'));
+    if (meta) body.append(el('small', '', meta));
+    box.append(el('span', '', kind === 'error' ? '⚠️' : kind === 'bad' ? '◐' : '✅'), body);
+    return box;
+  }
+
+  // ── 实时画面：任务执行时自动显示，也可手动开关；点击全屏 ──
+  let livePref = null; // null = 跟随任务
+  let liveSeq = 0;
+  let liveBusy = false;
+  const livePanel = $('#live');
+  const liveFull = $('#liveFull');
+
+  async function liveTick() {
+    const show = livePref ?? running;
+    livePanel.hidden = !show;
+    $('#liveToggle').classList.toggle('on', show);
+    const full = !liveFull.hidden;
+    if ((show || full) && !liveBusy) {
+      liveBusy = true;
+      try {
+        const data = await api(`/api/live?since=${liveSeq}${full ? '&full=1' : ''}`);
+        if (data.image) {
+          liveSeq = data.seq;
+          const src = data.image.startsWith('data:') ? data.image : 'data:image/jpeg;base64,' + data.image;
+          (full ? liveFull.querySelector('img') : $('#liveImage')).src = src;
+        }
+        $('#liveInfo').textContent = !data.seq ? '正在连接画面…'
+          : `${data.streaming ? '● 任务中，按步发给模型' : '○ 仅本地预览'} · 已发送 ${data.frames} 张 · 变化 ${data.change ?? 0}%`;
+      } catch { /* 下次再试 */ }
+      liveBusy = false;
+    }
+    setTimeout(liveTick, show || full ? 250 : 500);
+  }
+  $('#liveToggle').onclick = () => { livePref = !(livePref ?? running); liveSeq = 0; };
+  $('#liveImage').onclick = () => { liveFull.querySelector('img').src = $('#liveImage').src; liveSeq = 0; liveFull.hidden = false; };
+  liveFull.onclick = () => { liveFull.hidden = true; liveSeq = 0; };
+
+  const handlers = {
+    user(e) {
+      endStream();
+      const row = el('div', 'user');
+      row.append(el('div', '', e.text));
+      append(row);
+      $('#title').textContent = e.text;
+    },
+    status(e) { endStream(); setStatus(e.text, 'busy'); },
+    thinking(e) {
+      if (!thinking) {
+        const box = el('details', 'thinking live');
+        box.open = true;
+        const summary = el('summary', '', '正在思考');
+        const body = el('div');
+        box.append(summary, body);
+        append(box);
+        thinking = { box, summary, body };
+      }
+      thinking.body.append(e.text);
+      thinking.body.scrollTop = thinking.body.scrollHeight;
+    },
+    text(e) {
+      if (!answer) {
+        if (thinking) { const keep = thinking; endStream(); keep.box.open = false; }
+        answer = el('div', 'answer');
+        append(answer);
+      }
+      answer.append(e.text);
+    },
+    tool_pending() { setStatus('正在准备动作', 'busy'); },
+    tool(e) {
+      endStream();
+      setStatus(e.label, 'busy');
+      const row = el('div', 'step');
+      const icon = el('div', 'icon');
+      icon.innerHTML = '<svg viewBox="0 0 24 24">' + (icons[e.name] || icons.default) + '</svg>';
+      const label = el('div', 'label', e.label);
+      const state = el('div', 'state', '···');
+      row.append(icon, label, state);
+      steps.set(e.callId, { row, label, state });
+      append(row);
+    },
+    tool_result(e) {
+      const step = steps.get(e.callId);
+      if (!step) { if (!e.ok) append(result('bad', e.output)); return; }
+      step.row.classList.add(e.ok ? 'ok' : 'fail');
+      step.state.textContent = e.ok ? '✓' : '✕';
+      if (e.output) step.label.append(el('pre', '', e.output));
+    },
+    screenshot(e) {
+      const img = el('img', 'shot');
+      img.src = e.image.startsWith('data:') ? e.image : 'data:image/jpeg;base64,' + e.image;
+      img.alt = '屏幕截图';
+      img.onclick = () => { $('#lightbox img').src = img.src; $('#lightbox').hidden = false; };
+      img.onload = follow;
+      append(img);
+    },
+    confirm(e) { endStream(); pinned = true; append(card(e, false)); setStatus('等待你的确认', 'warn'); },
+    question(e) { endStream(); pinned = true; append(card(e, true)); setStatus('等待你的回答', 'warn'); },
+    replied(e) {
+      const box = document.getElementById('req-' + e.id);
+      if (!box) return;
+      box.classList.add('resolved');
+      box.querySelector('input').remove();
+      box.querySelector('.actions').textContent = (e.approved ? '已允许' : '已拒绝') + (e.text ? '：' + e.text : '');
+      setStatus('继续执行', 'busy');
+    },
+    usage(e) {
+      const speed = e.ttft ? ` · 首字 ${e.ttft} ms${e.lanes > 1 ? `（${e.lanes} 路竞速）` : ''}` : '';
+      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}${e.frames ? ` · ${e.frames} 张画面` : ''}`;
+    },
+    done(e) {
+      endStream();
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `本地执行 ${e.ms} ms · 0 tokens` : `用时 ${e.seconds} 秒 · ${Number(e.tokens).toLocaleString()} tokens`));
+      loadHistory();
+    },
+    error(e) { endStream(); append(result('error', e.text)); },
+  };
+
+  async function poll() {
+    let delay = running ? 50 : 700;
     try {
-        [void](New-Item -ItemType Directory -Path $dataDir -Force)
-        Set-Content -LiteralPath (Join-Path $dataDir 'launch.log') -Value "$(Get-Date -Format s)`n$message`n$detail" -Encoding utf8
-    }
-    catch {}
-    # 先回传状态：弹窗会一直阻塞到用户点掉
-    Write-NimbusLaunchStatus "error: $message"
-    if ($IsWindows -and -not $NoWindow) {
-        try {
-            Add-Type -AssemblyName System.Windows.Forms
-            [void][System.Windows.Forms.MessageBox]::Show($message, 'Nimbus', 'OK', 'Error')
-            return
+      const since = cursor;
+      const data = await api('/api/events?since=' + since);
+      if (since === cursor) {
+        // 相邻的流式文字先合并再渲染：一批几百个增量只触发一次排版
+        const batch = [];
+        for (const e of data.events) {
+          const last = batch[batch.length - 1];
+          if (last && last.type === e.type && (e.type === 'thinking' || e.type === 'text')) {
+            last.text += e.text;
+            last.seq = e.seq;
+          } else batch.push({ ...e });
         }
-        catch {}
-    }
-    Write-Host $message -ForegroundColor Red
-}
-
-# 按固定位置与注册表查找 Edge / Chrome
-function Find-NimbusBrowser {
-    $candidates = @(
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
-        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
-        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
-        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
-    )
-    if ($IsWindows) {
-        foreach ($hive in 'HKCU:', 'HKLM:') {
-            foreach ($name in 'msedge.exe', 'chrome.exe') {
-                $candidates += (Get-ItemProperty -Path "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$name" -ErrorAction Ignore).'(default)'
-            }
+        for (const e of batch) {
+          cursor = e.seq;
+          handlers[e.type]?.(e);
         }
+        if (data.events.length) follow();
+        if (data.running !== running) setRunning(data.running);
+      }
+      offline = 0;
+    } catch (err) {
+      if (++offline === 5) setStatus('与本地服务断开连接', 'warn');
+      delay = 900;
     }
-    return $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-}
+    setTimeout(poll, delay);
+  }
 
-try {
-    # 模块加载放在 try 内：任何一个文件缺失或损坏都能让用户看到原因
-    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'Model', 'Live', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
-    if (-not ('Nimbus.Native' -as [type])) { throw 'src/Native.ps1 内容不正确（没有定义 Nimbus.Native），请重新安装' }
-
-    if ($IsWindows) { Initialize-NimbusDesktop }
-
-    if (-not $Port) {
-        $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-        $probe.Start()
-        $Port = $probe.LocalEndpoint.Port
-        $probe.Stop()
+  async function submit(text) {
+    const task = (text ?? input.value).trim();
+    if (!task || running) return;
+    try {
+      pinned = true;
+      await api('/api/task', { task });
+      input.value = '';
+      resize();
+      setRunning(true);
+      setStatus('启动中', 'busy');
+    } catch (err) {
+      toast(err.message);
+      if (err.message.includes('API Key')) openSettings();
     }
-    $bytes = [byte[]]::new(24)
-    [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-    $token = [Convert]::ToHexString($bytes)
-    $url = "http://localhost:$Port/#t=$token"
+  }
 
-    $browser = $null
-    if (-not $NoWindow) {
-        $exe = Find-NimbusBrowser
-        if ($exe) {
-            $profileDir = Join-Path $env:LOCALAPPDATA 'Nimbus\browser'
-            try {
-                # 浏览器工作目录不要落在安装目录内，否则更新时无法替换
-                $browser = Start-Process -FilePath $exe -WorkingDirectory $env:LOCALAPPDATA -PassThru -ArgumentList @(
-                    "--app=$url", "--user-data-dir=`"$profileDir`"", '--window-size=1240,840',
-                    '--no-first-run', '--no-default-browser-check', '--disable-background-mode', '--disable-background-timer-throttling', '--disable-renderer-backgrounding'
-                )
-            }
-            # Edge / Chrome 启动被拦截时退回默认浏览器
-            catch { Start-Process $url }
-        }
-        else { Start-Process $url }
+  async function loadHistory() {
+    try {
+      const { items } = await api('/api/history');
+      const list = $('#history');
+      list.textContent = '';
+      if (!items.length) list.append(el('p', '', '还没有任务'));
+      for (const item of items) {
+        const b = el('button');
+        b.title = `${item.time}\n${item.task}\n\n${item.summary}\n\n点击填入输入框`;
+        b.append(el('i', item.success ? '' : 'bad'), el('span', '', item.task));
+        b.onclick = () => { input.value = item.task; resize(); input.focus(); };
+        list.append(b);
+      }
+    } catch { /* 忽略 */ }
+  }
+
+  let config = {};
+  async function loadConfig() {
+    config = await api('/api/config');
+    document.querySelectorAll('#effort button').forEach((b) => b.classList.toggle('on', b.dataset.value === config.effort));
+    const form = $('#settings');
+    for (const name of ['model', 'baseUrl', 'workspaceId', 'approval', 'speed', 'hud', 'maxSteps']) form.elements[name].value = config[name] ?? '';
+    form.elements.vision.checked = config.vision;
+    form.elements.eager.checked = config.eager !== false;
+    form.elements.instant.checked = config.instant !== false;
+    form.elements.race.value = config.race || 1;
+    form.elements.hedgeMs.value = config.hedgeMs ?? 800;
+    $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
+      : config.keySource === 'env' ? '✓ 来自环境变量 DASHSCOPE_API_KEY' : '使用 Windows DPAPI 加密保存在本机';
+    if (config.keyCount > 1) $('#keyState').textContent += ` · 共 ${config.keyCount} 个 Key`;
+  }
+
+  const openSettings = () => { $('#sheet').hidden = false; };
+  const closeSettings = () => { $('#sheet').hidden = true; };
+
+  function resize() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(130, input.scrollHeight) + 'px';
+    send.disabled = !running && !input.value.trim();
+  }
+
+  input.addEventListener('input', resize);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+  });
+  send.onclick = () => (running ? api('/api/stop', {}).catch((e) => toast(e.message)) : submit());
+  document.querySelectorAll('.suggestions button').forEach((b) => { b.onclick = () => submit(b.dataset.task); });
+  document.querySelectorAll('#effort button').forEach((b) => {
+    b.onclick = async () => {
+      try { await api('/api/config', { effort: b.dataset.value }); await loadConfig(); } catch (err) { toast(err.message); }
+    };
+  });
+  document.querySelectorAll('[data-window]').forEach((b) => {
+    b.onclick = async () => {
+      await api('/api/window', { action: b.dataset.window }).catch(() => {});
+      if (b.dataset.window === 'close') window.close();
+    };
+  });
+  $('#newTask').onclick = async () => {
+    try {
+      await api('/api/reset', {});
+      cursor = 0;
+      steps.clear();
+      endStream();
+      timeline.querySelectorAll('.entry').forEach((n) => n.remove());
+      hero.hidden = false;
+      $('#title').textContent = '新任务';
+      input.focus();
+    } catch (err) { toast(err.message); }
+  };
+  // ── 技能与 Agent ──
+  let library = { skills: [], agents: [], skillCatalog: [], agentCatalog: [], disabledSkills: [], agent: 'general' };
+  let libKind = 'skill';
+
+  async function loadLibrary() {
+    library = await api('/api/library');
+    const select = $('#agent');
+    select.textContent = '';
+    for (const a of [{ name: 'general', title: '通用助手' }, ...library.agents]) {
+      const option = el('option', '', a.title);
+      option.value = a.name;
+      select.append(option);
     }
-    else { Write-Host "Nimbus: $url" }
+    select.value = library.agents.some((a) => a.name === library.agent) ? library.agent : 'general';
+    renderLibrary();
+  }
 
-    Start-NimbusServer -Root $root -Port $Port -Token $token -Browser $browser -OnReady { Write-NimbusLaunchStatus 'ok' }
-}
-catch {
-    Show-NimbusError "Nimbus 启动失败: $($_.Exception.Message)" "$($_.ScriptStackTrace)"
-    exit 1
-}
+  async function libraryAction(path, body, done) {
+    try { await api(path, body); await loadLibrary(); if (done) toast(done); }
+    catch (err) { toast(err.message); }
+  }
+
+  function renderLibrary() {
+    const list = $('#libList');
+    list.textContent = '';
+    const row = (item, note, buttons) => {
+      const box = el('div', 'lib-item');
+      const info = el('div');
+      info.append(el('b', '', item.title), el('em', '', note), el('span', '', item.description));
+      box.append(info, ...buttons);
+      list.append(box);
+    };
+    const button = (text, onclick, accent) => {
+      const b = el('button', accent ? 'button accent' : 'button', text);
+      b.type = 'button';
+      b.onclick = onclick;
+      return b;
+    };
+    for (const item of library[libKind + 's']) {
+      const buttons = [];
+      if (libKind === 'skill') {
+        const off = library.disabledSkills.includes(item.name);
+        buttons.push(button(off ? '启用' : '停用', () => libraryAction('/api/config', {
+          disabledSkills: off ? library.disabledSkills.filter((n) => n !== item.name) : [...library.disabledSkills, item.name],
+        })));
+      }
+      if (item.source === 'user') buttons.push(button('删除', () => libraryAction('/api/library/remove', { kind: libKind, name: item.name }, '已删除')));
+      row(item, item.source === 'user' ? '已安装' : '内置', buttons);
+    }
+    for (const item of library[libKind + 'Catalog']) {
+      row(item, '推荐', [button('安装', () => libraryAction('/api/library/install', { kind: libKind, catalog: item.name }, '已安装 ' + item.title), true)]);
+    }
+  }
+
+  const openLibrary = () => { $('#library').hidden = false; loadLibrary().catch((e) => toast(e.message)); };
+  const closeLibrary = () => { $('#library').hidden = true; };
+  $('#openLibrary').onclick = openLibrary;
+  $('#closeLibrary').onclick = closeLibrary;
+  document.querySelectorAll('#libTabs button').forEach((b) => {
+    b.onclick = () => {
+      libKind = b.dataset.kind;
+      document.querySelectorAll('#libTabs button').forEach((o) => o.classList.toggle('on', o === b));
+      renderLibrary();
+    };
+  });
+  $('#libPreview').onclick = async () => {
+    const url = $('#libUrl').value.trim();
+    if (!url) return toast('请先填写链接');
+    try {
+      const { content } = await api('/api/library/install', { kind: libKind, url, preview: true });
+      $('#libContent').value = content;
+      $('#libUrl').value = '';
+      toast('请检查内容，确认后点安装');
+    } catch (err) { toast(err.message); }
+  };
+  $('#libInstall').onclick = async () => {
+    // 链接内容必须先预览，避免装入没看过的指令
+    if ($('#libUrl').value.trim()) return $('#libPreview').click();
+    const content = $('#libContent').value;
+    if (!content.trim()) return toast('请先填写链接或内容');
+    try {
+      const { name } = await api('/api/library/install', { kind: libKind, content });
+      $('#libContent').value = '';
+      await loadLibrary();
+      toast('已安装 ' + name);
+    } catch (err) { toast(err.message); }
+  };
+  $('#agent').onchange = (e) => libraryAction('/api/config', { agent: e.target.value }, '下一个任务起生效');
+
+  $('#openSettings').onclick = openSettings;
+  $('#closeSettings').onclick = closeSettings;
+  $('#settings').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    try {
+      await api('/api/config', {
+        apiKey: f.apiKey.value, workspaceId: f.workspaceId.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
+        speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
+        extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
+      });
+      f.apiKey.value = '';
+      f.extraKeys.value = '';
+      closeSettings();
+      await loadConfig();
+      toast('设置已保存');
+    } catch (err) { toast(err.message); }
+  };
+  $('#lightbox').onclick = () => { $('#lightbox').hidden = true; };
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closeSettings();
+    closeLibrary();
+    $('#lightbox').hidden = true;
+    liveFull.hidden = true;
+    if (running) api('/api/stop', {}).catch(() => {});
+  });
+
+  // 工具栏的设置入口（悬浮窗模式下侧边栏隐藏）
+  $('.title').ondblclick = openSettings;
+
+  resize();
+  loadConfig().then(() => { if (!config.hasKey) openSettings(); }).catch((e) => toast(e.message));
+  loadHistory();
+  loadLibrary().catch(() => {});
+  poll();
+  liveTick();
+})();
