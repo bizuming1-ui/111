@@ -51,15 +51,15 @@ function ConvertTo-JpegBase64($bitmap, [int]$quality) {
     return $result
 }
 
-# 控制上传体积（每步都要发一张）：Base64 超过约 1 MB 时先降质量，仍超限再缩小（坐标是归一化的，不受影响）
+# 控制上传体积（每步都要发一张）：Base64 超过约 3 MB 时先降质量，仍超限再缩小（坐标是归一化的，不受影响）
 function ConvertTo-NimbusModelJpeg($bitmap) {
-    $quality = 82
+    $quality = 90
     $current = $bitmap
     try {
         while ($true) {
             $data = ConvertTo-JpegBase64 $current $quality
-            if ($data.Length -le 1000000 -or $current.Width -le 640) { return $data }
-            if ($quality -gt 50) { $quality -= 12; continue }
+            if ($data.Length -le 3000000 -or $current.Width -le 640) { return $data }
+            if ($quality -gt 66) { $quality -= 8; continue }
             $smaller = Resize-NimbusBitmap $current ([int]($current.Width * 0.85))
             if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() }
             $current = $smaller
@@ -68,7 +68,7 @@ function ConvertTo-NimbusModelJpeg($bitmap) {
     finally { if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() } }
 }
 
-function Get-NimbusScreenshot([int]$maxWidth = 1600, [int]$maxHeight = 1080) {
+function Get-NimbusScreenshot([int]$maxWidth = 2560, [int]$maxHeight = 1600) {
     $b = Get-NimbusBounds
     $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -109,7 +109,7 @@ function Resize-NimbusBitmap($source, [int]$maxWidth) {
 $script:ShotRunspace = $null
 
 # 在独立运行空间里开始截图。任何失败都返回 $null，由 Receive 改为原来的同步截图
-function Start-NimbusScreenshot([int]$maxWidth = 1600, [int]$maxHeight = 1080) {
+function Start-NimbusScreenshot([int]$maxWidth = 2560, [int]$maxHeight = 1600) {
     try {
         if (-not $script:ShotRunspace -or $script:ShotRunspace.RunspaceStateInfo.State -ne 'Opened') {
             $runspace = [runspacefactory]::CreateRunspace()
@@ -145,6 +145,41 @@ function Receive-NimbusScreenshot($pending) {
     return Get-NimbusScreenshot
 }
 
+# 放大图四周的刻度：把区域均分，刻度值是全屏 0-1000 坐标，模型读刻度即可精确点击
+function Get-NimbusRulerTicks([double]$from, [double]$to, [int]$parts = 5) {
+    $low = [Math]::Max(0, [Math]::Min($from, $to))
+    $high = [Math]::Min(1000, [Math]::Max($from, $to))
+    foreach ($i in 0..$parts) {
+        @{ Ratio = $i / $parts; Value = [int][Math]::Round($low + ($high - $low) * $i / $parts) }
+    }
+}
+
+# 在放大图外侧留白画刻度，不遮挡原画面内容
+function Add-NimbusRuler($image, [double]$x1, [double]$y1, [double]$x2, [double]$y2) {
+    $left = 46; $top = 24
+    $canvas = [System.Drawing.Bitmap]::new($image.Width + $left, $image.Height + $top)
+    $g = [System.Drawing.Graphics]::FromImage($canvas)
+    $font = [System.Drawing.Font]::new('Consolas', 12, [System.Drawing.GraphicsUnit]::Pixel)
+    $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 214, 10), 1)
+    try {
+        $g.Clear([System.Drawing.Color]::Black)
+        $g.DrawImage($image, $left, $top, $image.Width, $image.Height)
+        foreach ($t in Get-NimbusRulerTicks $x1 $x2) {
+            $x = [int]($left + $t.Ratio * ($image.Width - 1))
+            $g.DrawLine($pen, $x, $top - 8, $x, $top)
+            $g.DrawString("$($t.Value)", $font, [System.Drawing.Brushes]::White, [float]([Math]::Min($x - 10, $canvas.Width - 30)), [float]1)
+        }
+        foreach ($t in Get-NimbusRulerTicks $y1 $y2) {
+            $y = [int]($top + $t.Ratio * ($image.Height - 1))
+            $g.DrawLine($pen, $left - 8, $y, $left, $y)
+            $g.DrawString("$($t.Value)", $font, [System.Drawing.Brushes]::White, [float]2, [float]([Math]::Min($y - 7, $canvas.Height - 15)))
+        }
+    }
+    catch { $canvas.Dispose(); throw }
+    finally { $pen.Dispose(); $font.Dispose(); $g.Dispose() }
+    return $canvas
+}
+
 # 按原始分辨率截取局部区域（0-1000 坐标），用于看清小图标和小字
 function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
     $a = ConvertTo-ScreenPoint ([Math]::Min($x1, $x2)) ([Math]::Min($y1, $y2))
@@ -156,8 +191,8 @@ function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
     try {
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         try { $g.CopyFromScreen($a.X, $a.Y, 0, 0, $bmp.Size) } finally { $g.Dispose() }
-        # 小区域最多放大 2 倍，大区域限制在 1600 宽
-        $scale = [Math]::Min(2.0, [Math]::Min(1600 / $w, 1080 / $h))
+        # 小区域最多放大 4 倍，大区域限制在 2048×1536
+        $scale = [Math]::Min(4.0, [Math]::Min(2048 / $w, 1536 / $h))
         $out = [System.Drawing.Bitmap]::new([int]($w * $scale), [int]($h * $scale))
         try {
             $g = [System.Drawing.Graphics]::FromImage($out)
@@ -166,7 +201,19 @@ function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
                 $g.DrawImage($bmp, 0, 0, $out.Width, $out.Height)
             }
             finally { $g.Dispose() }
-            return ConvertTo-NimbusModelJpeg $out
+            # 刻度绘制失败时退回不带刻度的放大图
+            $ruled = try { Add-NimbusRuler $out $x1 $y1 $x2 $y2 } catch { $out.Clone() }
+            try {
+                # 小字优先无损 PNG；过大（照片类内容）时退回 JPEG
+                $ms = [System.IO.MemoryStream]::new()
+                try {
+                    $ruled.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+                    if ($ms.Length -le 2000000) { return [Convert]::ToBase64String($ms.ToArray()) }
+                }
+                finally { $ms.Dispose() }
+                return ConvertTo-NimbusModelJpeg $ruled
+            }
+            finally { $ruled.Dispose() }
         }
         finally { $out.Dispose() }
     }
@@ -190,6 +237,18 @@ function Get-NimbusFrame {
     $own = Get-NimbusOwnWindow
     $mx, $my, $mw, $mh = if ($own -and -not $own.Minimized) { ($own.Left - $b.X), ($own.Top - $b.Y), $own.Width, $own.Height } else { 0, 0, 0, 0 }
     return , [Nimbus.Native]::CaptureFrame($b.X, $b.Y, $b.Width, $b.Height, 96, 54, $mx, $my, $mw, $mh)
+}
+
+# 画面状态编号：与最近见过的某一帧几乎一致就沿用它的编号。
+# 卡死检测靠它区分“控件树没变但画面变了”（画布、游戏、网页绘图等纯图形界面）
+function Get-NimbusStateId([System.Collections.Generic.List[object]]$seen, [byte[]]$frame) {
+    foreach ($item in $seen) {
+        if ([Nimbus.Native]::DiffCount($item.Frame, $frame, 24) -le 6) { return $item.Id }
+    }
+    $id = if ($seen.Count) { $seen[$seen.Count - 1].Id + 1 } else { 1 }
+    $seen.Add(@{ Id = $id; Frame = $frame })
+    while ($seen.Count -gt 8) { $seen.RemoveAt(0) }
+    return $id
 }
 
 # 自适应等待：界面稳定就立即继续，仍在变化（加载、动画）则最多等到上限
@@ -370,7 +429,9 @@ function Get-NimbusLivePoint($el) {
 }
 
 # 模型给出的坐标常差几个像素：没落在任何可操作元素内、但紧挨着一个小按钮时，吸附到它的中心
-function Find-NimbusSnapElement([int]$x, [int]$y, [int]$reach = 10) {
+function Find-NimbusSnapElement([int]$x, [int]$y, [int]$reach = 0) {
+    # 吸附距离随屏幕高度缩放：1080p 为 10 像素，2160p 为 20 像素
+    if ($reach -le 0) { $reach = [Math]::Max(10, [int]((Get-NimbusBounds).Height / 108)) }
     $best = $null
     $bestGap = [double]::MaxValue
     foreach ($el in $script:ElementMap.Values) {
@@ -448,6 +509,23 @@ function Test-NimbusUserTakeover {
     return ([Math]::Abs($c.X - $script:LastCursor.X) + [Math]::Abs($c.Y - $script:LastCursor.Y)) -gt 90
 }
 
+# 修饰键（ctrl/shift/alt/win）按住期间执行动作，出错也一定松开
+function Invoke-NimbusWithModifiers($modifiers, [scriptblock]$action) {
+    $codes = @(foreach ($m in @($modifiers)) {
+            if (-not $m) { continue }
+            if ("$m".ToLower() -notin 'ctrl', 'control', 'shift', 'alt', 'win') { throw "modifiers 只支持 ctrl、shift、alt、win，收到: $m" }
+            $script:VirtualKeys["$m".ToLower()]
+        })
+    $down = [System.Collections.Generic.List[int]]::new()
+    try {
+        foreach ($c in $codes) { [Nimbus.Native]::Key($c, $false, ($c -eq 0x5B)); $down.Add($c) }
+        & $action
+    }
+    finally {
+        for ($i = $down.Count - 1; $i -ge 0; $i--) { [Nimbus.Native]::Key($down[$i], $true, ($down[$i] -eq 0x5B)) }
+    }
+}
+
 function Invoke-NimbusClick([int]$x, [int]$y, [string]$button = 'left', [int]$count = 1, [string]$speed = 'balanced') {
     Move-NimbusCursor $x $y $speed
     Start-Sleep -Milliseconds 8
@@ -514,11 +592,17 @@ function ConvertTo-NimbusKeyCodes([string]$combo) {
     return , $codes.ToArray()
 }
 
-function Send-NimbusKeys([string]$combo, [int]$holdMs = 10) {
+function Send-NimbusKeys([string]$combo, [int]$holdMs = 10, [int]$durationMs = 0) {
     $codes = ConvertTo-NimbusKeyCodes $combo
     $extended = 0x2E, 0x2D, 0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x5B, 0x5D
     try {
         foreach ($c in $codes) { [Nimbus.Native]::Key($c, $false, ($c -in $extended)); Start-Sleep -Milliseconds $holdMs }
+        # 长按：最长 5 秒，可被停止打断
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($watch.ElapsedMilliseconds -lt [Math]::Min(5000, $durationMs)) {
+            if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
+            Start-Sleep -Milliseconds 30
+        }
     }
     finally {
         for ($i = $codes.Length - 1; $i -ge 0; $i--) { [Nimbus.Native]::Key($codes[$i], $true, ($codes[$i] -in $extended)) }
@@ -527,7 +611,8 @@ function Send-NimbusKeys([string]$combo, [int]$holdMs = 10) {
 
 function Send-NimbusText([string]$text, [string]$speed = 'balanced') {
     $text = $text -replace "`r`n", "`n"
-    if ($text.Length -gt 40 -or $text.Contains("`n")) {
+    # 含制表符的表格数据也走粘贴，才能正确落到单元格
+    if ($text.Length -gt 40 -or $text.Contains("`n") -or $text.Contains("`t")) {
         # 长文本走剪贴板，速度快且不受输入法影响
         $previous = $null
         try { $previous = Get-Clipboard -Raw } catch {}
