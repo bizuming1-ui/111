@@ -42,6 +42,7 @@
     run_powershell: '<path d="M5 7l5 5-5 5M13 17h6"/>',
     wait_for: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
     load_skill: '<path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4"/>',
+    zoom: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5M11 8v6M8 11h6"/>',
     default: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/>',
   };
 
@@ -210,7 +211,16 @@
       const since = cursor;
       const data = await api('/api/events?since=' + since);
       if (since === cursor) {
+        // 相邻的流式文字先合并再渲染：一批几百个增量只触发一次排版
+        const batch = [];
         for (const e of data.events) {
+          const last = batch[batch.length - 1];
+          if (last && last.type === e.type && (e.type === 'thinking' || e.type === 'text')) {
+            last.text += e.text;
+            last.seq = e.seq;
+          } else batch.push({ ...e });
+        }
+        for (const e of batch) {
           cursor = e.seq;
           handlers[e.type]?.(e);
         }
