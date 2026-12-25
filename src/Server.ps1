@@ -30,6 +30,8 @@ function New-NimbusState {
             Session  = [Guid]::NewGuid().ToString('N')
             Memory   = $null
             LogCache = $null
+            Omni     = $null
+            OmniKey  = $null
         })
 }
 
@@ -74,6 +76,16 @@ function Start-NimbusWarmup([string]$Root, [hashtable]$State) {
                 Initialize-NimbusDesktop
                 $config = Get-NimbusConfig
                 if ($config.apiKey) { [Nimbus.ChatLane]::Warm("$(Get-NimbusModelBase $config)/models", $config.apiKey) }
+                # Omni 链路启动即连接（不发画面）
+                if ($config.apiKey) { [void](Get-NimbusOmniLink $State $config '') }
+            }
+            catch {}
+            # 本地预热：截图运行空间与无障碍组件首次加载较慢，提前做掉（画面不离开本机）
+            try {
+                [void](Receive-NimbusScreenshot (Start-NimbusScreenshot 640 400))
+                [void](Get-NimbusUiTree)
+                $script:ElementMap = @{}
+                $script:TargetHandle = 0
             }
             catch {}
         }.ToString()).AddArgument($Root).AddArgument($script:WorkerLoader.ToString()).AddArgument($State)
@@ -197,7 +209,7 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
     }
     $settings = [ordered]@{}
     # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps') { $settings[$name] = $Config[$name] }
+    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait') { $settings[$name] = $Config[$name] }
     $status = if ($State.Pending) { 'waiting' } elseif ($State.Running) { 'running' } else { 'idle' }
     return [ordered]@{
         app = 'Nimbus'; format = 1; generatedAt = (Get-Date -Format 'o'); session = "$($State.Session)"
@@ -220,6 +232,7 @@ function Reset-NimbusConversation([hashtable]$State) {
     $State.Memory = $null
     $State.Events.Clear()
     $State.LogCache = $null
+    if ($State.Omni) { $State.Omni.Refresh() }
     $State.Pending = $null
     $State.Live.Keyframes.Clear()
     $State.Live.Sent = 0
@@ -380,6 +393,7 @@ function Start-NimbusServer {
     try { Start-NimbusWarmup $Root $state } catch {}
     try { Start-NimbusLiveFeed $state.Live $Root } catch {}
     $pending = $null
+    $warmed = [DateTime]::UtcNow
 
     try {
         if ($OnReady) { & $OnReady }
@@ -401,6 +415,15 @@ function Start-NimbusServer {
                     try { Send-NimbusJson $context @{ error = "$($_.Exception.Message)" } 500 } catch {}
                 }
             }
+            # 空闲时每 4 分钟保活一次模型连接，下一个任务不必重新握手
+            if (-not $state.Running -and ([DateTime]::UtcNow - $warmed).TotalSeconds -gt 240) {
+                $warmed = [DateTime]::UtcNow
+                try {
+                    $config = Get-NimbusConfig
+                    if ($config.apiKey) { [Nimbus.ChatLane]::Warm("$(Get-NimbusModelBase $config)/models", "$($config.apiKey)") }
+                }
+                catch {}
+            }
             # 窗口关闭且不再轮询时自动退出
             if ($Browser -and $Browser.HasExited -and ([DateTime]::UtcNow - $lastSeen).TotalSeconds -gt 75) { break }
         }
@@ -408,6 +431,7 @@ function Start-NimbusServer {
     finally {
         $state.Stop = $true
         $state.Live.Quit = $true
+        if ($state.Omni) { try { $state.Omni.Dispose() } catch {} }
         Start-Sleep -Milliseconds 300
         $listener.Stop()
         $listener.Close()
