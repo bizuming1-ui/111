@@ -74,6 +74,12 @@ namespace Nimbus
 
         public readonly ConcurrentQueue<string[]> Events = new ConcurrentQueue<string[]>();
         public string Key { get; private set; }
+        public object Tag { get; set; }
+        // 网络层计时（与 PowerShell 执行动作的耗时无关）：首个增量、流结束、最后一次收到数据
+        readonly System.Diagnostics.Stopwatch age = System.Diagnostics.Stopwatch.StartNew();
+        long firstMs = -1, activeMs;
+        public long IdleMs { get { return age.ElapsedMilliseconds - Interlocked.Read(ref activeMs); } }
+        public long AgeMs { get { return age.ElapsedMilliseconds; } }
         readonly CancellationTokenSource cts = new CancellationTokenSource();
         readonly SemaphoreSlim signal;
         readonly SortedDictionary<int, Call> calls = new SortedDictionary<int, Call>();
@@ -162,6 +168,7 @@ namespace Nimbus
                             while ((line = await reader.ReadLineAsync()) != null)
                             {
                                 if (cts.IsCancellationRequested) return;
+                                Interlocked.Exchange(ref activeMs, age.ElapsedMilliseconds);
                                 if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
                                 string data = line.Substring(5).Trim();
                                 if (data == "[DONE]") break;
@@ -170,7 +177,7 @@ namespace Nimbus
                             if (finish == null) { Emit("error", "0", "Response stream ended early"); return; }
                             // 被长度截断的参数是残缺的，绝不能执行
                             if (finish != "length") Flush(int.MaxValue);
-                            Emit("done", finish);
+                            Emit("done", finish, (firstMs < 0 ? 0 : age.ElapsedMilliseconds - firstMs).ToString());
                         }
                     }
                 }
@@ -222,6 +229,8 @@ namespace Nimbus
                 var choice = choices[0];
                 if (choice.TryGetProperty("delta", out delta) && delta.ValueKind == JsonValueKind.Object)
                 {
+                    if (firstMs < 0 && (delta.TryGetProperty("tool_calls", out tools) || !string.IsNullOrEmpty(Str(delta, "reasoning_content")) || !string.IsNullOrEmpty(Str(delta, "content"))))
+                        firstMs = age.ElapsedMilliseconds;
                     string text = Str(delta, "reasoning_content");
                     if (!string.IsNullOrEmpty(text)) Emit("reasoning", text);
                     text = Str(delta, "content");
@@ -275,6 +284,66 @@ namespace Nimbus
             call.Emitted = true;
             string args = call.Args.ToString();
             Emit("tool", call.Id, call.Name, args.Trim().Length == 0 ? "{}" : args);
+        }
+    }
+
+    // 路由网络：进程级记录每条路由的首字延迟与生成速度（指数平滑），失败路由进入冷却
+    public sealed class RouteStat
+    {
+        public double Ttft, Tps;
+        public int Samples, Failures;
+        public DateTime CoolUntil = DateTime.MinValue;
+    }
+
+    public static class Router
+    {
+        static readonly ConcurrentDictionary<string, RouteStat> Stats = new ConcurrentDictionary<string, RouteStat>();
+        public static RouteStat Get(string id) { return Stats.GetOrAdd(id, _ => new RouteStat()); }
+        public static void Reset() { Stats.Clear(); }
+
+        static double Blend(double old, double value) { return old <= 0 ? value : old * 0.6 + value * 0.4; }
+
+        // ttftMs / tps 为 0 表示本次没有测到该项
+        public static void Report(string id, double ttftMs, double tps)
+        {
+            var s = Get(id);
+            lock (s)
+            {
+                if (ttftMs > 0) s.Ttft = Blend(s.Ttft, ttftMs);
+                if (tps > 0) s.Tps = Blend(s.Tps, tps);
+                s.Samples++; s.Failures = 0; s.CoolUntil = DateTime.MinValue;
+            }
+        }
+
+        // 竞速中被超越：至少已经慢了 waitedMs
+        public static void Slow(string id, double waitedMs)
+        {
+            var s = Get(id);
+            lock (s) { s.Ttft = Blend(s.Ttft, Math.Max(waitedMs, s.Ttft) * 1.25); s.Samples++; }
+        }
+
+        public static void Fail(string id, int status)
+        {
+            var s = Get(id);
+            lock (s)
+            {
+                s.Failures++;
+                double seconds = status == 401 || status == 402 || status == 403 ? 600
+                    : status == 429 ? 20 : Math.Min(120, 10 * Math.Pow(2, Math.Min(4, s.Failures - 1)));
+                s.CoolUntil = DateTime.UtcNow.AddSeconds(seconds);
+            }
+        }
+
+        // 分数越低越优先：预计输出 600 token 所需毫秒。没测过的路由先试一次；冷却中的排最后
+        public static double Score(string id)
+        {
+            var s = Get(id);
+            lock (s)
+            {
+                if (s.CoolUntil > DateTime.UtcNow) return 1e12 + (s.CoolUntil - DateTime.UtcNow).TotalMilliseconds;
+                if (s.Samples == 0) return 0;
+                return s.Ttft + 600000.0 / (s.Tps > 0 ? s.Tps : 50);
+            }
         }
     }
 }
@@ -379,6 +448,40 @@ function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) 
         $body.parallel_tool_calls = $true
     }
     return , [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $body -Depth 20 -Compress))
+}
+
+# 路由表：主接口的全部 Key，加上设置里的备用路由（可跨地域 / 业务空间 / 模型）
+# 顺序由实测结果决定；没有任何记录时保持配置顺序
+function Get-NimbusRoutes([hashtable]$Config) {
+    $primary = Get-NimbusModelUri $Config
+    $list = [System.Collections.Generic.List[object]]::new()
+    $keys = Get-NimbusApiKeys $Config
+    if ($keys.Count -eq 0) { $keys = @('') }
+    foreach ($k in $keys) { $list.Add((New-NimbusRoute $primary $k "$($Config.model)")) }
+    foreach ($r in @($Config.routes)) {
+        if (-not $r -or -not $r.baseUrl -or -not $r.key) { continue }
+        $base = "$($r.baseUrl)".Trim().TrimEnd('/') -replace '/chat/completions$', ''
+        $base = $base.Replace('{workspaceId}', "$($Config.workspaceId)")
+        $model = if ($r.model) { "$($r.model)" } else { "$($Config.model)" }
+        $list.Add((New-NimbusRoute "$base/chat/completions" "$($r.key)" $model))
+    }
+    $order = 0
+    return , @($list | ForEach-Object { @{ Route = $_; Score = [Nimbus.Router]::Score($_.id); Order = $order++ } } |
+            Sort-Object { $_.Score }, { $_.Order } | ForEach-Object { $_.Route })
+}
+
+function New-NimbusRoute([string]$url, [string]$key, [string]$model) {
+    $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key))).Substring(0, 10)
+    $hostName = try { ([Uri]$url).Authority } catch { 'endpoint' }
+    # label 只含模型与主机名，可安全写进日志
+    return @{ id = "$url|$model|$hash"; url = $url; key = $key; model = $model; label = "$model@$($hostName -replace '^[^.]+\.(?=[a-z0-9-]+\.maas\.)', '')" }
+}
+
+# 预热全部路由的连接（不产生 Token）
+function Start-NimbusRouteWarm([hashtable]$Config) {
+    foreach ($route in (Get-NimbusRoutes $Config)) {
+        if ($route.key) { [Nimbus.ChatLane]::Warm(($route.url -replace '/chat/completions$', '/models'), $route.key) }
+    }
 }
 
 # 文字加若干张图片的用户消息；没有图片时用纯文字
@@ -488,13 +591,15 @@ function Invoke-NimbusModelTurn {
         # 可选：某个工具调用的参数传完后立即回调
         [scriptblock]$OnToolCall
     )
-    $uri = Get-NimbusModelUri $Config
-    $body = New-NimbusRequestBody $Config $Messages $Tools
+    $routes = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in (Get-NimbusRoutes $Config)) { $routes.Add($r) }
+    # 请求体按模型缓存：备用路由使用其他模型时单独序列化一次
+    $bodies = @{}
     $race = [Math]::Max(1, [Math]::Min(4, [int]$(if ($Config.race) { $Config.race } else { 1 })))
     $hedgeMs = if ($null -ne $Config.hedgeMs) { [int]$Config.hedgeMs } else { 800 }
-    $keys = [System.Collections.Generic.List[string]]::new()
-    foreach ($k in (Get-NimbusApiKeys $Config)) { $keys.Add($k) }
-    if ($keys.Count -eq 0) { $keys.Add('') }
+    $stallMs = if ($Config.stallMs) { [Math]::Max(5000, [int]$Config.stallMs) } else { 45000 }
+    $generation = 0
+    $served = ''
 
     $signal = [System.Threading.SemaphoreSlim]::new(0)
     $lanes = [System.Collections.Generic.List[object]]::new()
@@ -512,10 +617,17 @@ function Invoke-NimbusModelTurn {
     $unmarked = $false
     $ttft = 0
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    $quiet = [System.Diagnostics.Stopwatch]::StartNew()
 
     $open = {
-        $lanes.Add([Nimbus.ChatLane]::Start($uri, $keys[$started % $keys.Count], $body, $signal))
+        $route = $routes[$started % $routes.Count]
+        if (-not $bodies.ContainsKey($route.model)) {
+            $per = $Config
+            if ($route.model -cne "$($Config.model)") { $per = $Config.Clone(); $per.model = $route.model }
+            $bodies[$route.model] = New-NimbusRequestBody $per $Messages $Tools
+        }
+        $lane = [Nimbus.ChatLane]::Start($route.url, $route.key, $bodies[$route.model], $signal)
+        $lane.Tag = $route
+        $lanes.Add($lane)
         $started++
     }
     $result = {
@@ -524,6 +636,7 @@ function Invoke-NimbusModelTurn {
             content = $content.ToString(); reasoning = $reasoning.ToString(); toolCalls = @($calls.Values)
             usage = @{ total_tokens = $tokens; cached_tokens = $cached; prompt_tokens = $prompt; completion_tokens = $completion; cache_creation_input_tokens = $created }
             finish = $finish; ttft = $ttft; elapsed = [int]$clock.ElapsedMilliseconds; lanes = [Math]::Max(1, $started)
+            generation = $generation; route = $served; routes = $routes.Count
         }
     }
 
@@ -540,10 +653,11 @@ function Invoke-NimbusModelTurn {
                 if ($winner -and -not [object]::ReferenceEquals($lane, $winner)) { continue }
                 $e = $null
                 while ($lanes.Contains($lane) -and $lane.TryNext([ref]$e)) {
-                    $quiet.Restart()
                     $type = $e[0]
                     if ($type -eq 'error') {
                         $failed = @{ Status = [int]$e[1]; Message = $e[2]; Key = $lane.Key }
+                        [Nimbus.Router]::Fail($lane.Tag.id, $failed.Status)
+                        $failed.Route = $lane.Tag.id
                         $lane.Cancel(); [void]$lanes.Remove($lane)
                         if ([object]::ReferenceEquals($lane, $winner)) { $winner = $null }
                         break
@@ -551,8 +665,13 @@ function Invoke-NimbusModelTurn {
                     if (-not $winner) {
                         $winner = $lane
                         $ttft = [int]$clock.ElapsedMilliseconds
+                        $served = $winner.Tag.label
                         foreach ($other in @($lanes)) {
-                            if (-not [object]::ReferenceEquals($other, $winner)) { $other.Cancel(); [void]$lanes.Remove($other) }
+                            if (-not [object]::ReferenceEquals($other, $winner)) {
+                                # 更早发出却输掉的路由记为慢路，下次排到后面
+                                if ($other.AgeMs -gt $winner.AgeMs -and $other.Tag.id -cne $winner.Tag.id) { [Nimbus.Router]::Slow($other.Tag.id, $other.AgeMs) }
+                                $other.Cancel(); [void]$lanes.Remove($other)
+                            }
                         }
                     }
                     switch ($type) {
@@ -562,22 +681,29 @@ function Invoke-NimbusModelTurn {
                         'tool' {
                             $call = @{ id = $e[1]; type = 'function'; function = @{ name = $e[2]; arguments = $e[3] } }
                             $calls[$e[1]] = $call
-                            if ($OnToolCall) { & $OnToolCall $call; $quiet.Restart() }
+                            if ($OnToolCall) { & $OnToolCall $call }
                         }
                         'usage' { $tokens = [long]$e[1]; $cached = [long]$e[2]; $prompt = [long]$e[3]; $completion = [long]$e[4]; $created = [long]$e[5] }
-                        'done' { return & $result $e[1] }
+                        'done' {
+                            $generation = [int]$e[2]
+                            $rate = if ($completion -ge 20 -and $generation -ge 100) { 1000.0 * $completion / $generation } else { 0 }
+                            [Nimbus.Router]::Report($lane.Tag.id, [Math]::Max(1, $lane.AgeMs - $generation), $rate)
+                            return & $result $e[1]
+                        }
                     }
                 }
             }
 
-            $stuck = $quiet.ElapsedMilliseconds -gt 60000
+            # 按网络静默判断卡死：长参数流式传输期间没有事件，但数据一直在到达
+            $limit = if ($calls.Count -eq 0 -and $content.Length -eq 0) { $stallMs } else { 60000 }
+            $stuck = $lanes.Count -gt 0 -and @($lanes | Where-Object { $_.IdleMs -le $limit }).Count -eq 0
             if (-not $failed -and -not $stuck) { continue }
             # 已经拿到动作或回复文字：按现有内容返回，绝不重新请求以免重复执行
             if (($calls.Count -gt 0 -or $content.Length -gt 0) -and ($stuck -or $lanes.Count -eq 0)) { return & $result 'interrupted' }
             if ($failed) {
                 $status = $failed.Status
-                if ($status -in 401, 402, 403 -and $keys.Count -gt 1) {
-                    [void]$keys.Remove($failed.Key)
+                if ($status -in 401, 402, 403 -and @($routes | Where-Object { $_.id -cne $failed.Route }).Count -gt 0) {
+                    for ($i = $routes.Count - 1; $i -ge 0; $i--) { if ($routes[$i].id -ceq $failed.Route) { $routes.RemoveAt($i) } }
                     if ($lanes.Count -eq 0) { . $open }
                     continue
                 }
@@ -585,7 +711,7 @@ function Invoke-NimbusModelTurn {
                 # 带缓存标记的请求被拒（代理或模型不支持）时，还原成普通格式重发一次，任务不中断
                 if ($status -eq 400 -and -not $unmarked -and (Remove-NimbusCacheMarks $Messages)) {
                     $unmarked = $true
-                    $body = New-NimbusRequestBody $Config $Messages $Tools
+                    $bodies.Clear()
                     . $open
                     continue
                 }
@@ -604,7 +730,7 @@ function Invoke-NimbusModelTurn {
                 }
             }
             else {
-                foreach ($lane in @($lanes)) { $lane.Cancel() }
+                foreach ($lane in @($lanes)) { [Nimbus.Router]::Fail($lane.Tag.id, 0); $lane.Cancel() }
                 $lanes.Clear()
                 if ($failures -ge 3) { throw 'Model response interrupted; try again' }
             }
@@ -613,7 +739,6 @@ function Invoke-NimbusModelTurn {
             [void]$reasoning.Clear()
             Wait-NimbusBackoff (800 * ($failures - 1)) $ShouldStop
             . $open
-            $quiet.Restart()
         }
     }
     finally {
