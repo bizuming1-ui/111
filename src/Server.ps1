@@ -26,6 +26,7 @@ function New-NimbusState {
             Reply    = $null
             Quit     = $false
             Live     = New-NimbusLive
+            Voice    = $null
         })
 }
 
@@ -56,7 +57,7 @@ function Get-NimbusWorkerRunspace([string]$Root) {
 
 $script:WorkerLoader = {
     param($Root)
-    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'Model', 'Live', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
+    foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'Model', 'Realtime', 'Live', 'Agent', 'Config') { . (Join-Path $Root "src/$file.ps1") }
 }
 
 # 启动服务时在后台预热：加载脚本、无障碍组件，并提前建立到百炼的 HTTP 连接
@@ -193,6 +194,22 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
             Remove-NimbusItem "$($body.kind)" "$($body.name)"
             Send-NimbusJson $context @{ ok = $true }
+        }
+        'POST /api/voice' {
+            # 按住说话：浏览器送来 16 kHz 单声道 PCM16，由实时模型服务转写；后台进行，不阻塞服务循环
+            $config = Get-NimbusConfig
+            $uri = Get-NimbusRealtimeUri $config
+            if (-not $config.apiKey -or -not $uri) { Send-NimbusJson $context @{ error = '语音输入需要百炼 API Key、业务空间 ID 与官方接口地址' } 400; return }
+            if ("$($body.audio)".Length -gt 2700000) { Send-NimbusJson $context @{ error = '录音过长（最多 60 秒）' } 400; return }
+            $pcm = [Convert]::FromBase64String("$($body.audio)")
+            if ($pcm.Length -lt 6400) { Send-NimbusJson $context @{ error = '录音太短' } 400; return }
+            $State.Voice = [Nimbus.VoiceJob]::Start($uri, "$($config.apiKey)", $pcm)
+            Send-NimbusJson $context @{ ok = $true }
+        }
+        'GET /api/voice' {
+            $job = $State.Voice
+            if (-not $job) { Send-NimbusJson $context @{ done = $true; text = ''; error = '没有录音' }; return }
+            Send-NimbusJson $context @{ done = [bool]$job.Done; text = "$($job.Text)"; error = "$($job.Error)" }
         }
         'GET /api/history' { Send-NimbusJson $context @{ items = @(Get-NimbusHistory) } }
         'POST /api/task' {
