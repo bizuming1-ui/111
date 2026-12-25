@@ -23,22 +23,22 @@ dialog header{background:none}dialog h2{font-size:16px;margin:0 auto 0 0}
 </head>
 <body>
 <header>
-  <b>Nimbus 工作台</b>
-  <select id="kind"><option value="circle">圈选</option><option value="rect">框选</option><option value="arrow">箭头</option><option value="number">编号</option><option value="text">文字</option></select>
-  <button id="clear">清除批注</button>
-  <span id="status">连接中</span>
-  <button id="openLog" type="button">执行日志</button>
-  <button id="delete" type="button">删除当前对话</button>
+  <b>Nimbus Workbench</b>
+  <select id="kind"><option value="circle">Circle</option><option value="rect">Box</option><option value="arrow">Arrow</option><option value="number">Number</option><option value="text">Text</option></select>
+  <button id="clear">Clear marks</button>
+  <span id="status">Connecting</span>
+  <button id="openLog" type="button">Run log</button>
+  <button id="delete" type="button">Delete session</button>
 </header>
 <canvas id="view"></canvas>
 <div id="term"></div>
-<dialog id="logDialog" aria-label="执行日志">
+<dialog id="logDialog" aria-label="Run log">
   <header>
-    <h2>执行日志</h2>
-    <button type="button" data-log>执行日志</button>
-    <button type="button" data-delete>删除当前对话</button>
-    <button type="button" id="exportLog">导出 JSON</button>
-    <button type="button" id="closeLog">关闭</button>
+    <h2>Run log</h2>
+    <button type="button" data-log>Run log</button>
+    <button type="button" data-delete>Delete session</button>
+    <button type="button" id="exportLog">Export JSON</button>
+    <button type="button" id="closeLog">Close</button>
   </header>
   <pre id="logBody"></pre>
 </dialog>
@@ -70,7 +70,7 @@ setInterval(() => {
 }, 1000);
 function renderLog() {
   const lines = log.slice(-200).map((e) => { const { at, event, ...rest } = e; return `${at.slice(11, 23)}  ${event}  ${Object.keys(rest).length ? JSON.stringify(rest) : ''}`; });
-  $('logBody').textContent = `帧率 ${fps} fps · 画面 ${stats.frames} 帧 / ${(stats.videoBytes / 1048576).toFixed(1)} MB · 终端输出 ${(stats.termBytes / 1024).toFixed(1)} KB\n\n${lines.join('\n')}`;
+  $('logBody').textContent = `${fps} fps · ${stats.frames} frames / ${(stats.videoBytes / 1048576).toFixed(1)} MB · terminal output ${(stats.termBytes / 1024).toFixed(1)} KB\n\n${lines.join('\n')}`;
 }
 const openLog = () => { renderLog(); if (!$('logDialog').open) $('logDialog').showModal(); };
 
@@ -90,7 +90,7 @@ async function paint() {
       ctx.drawImage(image, 0, 0);
       stats.frames++; windowFrames++; stats.videoBytes += payload.byteLength;
       image.close();
-      $('status').textContent = '实时';
+      $('status').textContent = 'Live';
     }
   } finally { decoding = false; }
 }
@@ -105,7 +105,7 @@ function video() {
     if (!decoding) paint();
   };
   ws.onopen = () => note('video-open');
-  ws.onclose = () => { note('video-close'); $('status').textContent = '画面断开，重连中'; setTimeout(video, 1000); };
+  ws.onclose = () => { note('video-close'); $('status').textContent = 'Video lost, reconnecting'; setTimeout(video, 1000); };
 }
 video();
 
@@ -138,7 +138,7 @@ view.onpointerup = (e) => {
   }
   let text = '';
   if (kind === 'number') text = String(++number);
-  if (kind === 'text') text = prompt('文字内容') || '';
+  if (kind === 'text') text = prompt('Label text') || '';
   send({ kind, x, y, x2, y2, text, ttl: 5000 });
   note('annotate', { kind, x: Math.round(x), y: Math.round(y), x2: Math.round(x2), y2: Math.round(y2) });
   start = null;
@@ -195,14 +195,14 @@ terminal();
 let armedTimer = 0;
 function disarm() {
   clearTimeout(armedTimer);
-  for (const b of document.querySelectorAll('#delete, [data-delete]')) { b.classList.remove('armed'); b.textContent = '删除当前对话'; }
+  for (const b of document.querySelectorAll('#delete, [data-delete]')) { b.classList.remove('armed'); b.textContent = 'Delete session'; }
 }
-// 二次点击确认：清除批注、结束当前终端会话（随后自动开新会话）、清空本页日志
+// 二次点击确认：Clear marks、结束当前终端会话（随后自动开新会话）、清空本页日志
 function remove(button) {
   if (!button.classList.contains('armed')) {
     disarm();
     button.classList.add('armed');
-    button.textContent = '再点一次确认删除';
+    button.textContent = 'Click again to delete';
     armedTimer = setTimeout(disarm, 3000);
     return;
   }
