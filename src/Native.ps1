@@ -166,7 +166,7 @@ namespace Nimbus
         public static byte[] CaptureFrame(int x, int y, int w, int h, int outW, int outH, int maskX, int maskY, int maskW, int maskH)
         {
             IntPtr screen = GetDC(IntPtr.Zero);
-            if (screen == IntPtr.Zero) throw new InvalidOperationException("无法访问屏幕");
+            if (screen == IntPtr.Zero) throw new InvalidOperationException("Cannot access the screen");
             IntPtr memory = IntPtr.Zero, bitmap = IntPtr.Zero, previous = IntPtr.Zero;
             try
             {
@@ -175,11 +175,11 @@ namespace Nimbus
                 info.biSize = 40; info.biWidth = outW; info.biHeight = -outH; info.biPlanes = 1; info.biBitCount = 32;
                 IntPtr bits;
                 bitmap = CreateDIBSection(screen, ref info, 0, out bits, IntPtr.Zero, 0);
-                if (bitmap == IntPtr.Zero) throw new InvalidOperationException("无法创建位图");
+                if (bitmap == IntPtr.Zero) throw new InvalidOperationException("Cannot create bitmap");
                 previous = SelectObject(memory, bitmap);
                 SetStretchBltMode(memory, 4); // HALFTONE：按区域平均，细小变化不会被漏采
                 SetBrushOrgEx(memory, 0, 0, IntPtr.Zero);
-                if (!StretchBlt(memory, 0, 0, outW, outH, screen, x, y, w, h, 0x00CC0020)) throw new InvalidOperationException("截屏失败");
+                if (!StretchBlt(memory, 0, 0, outW, outH, screen, x, y, w, h, 0x00CC0020)) throw new InvalidOperationException("Screen capture failed");
                 byte[] pixels = new byte[outW * outH * 4];
                 Marshal.Copy(bits, pixels, 0, pixels.Length);
                 MaskFrame(pixels, w, h, outW, outH, maskX, maskY, maskW, maskH);
