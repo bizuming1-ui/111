@@ -68,7 +68,8 @@ function ConvertTo-NimbusModelJpeg($bitmap) {
     finally { if (-not [object]::ReferenceEquals($current, $bitmap)) { $current.Dispose() } }
 }
 
-function Get-NimbusScreenshot([int]$maxWidth = 2560, [int]$maxHeight = 1600) {
+# 主屏原始像素位图（带鼠标红圈），截图与实时感知帧共用
+function Get-NimbusScreenBitmap {
     $b = Get-NimbusBounds
     $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -81,7 +82,13 @@ function Get-NimbusScreenshot([int]$maxWidth = 2560, [int]$maxHeight = 1600) {
         $g.DrawEllipse($pen, $p.X - $b.X - 11, $p.Y - $b.Y - 11, 22, 22)
         $pen.Dispose()
     }
+    catch { $bmp.Dispose(); throw }
     finally { $g.Dispose() }
+    return $bmp
+}
+
+function Get-NimbusScreenshot([int]$maxWidth = 2560, [int]$maxHeight = 1600) {
+    $bmp = Get-NimbusScreenBitmap
 
     # 宽不超过 maxWidth 且高不超过 maxHeight；缩略图从缩小后的图生成，少处理一遍原始像素
     $width = [int][Math]::Min($maxWidth, [Math]::Floor($bmp.Width * [Math]::Min(1.0, $maxHeight / $bmp.Height)))
@@ -91,6 +98,36 @@ function Get-NimbusScreenshot([int]$maxWidth = 2560, [int]$maxHeight = 1600) {
     if (-not [object]::ReferenceEquals($full, $bmp)) { $full.Dispose() }
     $thumb.Dispose(); $bmp.Dispose()
     return $shot
+}
+
+# 实时模型单帧限制：JPEG、最高 1080p、Base64 后不超过 256KB。
+# 实测分辨率对小字还原的影响大于画质，所以同一宽度先降画质，仍超限才缩小
+function Select-NimbusRealtimeJpeg([int]$sourceWidth, [int]$sourceHeight, [scriptblock]$Encode, [int]$limit = 262000) {
+    $top = [int][Math]::Min($sourceWidth, [Math]::Min(1920, [Math]::Floor($sourceWidth * [Math]::Min(1.0, 1080 / $sourceHeight))))
+    $widths = @($top) + @(1600, 1366, 1280, 960 | Where-Object { $_ -lt $top })
+    foreach ($width in $widths) {
+        foreach ($quality in 85, 72, 60, 50, 40) {
+            $data = & $Encode $width $quality
+            if ($data.Length -le $limit) { return $data }
+        }
+    }
+    return $null
+}
+
+function Get-NimbusRealtimeFrame {
+    $bmp = Get-NimbusScreenBitmap
+    $cache = @{}
+    try {
+        return Select-NimbusRealtimeJpeg $bmp.Width $bmp.Height {
+            param($width, $quality)
+            if (-not $cache.ContainsKey($width)) { $cache[$width] = if ($width -lt $bmp.Width) { Resize-NimbusBitmap $bmp $width } else { $bmp } }
+            ConvertTo-JpegBase64 $cache[$width] $quality
+        }
+    }
+    finally {
+        foreach ($item in $cache.Values) { if (-not [object]::ReferenceEquals($item, $bmp)) { $item.Dispose() } }
+        $bmp.Dispose()
+    }
 }
 
 function Resize-NimbusBitmap($source, [int]$maxWidth) {
