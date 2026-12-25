@@ -60,7 +60,7 @@ function Find-NimbusBrowser {
 try {
     # 模块加载放在 try 内：任何一个文件缺失或损坏都能让用户看到原因
     foreach ($file in 'Native', 'Desktop', 'Tools', 'Skills', 'Model', 'Realtime', 'Live', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
-    if (-not ('Nimbus.Native' -as [type])) { throw 'src/Native.ps1 内容不正确（没有定义 Nimbus.Native），请重新安装' }
+    if (-not ('Nimbus.Native' -as [type])) { throw 'src/Native.ps1 is invalid (Nimbus.Native missing); reinstall' }
 
     if ($IsWindows) { Initialize-NimbusDesktop }
 
@@ -97,6 +97,6 @@ try {
     Start-NimbusServer -Root $root -Port $Port -Token $token -Browser $browser -OnReady { Write-NimbusLaunchStatus 'ok' }
 }
 catch {
-    Show-NimbusError "Nimbus 启动失败: $($_.Exception.Message)" "$($_.ScriptStackTrace)"
+    Show-NimbusError "Nimbus failed to start: $($_.Exception.Message)" "$($_.ScriptStackTrace)"
     exit 1
 }
