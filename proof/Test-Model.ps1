@@ -63,7 +63,7 @@ try {
     $r = Invoke-Turn @{ apiKey = 'r429' }
     Assert '429 退避重试' ($r.toolCalls.Count -eq 3)
     $message = ''; try { [void](Invoke-Turn @{ apiKey = 'bad' }) } catch { $message = "$_" }
-    Assert '单个无效 Key 给出可读错误' ($message -match 'API Key 无效.*HTTP 401')
+    Assert '单个无效 Key 给出可读错误' ($message -match 'Invalid API Key.*HTTP 401')
     $message = ''; try { [void](Invoke-Turn @{ apiKey = 'r400' }) } catch { $message = "$_" }
     Assert '400 不重试直接报错' ($message -match 'HTTP 400.*invalid parameter')
 
