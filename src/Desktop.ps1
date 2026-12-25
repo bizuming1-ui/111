@@ -288,6 +288,14 @@ function Get-NimbusStateId([System.Collections.Generic.List[object]]$seen, [byte
     return $id
 }
 
+# 动作前的缩略帧：有它时，“画面确实变了、又静止了”可以提前结束等待
+$script:SettleBaseline = $null
+function Set-NimbusSettleBaseline([bool]$enabled = $true) {
+    $script:SettleBaseline = $null
+    if (-not $enabled) { return }
+    try { $script:SettleBaseline = Get-NimbusFrame } catch {}
+}
+
 # 自适应等待：界面稳定就立即继续，仍在变化（加载、动画）则最多等到上限
 function Wait-NimbusUiSettled([string]$speed = 'balanced') {
     $min, $max, $fallback = switch ($speed) {
@@ -296,7 +304,34 @@ function Wait-NimbusUiSettled([string]$speed = 'balanced') {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     # 供主循环判断：$true 表示画面确实稳定了；超时或无法截图为 $false
     $script:NimbusSettled = $false
-    Start-Sleep -Milliseconds $min
+    $baseline = $script:SettleBaseline
+    $script:SettleBaseline = $null
+    # 提前结束的下限与静止时长（毫秒）；慢速演示不提前
+    $floor, $quiet = switch ($speed) { 'turbo' { 50, 50 } 'fast' { 120, 80 } 'deliberate' { 0, 0 } default { 200, 120 } }
+    if ($baseline -and $quiet -gt 0) {
+        try {
+            $reference = Get-NimbusFrame
+            $movedAt = 0
+            $changed = $false
+            while ($watch.ElapsedMilliseconds -lt $max) {
+                if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
+                Start-Sleep -Milliseconds 15
+                $current = Get-NimbusFrame
+                $now = $watch.ElapsedMilliseconds
+                # 与上次明显变化时的帧比较，缓慢动画的差异会累积，不会被误认为静止
+                if ([Nimbus.Native]::DiffCount($reference, $current, 24) -gt 6) { $movedAt = $now; $reference = $current }
+                # 变化量需超过约 1% 的画面（菜单、对话框、翻页）；按钮高亮之类的小变化不算
+                if (-not $changed -and [Nimbus.Native]::DiffCount($baseline, $current, 24) -gt 200) { $changed = $true }
+                $still = $now - $movedAt
+                if ($changed -and $now -ge $floor -and $still -ge $quiet) { $script:NimbusSettled = $true; break }
+                # 画面没有明显变化时，沿用原来的最短等待与静止判定
+                if ($now -ge $min + 60 -and $still -ge 60) { $script:NimbusSettled = $true; break }
+            }
+            return
+        }
+        catch {}
+    }
+    Start-Sleep -Milliseconds ([Math]::Max(0, $min - $watch.ElapsedMilliseconds))
     try {
         $previous = Get-NimbusFrame
         while ($watch.ElapsedMilliseconds -lt $max) {
@@ -686,8 +721,9 @@ function Send-NimbusText([string]$text, [string]$speed = 'balanced') {
         Set-Clipboard -Value $text
         Start-Sleep -Milliseconds 60
         Send-NimbusKeys 'ctrl+v'
-        Start-Sleep -Milliseconds 250
-        if ($previous) { Set-Clipboard -Value $previous }
+        # 需要还原剪贴板时，必须等目标应用读完；没有可还原的内容就不必干等
+        if ($previous) { Start-Sleep -Milliseconds 250; Set-Clipboard -Value $previous }
+        else { Start-Sleep -Milliseconds 40 }
         return
     }
     if ($speed -eq 'deliberate') {
