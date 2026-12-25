@@ -1,11 +1,11 @@
 ---
 name: system-diagnose
-title: 系统诊断
-description: 电脑卡顿、磁盘不足、网络异常需要排查时使用。
+title: System diagnostics
+description: Troubleshoot slowness, low disk space or network problems.
 ---
 
-# 系统诊断（只读）
-- 进程：Get-Process | Sort-Object WS -Descending | Select-Object -First 10 Name,@{n="MB";e={[int]($_.WS/1MB)}}
-- 磁盘：Get-PSDrive -PSProvider FileSystem
-- 网络：Test-Connection 1.1.1.1 -Count 2；Get-NetIPConfiguration
-只诊断不修复；结束进程、清理文件前先问用户。
+# System diagnostics (read-only)
+- Processes: Get-Process | Sort-Object WS -Descending | Select-Object -First 10 Name,@{n="MB";e={[int]($_.WS/1MB)}}
+- Disks: Get-PSDrive -PSProvider FileSystem
+- Network: Test-Connection 1.1.1.1 -Count 2; Get-NetIPConfiguration
+Diagnose only; ask before ending processes or cleaning files.
