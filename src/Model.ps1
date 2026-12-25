@@ -157,7 +157,7 @@ namespace Nimbus
                                 if (data == "[DONE]") break;
                                 if (!Chunk(data, ref finish)) return;
                             }
-                            if (finish == null) { Emit("error", "0", "回复流提前结束"); return; }
+                            if (finish == null) { Emit("error", "0", "Response stream ended early"); return; }
                             // 被长度截断的参数是残缺的，绝不能执行
                             if (finish != "length") Flush(int.MaxValue);
                             Emit("done", finish);
@@ -194,7 +194,7 @@ namespace Nimbus
                 JsonElement error, usage, choices, delta, tools, index, fn, value;
                 if (root.TryGetProperty("error", out error) && error.ValueKind == JsonValueKind.Object)
                 {
-                    Emit("error", "0", Str(error, "message") ?? "接口错误");
+                    Emit("error", "0", Str(error, "message") ?? "API error");
                     return false;
                 }
                 if (root.TryGetProperty("usage", out usage) && usage.ValueKind == JsonValueKind.Object)
@@ -335,7 +335,7 @@ function ConvertTo-NimbusReasoningEffort([string]$effort) {
 function Get-NimbusModelBase([hashtable]$Config) {
     $url = "$($Config.baseUrl)".Trim().TrimEnd('/')
     if ($url.Contains('{workspaceId}')) {
-        if (-not $Config.workspaceId) { throw '请先在设置中填写业务空间 ID（WorkspaceId），它和 API Key 在同一地域的百炼控制台查看' }
+        if (-not $Config.workspaceId) { throw 'Enter your Workspace ID in Settings (Model Studio console, same region as the API Key)' }
         $url = $url.Replace('{workspaceId}', "$($Config.workspaceId)")
     }
     return $url -replace '/chat/completions$', ''
@@ -393,8 +393,8 @@ function Limit-NimbusContext([System.Collections.Generic.List[object]]$Chat, [in
     $trimmed = 0
     foreach ($i in $heavy[0..($heavy.Count - 2)]) {
         $text = if ($Chat[$i].content -is [string]) { $Chat[$i].content } else { $Chat[$i].content[0].text }
-        $head = ($text -split '【当前观察】')[0].TrimEnd()
-        $memo = if ($Chat[$i].digest) { $Chat[$i].digest } else { '（较早的截图与控件树已省略，以最新观察为准）' }
+        $head = ($text -split '\[Current observation\]')[0].TrimEnd()
+        $memo = if ($Chat[$i].digest) { $Chat[$i].digest } else { '(older screenshot and tree omitted; rely on the latest observation)' }
         $Chat[$i] = @{ role = 'user'; content = "$head`n$memo" }
         $trimmed++
     }
@@ -582,13 +582,13 @@ function Invoke-NimbusModelTurn {
                 $retryable = $status -eq 0 -or $status -eq 408 -or $status -eq 429 -or $status -ge 500
                 if (-not $retryable -or $failures -ge 3) {
                     $hint = switch ($status) {
-                        400 { '请求被拒绝' }
-                        401 { 'API Key 无效，请在设置中检查（需与业务空间同一地域）' }
-                        402 { '百炼账户欠费' }
-                        403 { '没有访问权限，请检查 API Key、业务空间 ID 与模型开通状态' }
-                        404 { '接口地址或模型名称不存在' }
-                        429 { '请求过于频繁' }
-                        default { '无法连接百炼接口' }
+                        400 { 'Request rejected' }
+                        401 { 'Invalid API Key; check Settings (must be in the same region as the workspace)' }
+                        402 { 'Model Studio account in arrears' }
+                        403 { 'Access denied; check API Key, Workspace ID and model activation' }
+                        404 { 'Endpoint or model not found' }
+                        429 { 'Rate limited' }
+                        default { 'Cannot reach Model Studio' }
                     }
                     throw "$hint$(if ($status) { " (HTTP $status)" }): $($failed.Message)"
                 }
@@ -596,7 +596,7 @@ function Invoke-NimbusModelTurn {
             else {
                 foreach ($lane in @($lanes)) { $lane.Cancel() }
                 $lanes.Clear()
-                if ($failures -ge 3) { throw '模型响应中断，请重试' }
+                if ($failures -ge 3) { throw 'Model response interrupted; try again' }
             }
             $failures++
             $winner = $null
