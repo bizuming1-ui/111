@@ -1,11 +1,11 @@
 ---
 name: office-writing
-title: 文档写作
-description: 在记事本、Word、邮件等处撰写较长文本时使用。
+title: Document writing
+description: Writing longer text in Notepad, Word or mail.
 ---
 
-# 文档写作
-1. open_app 打开目标应用，用 wait_for 确认编辑区出现。
-2. 一次 type_text 输入整篇（超过 40 字会自动走剪贴板，速度快且不受输入法影响），不要逐句输入。
-3. 不要擅自保存或发送；需要保存时 ctrl+s 后在对话框输入完整路径再回车。
-4. 发送邮件或消息前把 sensitive 设为 true。
+# Document writing
+1. open_app the target app and wait_for the editing area.
+2. type_text the whole document once (over 40 chars goes through the clipboard: fast, IME-independent), not sentence by sentence.
+3. Never save or send on your own; to save, ctrl+s then type the full path and press enter.
+4. Set sensitive=true before sending mail or messages.
