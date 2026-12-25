@@ -63,7 +63,7 @@ try {
     $link = Start-NimbusPerception $config '打开记事本'
     $link.PushFrame($jpeg)
     Assert '实时感知返回结论' (Wait-Until { $link.Latest })
-    Assert '结论内容与耗时' ($link.Latest.Text -match '^状态=就绪' -and $link.Latest.LatencyMs -ge 0)
+    Assert '结论内容与耗时' ($link.Latest.Text -match '^state=ready' -and $link.Latest.LatencyMs -ge 0)
     $events = @(Get-Content $log -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object realtime)
     $order = @($events.event)
     Assert '协议顺序：配置 → 音频 → 图像 → 提交 → 请求回复' (($order -join ',') -ceq 'session.update,input_audio_buffer.append,input_image_buffer.append,input_audio_buffer.commit,response.create')
@@ -73,7 +73,7 @@ try {
     Assert '动作后旧结论立即作废' (-not $link.Latest -and $link.NeedsFrame)
     $link.PushFrame($jpeg)
     Assert '新画面产生新结论' (Wait-Until { $link.Latest })
-    Assert '拼入观察的文字带时效与免责' ((Get-NimbusPerceptionNote $link) -match '【实时感知】.*以截图为准.*状态=就绪')
+    Assert '拼入观察的文字带时效与免责' ((Get-NimbusPerceptionNote $link) -match '\[Omni live view\].*trust the screenshot.*state=ready')
     $before = $link.FramesSent
     $link.PushFrame('x' * 262145)
     Start-Sleep -Milliseconds 300
@@ -129,6 +129,29 @@ try {
     $link.Bump()
     Invoke-NimbusLiveLoop $live
     Assert '等待确认（暂停）时可预览但不上传任何画面' ($script:frameCalls -eq 0)
+    $link.Dispose()
+
+    # ── full 模式：视频流 + Function Calling 验证与委托 ──
+    Remove-Item $log -ErrorAction Ignore
+    $c = $config.Clone(); $c.omniMode = 'full'
+    $link = Start-NimbusPerception $c 'open notepad'
+    Assert 'full 模式建立视频流链路' ($link.Stream -and (Get-NimbusOmniMode $c) -eq 'full' -and (Get-NimbusOmniMode $config) -eq 'observe')
+    foreach ($i in 1..3) { $link.PushFrame($jpeg); Start-Sleep -Milliseconds 150 }
+    Assert '视频帧在提问前已实时推送到服务端' (Wait-Until { $link.FramesSent -ge 3 })
+    $verdict = ConvertFrom-NimbusOmniVerdict (Wait-NimbusOmniJob (Start-NimbusOmniVerify $link 't' 'click OK') 4000 $null)
+    Assert 'report_screen 函数调用返回结构化结论' ($verdict.state -eq 'ready' -and $verdict.outcome -eq 'succeeded' -and $verdict.note)
+    $events = @(Get-Content $log -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object realtime)
+    Assert '流式追加先于提交与请求，终结调用已应答' ([array]::IndexOf(@($events.event), 'input_image_buffer.append') -lt [array]::IndexOf(@($events.event), 'response.create') -and 'conversation.item.create' -in $events.event)
+    $job = $link.Ask((Get-NimbusOmniExecutePrompt $link 'send hello' 'visible'), (Get-NimbusOmniActionTools))
+    $r1 = Wait-NimbusOmniJob $job 4000 $null
+    Assert '委托执行：Omni 返回可执行的函数调用' ($r1.Calls.Count -eq 1 -and $r1.Calls[0][1] -eq 'click')
+    $r2 = Wait-NimbusOmniJob ($link.Continue([string[]]@($r1.Calls[0][0]), [string[]]@('Clicked'))) 4000 $null
+    Assert '回传结果后继续下一步' ($r2.Calls[0][1] -eq 'type_text')
+    $link.Dispose()
+    $c.apiKey = 'rtfail'
+    $link = Start-NimbusPerception $c 't'
+    $job = $link.Ask('x', (Get-NimbusOmniVerifyTools))
+    Assert 'full 模式鉴权失败：请求结束且无结论，不卡住主循环' ((Wait-Until { $job.Done } 8000) -and -not (Wait-NimbusOmniJob $job 100 $null))
     $link.Dispose()
 
     $job = [Nimbus.VoiceJob]::Start((Get-NimbusRealtimeUri $config), 'ok', [byte[]]::new(32000))
