@@ -114,6 +114,17 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/Verify-Nimbus.ps1 -He
 - 缺少 .NET 8 SDK 时会尝试 `winget install Microsoft.DotNet.SDK.8`
 - `NIMBUS_VERIFY_NOLAUNCH=1` 只验证不启动；`NIMBUS_VERIFY_NOINSTALL=1` 禁止自动安装任何东西
 
+## 执行日志与删除当前对话
+
+每个对话框（主界面、确认/提问卡片、设置、技能与 Agent、截图与实时画面全屏、日志面板、Workbench）都有两个按钮：
+
+- **执行日志**：模型状态、每步首字延迟、tok/s、缓存命中率、观察与动作耗时；可导出完整 JSON 或 Markdown（不含图片与 Key）
+- **删除当前对话**：点两次确认；执行中会先停止任务。删除内存中的对话、本次观察日志文件和本次写入的最近任务
+
+## 无风险模拟器
+
+`pwsh -File proof/Start-Sim.ps1` 后打开 `http://localhost:8765/#t=sim`。服务与 Agent 是真实代码，桌面与模型是虚拟的，不操作鼠标键盘、不截屏。
+
 ## 目录
 
 ```
