@@ -8,11 +8,11 @@
     $branch = 'main'
 
     if ($PSVersionTable.PSVersion.Major -lt 7) {
-        Write-Host '请使用 PowerShell 7 运行（winget install Microsoft.PowerShell）' -ForegroundColor Yellow
+        Write-Host 'Run this in PowerShell 7 (winget install Microsoft.PowerShell)' -ForegroundColor Yellow
         return
     }
     if (-not $IsWindows) {
-        Write-Host 'Nimbus 目前仅支持 Windows 10/11' -ForegroundColor Yellow
+        Write-Host 'Nimbus supports Windows 10/11 only' -ForegroundColor Yellow
         return
     }
 
@@ -24,13 +24,13 @@
     New-Item -ItemType Directory -Path $temp -Force | Out-Null
 
     try {
-        Write-Host "  ◆ 正在从 github.com/$repo 拉取代码…" -ForegroundColor Cyan
+        Write-Host "  * Downloading from github.com/$repo ..." -ForegroundColor Cyan
         $zip = Join-Path $temp 'source.zip'
         # 先查最新提交号再按提交下载，避免分支压缩包的缓存拿到旧代码；查询失败则退回分支下载
         $ref = "refs/heads/$branch"
         try {
             $sha = "$(Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/commits/$branch" -Headers @{ Accept = 'application/vnd.github.sha'; 'User-Agent' = 'Nimbus' } -TimeoutSec 10)".Trim()
-            if ($sha -match '^[0-9a-f]{40}$') { $ref = $sha; Write-Host "  ◆ 最新提交 $($sha.Substring(0, 7))" -ForegroundColor DarkGray }
+            if ($sha -match '^[0-9a-f]{40}$') { $ref = $sha; Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray }
         }
         catch {}
         Invoke-WebRequest -Uri "https://github.com/$repo/archive/$ref.zip" -OutFile $zip
@@ -38,24 +38,24 @@
         $source = (Get-ChildItem -Path $temp -Directory | Select-Object -First 1).FullName
 
         $launcher = Join-Path $source 'Start-Nimbus.ps1'
-        if (-not (Test-Path $launcher)) { throw '仓库中缺少 Start-Nimbus.ps1，请确认所有文件已上传到仓库根目录' }
+        if (-not (Test-Path $launcher)) { throw 'Start-Nimbus.ps1 missing; upload all files to the repository root' }
         foreach ($required in 'src/Native.ps1', 'src/Desktop.ps1', 'src/Tools.ps1', 'src/Skills.ps1', 'src/Model.ps1', 'src/Realtime.ps1', 'src/Live.ps1', 'src/Agent.ps1', 'src/Guard.psm1', 'src/Config.ps1', 'src/Server.ps1', 'ui/index.html', 'ui/app.css', 'ui/app.js') {
-            if (-not (Test-Path (Join-Path $source $required))) { throw "仓库中缺少 $required" }
+            if (-not (Test-Path (Join-Path $source $required))) { throw "Repository is missing $required" }
         }
         # 替换旧版本之前先体检：上传时贴错文件、漏传模块都在这里拦下
         foreach ($script in Get-ChildItem -Path $source -Recurse -Filter *.ps1) {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw "$($script.Name) 第 $($errors[0].Extent.StartLineNumber) 行语法错误: $($errors[0].Message)" }
+            if ($errors) { throw "Syntax error in $($script.Name) line $($errors[0].Extent.StartLineNumber): $($errors[0].Message)" }
         }
-        if ((Get-Content -LiteralPath (Join-Path $source 'src/Native.ps1') -Raw) -notmatch 'namespace Nimbus') { throw 'src/Native.ps1 内容不正确（应为 Win32 接口代码），请检查仓库' }
-        if ((Get-Content -LiteralPath $launcher -Raw) -notmatch "foreach \(\`$file in ([^)]+?)\)") { throw 'Start-Nimbus.ps1 内容不正确（缺少模块清单），请检查仓库' }
+        if ((Get-Content -LiteralPath (Join-Path $source 'src/Native.ps1') -Raw) -notmatch 'namespace Nimbus') { throw 'src/Native.ps1 has wrong content; check the repository' }
+        if ((Get-Content -LiteralPath $launcher -Raw) -notmatch "foreach \(\`$file in ([^)]+?)\)") { throw 'Start-Nimbus.ps1 has wrong content (module list missing)' }
         foreach ($module in $Matches[1] -split ',') {
             $name = $module.Trim(" '")
-            if (-not (Test-Path (Join-Path $source "src/$name.ps1"))) { throw "Start-Nimbus.ps1 要加载的 src/$name.ps1 不存在，请检查仓库" }
+            if (-not (Test-Path (Join-Path $source "src/$name.ps1"))) { throw "src/$name.ps1 (loaded by Start-Nimbus.ps1) is missing" }
         }
 
-        Write-Host '  ◆ 正在安装…' -ForegroundColor Cyan
+        Write-Host '  * Installing...' -ForegroundColor Cyan
         # 正在运行的旧版本会占用安装目录，导致更新失败
         $markers = "*$(Join-Path $app 'Start-Nimbus.ps1')*", "*$(Join-Path $base 'browser')*"
         Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe' OR Name = 'msedge.exe' OR Name = 'chrome.exe'" -ErrorAction SilentlyContinue |
@@ -97,19 +97,19 @@
             $exited = $process.HasExited
             if (Test-Path -LiteralPath $ready) { $status = "$(Get-Content -LiteralPath $ready -Raw -ErrorAction SilentlyContinue)".Trim() }
             if ($status -notmatch '^(ok$|error:)') { $status = '' }
-            if (-not $status -and $exited) { $status = "error: 启动进程已退出（退出码 $($process.ExitCode)）" }
+            if (-not $status -and $exited) { $status = "error: launcher exited (code $($process.ExitCode))" }
             if (-not $status) { Start-Sleep -Milliseconds 200 }
         }
-        if ($status -eq 'ok') { Write-Host '  ✓ Nimbus 已启动，桌面快捷方式已创建' -ForegroundColor Green }
+        if ($status -eq 'ok') { Write-Host '  [OK] Nimbus is running; desktop shortcut created' -ForegroundColor Green }
         elseif ($status) {
-            Write-Host "  ✗ $($status -replace '^error:\s*', '')" -ForegroundColor Red
-            Write-Host "    日志: $(Join-Path $base 'launch.log')" -ForegroundColor DarkGray
+            Write-Host "  [FAIL] $($status -replace '^error:\s*', '')" -ForegroundColor Red
+            Write-Host "    Log: $(Join-Path $base 'launch.log')" -ForegroundColor DarkGray
         }
-        else { Write-Host '  ! 启动超过 60 秒仍未就绪，请稍候或双击桌面快捷方式重试' -ForegroundColor Yellow }
+        else { Write-Host '  ! Not ready after 60 s; wait or double-click the desktop shortcut' -ForegroundColor Yellow }
         Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     }
     catch {
-        Write-Host "  ✗ 安装失败: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  [FAIL] Install failed: $($_.Exception.Message)" -ForegroundColor Red
     }
     finally {
         Remove-Item -Path $temp -Recurse -Force -ErrorAction SilentlyContinue
