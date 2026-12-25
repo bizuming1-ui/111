@@ -12,6 +12,116 @@ function Add-NimbusEvent([hashtable]$State, [string]$type, [hashtable]$data = @{
     finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
 }
 
+# ── 持久化文本观察日志 + 记忆指针 ──
+# 每次观察的完整控件树写进本地 JSONL 日志并分配编号 #M；历史里只留几行摘要，需要时用 recall 按编号或关键字取回。
+# 只记文字，绝不保存截图；形似 API Key 的字符串写入前打码
+function New-NimbusMemory([string]$Dir) {
+    $memory = @{ entries = [System.Collections.Generic.List[object]]::new(); file = $null; previous = '' }
+    if ($Dir) {
+        try {
+            [void](New-Item -ItemType Directory -Path $Dir -Force)
+            $memory.file = Join-Path $Dir "$(Get-Date -Format 'yyyyMMdd-HHmmss-fff').jsonl"
+            # 只保留最近 20 次会话
+            Get-ChildItem -LiteralPath $Dir -Filter *.jsonl | Sort-Object Name -Descending | Select-Object -Skip 19 | Remove-Item -Force -ErrorAction Ignore
+        }
+        catch { $memory.file = $null }
+    }
+    return $memory
+}
+
+function Protect-NimbusText([string]$text) { return $text -replace '\bsk-[A-Za-z0-9_\-]{8,}', 'sk-***' }
+
+function Write-NimbusJournal($Memory, $entry) {
+    if (-not $Memory -or -not $Memory.file) { return }
+    # 日志写不进去（磁盘满、权限）不能影响任务本身
+    try { [System.IO.File]::AppendAllText($Memory.file, (ConvertTo-Json -InputObject $entry -Compress) + "`n") } catch {}
+}
+
+# 去掉编号与坐标，只比较“角色 + 名称”，布局抖动不算变化
+function Get-NimbusTreeKeys([string]$tree) {
+    foreach ($line in $tree -split "`n") {
+        if ($line -match '^\[\d+\] (\w+) "(.+?)" @') { "$($Matches[1]) `"$($Matches[2])`"" }
+    }
+}
+
+# 摘要保留模型事后最常需要的信息：窗口、元素数、输入框的值、焦点、含数字的文字、相对上一次新增和消失的元素
+function Get-NimbusDigest([string]$Tree, [string]$Previous, [int]$Id) {
+    $lines = @($Tree -split "`n")
+    $header = $lines[0]
+    if ($header.Length -gt 160) { $header = $header.Substring(0, 160) + '…' }
+    $elements = @($lines | Where-Object { $_ -match '^\[\d+\] ' })
+    $key = @($elements | Where-Object { $_ -match ' 值="| \(已聚焦\)| \(密码框\)|^\[\d+\] (Text|DataItem) ".*\d' } | Select-Object -First 8 | ForEach-Object {
+            $t = $_ -replace '^\[\d+\] ', '' -replace ' @\(-?\d+,-?\d+\)', ''
+            if ($t.Length -gt 110) { $t.Substring(0, 110) + '…' } else { $t }
+        })
+    $text = "【记忆 #M$Id】$header，$($elements.Count) 个元素"
+    if ($key.Count) { $text += "`n要点: $($key -join '; ')" }
+    if ($Previous) {
+        $before = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-NimbusTreeKeys $Previous))
+        $now = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-NimbusTreeKeys $Tree))
+        $added = @($now | Where-Object { -not $before.Contains($_) } | Select-Object -First 6)
+        $gone = @($before | Where-Object { -not $now.Contains($_) } | Select-Object -First 4)
+        if ($added.Count) { $text += "`n新增: $($added -join '、')" }
+        if ($gone.Count) { $text += "`n消失: $($gone -join '、')" }
+        if (-not $added.Count -and -not $gone.Count) { $text += "`n与上一次相比元素无增减" }
+    }
+    if ($text.Length -gt 900) { $text = $text.Substring(0, 900) + '…' }
+    return "$text`n（截图与完整控件树已归档，需要细节时调用 recall id=$Id）"
+}
+
+function Add-NimbusMemory($Memory, [string]$Tree) {
+    $id = $Memory.entries.Count + 1
+    $clean = Protect-NimbusText $Tree
+    $entry = [ordered]@{ kind = 'observation'; id = $id; time = (Get-Date -Format 'HH:mm:ss'); text = $clean; digest = (Get-NimbusDigest $clean $Memory.previous $id) }
+    $Memory.previous = $clean
+    $Memory.entries.Add($entry)
+    # 内存中只保留最近 200 条；更早的仍在磁盘日志里
+    if ($Memory.entries.Count -gt 200) { $Memory.entries[$Memory.entries.Count - 201].text = '（已移出内存）' }
+    Write-NimbusJournal $Memory $entry
+    return $entry
+}
+
+# recall 工具：按编号取全文，或按关键字在全部观察里查找（新的在前）
+function Find-NimbusMemory($Memory, $Id, [string]$Query) {
+    if (-not $Memory -or $Memory.entries.Count -eq 0) { return '还没有归档的观察' }
+    if ($Id) {
+        $n = [int]$Id
+        if ($n -lt 1 -or $n -gt $Memory.entries.Count) { throw "没有记忆 #M$Id（现有 1-$($Memory.entries.Count)）" }
+        $entry = $Memory.entries[$n - 1]
+        $text = $entry.text
+        if ($text.Length -gt 6000) { $text = $text.Substring(0, 6000) + '…' }
+        return "记忆 #M$n（$($entry.time) 的旧观察，元素编号已失效，仅供查阅）`n$text"
+    }
+    if ($Query.Trim()) {
+        $hits = [System.Collections.Generic.List[string]]::new()
+        for ($i = $Memory.entries.Count - 1; $i -ge 0 -and $hits.Count -lt 20; $i--) {
+            foreach ($line in $Memory.entries[$i].text -split "`n") {
+                if ($hits.Count -ge 20) { break }
+                if ($line.IndexOf($Query, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hits.Add("#M$($i + 1): $($line -replace '^\[\d+\] ', '')") }
+            }
+        }
+        if ($hits.Count -eq 0) { return "归档的观察里没有找到「$Query」" }
+        return $hits -join "`n"
+    }
+    return @($Memory.entries | Select-Object -Last 5 | ForEach-Object { $_.digest }) -join "`n"
+}
+
+# 应用重启后用户说“继续 / 刚才那个…”时，从最近一份日志找回文字记录；普通新任务绝不自动带入旧记录
+function Restore-NimbusRecords([string]$Dir, [System.Collections.ArrayList]$messages, [string]$skip) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return 0 }
+    foreach ($file in Get-ChildItem -LiteralPath $Dir -Filter *.jsonl | Sort-Object Name -Descending) {
+        if ($file.FullName -eq $skip) { continue }
+        $records = @(foreach ($line in [System.IO.File]::ReadAllLines($file.FullName)) {
+                if (-not $line.StartsWith('{"kind":"record"')) { continue }
+                try { $line | ConvertFrom-Json } catch {}
+            })
+        if ($records.Count -eq 0) { continue }
+        foreach ($r in @($records | Select-Object -Last 30)) { [void]$messages.Add(@{ role = "$($r.role)"; content = "$($r.content)" }) }
+        return $messages.Count
+    }
+    return 0
+}
+
 function Get-NimbusSystemPrompt([hashtable]$Config) {
     $b = Get-NimbusBounds
     return @"
@@ -25,12 +135,16 @@ function Get-NimbusSystemPrompt([hashtable]$Config) {
 
 【行动】
 1. 走最短路径：用 open_app 打开应用或网址，用快捷键代替菜单，纯文件或系统查询用 run_powershell。
-2. 点击优先用 element 编号。编号只在最近一次观察中有效（最新观察在最近的工具结果里，还没有工具结果时在本说明末尾）。
+2. 点击优先用 element 编号。编号只在最近一次【当前观察】中有效。
 3. 浏览器任务：open_app 直接传完整网址，搜索也直接拼搜索网址。已在浏览器中时用 ctrl+l 输入网址、ctrl+t 新标签、alt+left 后退、ctrl+f 查找。
 4. 后续动作不依赖界面变化时，在一次回复里按顺序并行给出多个工具调用（例如：点击输入框、输入、回车）。动作边生成边执行，确定的动作尽早发出。
 5. 页面加载时用 wait_for 等目标文字出现；视频、动画、进度条等动态过程用 watch 连续观看；不知道在等什么时才用 wait。不要盲目点击。
 6. 目标很小、很密或看不清时，先用 zoom 放大确认，按放大图边缘的刻度读出坐标再点击，不要凭猜测点击。
 7. 纯界面操作：菜单或按钮要悬停才出现时用 hover；多选用 click 的 modifiers（ctrl 逐个、shift 连选）；移动文件、排序、调整滑块和选区用 drag；目标不在画面内时先 scroll 找到它。
+
+【记忆】
+- 只有最新一次观察带截图和完整控件树；更早的观察会压缩成【记忆 #M编号】摘要（要点与变化）。
+- 需要回看旧界面的细节（之前读到的数值、列表内容、路径）时调用 recall（按 id 取全文，或用 query 查找），不要凭印象编造，也不要为了回看而重新打开页面。
 
 【验证与收尾】
 - 每批动作后检查新的观察结果，确认确实生效。没有生效就换一种方法：换元素、改用快捷键、zoom 看清目标。不要重复同样的失败动作；换法后仍失败，用 ask_user 询问用户。
@@ -90,12 +204,14 @@ function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable
         $time += "；鼠标位于 ($($m.X),$($m.Y))"
     }
     catch {}
-    return @{ text = "$time`n【当前观察】`n$tree$note"; tree = $tree; frames = $frames.ToArray() }
+    $digest = $null
+    if ($State.Memory) { $digest = (Add-NimbusMemory $State.Memory $tree).digest }
+    return @{ text = "$time`n【当前观察】`n$tree$note"; tree = $tree; frames = $frames.ToArray(); digest = $digest }
 }
 
 # 用 Guard 模块判断是否原地打转（重复、来回切换、界面毫无变化），逐级加强提示
 function Get-NimbusStallHint($Guard, $calls, [string]$tree) {
-    $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for', 'watch', 'observe', 'zoom' })
+    $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for', 'watch', 'observe', 'zoom', 'recall' })
     if ($actions.Count -eq 0) { return $null }
     $names = @($actions | ForEach-Object { $_.function.name } | Select-Object -Unique)
     $tool = if ($names.Count -eq 1) { $names[0] } else { 'batch' }
@@ -115,6 +231,7 @@ function Get-NimbusStallHint($Guard, $calls, [string]$tree) {
 function Add-NimbusRecord([System.Collections.ArrayList]$messages, [string]$role, [string]$content) {
     if ($content.Length -gt 600) { $content = $content.Substring(0, 600) + '…' }
     [void]$messages.Add(@{ role = $role; content = $content })
+    Write-NimbusJournal $script:Memory ([ordered]@{ kind = 'record'; role = $role; content = (Protect-NimbusText $content) })
     while ($messages.Count -gt 60) { $messages.RemoveAt(0) }
 }
 
@@ -171,7 +288,7 @@ function Test-NimbusEagerSafe($call, [hashtable]$Config) {
         $window = Get-NimbusTargetWindow
         $process = if ($window) { Get-NimbusProcessName $window.ProcessId } else { '' }
         if (Get-NimbusRisk $name $a $Config.approval $process) { return $false }
-        if ($name -notin 'observe', 'zoom', 'wait', 'wait_for', 'watch', 'load_skill', 'list_windows', 'run_powershell' -and (Test-NimbusUserTakeover)) { return $false }
+        if ($name -notin 'observe', 'zoom', 'wait', 'wait_for', 'watch', 'load_skill', 'list_windows', 'run_powershell', 'recall' -and (Test-NimbusUserTakeover)) { return $false }
         return $true
     }
     catch { return $false }
@@ -205,7 +322,7 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                 $process = if ($window) { Get-NimbusProcessName $window.ProcessId } else { '' }
                 $allowed = $true
 
-                if ($name -notin 'observe', 'zoom', 'wait', 'wait_for', 'watch', 'load_skill', 'list_windows', 'run_powershell' -and (Test-NimbusUserTakeover)) {
+                if ($name -notin 'observe', 'zoom', 'wait', 'wait_for', 'watch', 'load_skill', 'list_windows', 'run_powershell', 'recall' -and (Test-NimbusUserTakeover)) {
                     $takeover = Wait-NimbusReply $State $Config 'confirm' @{ title = '检测到你在操作鼠标'; text = "已暂停。是否继续执行：$label" }
                     if (-not $takeover -or -not $takeover.approved) {
                         $allowed = $false
@@ -227,11 +344,13 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                     # 只对同批中排在后面的元素操作做校验，第一个动作与观察结果一致
                     if ($Turn.acted -and (Test-NimbusElementStale $a)) { throw '界面已切换，元素编号已过期，请根据新的观察重试' }
                     $result = Invoke-NimbusTool $name $a $Config
-                    Add-NimbusEvent $State 'tool_result' @{ callId = $call.id; ok = $true; output = $(if ($name -in 'run_powershell', 'list_windows') { $result } else { '' }) }
-                    if ($name -notin 'list_windows', 'load_skill') { $Turn.needObserve = $true }
+                    Add-NimbusEvent $State 'tool_result' @{ callId = $call.id; ok = $true; output = $(if ($name -in 'run_powershell', 'list_windows', 'recall') { $result } else { '' }) }
+                    $pause = $name -notin 'recall', 'load_skill', 'list_windows'
+                    if ($name -notin 'list_windows', 'load_skill', 'recall') { $Turn.needObserve = $true }
                     # 只读工具不会改变界面，不让后续元素编号被判过期
-                    if ($name -notin 'list_windows', 'load_skill', 'zoom', 'watch') { $Turn.acted = $true }
-                    Start-Sleep -Milliseconds $(switch ($Config.speed) { 'turbo' { 25 } 'fast' { 60 } default { 120 } })
+                    if ($name -notin 'list_windows', 'load_skill', 'zoom', 'watch', 'recall') { $Turn.acted = $true }
+                    # 只读查询不改变界面，不需要动作后的停顿
+                    if ($pause) { Start-Sleep -Milliseconds $(switch ($Config.speed) { 'turbo' { 25 } 'fast' { 60 } default { 120 } }) }
                 }
                 else {
                     $Turn.skipReason = '前一个动作被拒绝'
@@ -259,6 +378,16 @@ $script:NimbusInstantApps = @{
     '任务管理器' = 'taskmgr'; '设置' = 'ms-settings:'; 'windows设置' = 'ms-settings:'
     'edge' = 'msedge'; 'edge浏览器' = 'msedge'; '浏览器' = 'msedge'
     '控制面板' = 'control'; '截图工具' = 'ms-screenclip:'
+    'chrome' = 'chrome'; '谷歌浏览器' = 'chrome'; '回收站' = 'shell:RecycleBinFolder'
+    '下载' = 'shell:Downloads'; '下载文件夹' = 'shell:Downloads'; '应用商店' = 'ms-windows-store:'; '时钟' = 'ms-clock:'
+}
+
+# 整句即快捷键的常用说法。关闭类可能丢数据，标记为敏感，照常走确认
+$script:NimbusInstantKeys = @{
+    '复制' = 'ctrl+c'; '粘贴' = 'ctrl+v'; '全选' = 'ctrl+a'; '撤销' = 'ctrl+z'; '重做' = 'ctrl+y'; '保存' = 'ctrl+s'
+    '刷新' = 'f5'; '刷新页面' = 'f5'; '新建标签页' = 'ctrl+t'; '关闭标签页' = 'ctrl+w'; '关闭当前标签页' = 'ctrl+w'
+    '关闭窗口' = 'alt+f4'; '关闭当前窗口' = 'alt+f4'; '最小化窗口' = 'win+down'; '最小化当前窗口' = 'win+down'
+    '切换窗口' = 'alt+tab'; '返回上一页' = 'alt+left'; '后退' = 'alt+left'
 }
 
 # 只做整句匹配；任何多余内容（如“打开记事本，写一首诗”）都交给模型。返回工具调用或 $null
@@ -270,6 +399,13 @@ function Resolve-NimbusInstant([string]$task) {
         $key = ($target -replace '\s+', '').ToLower()
         if ($script:NimbusInstantApps.ContainsKey($key)) { $name = 'open_app'; $toolArgs = @{ target = $script:NimbusInstantApps[$key] } }
         elseif ($target -cmatch '^https?://[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+$') { $name = 'open_app'; $toolArgs = @{ target = $target } }
+        # 裸域名只认常见后缀，避免把 setup.exe、报告.docx 这类文件名当网址
+        elseif ($target -match '^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|cn|org|net|io|ai|dev|edu|gov)(/[a-z0-9\-._~/?#=&%+]*)?$') { $name = 'open_app'; $toolArgs = @{ target = "https://$target" } }
+    }
+    elseif ($script:NimbusInstantKeys.ContainsKey(($text -replace '^(?:请)?(?:帮我)?\s*', ''))) {
+        $combo = $script:NimbusInstantKeys[($text -replace '^(?:请)?(?:帮我)?\s*', '')]
+        $name = 'press_keys'; $toolArgs = @{ keys = @($combo) }
+        if ($combo -in 'alt+f4', 'ctrl+w') { $toolArgs.sensitive = $true }
     }
     elseif ($text -match '^(?:按下|按|press\s)\s*([a-z0-9]+(?:\s*\+\s*[a-z0-9]+)*)$') {
         $combo = $Matches[1] -replace '\s', ''
@@ -298,6 +434,11 @@ function Invoke-NimbusAgent {
     $tokens = 0
     $messages = $State.Messages
     $restoreWindow = $true
+    $journalDir = if ($Config.journal -ne $false) { Join-Path (Get-NimbusHome) 'journal' }
+    if (-not $State.Memory) { $State.Memory = New-NimbusMemory $journalDir }
+    $script:Memory = $State.Memory
+    if ($messages.Count -eq 0 -and $Task -match '^(请)?(继续|接着)|刚才|上次') { [void](Restore-NimbusRecords $journalDir $messages $script:Memory.file) }
+    $usageTotal = @{ prompt = 0L; cached = 0L; completion = 0L }
 
     $shouldStop = {
         if (([Nimbus.Native]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0) { $State.Stop = $true }
@@ -317,7 +458,7 @@ function Invoke-NimbusAgent {
         $allowedTools = $null
         if ($agent -and $agent.tools.Count -gt 0) {
             # 结束与提问永远可用，否则任务无法收尾
-            $allowedTools = @($agent.tools) + 'task_done', 'ask_user', 'observe', 'load_skill', 'zoom', 'watch'
+            $allowedTools = @($agent.tools) + 'task_done', 'ask_user', 'observe', 'load_skill', 'zoom', 'watch', 'recall'
             $tools = @($tools | Where-Object { $_.function.name -in $allowedTools })
         }
         $note = ''
@@ -379,6 +520,7 @@ function Invoke-NimbusAgent {
         $observation = Get-NimbusObservation $State $Config $clock
         $first = New-NimbusUserMessage (Get-NimbusTaskText $messages "$Task$note" $observation.text) $observation.frames
         $first.observation = $true
+        $first.digest = $observation.digest
         $chat.Add($first)
         Add-NimbusRecord $messages 'user' "$Task$note"
 
@@ -405,7 +547,7 @@ function Invoke-NimbusAgent {
             }
             [void](Limit-NimbusContext $chat)
             $request = @{
-                Config = $stepConfig; Messages = (Get-NimbusWireMessages $chat); Tools = $tools; OnDelta = $onDelta; ShouldStop = $shouldStop
+                Config = $stepConfig; Messages = (Get-NimbusWireMessages $chat -ExplicitCache:(Test-NimbusExplicitCache $stepConfig)); Tools = $tools; OnDelta = $onDelta; ShouldStop = $shouldStop
             }
             if ($Config.eager) { $request.OnToolCall = $onToolCall }
             try { $reply = Invoke-NimbusModelTurn @request }
@@ -418,7 +560,13 @@ function Invoke-NimbusAgent {
                 throw
             }
             if ($reply.usage) { $tokens += [int]$reply.usage.total_tokens }
-            Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent }
+            $u = $reply.usage
+            $usageTotal.prompt += [long]$u.prompt_tokens; $usageTotal.cached += [long]$u.cached_tokens; $usageTotal.completion += [long]$u.completion_tokens
+            # 命中率与生成速度都来自接口返回的真实用量
+            $hit = if ($usageTotal.prompt -gt 0) { [int][Math]::Round(100.0 * $usageTotal.cached / $usageTotal.prompt) }
+            $generating = [int]$reply.elapsed - [int]$reply.ttft
+            $tps = if ($u.completion_tokens -gt 0 -and $generating -ge 100) { [int][Math]::Round(1000.0 * $u.completion_tokens / $generating) }
+            Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent; hit = $hit; tps = $tps }
 
             if ($reply.content) { Add-NimbusRecord $messages 'assistant' $reply.content }
             $assistant = @{ role = 'assistant'; content = "$($reply.content)" }
@@ -456,7 +604,8 @@ function Invoke-NimbusAgent {
             if ($turn.done) { $done = $true; $summary = $turn.summary; $success = $turn.success }
 
             if (-not $done -and -not (& $shouldStop) -and $turn.needObserve) {
-                Wait-NimbusUiSettled $Config.speed
+                # 本批没有任何改变界面的动作时（放大、回看、重新观察）不必等界面稳定
+                if ($turn.acted -or $turn.skipReason) { Wait-NimbusUiSettled $Config.speed }
                 $observation = Get-NimbusObservation $State $Config $clock
                 $visual = try { Get-NimbusStateId $seenFrames (Get-NimbusFrame) } catch { 0 }
                 $hint = Get-NimbusStallHint $guard $reply.toolCalls "$($observation.tree)`n#画面$visual"
@@ -464,6 +613,7 @@ function Invoke-NimbusAgent {
                 $text = "$($observation.text)$(if ($hint) { "`n$hint" })"
                 $next = New-NimbusUserMessage $text $observation.frames
                 $next.observation = $true
+                $next.digest = $observation.digest
                 $chat.Add($next)
             }
         }
