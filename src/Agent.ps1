@@ -7,6 +7,7 @@ function Add-NimbusEvent([hashtable]$State, [string]$type, [hashtable]$data = @{
     try {
         $data.type = $type
         $data.seq = $State.Events.Count + 1
+        $data.at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         [void]$State.Events.Add($data)
     }
     finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
@@ -163,6 +164,7 @@ $(Get-NimbusPromptExtras $Config)
 }
 
 function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable]$Clock) {
+    $observeWatch = [System.Diagnostics.Stopwatch]::StartNew()
     # 先发起截图，再在本线程读取无障碍树，两者同时进行
     $video = Get-NimbusVideoProfile $Config.effort ([bool]$Config.hires)
     $pending = Start-NimbusScreenshot $video.Width $video.Height
@@ -216,6 +218,7 @@ function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable
             if ($report) { Add-NimbusEvent $State 'perception' @{ text = $report.Text; latency = $report.LatencyMs; age = $report.AgeMs; reports = $live.Realtime.Reports } }
         }
     }
+    Add-NimbusEvent $State 'observation' @{ ms = [int]$observeWatch.ElapsedMilliseconds; frames = $frames.Count; treeChars = "$tree".Length }
     return @{ text = "$time`n【当前观察】`n$tree$note"; tree = $tree; frames = $frames.ToArray(); digest = $digest }
 }
 
@@ -353,8 +356,10 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                     Add-NimbusEvent $State 'tool' @{ callId = $call.id; name = $name; label = $label }
                     # 只对同批中排在后面的元素操作做校验，第一个动作与观察结果一致
                     if ($Turn.acted -and (Test-NimbusElementStale $a)) { throw '界面已切换，元素编号已过期，请根据新的观察重试' }
+                    $toolWatch = [System.Diagnostics.Stopwatch]::StartNew()
                     $result = Invoke-NimbusTool $name $a $Config
-                    Add-NimbusEvent $State 'tool_result' @{ callId = $call.id; ok = $true; output = $(if ($name -in 'run_powershell', 'list_windows', 'recall') { $result } else { '' }) }
+                    $toolMs = [int]$toolWatch.ElapsedMilliseconds
+                    Add-NimbusEvent $State 'tool_result' @{ callId = $call.id; ok = $true; ms = $toolMs; output = $(if ($name -in 'run_powershell', 'list_windows', 'recall') { $result } else { '' }) }
                     $pause = $name -notin 'recall', 'load_skill', 'list_windows'
                     if ($name -notin 'list_windows', 'load_skill', 'recall') { $Turn.needObserve = $true }
                     # 只读工具不会改变界面，不让后续元素编号被判过期
@@ -585,7 +590,9 @@ function Invoke-NimbusAgent {
             $hit = if ($usageTotal.prompt -gt 0) { [int][Math]::Round(100.0 * $usageTotal.cached / $usageTotal.prompt) }
             $generating = [int]$reply.elapsed - [int]$reply.ttft
             $tps = if ($u.completion_tokens -gt 0 -and $generating -ge 100) { [int][Math]::Round(1000.0 * $u.completion_tokens / $generating) }
-            Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent; hit = $hit; tps = $tps }
+            Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent; hit = $hit; tps = $tps
+                prompt = [long]$u.prompt_tokens; cached = [long]$u.cached_tokens; completion = [long]$u.completion_tokens; cacheWrite = [long]$u.cache_creation_input_tokens
+                elapsed = [int]$reply.elapsed; finish = "$($reply.finish)"; toolCalls = @($reply.toolCalls).Count; model = "$($stepConfig.model)"; effort = "$($stepConfig.effort)" }
 
             if ($reply.content) { Add-NimbusRecord $messages 'assistant' $reply.content }
             $assistant = @{ role = 'assistant'; content = "$($reply.content)" }
@@ -662,7 +669,7 @@ function Invoke-NimbusAgent {
             }
         }
         if ($Config.hud -ne 'keep' -and $restoreWindow) { try { Set-NimbusWindowState 'restore' } catch {} }
-        try { Save-NimbusHistory $Task $summary $success } catch {}
+        try { Save-NimbusHistory $Task $summary $success "$($State.Session)" } catch {}
         $State.Running = $false
     }
 }
