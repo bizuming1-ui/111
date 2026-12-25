@@ -51,6 +51,14 @@ namespace Nimbus
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT point);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+        // 屏幕坐标处的顶层窗口句柄（GA_ROOT）
+        public static long RootWindowAt(int x, int y)
+        {
+            IntPtr hit = WindowFromPoint(new POINT { X = x, Y = y });
+            return hit == IntPtr.Zero ? 0 : GetAncestor(hit, 2).ToInt64();
+        }
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
