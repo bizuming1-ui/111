@@ -9,9 +9,10 @@ function New-NimbusLive {
         })
 }
 
-# 实时感知送帧条件：动作之后立即送一张；画面在变时最快每 500 ms 一张（约 2 fps）；静止不送
-function Test-NimbusRealtimeDue([bool]$needsFrame, [int]$sinceMs, [double]$change) {
-    return ($needsFrame -or ($sinceMs -ge 500 -and $change -ge 0.002))
+# 实时感知送帧条件：动作之后立即送一张；画面在变时最快每 500 ms 一张（约 2 fps）。
+# 静止画面：旁路模式不送；视频流模式按官方建议保持 1 fps
+function Test-NimbusRealtimeDue([bool]$needsFrame, [int]$sinceMs, [double]$change, [bool]$stream = $false) {
+    return ($needsFrame -or ($sinceMs -ge 500 -and $change -ge 0.002) -or ($stream -and $sinceMs -ge 1000))
 }
 
 # 距上一关键帧至少 1 秒且画面确有变化才保留；光标闪烁、时钟跳动不算
@@ -60,7 +61,7 @@ function Invoke-NimbusLiveLoop([hashtable]$Live) {
             $change = if ($previous) { [Nimbus.Native]::DiffCount($previous, $current, 24) / [double]$current.Length } else { 1.0 }
             $previous = $current
             if ($feeding) { $Live.Change = [Math]::Min(1.0, $Live.Change + $change) }
-            if ($link -and (Test-NimbusRealtimeDue $link.NeedsFrame ([int]$feedClock.ElapsedMilliseconds) $change)) {
+            if ($link -and (Test-NimbusRealtimeDue $link.NeedsFrame ([int]$feedClock.ElapsedMilliseconds) $change ([bool]$link.Stream))) {
                 $frame = Get-NimbusRealtimeFrame
                 # 截图期间可能已转入等待确认：此时不能再上传
                 if ($frame -and -not $Live.Paused) { $link.PushFrame($frame); $feedClock.Restart() }
