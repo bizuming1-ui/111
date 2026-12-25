@@ -32,6 +32,7 @@
   let answer = null;
   const steps = new Map();
   let offline = 0;
+  let generation = 0; // 对话被清空时加一，丢弃在途的旧事件
 
   const icons = {
     click: '<path d="M8 4l11 7-5 1.2L11.5 17z"/>',
@@ -105,7 +106,9 @@
   function card(e, isQuestion) {
     const box = el('div', 'card');
     box.id = 'req-' + e.id;
-    box.append(el('h3', '', isQuestion ? 'Nimbus 想问你' : '需要你的确认 · ' + e.title), el('p', '', e.text));
+    const head = el('div', 'card-head');
+    head.append(el('h3', '', isQuestion ? 'Nimbus 想问你' : '需要你的确认 · ' + e.title), dialogTools(el('div', 'dlg-tools')));
+    box.append(head, el('p', '', e.text));
     const field = el('input');
     field.placeholder = isQuestion ? '输入回答…' : '可选：告诉它换个做法…';
     const actions = el('div', 'actions');
@@ -163,7 +166,7 @@
   }
   $('#liveToggle').onclick = () => { livePref = !(livePref ?? running); liveSeq = 0; };
   $('#liveImage').onclick = () => { liveFull.querySelector('img').src = $('#liveImage').src; liveSeq = 0; liveFull.hidden = false; };
-  liveFull.onclick = () => { liveFull.hidden = true; liveSeq = 0; };
+  liveFull.onclick = (ev) => { if (ev.target.closest('.dlg-tools')) return; liveFull.hidden = true; liveSeq = 0; };
 
   const handlers = {
     user(e) {
@@ -267,8 +270,9 @@
     let delay = 900;
     try {
       const since = cursor;
+      const mine = generation;
       const data = await api('/api/events?since=' + since);
-      if (since === cursor) {
+      if (since === cursor && mine === generation) {
         // 相邻的流式文字先合并再渲染：一批几百个增量只触发一次排版
         const batch = [];
         for (const e of data.events) {
@@ -445,18 +449,213 @@
       if (b.dataset.window === 'close') window.close();
     };
   });
+  function clearConversation() {
+    generation++;
+    cursor = 0;
+    steps.clear();
+    endStream();
+    timeline.querySelectorAll('.entry').forEach((n) => n.remove());
+    hero.hidden = false;
+    pinned = true;
+    $('#sense').hidden = true;
+    liveSeq = 0;
+    $('#liveImage').removeAttribute('src');
+    $('#title').textContent = '新任务';
+  }
   $('#newTask').onclick = async () => {
     try {
       await api('/api/reset', {});
-      cursor = 0;
-      steps.clear();
-      endStream();
-      timeline.querySelectorAll('.entry').forEach((n) => n.remove());
-      hero.hidden = false;
-      $('#title').textContent = '新任务';
+      clearConversation();
       input.focus();
     } catch (err) { toast(err.message); }
   };
+
+  // ── 每个对话框都有的两个按钮：执行日志、删除当前对话 ──
+  function dialogTools(host) {
+    const make = (act, label, path) => {
+      const b = el('button', 'tool-btn ' + act);
+      b.type = 'button';
+      b.dataset.act = act;
+      b.title = label;
+      b.setAttribute('aria-label', label);
+      b.innerHTML = '<svg viewBox="0 0 24 24">' + path + '</svg>';
+      b.append(el('span', '', label));
+      return b;
+    };
+    host.append(
+      make('log', '执行日志', '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'),
+      make('delete', '删除当前对话', '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'),
+    );
+    return host;
+  }
+  document.querySelectorAll('[data-tools]').forEach(dialogTools);
+
+  // 捕获阶段处理：不触发全屏图的关闭、表单提交等父级行为
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-act]');
+    if (!b) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (b.dataset.act === 'log') return openLog();
+    // 二次点击确认，避免误删；不用系统弹窗，也就不会打断正在操作的焦点
+    if (!b.classList.contains('armed')) {
+      b.classList.add('armed');
+      b.querySelector('span').textContent = '再点一次确认删除';
+      b.disarm = setTimeout(() => disarm(b), 3000);
+      return;
+    }
+    clearTimeout(b.disarm);
+    disarm(b);
+    deleteConversation();
+  }, true);
+
+  function disarm(b) {
+    b.classList.remove('armed');
+    b.querySelector('span').textContent = '删除当前对话';
+  }
+
+  let deleting = false;
+  async function deleteConversation() {
+    if (deleting) return;
+    deleting = true;
+    try {
+      let res = await api('/api/delete', {});
+      // 任务执行中：服务端先停止任务，收尾后再删
+      for (let i = 0; res.stopping && i < 150; i++) {
+        await new Promise((done) => setTimeout(done, 100));
+        res = await api('/api/delete', {});
+      }
+      if (res.stopping) throw new Error('任务还在收尾，请稍后再删除');
+      clearConversation();
+      setRunning(false);
+      for (const id of ['#sheet', '#library', '#lightbox', '#liveFull', '#logSheet']) $(id).hidden = true;
+      clearTimeout(logTimer);
+      loadHistory();
+      poll();
+      toast('当前对话已删除');
+    } catch (err) { toast(err.message); }
+    finally { deleting = false; }
+  }
+
+  let logData = null;
+  let logTimer = 0;
+  let logKey = '';
+  const stateNames = { idle: '空闲', running: '执行中', waiting: '等待你的回应' };
+  const show = (v, unit = '') => (v === null || v === undefined || v === '' ? '—' : v + unit);
+  const percent = (part, whole) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : null);
+
+  function modelState(log) {
+    if (log.state !== 'running') return stateNames[log.state] || log.state;
+    const last = log.timeline[log.timeline.length - 1];
+    if (!last) return '启动中';
+    if (last.type === 'thinking') return '模型思考中';
+    if (last.type === 'text') return '模型回复中';
+    if (last.type === 'tool') return '执行动作';
+    if (last.type === 'status') return last.text;
+    return '执行中';
+  }
+
+  function describe(e) {
+    switch (e.type) {
+      case 'observation': return `观察屏幕 ${e.ms} ms · ${e.frames} 张图 · 控件树 ${e.treeChars} 字符`;
+      case 'usage': return `第 ${e.step} 步模型回复 ${e.elapsed} ms · ${e.model} · ${e.effort}`;
+      case 'tool': return e.label;
+      case 'tool_result': return `${e.ok ? '成功' : '失败'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
+      case 'thinking': case 'text': return `${e.text}（${e.chunks} 段）`;
+      case 'perception': return `${e.latency} ms · ${e.text}`;
+      case 'confirm': return `${e.title}：${e.text}`;
+      case 'replied': return `${e.approved ? '允许' : '拒绝'} ${e.text || ''}`;
+      case 'done': return `${e.success ? '成功' : '未完成'} · ${e.seconds} 秒 · ${e.summary}`;
+      case 'screenshot': return '截图（图片不写入日志）';
+      default: return e.text || '';
+    }
+  }
+
+  const clockTime = (ms) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(ms % 1000).padStart(3, '0');
+
+  function renderLog(log) {
+    const s = log.summary;
+    $('#logState').textContent = modelState(log);
+    $('#logState').className = 'chip ' + log.state;
+    const metrics = $('#logMetrics');
+    metrics.textContent = '';
+    for (const [label, value] of [
+      ['模型', log.settings.model], ['步数', s.steps], ['生成速度', show(s.avgTps, ' tok/s')], ['首字延迟', show(s.avgTtftMs, ' ms')],
+      ['缓存命中率', show(s.hitPercent, '%')], ['输入 / 输出', `${s.prompt.toLocaleString()} / ${s.completion.toLocaleString()}`],
+      ['动作 / 失败', `${s.tools} / ${s.failed}`], ['总时长', (s.durationMs / 1000).toFixed(1) + ' 秒'],
+    ]) {
+      const tile = el('div');
+      tile.append(el('small', '', label), el('b', '', String(value ?? '—')));
+      metrics.append(tile);
+    }
+    const body = $('#logSteps');
+    body.textContent = '';
+    for (const e of log.steps.slice(-100)) {
+      const row = el('tr');
+      for (const v of [e.step, show(e.ttft), show(e.tps), show(percent(e.cached, e.prompt), '%'), e.prompt, e.completion, e.elapsed, e.finish]) row.append(el('td', '', String(v)));
+      body.append(row);
+    }
+    const list = $('#logTimeline');
+    list.textContent = '';
+    // 面板只取最近 300 条，导出文件包含全部
+    for (const e of log.timeline) {
+      const item = el('li', 'ev-' + e.type);
+      item.append(el('time', '', clockTime(e.at)), el('i', '', e.type), el('span', '', describe(e)));
+      list.append(item);
+    }
+    if (!log.timeline.length) list.append(el('li', 'empty', '当前对话还没有执行记录'));
+  }
+
+  async function refreshLog() {
+    clearTimeout(logTimer);
+    if ($('#logSheet').hidden) return;
+    try {
+      logData = await api('/api/log?tail=300');
+      const last = logData.timeline[logData.timeline.length - 1];
+      const key = `${logData.session}|${logData.state}|${logData.timeline.length}|${last ? last.seq : 0}|${last?.chunks || 0}`;
+      if (key !== logKey) { logKey = key; renderLog(logData); }
+    } catch (err) { toast(err.message); }
+    logTimer = setTimeout(refreshLog, running ? 500 : 2000);
+  }
+
+  function openLog() {
+    logKey = '';
+    $('#logSheet').hidden = false;
+    refreshLog();
+  }
+  const closeLog = () => { $('#logSheet').hidden = true; clearTimeout(logTimer); };
+  $('#closeLog').onclick = closeLog;
+  $('#logSheet').addEventListener('click', (e) => { if (e.target === $('#logSheet')) closeLog(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLog(); });
+
+  function toMarkdown(log) {
+    const s = log.summary;
+    const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+    const lines = ['# Nimbus 执行日志', '', `导出时间：${log.generatedAt}　状态：${stateNames[log.state] || log.state}`, '',
+      `模型 ${log.settings.model} · 步数 ${s.steps} · ${show(s.avgTps, ' tok/s')} · 首字 ${show(s.avgTtftMs, ' ms')} · 缓存命中 ${show(s.hitPercent, '%')} · 输入 ${s.prompt} / 输出 ${s.completion} · 动作 ${s.tools}（失败 ${s.failed}）`,
+      '', '| 时间 | 类型 | 内容 |', '| --- | --- | --- |'];
+    for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | ${e.type} | ${cell(describe(e))} |`);
+    return lines.join('\n') + '\n';
+  }
+
+  async function exportLog(kind) {
+    try {
+      const log = await api('/api/log');
+      const text = kind === 'json' ? JSON.stringify(log, null, 2) : toMarkdown(log);
+      const url = URL.createObjectURL(new Blob([text], { type: kind === 'json' ? 'application/json' : 'text/markdown' }));
+      const a = el('a');
+      a.href = url;
+      a.download = `nimbus-log-${new Date().toISOString().replace(/[:.]/g, '-')}.${kind}`;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('日志已导出');
+    } catch (err) { toast(err.message); }
+  }
+  $('#exportJson').onclick = () => exportLog('json');
+  $('#exportMd').onclick = () => exportLog('md');
+
   // ── 技能与 Agent ──
   let library = { skills: [], agents: [], skillCatalog: [], agentCatalog: [], disabledSkills: [], agent: 'general' };
   let libKind = 'skill';
