@@ -86,7 +86,7 @@ namespace Nimbus.Workbench
                 if (jpeg == null)
                 {
                     previous = null;
-                    await Send(ws, 2, Encoding.UTF8.GetBytes("无法采集屏幕（锁屏、UAC 或远程桌面最小化），恢复后自动继续"), cts.Token);
+                    await Send(ws, 2, Encoding.UTF8.GetBytes("Cannot capture the screen (locked, UAC or minimized RDP); resumes automatically"), cts.Token);
                     await Task.Delay(1000, cts.Token);
                     continue;
                 }
