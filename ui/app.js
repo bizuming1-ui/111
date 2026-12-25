@@ -81,7 +81,7 @@
   function endStream() {
     if (thinking) {
       thinking.box.classList.remove('live');
-      thinking.summary.textContent = '思考过程';
+      thinking.summary.textContent = 'Reasoning';
       thinking.box.open = false;
     }
     thinking = null;
@@ -97,24 +97,24 @@
     if (value !== running) livePref = livePref === true ? true : null;
     running = value;
     send.classList.toggle('stop', value);
-    send.title = value ? '停止' : '发送';
+    send.title = value ? 'Stop' : 'Send';
     send.disabled = !value && !input.value.trim();
     // 历史记录在 running 变为 false 前才写盘，这里再刷新一次避免漏掉刚完成的任务
-    if (!value) { endStream(); setStatus('就绪'); loadHistory(); }
+    if (!value) { endStream(); setStatus('Ready'); loadHistory(); }
   }
 
   function card(e, isQuestion) {
     const box = el('div', 'card');
     box.id = 'req-' + e.id;
     const head = el('div', 'card-head');
-    head.append(el('h3', '', isQuestion ? 'Nimbus 想问你' : '需要你的确认 · ' + e.title), dialogTools(el('div', 'dlg-tools')));
+    head.append(el('h3', '', isQuestion ? 'Nimbus has a question' : 'Approval needed · ' + e.title), dialogTools(el('div', 'dlg-tools')));
     box.append(head, el('p', '', e.text));
     const field = el('input');
-    field.placeholder = isQuestion ? '输入回答…' : '可选：告诉它换个做法…';
+    field.placeholder = isQuestion ? 'Type your answer…' : 'Optional: suggest another way…';
     const actions = el('div', 'actions');
     const reply = (approved) => api('/api/reply', { id: e.id, approved, text: field.value }).then(poll).catch((err) => toast(err.message));
-    const no = el('button', 'button', isQuestion ? '跳过' : '拒绝');
-    const yes = el('button', 'button accent', isQuestion ? '回答' : '允许');
+    const no = el('button', 'button', isQuestion ? 'Skip' : 'Deny');
+    const yes = el('button', 'button accent', isQuestion ? 'Answer' : 'Allow');
     no.onclick = () => reply(false);
     yes.onclick = () => reply(true);
     field.onkeydown = (ev) => { if (ev.key === 'Enter' && !ev.isComposing) reply(true); };
@@ -126,7 +126,7 @@
   function result(kind, text, meta) {
     const box = el('div', 'result ' + kind);
     const body = el('div');
-    body.append(el('p', '', text || '完成'));
+    body.append(el('p', '', text || 'Done'));
     if (meta) body.append(el('small', '', meta));
     box.append(el('span', '', kind === 'error' ? '⚠️' : kind === 'bad' ? '◐' : '✅'), body);
     return box;
@@ -157,8 +157,8 @@
           const src = data.image.startsWith('data:') ? data.image : 'data:image/jpeg;base64,' + data.image;
           (full ? liveFull.querySelector('img') : $('#liveImage')).src = src;
         }
-        $('#liveInfo').textContent = !data.seq ? '正在连接画面…'
-          : `${data.streaming ? '● 任务中，按步发给模型' : '○ 仅本地预览'} · 已发送 ${data.frames} 张 · 变化 ${data.change ?? 0}% · ${liveTimes.length} fps`;
+        $('#liveInfo').textContent = !data.seq ? 'Connecting…'
+          : `${data.streaming ? '● Live task' : '○ Local preview'} · ${data.frames} frames sent · ${data.change ?? 0}% change · ${liveTimes.length} fps`;
       } catch { /* 下次再试 */ }
       liveBusy = false;
     }
@@ -177,9 +177,15 @@
       $('#title').textContent = e.text;
     },
     status(e) { endStream(); setStatus(e.text, 'busy'); },
+    omni(e) {
+      const bar = $('#sense');
+      bar.textContent = e.role === 'execute' ? `⚡ Omni executed ${e.actions} action(s) · ${e.note}` : `👁 Omni ${e.latency} ms · ${e.state} · ${e.outcome} · ${e.note}`;
+      bar.title = e.note || '';
+      bar.hidden = false;
+    },
     perception(e) {
       const bar = $('#sense');
-      bar.textContent = `👁 实时感知 ${e.latency} ms · ${e.text}`;
+      bar.textContent = `👁 Omni ${e.latency} ms · ${e.text}`;
       bar.title = e.text;
       bar.hidden = false;
     },
@@ -187,7 +193,7 @@
       if (!thinking) {
         const box = el('details', 'thinking live');
         box.open = true;
-        const summary = el('summary', '', '正在思考');
+        const summary = el('summary', '', 'Thinking');
         const body = el('div');
         box.append(summary, body);
         append(box);
@@ -204,7 +210,7 @@
       }
       answer.append(e.text);
     },
-    tool_pending() { setStatus('正在准备动作', 'busy'); },
+    tool_pending() { setStatus('Preparing action', 'busy'); },
     tool(e) {
       endStream();
       setStatus(e.label, 'busy');
@@ -227,32 +233,32 @@
     screenshot(e) {
       const img = el('img', 'shot');
       img.src = e.image.startsWith('data:') ? e.image : 'data:image/jpeg;base64,' + e.image;
-      img.alt = '屏幕截图';
+      img.alt = 'Screenshot';
       img.decoding = 'async';
       img.onclick = () => { $('#lightbox img').src = img.src; $('#lightbox').hidden = false; };
       img.onload = follow;
       append(img);
     },
-    confirm(e) { endStream(); pinned = true; append(card(e, false)); setStatus('等待你的确认', 'warn'); },
-    question(e) { endStream(); pinned = true; append(card(e, true)); setStatus('等待你的回答', 'warn'); },
+    confirm(e) { endStream(); pinned = true; append(card(e, false)); setStatus('Waiting for approval', 'warn'); },
+    question(e) { endStream(); pinned = true; append(card(e, true)); setStatus('Waiting for your answer', 'warn'); },
     replied(e) {
       const box = document.getElementById('req-' + e.id);
       if (!box) return;
       box.classList.add('resolved');
       box.querySelector('input').remove();
-      box.querySelector('.actions').textContent = (e.approved ? '已允许' : '已拒绝') + (e.text ? '：' + e.text : '');
-      setStatus('继续执行', 'busy');
+      box.querySelector('.actions').textContent = (e.approved ? 'Allowed' : 'Denied') + (e.text ? ': ' + e.text : '');
+      setStatus('Resuming', 'busy');
     },
     usage(e) {
-      const speed = e.ttft ? ` · 首字 ${e.ttft} ms${e.lanes > 1 ? `（${e.lanes} 路竞速）` : ''}` : '';
-      const cache = e.hit != null ? ` · 缓存命中 ${e.hit}%` : '';
+      const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.lanes > 1 ? ` (${e.lanes} lanes)` : ''}` : '';
+      const cache = e.hit != null ? ` · cache ${e.hit}%` : '';
       const rate = e.tps ? ` · ${e.tps} tok/s` : '';
-      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.frames ? ` · ${e.frames} 张画面` : ''}`;
+      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.frames ? ` · ${e.frames} frames` : ''}`;
     },
     done(e) {
       endStream();
       $('#sense').hidden = true;
-      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `本地执行 ${e.ms} ms · 0 tokens` : `用时 ${e.seconds} 秒 · ${Number(e.tokens).toLocaleString()} tokens`));
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · 0 tokens` : `${e.seconds}s · ${Number(e.tokens).toLocaleString()} tokens`));
       loadHistory();
     },
     error(e) { endStream(); append(result('error', e.text)); },
@@ -293,7 +299,7 @@
       // 一批取满（服务端上限 400）说明还有积压，例如刷新页面后回放历史
       delay = data.events.length >= 400 ? 0 : running ? 50 : 700;
     } catch (err) {
-      if (++offline === 5) setStatus('与本地服务断开连接', 'warn');
+      if (++offline === 5) setStatus('Disconnected from local service', 'warn');
     }
     polling = false;
     pollTimer = setTimeout(poll, pollAgain ? 0 : delay);
@@ -309,7 +315,7 @@
       input.value = '';
       resize();
       setRunning(true);
-      setStatus('启动中', 'busy');
+      setStatus('Starting', 'busy');
       poll();
     } catch (err) {
       toast(err.message);
@@ -322,10 +328,10 @@
       const { items } = await api('/api/history');
       const list = $('#history');
       list.textContent = '';
-      if (!items.length) list.append(el('p', '', '还没有任务'));
+      if (!items.length) list.append(el('p', '', 'No tasks yet'));
       for (const item of items) {
         const b = el('button');
-        b.title = `${item.time}\n${item.task}\n\n${item.summary}\n\n点击填入输入框`;
+        b.title = `${item.time}\n${item.task}\n\n${item.summary}\n\nClick to reuse`;
         b.append(el('i', item.success ? '' : 'bad'), el('span', '', item.task));
         b.onclick = () => { input.value = item.task; resize(); input.focus(); };
         list.append(b);
@@ -346,12 +352,13 @@
     form.elements.explicitCache.checked = config.explicitCache !== false;
     form.elements.perception.checked = config.perception !== false;
     form.elements.hires.checked = config.hires !== false;
+    form.elements.omniMode.value = config.omniMode || 'full';
     form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
-    $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
-      : config.keySource === 'env' ? '✓ 来自环境变量 DASHSCOPE_API_KEY' : '使用 Windows DPAPI 加密保存在本机';
-    if (config.keyCount > 1) $('#keyState').textContent += ` · 共 ${config.keyCount} 个 Key`;
+    $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
+      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+    if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
   const openSettings = () => { $('#sheet').hidden = false; };
@@ -388,7 +395,7 @@
       node.connect(context.destination);
       recording = { stream, context, node, chunks };
       mic.classList.add('on');
-    } catch { voiceHeld = false; toast('无法使用麦克风，请在浏览器中允许录音权限'); }
+    } catch { voiceHeld = false; toast('Microphone unavailable; allow recording permission'); }
   }
 
   function toBase64Pcm(chunks) {
@@ -421,10 +428,10 @@
         if (!job.done) continue;
         if (job.error) return toast(job.error);
         if (job.text) { input.value = (input.value + ' ' + job.text).trim(); resize(); input.focus(); }
-        else toast('没有听清，请再说一次');
+        else toast('Did not catch that; try again');
         return;
       }
-      toast('语音转写超时');
+      toast('Transcription timed out');
     } catch (err) { toast(err.message); }
   }
 
@@ -460,7 +467,7 @@
     $('#sense').hidden = true;
     liveSeq = 0;
     $('#liveImage').removeAttribute('src');
-    $('#title').textContent = '新任务';
+    $('#title').textContent = 'New task';
   }
   $('#newTask').onclick = async () => {
     try {
@@ -483,8 +490,8 @@
       return b;
     };
     host.append(
-      make('log', '执行日志', '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'),
-      make('delete', '删除当前对话', '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'),
+      make('log', 'Run log', '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'),
+      make('delete', 'Delete chat', '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'),
     );
     return host;
   }
@@ -500,7 +507,7 @@
     // 二次点击确认，避免误删；不用系统弹窗，也就不会打断正在操作的焦点
     if (!b.classList.contains('armed')) {
       b.classList.add('armed');
-      b.querySelector('span').textContent = '再点一次确认删除';
+      b.querySelector('span').textContent = 'Click again to delete';
       b.disarm = setTimeout(() => disarm(b), 3000);
       return;
     }
@@ -511,7 +518,7 @@
 
   function disarm(b) {
     b.classList.remove('armed');
-    b.querySelector('span').textContent = '删除当前对话';
+    b.querySelector('span').textContent = 'Delete chat';
   }
 
   let deleting = false;
@@ -525,14 +532,14 @@
         await new Promise((done) => setTimeout(done, 100));
         res = await api('/api/delete', {});
       }
-      if (res.stopping) throw new Error('任务还在收尾，请稍后再删除');
+      if (res.stopping) throw new Error('Task still finishing; try again shortly');
       clearConversation();
       setRunning(false);
       for (const id of ['#sheet', '#library', '#lightbox', '#liveFull', '#logSheet']) $(id).hidden = true;
       clearTimeout(logTimer);
       loadHistory();
       poll();
-      toast('当前对话已删除');
+      toast('Chat deleted');
     } catch (err) { toast(err.message); }
     finally { deleting = false; }
   }
@@ -540,38 +547,39 @@
   let logData = null;
   let logTimer = 0;
   let logKey = '';
-  const stateNames = { idle: '空闲', running: '执行中', waiting: '等待你的回应' };
+  const stateNames = { idle: 'Idle', running: 'Running', waiting: 'Waiting for you' };
   const show = (v, unit = '') => (v === null || v === undefined || v === '' ? '—' : v + unit);
   const percent = (part, whole) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : null);
 
   function modelState(log) {
     if (log.state !== 'running') return stateNames[log.state] || log.state;
     const last = log.timeline[log.timeline.length - 1];
-    if (!last) return '启动中';
-    if (last.type === 'thinking') return '模型思考中';
-    if (last.type === 'text') return '模型回复中';
-    if (last.type === 'tool') return '执行动作';
+    if (!last) return 'Starting';
+    if (last.type === 'thinking') return 'Model thinking';
+    if (last.type === 'text') return 'Model replying';
+    if (last.type === 'tool') return 'Executing';
     if (last.type === 'status') return last.text;
-    return '执行中';
+    return 'Running';
   }
 
   function describe(e) {
     switch (e.type) {
-      case 'observation': return `观察屏幕 ${e.ms} ms · ${e.frames} 张图 · 控件树 ${e.treeChars} 字符`;
-      case 'usage': return `第 ${e.step} 步模型回复 ${e.elapsed} ms · ${e.model} · ${e.effort}`;
+      case 'observation': return `Observe ${e.ms} ms · ${e.frames} images · tree ${e.treeChars} chars`;
+      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · ${e.model} · ${e.effort}`;
       case 'tool': return e.label;
-      case 'tool_result': return `${e.ok ? '成功' : '失败'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
-      case 'thinking': case 'text': return `${e.text}（${e.chunks} 段）`;
+      case 'tool_result': return `${e.ok ? 'OK' : 'Failed'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
+      case 'thinking': case 'text': return `${e.text} (${e.chunks} chunks)`;
       case 'perception': return `${e.latency} ms · ${e.text}`;
-      case 'confirm': return `${e.title}：${e.text}`;
-      case 'replied': return `${e.approved ? '允许' : '拒绝'} ${e.text || ''}`;
-      case 'done': return `${e.success ? '成功' : '未完成'} · ${e.seconds} 秒 · ${e.summary}`;
-      case 'screenshot': return '截图（图片不写入日志）';
+      case 'confirm': return `${e.title}: ${e.text}`;
+      case 'omni': return e.role === 'execute' ? `Omni executed ${e.actions} action(s): ${e.note}` : `Omni verify ${e.latency} ms · ${e.state} · ${e.outcome} · ${e.note}`;
+      case 'replied': return `${e.approved ? 'Allowed' : 'Denied'} ${e.text || ''}`;
+      case 'done': return `${e.success ? 'Succeeded' : 'Incomplete'} · ${e.seconds}s · ${e.summary}`;
+      case 'screenshot': return 'Screenshot (images are not logged)';
       default: return e.text || '';
     }
   }
 
-  const clockTime = (ms) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(ms % 1000).padStart(3, '0');
+  const clockTime = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false }) + '.' + String(ms % 1000).padStart(3, '0');
 
   function renderLog(log) {
     const s = log.summary;
@@ -580,9 +588,9 @@
     const metrics = $('#logMetrics');
     metrics.textContent = '';
     for (const [label, value] of [
-      ['模型', log.settings.model], ['步数', s.steps], ['生成速度', show(s.avgTps, ' tok/s')], ['首字延迟', show(s.avgTtftMs, ' ms')],
-      ['缓存命中率', show(s.hitPercent, '%')], ['输入 / 输出', `${s.prompt.toLocaleString()} / ${s.completion.toLocaleString()}`],
-      ['动作 / 失败', `${s.tools} / ${s.failed}`], ['总时长', (s.durationMs / 1000).toFixed(1) + ' 秒'],
+      ['Model', log.settings.model], ['Steps', s.steps], ['Speed', show(s.avgTps, ' tok/s')], ['TTFT', show(s.avgTtftMs, ' ms')],
+      ['Cache hit', show(s.hitPercent, '%')], ['Input / Output', `${s.prompt.toLocaleString()} / ${s.completion.toLocaleString()}`],
+      ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', (s.durationMs / 1000).toFixed(1) + ' s'],
     ]) {
       const tile = el('div');
       tile.append(el('small', '', label), el('b', '', String(value ?? '—')));
@@ -603,7 +611,7 @@
       item.append(el('time', '', clockTime(e.at)), el('i', '', e.type), el('span', '', describe(e)));
       list.append(item);
     }
-    if (!log.timeline.length) list.append(el('li', 'empty', '当前对话还没有执行记录'));
+    if (!log.timeline.length) list.append(el('li', 'empty', 'No run records in this chat yet'));
   }
 
   async function refreshLog() {
@@ -631,9 +639,9 @@
   function toMarkdown(log) {
     const s = log.summary;
     const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-    const lines = ['# Nimbus 执行日志', '', `导出时间：${log.generatedAt}　状态：${stateNames[log.state] || log.state}`, '',
-      `模型 ${log.settings.model} · 步数 ${s.steps} · ${show(s.avgTps, ' tok/s')} · 首字 ${show(s.avgTtftMs, ' ms')} · 缓存命中 ${show(s.hitPercent, '%')} · 输入 ${s.prompt} / 输出 ${s.completion} · 动作 ${s.tools}（失败 ${s.failed}）`,
-      '', '| 时间 | 类型 | 内容 |', '| --- | --- | --- |'];
+    const lines = ['# Nimbus run log', '', `Exported: ${log.generatedAt}  State: ${stateNames[log.state] || log.state}`, '',
+      `Model ${log.settings.model} · steps ${s.steps} · ${show(s.avgTps, ' tok/s')} · TTFT ${show(s.avgTtftMs, ' ms')} · cache ${show(s.hitPercent, '%')} · input ${s.prompt} / output ${s.completion} · actions ${s.tools} (failed ${s.failed})`,
+      '', '| Time | Type | Content |', '| --- | --- | --- |'];
     for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | ${e.type} | ${cell(describe(e))} |`);
     return lines.join('\n') + '\n';
   }
@@ -650,7 +658,7 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast('日志已导出');
+      toast('Log exported');
     } catch (err) { toast(err.message); }
   }
   $('#exportJson').onclick = () => exportLog('json');
@@ -664,7 +672,7 @@
     library = await api('/api/library');
     const select = $('#agent');
     select.textContent = '';
-    for (const a of [{ name: 'general', title: '通用助手' }, ...library.agents]) {
+    for (const a of [{ name: 'general', title: 'General assistant' }, ...library.agents]) {
       const option = el('option', '', a.title);
       option.value = a.name;
       select.append(option);
@@ -698,15 +706,15 @@
       const buttons = [];
       if (libKind === 'skill') {
         const off = library.disabledSkills.includes(item.name);
-        buttons.push(button(off ? '启用' : '停用', () => libraryAction('/api/config', {
+        buttons.push(button(off ? 'Enable' : 'Disable', () => libraryAction('/api/config', {
           disabledSkills: off ? library.disabledSkills.filter((n) => n !== item.name) : [...library.disabledSkills, item.name],
         })));
       }
-      if (item.source === 'user') buttons.push(button('删除', () => libraryAction('/api/library/remove', { kind: libKind, name: item.name }, '已删除')));
-      row(item, item.source === 'user' ? '已安装' : '内置', buttons);
+      if (item.source === 'user') buttons.push(button('Remove', () => libraryAction('/api/library/remove', { kind: libKind, name: item.name }, 'Removed')));
+      row(item, item.source === 'user' ? 'Installed' : 'Built-in', buttons);
     }
     for (const item of library[libKind + 'Catalog']) {
-      row(item, '推荐', [button('安装', () => libraryAction('/api/library/install', { kind: libKind, catalog: item.name }, '已安装 ' + item.title), true)]);
+      row(item, 'Suggested', [button('Install', () => libraryAction('/api/library/install', { kind: libKind, catalog: item.name }, 'Installed ' + item.title), true)]);
     }
   }
 
@@ -723,27 +731,27 @@
   });
   $('#libPreview').onclick = async () => {
     const url = $('#libUrl').value.trim();
-    if (!url) return toast('请先填写链接');
+    if (!url) return toast('Enter a URL first');
     try {
       const { content } = await api('/api/library/install', { kind: libKind, url, preview: true });
       $('#libContent').value = content;
       $('#libUrl').value = '';
-      toast('请检查内容，确认后点安装');
+      toast('Review the content, then click Install');
     } catch (err) { toast(err.message); }
   };
   $('#libInstall').onclick = async () => {
     // 链接内容必须先预览，避免装入没看过的指令
     if ($('#libUrl').value.trim()) return $('#libPreview').click();
     const content = $('#libContent').value;
-    if (!content.trim()) return toast('请先填写链接或内容');
+    if (!content.trim()) return toast('Enter a URL or content first');
     try {
       const { name } = await api('/api/library/install', { kind: libKind, content });
       $('#libContent').value = '';
       await loadLibrary();
-      toast('已安装 ' + name);
+      toast('Installed ' + name);
     } catch (err) { toast(err.message); }
   };
-  $('#agent').onchange = (e) => libraryAction('/api/config', { agent: e.target.value }, '下一个任务起生效');
+  $('#agent').onchange = (e) => libraryAction('/api/config', { agent: e.target.value }, 'Applies from the next task');
 
   $('#openSettings').onclick = openSettings;
   $('#closeSettings').onclick = closeSettings;
@@ -756,13 +764,13 @@
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
-        perception: f.perception.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
+        perception: f.perception.checked, omniMode: f.omniMode.value, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
       closeSettings();
       await loadConfig();
-      toast('设置已保存');
+      toast('Settings saved');
     } catch (err) { toast(err.message); }
   };
   $('#lightbox').onclick = () => { $('#lightbox').hidden = true; };
