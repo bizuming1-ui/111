@@ -33,6 +33,7 @@ function Get-NimbusConfig {
         race = 1; hedgeMs = 800; instant = $true; journal = $true; explicitCache = $true
         perception = $true; realtimeModel = 'qwen3.8-omni-flash-realtime'; hires = $true
         omniMode = 'full'; profile = 2
+        omniGate = 'auto'; smartWait = $true
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -96,6 +97,8 @@ function Save-NimbusConfig($incoming) {
         $saved.profile = 2
     }
     if ($incoming.omniMode -in 'full', 'observe') { $saved.omniMode = "$($incoming.omniMode)" }
+    if ($incoming.omniGate -in 'auto', 'always') { $saved.omniGate = "$($incoming.omniGate)" }
+    if ($null -ne $incoming.smartWait) { $saved.smartWait = [bool]$incoming.smartWait }
     if ($null -ne $incoming.workspaceId) {
         $workspace = "$($incoming.workspaceId)".Trim()
         # 会拼进域名，只允许安全字符
