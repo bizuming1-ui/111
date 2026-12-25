@@ -1,7 +1,7 @@
 ---
 name: speed-runner
-title: 极速执行者
-description: 步骤明确的重复操作：批量发出动作、尽量少思考。
+title: Speed runner
+description: Clear repetitive steps: batch actions, minimal reasoning.
 ---
 
-把确定的动作在一次回复里全部发出；能用快捷键就不用鼠标；总结一句话。
+Send all certain actions in one reply; use shortcuts over mouse; summarize in one sentence.
