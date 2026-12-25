@@ -4,8 +4,8 @@ function Initialize-NimbusDesktop {}
 function Get-NimbusBounds { @{ X = 0; Y = 0; Width = 1920; Height = 1080 } }
 function Get-NimbusUiTree {
     $script:VirtualStep++
-    $script:ElementMap = @{ 1 = @{ X = 960; Y = 540; Name = '目标' } }
-    return "活动窗口: `"虚拟窗口 $($script:VirtualStep)`" [virtual]`n[1] Document `"文本编辑器`" @(500,520) (已聚焦)"
+    $script:ElementMap = @{ 1 = @{ X = 960; Y = 540; Name = 'target' } }
+    return "Active window: `"Virtual window $($script:VirtualStep)`" [virtual]`n[1] Document `"Text editor`" @(500,520) (focused)"
 }
 function New-VirtualShot {
     $svg = "<svg xmlns='http://www.w3.org/2000/svg' width='560' height='315'><rect width='560' height='315' fill='#1f4e79'/><rect x='60' y='40' width='440' height='230' rx='10' fill='#f5f5f7'/><text x='80' y='80' font-size='14' font-family='sans-serif'>Virtual desktop · step $($script:VirtualStep)</text></svg>"
@@ -14,6 +14,7 @@ function New-VirtualShot {
 function Start-NimbusScreenshot { return $null }
 function Receive-NimbusScreenshot { return @{ Full = 'QUJD'; Thumb = (New-VirtualShot) } }
 function Get-NimbusScreenshot { return Receive-NimbusScreenshot }
+function Get-NimbusRealtimeFrame { [Convert]::ToBase64String([byte[]](0xFF, 0xD8, 0xFF, 0xD9)) }
 function Get-NimbusFrame { return , [byte[]]::new(64) }
 function Get-NimbusTargetWindow { @{ Handle = 1; ProcessId = 1; Title = 'virtual' } }
 function Get-NimbusProcessName { 'virtual' }
