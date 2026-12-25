@@ -223,7 +223,7 @@ function Get-NimbusZoom([double]$x1, [double]$y1, [double]$x2, [double]$y2) {
     $z = ConvertTo-ScreenPoint ([Math]::Max($x1, $x2)) ([Math]::Max($y1, $y2))
     $w = $z.X - $a.X + 1
     $h = $z.Y - $a.Y + 1
-    if ($w -lt 8 -or $h -lt 8) { throw '放大区域太小' }
+    if ($w -lt 8 -or $h -lt 8) { throw 'Zoom region too small' }
     $bmp = [System.Drawing.Bitmap]::new($w, $h)
     try {
         $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -370,10 +370,10 @@ function Get-NimbusTreeCondition {
 function Get-NimbusUiTree([int]$limit = 160) {
     $script:ElementMap = @{}
     $window = Get-NimbusTargetWindow
-    if (-not $window) { return '（没有可见的目标窗口，当前可能在桌面）' }
+    if (-not $window) { return '(no visible target window; probably on the desktop)' }
     $script:TargetHandle = $window.Handle
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add("活动窗口: `"$($window.Title)`" [$(Get-NimbusProcessName $window.ProcessId)]")
+    $lines.Add("Active window: `"$($window.Title)`" [$(Get-NimbusProcessName $window.ProcessId)]")
     try {
         $AE = [System.Windows.Automation.AutomationElement]
         $root = $AE::FromHandle([IntPtr]$window.Handle)
@@ -428,18 +428,18 @@ function Get-NimbusUiTree([int]$limit = 160) {
                 $value = "$($el.GetCachedPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true))" -replace '\s+', ' '
                 if ($value -and $value -ne 'System.Object') {
                     if ($value.Length -gt 120) { $value = $value.Substring(0, 120) + '…' }
-                    $line += " 值=`"$value`""
+                    $line += " value=`"$value`""
                 }
             }
-            if ($info.IsPassword) { $line += ' (密码框)' }
-            if ($info.HasKeyboardFocus) { $line += ' (已聚焦)' }
-            if (-not $info.IsEnabled) { $line += ' (禁用)' }
+            if ($info.IsPassword) { $line += ' (password)' }
+            if ($info.HasKeyboardFocus) { $line += ' (focused)' }
+            if (-not $info.IsEnabled) { $line += ' (disabled)' }
             $lines.Add($line)
         }
-        if ($overflow) { $lines.Add('…（元素过多，已截断，可滚动或查看截图）') }
+        if ($overflow) { $lines.Add('…(too many elements, truncated; scroll or use the screenshot)') }
     }
     catch {
-        $lines.Add("（无法读取无障碍树: $($_.Exception.Message)，请依靠截图）")
+        $lines.Add("(cannot read accessibility tree: $($_.Exception.Message); rely on the screenshot)")
     }
     return $lines -join "`n"
 }
@@ -460,7 +460,7 @@ function Get-NimbusLivePoint($el) {
     $y = [int]($r.Y + $r.Height / 2)
     $b = Get-NimbusBounds
     if ($x -lt $b.X -or $y -lt $b.Y -or $x -ge ($b.X + $b.Width) -or $y -ge ($b.Y + $b.Height)) {
-        throw "元素「$($el.Name)」已移出屏幕，请根据新的观察重试"
+        throw "Element '$($el.Name)' moved off screen; retry from the new observation"
     }
     return @{ X = $x; Y = $y }
 }
@@ -550,7 +550,7 @@ function Test-NimbusUserTakeover {
 function Invoke-NimbusWithModifiers($modifiers, [scriptblock]$action) {
     $codes = @(foreach ($m in @($modifiers)) {
             if (-not $m) { continue }
-            if ("$m".ToLower() -notin 'ctrl', 'control', 'shift', 'alt', 'win') { throw "modifiers 只支持 ctrl、shift、alt、win，收到: $m" }
+            if ("$m".ToLower() -notin 'ctrl', 'control', 'shift', 'alt', 'win') { throw "modifiers supports ctrl, shift, alt, win only; got: $m" }
             $script:VirtualKeys["$m".ToLower()]
         })
     $down = [System.Collections.Generic.List[int]]::new()
@@ -623,9 +623,9 @@ function ConvertTo-NimbusKeyCodes([string]$combo) {
         if ($script:VirtualKeys.ContainsKey($part)) { $codes.Add($script:VirtualKeys[$part]) }
         elseif ($part -match '^f([1-9]|1[0-9]|2[0-4])$') { $codes.Add(0x6F + [int]$Matches[1]) }
         elseif ($part -match '^[a-z0-9]$') { $codes.Add([int][char]$part.ToUpper()) }
-        else { throw "无法识别的按键: $part" }
+        else { throw "Unknown key: $part" }
     }
-    if ($codes.Count -eq 0) { throw '按键组合为空' }
+    if ($codes.Count -eq 0) { throw 'Empty key combo' }
     return , $codes.ToArray()
 }
 
@@ -672,7 +672,7 @@ function Send-NimbusText([string]$text, [string]$speed = 'balanced') {
     while ($i -lt $text.Length) {
         $n = [Math]::Min(12, $text.Length - $i)
         if ([char]::IsHighSurrogate($text[$i + $n - 1]) -and ($i + $n) -lt $text.Length) { $n++ }
-        if (-not [Nimbus.Native]::TypeText($text.Substring($i, $n))) { throw '输入被系统拦截（目标窗口可能以管理员身份运行）' }
+        if (-not [Nimbus.Native]::TypeText($text.Substring($i, $n))) { throw 'Input blocked by Windows (target may be running as administrator)' }
         $i += $n
         Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 4 } else { 10 })
     }
@@ -717,7 +717,7 @@ function Hide-NimbusIfCovering([int]$x, [int]$y) {
 function Get-NimbusWindowList {
     $lines = foreach ($w in [Nimbus.Native]::Windows()) {
         if (Test-NimbusOwnWindow $w) { continue }
-        $state = if ($w.Minimized) { ' (最小化)' } else { '' }
+        $state = if ($w.Minimized) { ' (minimized)' } else { '' }
         "- `"$($w.Title)`" [$(Get-NimbusProcessName $w.ProcessId)]$state"
     }
     return $lines -join "`n"
@@ -730,8 +730,8 @@ function Set-NimbusWindowFocus([string]$title) {
         if ($w.Title.IndexOf($title, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $name -eq $title) {
             [void][Nimbus.Native]::Focus([IntPtr]$w.Handle)
             $script:TargetHandle = $w.Handle
-            return "已切换到窗口: $($w.Title)"
+            return "Focused window: $($w.Title)"
         }
     }
-    throw "找不到标题包含 '$title' 的窗口"
+    throw "No window title contains '$title'"
 }
