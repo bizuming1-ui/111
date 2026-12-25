@@ -197,7 +197,7 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
     }
     $settings = [ordered]@{}
     # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'explicitCache', 'eager', 'instant', 'maxSteps') { $settings[$name] = $Config[$name] }
+    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps') { $settings[$name] = $Config[$name] }
     $status = if ($State.Pending) { 'waiting' } elseif ($State.Running) { 'running' } else { 'idle' }
     return [ordered]@{
         app = 'Nimbus'; format = 1; generatedAt = (Get-Date -Format 'o'); session = "$($State.Session)"
@@ -304,7 +304,7 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             $kind = "$($body.kind)"
             $content = if ($body.catalog) {
                 $name = "$($body.catalog)"
-                if ($name -cnotmatch '^[a-z0-9-]+$') { throw '名称不合法' }
+                if ($name -cnotmatch '^[a-z0-9-]+$') { throw 'Invalid name' }
                 Get-Content -LiteralPath (Join-Path $Root "catalog/${kind}s/$name/$(Get-NimbusItemFileName $kind)") -Raw -Encoding utf8
             }
             elseif ($body.url) { Get-NimbusRemoteItem "$($body.url)" $kind }
@@ -314,7 +314,7 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             Send-NimbusJson $context @{ ok = $true; name = (Install-NimbusItem $kind $content $Root) }
         }
         'POST /api/library/remove' {
-            if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
+            if ($State.Running) { Send-NimbusJson $context @{ error = 'A task is running' } 409; return }
             Remove-NimbusItem "$($body.kind)" "$($body.name)"
             Send-NimbusJson $context @{ ok = $true }
         }
@@ -322,28 +322,28 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             # 按住说话：浏览器送来 16 kHz 单声道 PCM16，由实时模型服务转写；后台进行，不阻塞服务循环
             $config = Get-NimbusConfig
             $uri = Get-NimbusRealtimeUri $config
-            if (-not $config.apiKey -or -not $uri) { Send-NimbusJson $context @{ error = '语音输入需要百炼 API Key、业务空间 ID 与官方接口地址' } 400; return }
-            if ("$($body.audio)".Length -gt 2700000) { Send-NimbusJson $context @{ error = '录音过长（最多 60 秒）' } 400; return }
+            if (-not $config.apiKey -or -not $uri) { Send-NimbusJson $context @{ error = 'Voice input requires a Model Studio API Key, Workspace ID and the official endpoint' } 400; return }
+            if ("$($body.audio)".Length -gt 2700000) { Send-NimbusJson $context @{ error = 'Recording too long (max 60 s)' } 400; return }
             $pcm = [Convert]::FromBase64String("$($body.audio)")
-            if ($pcm.Length -lt 6400) { Send-NimbusJson $context @{ error = '录音太短' } 400; return }
+            if ($pcm.Length -lt 6400) { Send-NimbusJson $context @{ error = 'Recording too short' } 400; return }
             $State.Voice = [Nimbus.VoiceJob]::Start($uri, "$($config.apiKey)", $pcm)
             Send-NimbusJson $context @{ ok = $true }
         }
         'GET /api/voice' {
             $job = $State.Voice
-            if (-not $job) { Send-NimbusJson $context @{ done = $true; text = ''; error = '没有录音' }; return }
+            if (-not $job) { Send-NimbusJson $context @{ done = $true; text = ''; error = 'No recording' }; return }
             Send-NimbusJson $context @{ done = [bool]$job.Done; text = "$($job.Text)"; error = "$($job.Error)" }
         }
         'GET /api/history' { Send-NimbusJson $context @{ items = @(Get-NimbusHistory) } }
         'POST /api/task' {
             $task = "$($body.task)".Trim()
-            if (-not $task) { Send-NimbusJson $context @{ error = '任务为空' } 400; return }
-            if ($State.Running) { Send-NimbusJson $context @{ error = '已有任务在执行' } 409; return }
+            if (-not $task) { Send-NimbusJson $context @{ error = 'Task is empty' } 400; return }
+            if ($State.Running) { Send-NimbusJson $context @{ error = 'A task is already running' } 409; return }
             $config = Get-NimbusConfig
             $config.root = $Root
-            if (-not $config.apiKey) { Send-NimbusJson $context @{ error = '请先在设置中填写 DashScope API Key' } 400; return }
+            if (-not $config.apiKey) { Send-NimbusJson $context @{ error = 'Enter your DashScope API Key in Settings first' } 400; return }
             try { [void](Get-NimbusModelUri $config) }
-            catch { Send-NimbusJson $context @{ error = "$($_.Exception.Message)（请在 API Key 设置页填写）" } 400; return }
+            catch { Send-NimbusJson $context @{ error = "$($_.Exception.Message) (set it in Settings)" } 400; return }
             $script:Worker = Start-NimbusTask $task $State $config $Root
             Send-NimbusJson $context @{ ok = $true }
         }
@@ -355,7 +355,7 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             Send-NimbusJson $context @{ ok = $true }
         }
         'POST /api/reset' {
-            if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
+            if ($State.Running) { Send-NimbusJson $context @{ error = 'A task is running' } 409; return }
             Reset-NimbusConversation $State
             Send-NimbusJson $context @{ ok = $true }
         }
