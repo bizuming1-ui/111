@@ -7,6 +7,8 @@ import json
 import os
 import sys
 import time
+
+import mock_realtime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 counters = {}
@@ -92,6 +94,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path.startswith("/api-ws/") and self.headers.get("Upgrade", "").lower() == "websocket":
+            return mock_realtime.serve(self, sys.argv[2] if len(sys.argv) > 2 else None)
         self.reply(200, {"data": []})
 
     def reply(self, status, body):
