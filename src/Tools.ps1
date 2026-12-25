@@ -112,6 +112,9 @@ function Get-NimbusToolSchema {
             text = $str; timeout_ms = @{ type = 'integer'; description = '最长等待毫秒，默认 5000，最大 15000' }
         } @('text')
         New-NimbusTool 'load_skill' '读取一个技能的完整操作指南（系统提示里列出了可用技能）' @{ name = $str } @('name')
+        New-NimbusTool 'recall' '取回归档的旧观察（历史里只保留【记忆 #M】摘要）。给 id 取该次完整控件树，或给 query 在全部观察里查找文字' @{
+            id = $int; query = $str
+        }
         New-NimbusTool 'ask_user' '缺少关键信息（如收件人、密码、验证码需要人工）时向用户提问' @{ question = $str } @('question')
         New-NimbusTool 'task_done' '任务完成（或确认无法完成）时调用，给出简短总结' @{
             summary = $str; success = $bool
@@ -119,11 +122,11 @@ function Get-NimbusToolSchema {
     )
 }
 
-$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Remove-Partition|Initialize-Disk|Remove-LocalUser|Set-MpPreference|vssadmin|wbadmin|sdelete|fsutil|wmic|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|net1?(\.exe)?\s+(user|localgroup|stop)|-Verb\s+RunAs|(\.|::)Delete\()'
+$script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Remove-Partition|Initialize-Disk|Remove-LocalUser|Set-MpPreference|vssadmin|wbadmin|sdelete|fsutil|wmic|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|Remove-[A-Za-z]+|Stop-Service|Disable-[A-Za-z]+|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|net1?(\.exe)?\s+(user|localgroup|stop)|-Verb\s+RunAs|(\.|::)Delete\()'
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
-    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill', 'watch'
+    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill', 'watch', 'recall'
     if ($name -in $passive) { return $null }
 
     if ($name -eq 'run_powershell') {
@@ -178,6 +181,7 @@ function Get-NimbusActionLabel([string]$name, $a) {
         'wait_for' { return "等待出现「$($a.text)」" }
         'watch' { return "观看画面 $($a.seconds) 秒" }
         'load_skill' { return "加载技能 $($a.name)" }
+        'recall' { return "回看记忆 $(if ($a.id) { "#M$($a.id)" } else { "「$($a.query)」" })" }
         'ask_user' { return '向你提问' }
         'task_done' { return '完成任务' }
         default { return $name }
@@ -323,6 +327,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         }
         'wait_for' { return Wait-NimbusElement "$($a.text)" ([int]$a.timeout_ms) }
         'watch' { return Watch-NimbusScreen ([int]$a.seconds) }
+        'recall' { return Find-NimbusMemory $script:Memory $a.id "$($a.query)" }
         'load_skill' { return Get-NimbusSkillBody "$($a.name)" "$($config.root)" @($config.disabledSkills) }
         default { throw "未知工具: $name" }
     }
