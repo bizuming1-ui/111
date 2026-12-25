@@ -11,7 +11,7 @@ function Convert-NimbusQwenConfig([hashtable]$saved) {
         if ($old -match '^wss://([A-Za-z0-9{}_-]+(\.[A-Za-z0-9_-]+)*\.maas\.aliyuncs\.com)/api-ws/v1/realtime/?$') {
             $saved.baseUrl = "https://$($Matches[1])/compatible-mode/v1"
         }
-        else { foreach ($name in 'baseUrl', 'secret', 'extraSecrets') { $saved.Remove($name) } }
+        else { foreach ($name in 'baseUrl', 'secret', 'extraSecrets', 'routeSecrets') { $saved.Remove($name) } }
     }
     $saved.Remove('model')
     $saved.provider = 'bailian'
@@ -30,13 +30,14 @@ function Get-NimbusConfig {
         apiKey = ''; baseUrl = $script:NimbusDefaultEndpoint; model = $script:NimbusDefaultModel; workspaceId = ''; provider = 'bailian'
         effort = 'max'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
         agent = 'general'; eager = $true; disabledSkills = @()
-        race = 1; hedgeMs = 800; instant = $true; journal = $true; explicitCache = $true
+        race = 2; hedgeMs = 800; fastSettle = $true; instant = $true; journal = $true; explicitCache = $true
         perception = $true; realtimeModel = 'qwen3.8-omni-flash-realtime'; hires = $true
         omniMode = 'full'; profile = 2
         omniGate = 'auto'; smartWait = $true
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
+    $config.routes = @()
     if (Test-Path $file) {
         # 配置文件损坏时使用默认值，而不是让设置页和任务全部报错
         $saved = try { Get-Content $file -Raw | ConvertFrom-Json } catch { $null }
@@ -59,6 +60,10 @@ function Get-NimbusConfig {
                 try { [System.Net.NetworkCredential]::new('', (ConvertTo-SecureString $item)).Password } catch {}
             })
         $config.extraKeys = $extra
+        $config.routes = @(foreach ($item in @($saved.routeSecrets)) {
+                if (-not $item) { continue }
+                try { ConvertFrom-NimbusRouteLine ([System.Net.NetworkCredential]::new('', (ConvertTo-SecureString $item)).Password) } catch {}
+            })
         if ($saved.secret) {
             try {
                 $secure = ConvertTo-SecureString $saved.secret
@@ -79,6 +84,19 @@ function Get-NimbusConfig {
     return $config
 }
 
+# 备用路由一行一条：接口地址 | Key | 模型（可省略）。地址必须是 https（本机测试除外）
+function ConvertFrom-NimbusRouteLine([string]$line) {
+    $parts = @($line.Split('|') | ForEach-Object { $_.Trim() })
+    if ($parts.Count -lt 2 -or $parts.Count -gt 3 -or -not $parts[1]) { throw 'Each route is: endpoint | API key | model (optional)' }
+    if ($parts[0] -notmatch '^(https://|http://(localhost|127\.0\.0\.1)[:/])') { throw 'Route endpoint must start with https://' }
+    $route = @{ baseUrl = $parts[0]; key = $parts[1]; model = '' }
+    if ($parts.Count -eq 3 -and $parts[2]) {
+        if ($parts[2] -notmatch '^[A-Za-z0-9._-]{1,80}$') { throw 'Route model name is invalid' }
+        $route.model = $parts[2]
+    }
+    return $route
+}
+
 function Save-NimbusConfig($incoming) {
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $saved = @{}
@@ -88,7 +106,7 @@ function Save-NimbusConfig($incoming) {
     }
     if ($saved.provider -eq 'qwen') { [void](Convert-NimbusQwenConfig $saved) }
     elseif ($saved.provider -ne 'bailian') {
-        foreach ($old in 'secret', 'extraSecrets', 'baseUrl', 'model') { $saved.Remove($old) }
+        foreach ($old in 'secret', 'extraSecrets', 'routeSecrets', 'baseUrl', 'model') { $saved.Remove($old) }
         $saved.provider = 'bailian'
     }
     if ("$($saved.model)" -match '^deepseek') { $saved.Remove('model') }
@@ -143,6 +161,16 @@ function Save-NimbusConfig($incoming) {
     elseif ($extraText) {
         $saved.extraSecrets = @($extraText -split '[\s,;]+' | Where-Object { $_ } | Select-Object -Unique -First 8 |
                 ForEach-Object { ConvertFrom-SecureString (ConvertTo-SecureString $_ -AsPlainText -Force) })
+    }
+    if ($null -ne $incoming.fastSettle) { $saved.fastSettle = [bool]$incoming.fastSettle }
+    # 备用路由：留空保持不变，填 - 清空。整行（含地址与 Key）一起加密保存
+    $routeText = "$($incoming.routes)".Trim()
+    if ($routeText -eq '-') { $saved.Remove('routeSecrets') }
+    elseif ($routeText) {
+        $saved.routeSecrets = @($routeText -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -First 6 | ForEach-Object {
+                [void](ConvertFrom-NimbusRouteLine $_)
+                ConvertFrom-SecureString (ConvertTo-SecureString $_ -AsPlainText -Force)
+            })
     }
     $saved | ConvertTo-Json | Set-Content -Path $file -Encoding utf8
 }
