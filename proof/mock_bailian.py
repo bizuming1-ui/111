@@ -71,6 +71,9 @@ def agent_script(key, request):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios.json"), encoding="utf-8") as f:
         scenario_ = next(s for s in json.load(f) if s["id"] == name)
     step = sum(1 for m in request["messages"] if m["role"] == "assistant")
+    # 用户在确认框里拒绝后，走剧本里的拒绝分支，而不是照旧汇报“已读取”
+    if "denyTurns" in scenario_ and any(m["role"] == "tool" and str(m["content"]).startswith("未执行") for m in request["messages"]):
+        branch = "denyTurns"
     turn = scenario_[branch][step]
     if turn.get("reasoning"):
         yield chunk({"reasoning_content": turn["reasoning"]})
@@ -129,7 +132,8 @@ class Handler(BaseHTTPRequestHandler):
             for part in scenario(key, seen, request):
                 self.wfile.write(part.encode())
                 self.wfile.flush()
-                time.sleep(0.002)
+                # 仅模拟器使用：放慢流式输出，让状态与生成速度可观察（测试默认不设置）
+                time.sleep(float(os.environ.get("NIMBUS_MOCK_DELAY_MS") or 2) / 1000)
         except (BrokenPipeError, ConnectionResetError):
             pass
         self.close_connection = True
