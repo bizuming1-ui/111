@@ -7,7 +7,7 @@ $script:NimbusMaxItemBytes = 64KB
 
 function ConvertFrom-NimbusMarkdown([string]$content) {
     $text = $content.TrimStart([char]0xFEFF) -replace "`r`n", "`n"
-    if ($text -notmatch '(?s)^---\n(.*?)\n---\n?(.*)$') { throw '缺少 --- 包围的头部信息（name、description）' }
+    if ($text -notmatch '(?s)^---\n(.*?)\n---\n?(.*)$') { throw 'Missing --- front matter (name, description)' }
     $header = $Matches[1]
     $body = $Matches[2].Trim()
     $meta = @{}
@@ -21,10 +21,10 @@ function ConvertFrom-NimbusMarkdown([string]$content) {
         # 多行 description 的续行
         elseif ($last -and $line -match '^\s+(\S.*)$') { $meta[$last] = "$($meta[$last]) $($Matches[1])".Trim() }
     }
-    if ("$($meta.name)" -cnotmatch $script:NimbusNamePattern -or $meta.name.Length -gt 64) { throw 'name 只能使用小写字母、数字和连字符（最长 64）' }
+    if ("$($meta.name)" -cnotmatch $script:NimbusNamePattern -or $meta.name.Length -gt 64) { throw 'name may only use lowercase letters, digits and hyphens (max 64)' }
     $description = "$($meta.description)".Trim()
-    if (-not $description -or $description.Length -gt 1024) { throw 'description 必填且不超过 1024 字' }
-    if (-not $body) { throw '正文不能为空' }
+    if (-not $description -or $description.Length -gt 1024) { throw 'description is required (max 1024 chars)' }
+    if (-not $body) { throw 'Body must not be empty' }
     return @{
         name        = $meta.name
         title       = if ($meta.title) { $meta.title } else { $meta.name }
@@ -37,7 +37,7 @@ function ConvertFrom-NimbusMarkdown([string]$content) {
 function Get-NimbusItemFileName([string]$kind) {
     if ($kind -eq 'skill') { return 'SKILL.md' }
     if ($kind -eq 'agent') { return 'AGENT.md' }
-    throw '类型只能是 skill 或 agent'
+    throw 'Kind must be skill or agent'
 }
 
 function Read-NimbusItems([string]$folder, [string]$kind, [string]$source) {
@@ -81,11 +81,11 @@ function Get-NimbusAgentProfile([string]$name, [string]$root) {
 function Get-NimbusPromptExtras([hashtable]$config) {
     $text = ''
     $agent = Get-NimbusAgentProfile "$($config.agent)" "$($config.root)"
-    if ($agent) { $text += "`n当前角色：$($agent.title)`n$($agent.body)`n" }
+    if ($agent) { $text += "`nCurrent role: $($agent.title)`n$($agent.body)`n" }
     $off = @($config.disabledSkills)
     $skills = @(Get-NimbusInstalled 'skill' "$($config.root)" | Where-Object { $_.name -notin $off })
     if ($skills.Count -gt 0) {
-        $text += "`n可用技能（任务与某项相符时，先用 load_skill 读取指南再动手）：`n"
+        $text += "`nAvailable skills (if the task matches one, load_skill before acting):`n"
         $text += ($skills | ForEach-Object { "- $($_.name): $($_.description)" }) -join "`n"
     }
     return $text
@@ -93,14 +93,14 @@ function Get-NimbusPromptExtras([hashtable]$config) {
 
 function Get-NimbusSkillBody([string]$name, [string]$root, $disabled) {
     $skill = Get-NimbusInstalled 'skill' $root | Where-Object { $_.name -ceq $name -and $_.name -notin @($disabled) } | Select-Object -First 1
-    if (-not $skill) { throw "没有名为 $name 的可用技能" }
-    return "【技能指南: $($skill.name)】`n$($skill.body)"
+    if (-not $skill) { throw "No available skill named $name" }
+    return "[Skill guide: $($skill.name)]`n$($skill.body)"
 }
 
 # 把 GitHub 网页链接换成原始文件链接
 function ConvertTo-NimbusRawUrl([string]$url) {
     $url = $url.Trim()
-    if ($url -notmatch '^https://') { throw '链接必须以 https:// 开头' }
+    if ($url -notmatch '^https://') { throw 'URL must start with https://' }
     if ($url -match '^https://github\.com/([^/]+)/([^/]+)/(blob|tree)/(.+?)/?$') {
         $url = "https://raw.githubusercontent.com/$($Matches[1])/$($Matches[2])/$($Matches[4])"
     }
@@ -121,10 +121,10 @@ function Get-NimbusRemoteItem([string]$url, [string]$kind) {
 
 function Install-NimbusItem([string]$kind, [string]$content, [string]$root) {
     $file = Get-NimbusItemFileName $kind
-    if ([Text.Encoding]::UTF8.GetByteCount($content) -gt $script:NimbusMaxItemBytes) { throw '文件超过 64 KB' }
+    if ([Text.Encoding]::UTF8.GetByteCount($content) -gt $script:NimbusMaxItemBytes) { throw 'File exceeds 64 KB' }
     $item = ConvertFrom-NimbusMarkdown $content
     $builtin = @(Read-NimbusItems (Join-Path $root "${kind}s") $kind 'builtin') | Where-Object { $_.name -ceq $item.name }
-    if ($builtin -or $item.name -eq 'general') { throw "$($item.name) 是内置名称，请换一个" }
+    if ($builtin -or $item.name -eq 'general') { throw "$($item.name) is a built-in name; choose another" }
     $dir = Join-Path (Get-NimbusHome) "${kind}s/$($item.name)"
     [void](New-Item -ItemType Directory -Path $dir -Force)
     Set-Content -LiteralPath (Join-Path $dir $file) -Value $content -Encoding utf8NoBOM
@@ -133,9 +133,9 @@ function Install-NimbusItem([string]$kind, [string]$content, [string]$root) {
 
 function Remove-NimbusItem([string]$kind, [string]$name) {
     [void](Get-NimbusItemFileName $kind)
-    if ($name -cnotmatch $script:NimbusNamePattern) { throw '名称不合法' }
+    if ($name -cnotmatch $script:NimbusNamePattern) { throw 'Invalid name' }
     $dir = Join-Path (Get-NimbusHome) "${kind}s/$name"
-    if (-not (Test-Path -LiteralPath $dir)) { throw '只能删除自己安装的条目' }
+    if (-not (Test-Path -LiteralPath $dir)) { throw 'Only items you installed can be removed' }
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
 
