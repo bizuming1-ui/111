@@ -34,20 +34,25 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 需要：Windows 10/11、PowerShell 7（`winget install Microsoft.PowerShell`）、Edge 或 Chrome。无需 Node / Python。
 
-## 双模型与实时视频感知
+## 双模型协同（qwen3.8-flash + qwen3.8-omni-flash-realtime）
 
 | 角色 | 模型 | 做什么 |
 | --- | --- | --- |
-| 规划与执行 | `qwen3.8-flash` | 读截图与控件树，决定并执行动作（与之前相同） |
-| 实时感知 | `qwen3.8-omni-flash-realtime` | WebSocket 长连接持续看画面，给出一行“就绪/加载中/弹窗/报错”描述 |
+| 大脑 | `qwen3.8-flash` | 读截图与控件树，规划、决策、复核结果 |
+| 眼睛 | `qwen3.8-omni-flash-realtime` | WebSocket 长连接接收**视频流**（变化时约 2 fps，静止时 1 fps） |
+| 验证门 | Omni + Function Calling `report_screen` | 每批动作后基于动作之后的新画面给出 `screen / outcome / note`；加载中时主循环多等两轮 |
+| 快手 | Omni + `omni_execute` | Flash 委托的短小低风险操作由 Omni 自己发起工具调用完成（最多 8 步），走**同一套**停止、接管与确认管线 |
+| 兜底 | Omni 视觉 | `wait_for` 在无障碍树读不到文字时（如微信自绘界面）让 Omni 看画面确认 |
 
-- 感知结论只是文字参考：**不能执行任何动作**；动作之后旧结论立即作废；主循环从不等待它
-- 因此在很快的连续步骤里，结论可能还没返回，该步就不带它；`wait` / `watch` / `wait_for` 等耗时步骤最能用上
-- 链路失败（未开通、超时、鉴权失败）时，行为与单模型一致
-- 送帧遵循接口限制：JPEG ≤1080p 且 ≤256KB；动作后立即送一帧，画面变化时约 2 fps，静止不送；请求间隔 1.2 秒（上限 60 RPM）
-- 只在百炼官方域名启用；设置里可关闭。开启后画面会同时发给两个模型，额外消耗额度
-- **按住说话**：输入框旁的麦克风，识别结果只填入输入框，按回车才执行
-- **最高分辨率**（默认开）：除闪电档外发送原生截图（最高 3840×2400），Token 与上传耗时随之增加
+- 验证结论最多等 3 秒；连续 3 次拿不到就停止等待；链路失败时回到单模型流程
+- 设置 → Omni role：`Co-pilot`（默认）或 `Observe only`（旧版旁路行为，从不阻塞）
+- 视频流与验证会持续消耗 Omni 额度；只在百炼官方域名启用，可在设置中关闭
+- 协议约束：单帧 JPEG ≤1080p 且 ≤256KB；发图前先发音频；回复生成期间新帧只在本地排队
+- **按住说话**：识别结果只填入输入框，按回车才执行
+
+## 语言
+
+App 界面、状态、动作、工具结果与模型提示词全部为英文；系统提示要求模型只用英文思考与回复（需要输入的中文内容保持原文）。任务仍可用中文下达。
 
 ## 能力
 
@@ -72,6 +77,7 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 - **速度档**：闪电 / 极快 / 平衡 / 慢速演示
 - **人在回路**：敏感操作需确认；移动鼠标即暂停接管；按住 `Esc` 停止
 - **苹果风格深色界面**：任务时自动缩为右下角悬浮窗
+- **升级迁移**：旧版保存的默认档位 `low` 首次启动自动升为 `max`；主动选择过的其他档位保留
 
 用户安装的技能与 Agent 保存在 `%APPDATA%\Nimbus\skills` 和 `agents`，更新程序不会丢失。
 
@@ -79,12 +85,12 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 `qwen3.8-flash`，OpenAI 兼容接口 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（其他地域把 `cn-beijing` 换掉）。
 
-| 界面档位 | 当前截图上限 | 思考（reasoning_effort） | 关键帧 |
+| 界面档位（默认 Max/深度） | 当前截图上限 | 思考（reasoning_effort） | 关键帧 |
 | --- | --- | --- | --- |
 | 闪电 | 1600×1080 | 关闭 | 0 |
-| 快速（默认） | 2560×1600（开启“最高分辨率”时 3840×2400） | low | 0 |
+| 快速 | 2560×1600（开启“最高分辨率”时 3840×2400） | low | 0 |
 | 均衡 | 2560×1600 | medium | 1 |
-| 深度 | 3840×2400 | xhigh | 3 |
+| 深度（默认） | 3840×2400 | xhigh | 3 |
 
 分辨率越高，每张图消耗的 Token 越多（约 宽×高÷1024）。旧版保存的 DeepSeek 模型名会自动换成 `qwen3.8-flash`。
 从旧版 Qwen 配置升级时，百炼 API Key 与地域自动沿用；自定义代理地址无法换算，需要重新填写。
