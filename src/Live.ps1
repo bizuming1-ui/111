@@ -66,7 +66,8 @@ function Invoke-NimbusLiveLoop([hashtable]$Live) {
             # 锁屏、会话断开等：稍后重试
             Start-Sleep -Milliseconds 800
         }
-        Start-Sleep -Milliseconds 200
+        # 有人在看时提高刷新率；仅为模型抽关键帧时保持低占用
+        Start-Sleep -Milliseconds $(if ($viewing) { 80 } else { 200 })
     }
 }
 
