@@ -36,6 +36,7 @@
         </div>
         <select class="agent" id="agent" aria-label="Agent" title="选择 Agent"></select>
         <button class="live-toggle" id="liveToggle" type="button" title="实时画面（任务执行时自动显示）"><i></i>实时</button>
+        <div class="dlg-tools toolbar-tools" data-tools></div>
         <div class="segmented" id="effort" role="radiogroup" aria-label="画面精度与思考强度">
           <button data-value="none" title="最高 1600×1080 · 不思考（最快最省）">闪电</button>
           <button data-value="low" title="最高 2560×1600 原生截图 · 轻度思考（推荐）">快速</button>
@@ -83,7 +84,7 @@
 
   <div class="overlay" id="sheet" hidden>
     <form class="sheet" id="settings">
-      <h2>设置</h2>
+      <div class="sheet-head"><h2>设置</h2><div class="dlg-tools" data-tools></div></div>
       <label>DashScope API Key（阿里云百炼）
         <input type="password" name="apiKey" autocomplete="off" placeholder="sk-…">
         <small id="keyState">使用 Windows DPAPI 加密保存在本机</small>
@@ -161,7 +162,7 @@
 
   <div class="overlay" id="library" hidden>
     <div class="sheet wide">
-      <h2>技能与 Agent</h2>
+      <div class="sheet-head"><h2>技能与 Agent</h2><div class="dlg-tools" data-tools></div></div>
       <div class="segmented tabs" id="libTabs">
         <button type="button" data-kind="skill" class="on">技能</button>
         <button type="button" data-kind="agent">Agent</button>
@@ -182,9 +183,24 @@
     </div>
   </div>
 
-  <div class="lightbox" id="lightbox" hidden><img alt="屏幕截图"></div>
-  <div class="lightbox" id="liveFull" hidden><img alt="全屏实时画面"></div>
-  <div class="toast" id="toast" hidden></div>
+  <div class="lightbox" id="lightbox" hidden><div class="dlg-tools floating" data-tools></div><img alt="屏幕截图"></div>
+  <div class="lightbox" id="liveFull" hidden><div class="dlg-tools floating" data-tools></div><img alt="全屏实时画面"></div>
+  <div class="overlay log-overlay" id="logSheet" hidden>
+    <div class="sheet log" role="dialog" aria-modal="true" aria-labelledby="logTitle">
+      <div class="sheet-head"><h2 id="logTitle">执行日志</h2><span class="chip" id="logState">空闲</span><div class="dlg-tools" data-tools></div></div>
+      <div class="metrics" id="logMetrics"></div>
+      <div class="log-scroll">
+        <table class="log-steps"><thead><tr><th>步</th><th>首字 ms</th><th>tok/s</th><th>缓存命中</th><th>输入</th><th>输出</th><th>模型 ms</th><th>结束原因</th></tr></thead><tbody id="logSteps"></tbody></table>
+        <ol class="log-timeline" id="logTimeline"></ol>
+      </div>
+      <div class="actions">
+        <button type="button" class="button" id="closeLog">关闭</button>
+        <button type="button" class="button" id="exportMd">导出 Markdown</button>
+        <button type="button" class="button accent" id="exportJson">导出完整日志 JSON</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast" hidden role="status"></div>
   <script src="app.js"></script>
 </body>
 </html>
