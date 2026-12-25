@@ -98,7 +98,10 @@ function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, 
                 Invoke-NimbusAgent -Task $Task -State $State -Config $Config
             }
             catch {
-                [void]$State.Events.Add(@{ type = 'error'; text = "$($_.Exception.Message)"; seq = $State.Events.Count + 1 })
+                $message = "$($_.Exception.Message)"
+                # 与主线程读取事件使用同一把锁
+                if (Get-Command Add-NimbusEvent -ErrorAction Ignore) { Add-NimbusEvent $State 'error' @{ text = $message } }
+                else { [void]$State.Events.Add(@{ type = 'error'; text = $message; seq = $State.Events.Count + 1 }) }
                 $State.Running = $false
             }
         }.ToString()).AddArgument($Root).AddArgument($task).AddArgument($State).AddArgument($Config).AddArgument($script:WorkerLoader.ToString())
@@ -214,6 +217,8 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
         'POST /api/reset' {
             if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
             $State.Messages.Clear()
+            # 下一个任务开启新的观察日志
+            $State.Memory = $null
             $State.Events.Clear()
             $State.Live.Keyframes.Clear()
             $State.Live.Sent = 0
