@@ -112,6 +112,7 @@ namespace Nimbus
         public DateTime FrameAt;
         internal string Instructions, Tools;
         internal string[][] Outputs;
+        internal bool Retried;
     }
 
     // 实时感知链路：后台线程独占连接，任何异常只记录在 Error，绝不抛给主循环
@@ -123,7 +124,12 @@ namespace Nimbus
         const int FramesPerCommit = 6;     // 视频流模式：积累到这么多帧就提交为历史（不请求回复）
         static readonly string Silence = Convert.ToBase64String(new byte[3200]); // 100 ms PCM16 16 kHz
 
-        readonly string url, key, instructions;
+        readonly string url, key;
+        string instructions;
+        volatile bool warmRequested, resetRequested, connected;
+        int connects;
+        const int IdleRefreshSeconds = 150;    // 空闲连接定期换新，避免下次提问撞上已被服务端关闭的连接
+        const int IdleGiveUpMinutes = 115;     // 长时间没有任务就断开（服务端单会话上限 120 分钟）
         readonly int minIntervalMs;
         readonly object gate = new object();
         readonly Queue<Frame> frames = new Queue<Frame>();
@@ -135,6 +141,19 @@ namespace Nimbus
         volatile bool busy;
         bool stream;
         public string BaseInstructions { get { return instructions; } }
+        public bool Connected { get { return connected; } }
+        public int Connects { get { return connects; } }
+
+        // 预热：后台建立 WebSocket 并完成 session.update，不发送任何画面，不产生 Token
+        public void Warm() { warmRequested = true; Wake(); }
+        public void SetInstructions(string value) { lock (gate) instructions = value; }
+
+        // 任务结束 / 删除对话：丢弃会话里的历史画面，立即预热一个干净的新会话
+        public void Refresh()
+        {
+            lock (gate) { epoch++; frames.Clear(); latest = null; }
+            resetRequested = true; warmRequested = true; Wake();
+        }
         public bool Stream { get { return stream; } }
         public bool Busy { get { lock (gate) return busy || jobs.Count > 0; } }
         public int Asks { get { return asks; } }
@@ -237,23 +256,57 @@ namespace Nimbus
             bool toolTurn = false;
             string prompt = null, tools = null;
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            long lastFrame = 0;
+            long lastFrame = 0, lastUsed = 0, opened = 0;
+            OmniJob retry = null;
+            Frame[] retryFrames = null;
+            Action drop = () => { if (wire != null) wire.Dispose(); wire = null; connected = false; toolTurn = false; sessionFrames = 0; pending = 0; };
             try
             {
                 while (!cts.IsCancellationRequested)
                 {
-                    await wake.WaitAsync(cts.Token);
+                    await wake.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
                     while (wake.Wait(0)) { }
+                    if (resetRequested) { resetRequested = false; drop(); }
+                    bool queued;
+                    lock (gate) queued = jobs.Count > 0 || frames.Count > 0;
+                    if (!queued && retry == null)
+                    {
+                        long now0 = clock.ElapsedMilliseconds;
+                        if (wire != null && !toolTurn && now0 - lastUsed > IdleGiveUpMinutes * 60000L) drop();
+                        else if (wire != null && !toolTurn && now0 - opened > IdleRefreshSeconds * 1000L && now0 - lastUsed > IdleRefreshSeconds * 1000L) { drop(); warmRequested = true; }
+                        if (warmRequested && wire == null)
+                        {
+                            warmRequested = false;
+                            try
+                            {
+                                using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                                {
+                                    limit.CancelAfter(10000);
+                                    wire = await Wire.Open(url, key, limit.Token);
+                                    prompt = instructions; tools = null;
+                                    await wire.Send(Session(prompt, tools), limit.Token);
+                                    await wire.Expect("session.updated", limit.Token);
+                                    opened = clock.ElapsedMilliseconds; connected = true; Interlocked.Increment(ref connects);
+                                }
+                            }
+                            // 预热失败不计入放弃次数：真正需要时还会再连
+                            catch (Exception e) when (!cts.IsCancellationRequested) { Error = e.GetBaseException().Message; drop(); }
+                        }
+                        continue;
+                    }
                     while (!cts.IsCancellationRequested)
                     {
                         OmniJob job = null;
                         Frame[] batch;
                         lock (gate)
                         {
-                            if (jobs.Count > 0) { job = jobs.Dequeue(); busy = true; }
+                            if (retry != null) { job = retry; retry = null; busy = true; }
+                            else if (jobs.Count > 0) { job = jobs.Dequeue(); busy = true; }
                             batch = frames.ToArray(); frames.Clear();
                         }
+                        if (retryFrames != null) { if (batch.Length == 0) batch = retryFrames; retryFrames = null; }
                         if (job == null && batch.Length == 0) break;
+                        bool requeued = false;
                         try
                         {
                             using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
@@ -271,6 +324,7 @@ namespace Nimbus
                                     await wire.Send(Session(prompt, tools), ct);
                                     await wire.Expect("session.updated", ct);
                                     sessionFrames = 0; pending = 0;
+                                    opened = clock.ElapsedMilliseconds; connected = true; Interlocked.Increment(ref connects);
                                 }
                                 if (job != null && !continuing && (job.Instructions != prompt || job.Tools != tools))
                                 {
@@ -294,6 +348,7 @@ namespace Nimbus
                                     Interlocked.Increment(ref sent);
                                     sessionFrames++; pending++;
                                 }
+                                lastUsed = clock.ElapsedMilliseconds;
                                 if (job == null)
                                 {
                                     if (pending >= FramesPerCommit) { await wire.Send(new { type = "input_audio_buffer.commit" }, ct); pending = 0; }
@@ -326,17 +381,21 @@ namespace Nimbus
                         catch (Exception e) when (!cts.IsCancellationRequested)
                         {
                             Error = e is OperationCanceledException ? "Omni response timed out" : e.GetBaseException().Message;
-                            if (job != null) job.Error = Error;
-                            if (wire != null) wire.Dispose();
-                            wire = null;
-                            toolTurn = false;
+                            drop();
                             lock (gate) pushedEpoch = -1;
+                            // 预热过的连接可能已被服务端悄悄关闭：换新连接带着同样的画面重试一次
+                            if (job != null && job.Outputs == null && !job.Retried && !(e is OperationCanceledException))
+                            {
+                                job.Retried = true; job.Calls.Clear(); retry = job; retryFrames = batch; requeued = true;
+                                continue;
+                            }
+                            if (job != null) job.Error = Error;
                             if (++failures >= 3) return;
                             await Task.Delay(300 * failures, cts.Token);
                         }
                         finally
                         {
-                            if (job != null) { job.Done = true; busy = false; }
+                            if (job != null && !requeued) { job.Done = true; busy = false; }
                         }
                     }
                 }
@@ -346,6 +405,8 @@ namespace Nimbus
             finally
             {
                 if (wire != null) wire.Dispose();
+                connected = false;
+                if (retry != null) { retry.Error = Error ?? "Omni link closed"; retry.Done = true; }
                 lock (gate)
                 {
                     Dead = true;
@@ -563,6 +624,34 @@ function Start-NimbusPerception([hashtable]$Config, [string]$Task) {
     catch { return $null }
 }
 
+# 常驻链路：Co-pilot 模式下链路跟随应用而不是单个任务，启动时预热，任务结束只换一个干净会话。
+# Observe 模式保持原来的每任务一条链路
+function Get-NimbusOmniLink([hashtable]$State, [hashtable]$Config, [string]$Task) {
+    $eligible = $Config.perception -eq $true -and $Config.vision -and $Config.apiKey -and $Config.realtimeModel -and (Get-NimbusOmniMode $Config) -eq 'full'
+    $uri = if ($eligible) { Get-NimbusRealtimeUri $Config }
+    if (-not $uri) {
+        Close-NimbusOmniLink $State
+        return Start-NimbusPerception $Config $Task
+    }
+    $key = "$uri|$($Config.apiKey)"
+    $link = $State.Omni
+    if ($link -and -not $link.Dead -and $State.OmniKey -ceq $key) {
+        $link.SetInstructions((Get-NimbusPerceptionPrompt $Task))
+        $link.Warm()
+        return $link
+    }
+    Close-NimbusOmniLink $State
+    $link = Start-NimbusPerception $Config $Task
+    if ($link) { $State.Omni = $link; $State.OmniKey = $key; $link.Warm() }
+    return $link
+}
+
+function Close-NimbusOmniLink([hashtable]$State) {
+    if ($State.Omni) { try { $State.Omni.Dispose() } catch {} }
+    $State.Omni = $null
+    $State.OmniKey = $null
+}
+
 # 拼进本次观察的感知文字；没有与当前界面一致的结论时返回空串
 function Get-NimbusPerceptionNote($Link) {
     if (-not $Link) { return '' }
@@ -626,7 +715,9 @@ function Start-NimbusOmniVerify($Link, [string]$Task, [string]$Actions, [switch]
     }
     catch {}
     $ask = if ($Question) { "QUESTION: $Actions" } else { "VERIFY: the agent just performed: $Actions" }
-    $prompt = "$($Link.BaseInstructions)`n$ask`nLook at the newest frame and call report_screen exactly once."
+    # 基础提示要求“只输出一行 state=…”，与函数调用冲突，会导致结论恒为 unclear；验证请求去掉这一行
+    $base = $Link.BaseInstructions -replace '(?m)^Always answer in English\. Unless asked otherwise.*$', 'Always answer in English.'
+    $prompt = "$base`n$ask`nLook at the newest frame and call report_screen exactly once.`nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>"
     return $Link.Ask($prompt, (Get-NimbusOmniVerifyTools))
 }
 
@@ -643,8 +734,10 @@ function ConvertFrom-NimbusOmniVerdict($Job) {
         $verdict.note = "$($a.note)"
     }
     if (-not $verdict.note -and $Job.Text) {
-        if ($Job.Text -match 'state=(\w+)') { $verdict.state = $Matches[1] }
-        $verdict.note = $Job.Text
+        # 模型没调用函数时解析文字；兼容 key=value 与 JSON 两种写法
+        if ($Job.Text -match '\bstate"?\s*[=:]\s*"?(ready|loading|animating|popup|error|unclear)') { $verdict.state = $Matches[1].ToLower() }
+        if ($Job.Text -match '\boutcome"?\s*[=:]\s*"?(succeeded|failed|pending|unclear)') { $verdict.outcome = $Matches[1].ToLower() }
+        $verdict.note = if ($Job.Text -match '\bnote"?\s*[=:]\s*"?([^"}]+)') { $Matches[1] } else { $Job.Text }
     }
     $verdict.note = ($verdict.note -replace '\s+', ' ').Trim()
     if ($verdict.note.Length -gt 240) { $verdict.note = $verdict.note.Substring(0, 240) + '…' }
