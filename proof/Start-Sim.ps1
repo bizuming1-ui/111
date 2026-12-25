@@ -44,7 +44,7 @@ function Get-NimbusConfig {
 $script:RealStart = ${function:Start-NimbusTask}
 function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, [string]$Root) {
     # 按任务内容挑选模拟脚本
-    $id = if ($task -match '计算') { 'calc' } elseif ($task -match '下载|文件') { 'files' } else { 'poem' }
+    $id = if ($task -match '计算|calculat|compute') { 'calc' } elseif ($task -match 'popup|弹窗') { 'delegate' } elseif ($task -match '下载|文件|download|\bfiles\b') { 'files' } else { 'poem' }
     $Config.apiKey = "sc.$id.turns"
     & $script:RealStart $task $State $Config $Root
 }
