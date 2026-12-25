@@ -6,20 +6,42 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
 <style>
 body{margin:0;height:100vh;display:grid;grid-template-rows:auto minmax(0,3fr) minmax(0,2fr);background:#141519;color:#eee;font:13px "Segoe UI",sans-serif}
-header{display:flex;gap:8px;padding:8px;align-items:center}
+header{display:flex;flex-wrap:wrap;gap:8px;padding:10px 14px;align-items:center;background:rgba(36,37,42,.86);border-bottom:1px solid rgba(255,255,255,.08)}
+button,select{font:inherit;color:#f5f5f7;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.1);border-radius:980px;padding:4px 12px;cursor:pointer;transition:background .12s,transform .08s}
+button:hover{background:rgba(255,255,255,.14)}button:active{transform:scale(.96)}
+select option{background:#29292c}
+button:focus-visible,select:focus-visible{outline:3px solid rgba(10,132,255,.55)}
+#status{margin-right:auto;color:#98989f;font-variant-numeric:tabular-nums}
+#delete:hover,#delete.armed{color:#ff6961;border-color:rgba(255,69,58,.5)}
+dialog{width:min(720px,92vw);max-height:80vh;padding:0;border-radius:16px;border:1px solid rgba(255,255,255,.14);background:#29292c;color:#f5f5f7;box-shadow:0 30px 80px rgba(0,0,0,.55)}
+dialog::backdrop{background:rgba(0,0,0,.45);backdrop-filter:blur(12px)}
+dialog header{background:none}dialog h2{font-size:16px;margin:0 auto 0 0}
+#logBody{margin:0;padding:14px;max-height:56vh;overflow:auto;white-space:pre-wrap;font:12px/1.6 "Cascadia Code",Consolas,monospace;user-select:text}
 #view{justify-self:center;max-width:100%;max-height:100%;cursor:crosshair}
 #term{padding:6px;overflow:hidden}
 </style>
 </head>
 <body>
 <header>
-  <b>Nimbus Workbench</b>
+  <b>Nimbus 工作台</b>
   <select id="kind"><option value="circle">圈选</option><option value="rect">框选</option><option value="arrow">箭头</option><option value="number">编号</option><option value="text">文字</option></select>
   <button id="clear">清除批注</button>
   <span id="status">连接中</span>
+  <button id="openLog" type="button">执行日志</button>
+  <button id="delete" type="button">删除当前对话</button>
 </header>
 <canvas id="view"></canvas>
 <div id="term"></div>
+<dialog id="logDialog" aria-label="执行日志">
+  <header>
+    <h2>执行日志</h2>
+    <button type="button" data-log>执行日志</button>
+    <button type="button" data-delete>删除当前对话</button>
+    <button type="button" id="exportLog">导出 JSON</button>
+    <button type="button" id="closeLog">关闭</button>
+  </header>
+  <pre id="logBody"></pre>
+</dialog>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.js"></script>
@@ -31,6 +53,26 @@ sessionStorage.setItem('wb', token);
 history.replaceState(null, '', '/');
 const open = (path) => new WebSocket(`ws://${location.host}${path}`, 'nimbus.' + token);
 const $ = (id) => document.getElementById(id);
+
+// 本页会话日志：连接状态、实测帧率、批注与终端流量（不记录终端内容和按键）
+let log = [];
+const stats = { frames: 0, videoBytes: 0, termBytes: 0 };
+const note = (event, detail = {}) => { log.push({ at: new Date().toISOString(), event, ...detail }); if (log.length > 5000) log.shift(); };
+let windowStart = performance.now();
+let windowFrames = 0;
+let fps = 0;
+setInterval(() => {
+  const now = performance.now();
+  const current = Math.round(windowFrames * 1000 / (now - windowStart));
+  if (current !== fps) note('video-fps', { fps: current });
+  fps = current; windowFrames = 0; windowStart = now;
+  if ($('logDialog').open) renderLog();
+}, 1000);
+function renderLog() {
+  const lines = log.slice(-200).map((e) => { const { at, event, ...rest } = e; return `${at.slice(11, 23)}  ${event}  ${Object.keys(rest).length ? JSON.stringify(rest) : ''}`; });
+  $('logBody').textContent = `帧率 ${fps} fps · 画面 ${stats.frames} 帧 / ${(stats.videoBytes / 1048576).toFixed(1)} MB · 终端输出 ${(stats.termBytes / 1024).toFixed(1)} KB\n\n${lines.join('\n')}`;
+}
+const openLog = () => { renderLog(); if (!$('logDialog').open) $('logDialog').showModal(); };
 
 const view = $('view');
 const ctx = view.getContext('2d');
@@ -46,6 +88,7 @@ async function paint() {
       const image = await createImageBitmap(new Blob([payload], { type: 'image/jpeg' }));
       if (view.width !== image.width || view.height !== image.height) { view.width = image.width; view.height = image.height; }
       ctx.drawImage(image, 0, 0);
+      stats.frames++; windowFrames++; stats.videoBytes += payload.byteLength;
       image.close();
       $('status').textContent = '实时';
     }
@@ -61,7 +104,8 @@ function video() {
     latest = payload;
     if (!decoding) paint();
   };
-  ws.onclose = () => { $('status').textContent = '画面断开，重连中'; setTimeout(video, 1000); };
+  ws.onopen = () => note('video-open');
+  ws.onclose = () => { note('video-close'); $('status').textContent = '画面断开，重连中'; setTimeout(video, 1000); };
 }
 video();
 
@@ -81,16 +125,25 @@ let number = 0;
 view.onpointerdown = (e) => { start = point(e); view.setPointerCapture(e.pointerId); };
 view.onpointerup = (e) => {
   if (!start) return;
-  const [x2, y2] = point(e);
-  const [x, y] = start;
+  let [x2, y2] = point(e);
+  let [x, y] = start;
   const kind = $('kind').value;
+  // 单击（没有拖动）时图形尺寸为零、屏幕上什么都看不到：给一个默认大小
+  if (Math.abs(x2 - x) < 6 && Math.abs(y2 - y) < 6) {
+    if (kind === 'circle' || kind === 'rect') {
+      const rx = 20;
+      const ry = rx * view.width / view.height;
+      x = x2 - rx; y = y2 - ry; x2 += rx; y2 += ry;
+    } else if (kind === 'arrow') { x = x2 + (x2 > 80 ? -60 : 60); y = y2 + (y2 > 100 ? -80 : 80); }
+  }
   let text = '';
   if (kind === 'number') text = String(++number);
   if (kind === 'text') text = prompt('文字内容') || '';
   send({ kind, x, y, x2, y2, text, ttl: 5000 });
+  note('annotate', { kind, x: Math.round(x), y: Math.round(y), x2: Math.round(x2), y2: Math.round(y2) });
   start = null;
 };
-$('clear').onclick = () => { number = 0; send({ kind: 'clear' }); };
+$('clear').onclick = () => { number = 0; send({ kind: 'clear' }); note('annotate-clear'); };
 
 const term = new Terminal({ cursorBlink: true, fontFamily: 'Cascadia Code, Consolas, monospace' });
 const fit = new FitAddon.FitAddon();
@@ -119,10 +172,10 @@ function terminal() {
   shell.binaryType = 'arraybuffer';
   let opened = false;
   shell.onopen = () => { opened = true; sentSize = ''; term.reset(); resize(); };
-  shell.onmessage = (e) => term.write(new Uint8Array(e.data));
+  shell.onmessage = (e) => { stats.termBytes += e.data.byteLength; term.write(new Uint8Array(e.data)); };
   shell.onclose = () => {
     if (opened) setTimeout(terminal, 1000);
-    else term.writeln('终端未启用。需要时用 Start-Workbench.ps1 -Terminal 启动。');
+    else term.writeln('Terminal is disabled. Restart with: Start-Workbench.ps1 -Terminal');
   };
 }
 // The host rejects messages above 64 KB, so large pastes go out in pieces (never splitting a surrogate pair).
@@ -138,6 +191,44 @@ term.onData((d) => {
 let resizeFrame = 0;
 window.addEventListener('resize', () => { cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(resize); });
 terminal();
+
+let armedTimer = 0;
+function disarm() {
+  clearTimeout(armedTimer);
+  for (const b of document.querySelectorAll('#delete, [data-delete]')) { b.classList.remove('armed'); b.textContent = '删除当前对话'; }
+}
+// 二次点击确认：清除批注、结束当前终端会话（随后自动开新会话）、清空本页日志
+function remove(button) {
+  if (!button.classList.contains('armed')) {
+    disarm();
+    button.classList.add('armed');
+    button.textContent = '再点一次确认删除';
+    armedTimer = setTimeout(disarm, 3000);
+    return;
+  }
+  disarm();
+  number = 0;
+  send({ kind: 'clear' });
+  tx({ t: 'destroy' });
+  term.reset();
+  log = [];
+  stats.frames = stats.videoBytes = stats.termBytes = 0;
+  note('conversation-deleted');
+  $('logDialog').close();
+}
+$('delete').onclick = (e) => remove(e.currentTarget);
+document.querySelector('[data-delete]').onclick = (e) => remove(e.currentTarget);
+$('openLog').onclick = openLog;
+document.querySelector('[data-log]').onclick = openLog;
+$('closeLog').onclick = () => $('logDialog').close();
+$('exportLog').onclick = () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify({ app: 'Nimbus Workbench', stats, fps, events: log }, null, 2)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `nimbus-workbench-log-${Date.now()}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
 </script>
 </body>
 </html>
