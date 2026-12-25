@@ -353,6 +353,8 @@
     form.elements.perception.checked = config.perception !== false;
     form.elements.hires.checked = config.hires !== false;
     form.elements.omniMode.value = config.omniMode || 'full';
+    form.elements.omniGate.value = config.omniGate || 'auto';
+    form.elements.smartWait.checked = config.smartWait !== false;
     form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
@@ -764,7 +766,7 @@
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
-        perception: f.perception.checked, omniMode: f.omniMode.value, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
+        perception: f.perception.checked, omniMode: f.omniMode.value, omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
