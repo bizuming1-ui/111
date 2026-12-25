@@ -133,6 +133,7 @@
   let livePref = null; // null = 跟随任务
   let liveSeq = 0;
   let liveBusy = false;
+  let liveTimes = []; // 最近 1 秒内实际收到的新画面，用于显示实测帧率
   const livePanel = $('#live');
   const liveFull = $('#liveFull');
 
@@ -145,17 +146,20 @@
       liveBusy = true;
       try {
         const data = await api(`/api/live?since=${liveSeq}${full ? '&full=1' : ''}`);
+        const now = Date.now();
+        liveTimes = liveTimes.filter((t) => now - t < 1000);
         if (data.image) {
+          liveTimes.push(now);
           liveSeq = data.seq;
           const src = data.image.startsWith('data:') ? data.image : 'data:image/jpeg;base64,' + data.image;
           (full ? liveFull.querySelector('img') : $('#liveImage')).src = src;
         }
         $('#liveInfo').textContent = !data.seq ? '正在连接画面…'
-          : `${data.streaming ? '● 任务中，按步发给模型' : '○ 仅本地预览'} · 已发送 ${data.frames} 张 · 变化 ${data.change ?? 0}%`;
+          : `${data.streaming ? '● 任务中，按步发给模型' : '○ 仅本地预览'} · 已发送 ${data.frames} 张 · 变化 ${data.change ?? 0}% · ${liveTimes.length} fps`;
       } catch { /* 下次再试 */ }
       liveBusy = false;
     }
-    setTimeout(liveTick, show || full ? 120 : 500);
+    setTimeout(liveTick, full ? 66 : show ? 33 : 500);
   }
   $('#liveToggle').onclick = () => { livePref = !(livePref ?? running); liveSeq = 0; };
   $('#liveImage').onclick = () => { liveFull.querySelector('img').src = $('#liveImage').src; liveSeq = 0; liveFull.hidden = false; };
@@ -170,6 +174,12 @@
       $('#title').textContent = e.text;
     },
     status(e) { endStream(); setStatus(e.text, 'busy'); },
+    perception(e) {
+      const bar = $('#sense');
+      bar.textContent = `👁 实时感知 ${e.latency} ms · ${e.text}`;
+      bar.title = e.text;
+      bar.hidden = false;
+    },
     thinking(e) {
       if (!thinking) {
         const box = el('details', 'thinking live');
@@ -238,6 +248,7 @@
     },
     done(e) {
       endStream();
+      $('#sense').hidden = true;
       append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `本地执行 ${e.ms} ms · 0 tokens` : `用时 ${e.seconds} 秒 · ${Number(e.tokens).toLocaleString()} tokens`));
       loadHistory();
     },
@@ -329,6 +340,9 @@
     form.elements.instant.checked = config.instant !== false;
     form.elements.journal.checked = config.journal !== false;
     form.elements.explicitCache.checked = config.explicitCache !== false;
+    form.elements.perception.checked = config.perception !== false;
+    form.elements.hires.checked = config.hires !== false;
+    form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
@@ -344,6 +358,75 @@
     input.style.height = Math.min(130, input.scrollHeight) + 'px';
     send.disabled = !running && !input.value.trim();
   }
+
+  // ── 按住说话：录 16 kHz 单声道 PCM，交给本地服务转写 ──
+  const mic = $('#mic');
+  let recording = null;
+  let voiceHeld = false;
+
+  async function startVoice() {
+    if (recording || voiceHeld) return;
+    voiceHeld = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      // 授权弹窗期间已经松手：立即释放麦克风
+      if (!voiceHeld) { stream.getTracks().forEach((t) => t.stop()); return; }
+      const context = new AudioContext({ sampleRate: 16000 });
+      const source = context.createMediaStreamSource(stream);
+      const node = context.createScriptProcessor(4096, 1, 1);
+      const chunks = [];
+      let length = 0;
+      node.onaudioprocess = (e) => {
+        const data = e.inputBuffer.getChannelData(0);
+        if (length < 16000 * 60) { chunks.push(new Float32Array(data)); length += data.length; }
+      };
+      source.connect(node);
+      node.connect(context.destination);
+      recording = { stream, context, node, chunks };
+      mic.classList.add('on');
+    } catch { voiceHeld = false; toast('无法使用麦克风，请在浏览器中允许录音权限'); }
+  }
+
+  function toBase64Pcm(chunks) {
+    const total = chunks.reduce((n, c) => n + c.length, 0);
+    const pcm = new Int16Array(Math.min(total, 16000 * 60));
+    let at = 0;
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length && at < pcm.length; i++) pcm[at++] = Math.max(-1, Math.min(1, chunk[i])) * 0x7fff;
+    }
+    const bytes = new Uint8Array(pcm.buffer);
+    let text = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(text);
+  }
+
+  async function stopVoice() {
+    voiceHeld = false;
+    if (!recording) return;
+    const { stream, context, node, chunks } = recording;
+    recording = null;
+    mic.classList.remove('on');
+    node.disconnect();
+    stream.getTracks().forEach((t) => t.stop());
+    context.close();
+    try {
+      await api('/api/voice', { audio: toBase64Pcm(chunks) });
+      for (let i = 0; i < 100; i++) {
+        await new Promise((done) => setTimeout(done, 200));
+        const job = await api('/api/voice');
+        if (!job.done) continue;
+        if (job.error) return toast(job.error);
+        if (job.text) { input.value = (input.value + ' ' + job.text).trim(); resize(); input.focus(); }
+        else toast('没有听清，请再说一次');
+        return;
+      }
+      toast('语音转写超时');
+    } catch (err) { toast(err.message); }
+  }
+
+  mic.addEventListener('pointerdown', (e) => { e.preventDefault(); mic.setPointerCapture(e.pointerId); startVoice(); });
+  mic.addEventListener('pointerup', stopVoice);
+  mic.addEventListener('pointercancel', stopVoice);
 
   input.addEventListener('input', resize);
   input.addEventListener('keydown', (e) => {
@@ -474,6 +557,7 @@
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
+        perception: f.perception.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
