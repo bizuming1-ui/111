@@ -188,13 +188,24 @@ function Get-NimbusActionLabel([string]$name, $a) {
     }
 }
 
+# 坐标必须是 0-1000。超出太多说明模型给了像素坐标：静默夹到屏幕边缘会点错（右下角是“显示桌面”），应让它重给
+function Assert-NimbusCoordinate($x, $y) {
+    foreach ($v in $x, $y) {
+        $n = [double]$v
+        if ([double]::IsNaN($n) -or $n -lt -5 -or $n -gt 1005) { throw "坐标 ($x, $y) 超出 0-1000 归一化范围，请按 0-1000 重新给出" }
+    }
+}
+
 function Resolve-NimbusPoint($a) {
     if ($a.element) {
         $el = $script:ElementMap[[int]$a.element]
         if (-not $el) { throw "元素编号 $($a.element) 已失效，请先 observe" }
         return Get-NimbusLivePoint $el
     }
-    if ($null -ne $a.x -and $null -ne $a.y) { return ConvertTo-ScreenPoint $a.x $a.y }
+    if ($null -ne $a.x -and $null -ne $a.y) {
+        Assert-NimbusCoordinate $a.x $a.y
+        return ConvertTo-ScreenPoint $a.x $a.y
+    }
     throw '需要提供 element 或 x,y'
 }
 
@@ -239,6 +250,8 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
     switch ($name) {
         'observe' { return '已重新观察' }
         'zoom' {
+            Assert-NimbusCoordinate $a.x1 $a.y1
+            Assert-NimbusCoordinate $a.x2 $a.y2
             if (-not $config.vision) { throw '已关闭截图（视觉），无法放大' }
             $script:ZoomImage = @{
                 label = "放大区域 ($($a.x1),$($a.y1))-($($a.x2),$($a.y2))；点击坐标仍以全屏 0-1000 为准"
