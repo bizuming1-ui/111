@@ -15,7 +15,7 @@ namespace Nimbus {
     }
 }
 '@
-foreach ($file in 'Tools', 'Skills', 'Model', 'Live', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
+foreach ($file in 'Tools', 'Skills', 'Model', 'Realtime', 'Live', 'Agent', 'Config', 'Server') { . (Join-Path $root "src/$file.ps1") }
 
 $env:NIMBUS_HOME = Join-Path ([IO.Path]::GetTempPath()) "nimbus-test-$PID"
 $env:DASHSCOPE_API_KEY = $null
@@ -49,7 +49,13 @@ function Get-NimbusTargetWindow { @{ Handle = 1; ProcessId = 1; Title = 'virtual
 function Get-NimbusProcessName { 'virtual' }
 function Test-NimbusUserTakeover { $false }
 function Test-NimbusElementStale { $false }
-function Wait-NimbusUiSettled {}
+# 默认不模拟耗时；感知场景里在这段“界面稳定”时间内送一帧，并等实时结论返回
+function Wait-NimbusUiSettled {
+    $link = $script:state.Live.Realtime
+    if (-not $script:perceive -or -not $link) { return }
+    $link.PushFrame([Convert]::ToBase64String([byte[]](0xFF, 0xD8, 0xFF, 0xD9)))
+    for ($i = 0; $i -lt 150 -and -not $link.Latest; $i++) { Start-Sleep -Milliseconds 20 }
+}
 function Set-NimbusTargetFocus {}
 function Set-NimbusWindowState {
     # 等待确认时，Agent 会先调整窗口：在这里扮演用户点“允许/拒绝”
@@ -96,7 +102,7 @@ function Invoke-Scenario([string]$id, [bool]$approve = $true, [string]$branch = 
     $script:state.Running = $true
     Add-NimbusEvent $script:state 'user' @{ text = $script:scenario.task }
     Invoke-NimbusAgent -Task $script:scenario.task -State $script:state -Config $config
-    $requests = @(if (Test-Path $log) { Get-Content $log -Encoding utf8 | ForEach-Object { ($_ | ConvertFrom-Json).body } })
+    $requests = @(if (Test-Path $log) { Get-Content $log -Encoding utf8 | ForEach-Object { ($_ | ConvertFrom-Json).body } | Where-Object { $_ } })
     return @{ events = @($script:state.Events); requests = $requests; acted = @($script:acted) }
 }
 
@@ -144,6 +150,16 @@ try {
     $chatty = Invoke-Scenario 'chatty'
     $traces.chatty = @{ task = $script:scenario.task; approve = $chatty.events }
     Assert '只说不做时提醒一次，然后真正执行' ($chatty.acted -contains 'drag' -and $chatty.requests.Count -eq 3 -and ($chatty.events | Where-Object { $_.type -eq 'done' }).summary -ceq '已拖到回收区。')
+
+    # ── 双模型：实时感知进入 Flash 的下一次观察 ──
+    $script:perceive = $true
+    $dual = Invoke-Scenario 'poem'
+    $script:perceive = $false
+    $traces.dual = @{ task = $script:scenario.task; approve = $dual.events }
+    $texts = @($dual.requests | Where-Object { $_.messages } | ForEach-Object { ConvertTo-Json -InputObject $_.messages[-1] -Depth 8 })
+    Assert '双模型：Flash 的观察里带有 Omni 实时感知' (($texts -join '') -match '【实时感知】' -and ($dual.events | Where-Object { $_.type -eq 'perception' }))
+    Assert '双模型：动作序列与单模型完全一致' (($dual.acted -join ',') -ceq 'open_app,wait_for,type_text')
+    Assert '任务结束后实时链路已释放' ($null -eq $script:state.Live.Realtime)
 
     # ── 记忆指针与缓存断点（真实主循环发出的请求）──
     $script:scenario = $scenarios | Where-Object id -eq 'poem'
