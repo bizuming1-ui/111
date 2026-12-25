@@ -27,6 +27,9 @@ function New-NimbusState {
             Quit     = $false
             Live     = New-NimbusLive
             Voice    = $null
+            Session  = [Guid]::NewGuid().ToString('N')
+            Memory   = $null
+            LogCache = $null
         })
 }
 
@@ -110,6 +113,120 @@ function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, 
     return $worker
 }
 
+# ── 执行日志：事件流按时间线整理（去掉图片、合并流式增量、密钥打码），附汇总指标 ──
+# 增量整理：已处理过的事件缓存在 State 里，每次只处理新增部分，长会话里打开日志面板也不拖慢服务
+function New-NimbusLogCache([string]$session) {
+    return @{
+        session = $session; done = 0; pending = $null; text = [System.Text.StringBuilder]::new()
+        timeline = [System.Collections.Generic.List[object]]::new(); steps = [System.Collections.Generic.List[object]]::new()
+        prompt = 0L; cached = 0L; completion = 0L; tools = 0; failed = 0; errors = 0; tasks = 0
+        tpsSum = 0.0; tpsCount = 0; ttftSum = 0.0; ttftCount = 0; first = 0L; last = 0L
+    }
+}
+
+# -Tail 0 返回完整时间线（导出用）；大于 0 只带最后 N 条（面板刷新用），汇总与步骤表始终是全量
+function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tail = 0) {
+    $cache = $State.LogCache
+    if (-not $cache -or $cache.session -ne "$($State.Session)" -or $cache.done -gt $State.Events.Count) {
+        $cache = $State.LogCache = New-NimbusLogCache "$($State.Session)"
+    }
+    [System.Threading.Monitor]::Enter($State.Events.SyncRoot)
+    try {
+        $count = $State.Events.Count
+        $events = @(if ($cache.done -lt $count) { $State.Events.GetRange($cache.done, $count - $cache.done) })
+    }
+    finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
+
+    foreach ($e in $events) {
+        if (-not $cache.first) { $cache.first = [long]$e.at }
+        $cache.last = [long]$e.at
+        $type = $e.type
+        $delta = $type -eq 'thinking' -or $type -eq 'text'
+        if ($cache.pending -and (-not $delta -or $cache.pending.type -ne $type)) {
+            $cache.pending.text = Protect-NimbusText $cache.text.ToString()
+            $cache.timeline.Add($cache.pending)
+            $cache.pending = $null
+            [void]$cache.text.Clear()
+        }
+        # 相邻的思考 / 回复增量合并成一条：日志可读，体积也小得多
+        if ($delta) {
+            if (-not $cache.pending) { $cache.pending = [ordered]@{ seq = $e.seq; at = $e.at; type = $type; chunks = 0; text = '' } }
+            $cache.pending.chunks++
+            [void]$cache.text.Append("$($e.text)")
+            continue
+        }
+        $item = [ordered]@{ seq = $e.seq; at = $e.at; type = $type }
+        foreach ($key in $e.Keys) {
+            if ($key -eq 'seq' -or $key -eq 'at' -or $key -eq 'type' -or $key -eq 'image') { continue }
+            $value = $e[$key]
+            $item[$key] = if ($value -is [string]) { Protect-NimbusText $value } else { $value }
+        }
+        $cache.timeline.Add($item)
+        switch ($type) {
+            'user' { $cache.tasks++ }
+            'usage' {
+                $cache.steps.Add($item)
+                $cache.prompt += [long]$e.prompt; $cache.cached += [long]$e.cached; $cache.completion += [long]$e.completion
+                if ($null -ne $e.tps) { $cache.tpsSum += $e.tps; $cache.tpsCount++ }
+                if ($null -ne $e.ttft) { $cache.ttftSum += $e.ttft; $cache.ttftCount++ }
+            }
+            'tool' { $cache.tools++ }
+            'tool_result' { if (-not $e.ok) { $cache.failed++ } }
+            'error' { $cache.errors++ }
+        }
+    }
+    $cache.done = $count
+
+    $total = $cache.timeline.Count
+    $from = if ($Tail -gt 0) { [Math]::Max(0, $total - $Tail) } else { 0 }
+    $timeline = [System.Collections.Generic.List[object]]::new($cache.timeline.GetRange($from, $total - $from))
+    # 还在流式输出中的那一条给快照，缓存里的继续累积
+    if ($cache.pending) {
+        $open = [ordered]@{}
+        foreach ($key in $cache.pending.Keys) { $open[$key] = $cache.pending[$key] }
+        $open.text = Protect-NimbusText $cache.text.ToString()
+        $timeline.Add($open)
+    }
+    $sum = [ordered]@{
+        tasks = $cache.tasks; steps = $cache.steps.Count; prompt = $cache.prompt; cached = $cache.cached; completion = $cache.completion
+        tools = $cache.tools; failed = $cache.failed; errors = $cache.errors
+        hitPercent = $(if ($cache.prompt -gt 0) { [Math]::Round(100.0 * $cache.cached / $cache.prompt, 1) })
+        avgTps = $(if ($cache.tpsCount) { [Math]::Round($cache.tpsSum / $cache.tpsCount, 1) })
+        avgTtftMs = $(if ($cache.ttftCount) { [int]($cache.ttftSum / $cache.ttftCount) })
+        durationMs = $cache.last - $cache.first
+    }
+    $settings = [ordered]@{}
+    # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
+    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'explicitCache', 'eager', 'instant', 'maxSteps') { $settings[$name] = $Config[$name] }
+    $status = if ($State.Pending) { 'waiting' } elseif ($State.Running) { 'running' } else { 'idle' }
+    return [ordered]@{
+        app = 'Nimbus'; format = 1; generatedAt = (Get-Date -Format 'o'); session = "$($State.Session)"
+        state = $status; settings = $settings; summary = $sum; steps = @($cache.steps); total = $total; timeline = $timeline
+    }
+}
+
+# 删除当前对话：内存里的消息与事件、本会话的观察日志文件、本会话写入的最近任务
+function Remove-NimbusConversation([hashtable]$State) {
+    $file = if ($State.Memory) { $State.Memory.file }
+    if ($file -and (Test-Path -LiteralPath $file)) { Remove-Item -LiteralPath $file -Force -ErrorAction Stop }
+    $removed = Remove-NimbusHistorySession "$($State.Session)"
+    Reset-NimbusConversation $State
+    return $removed
+}
+
+function Reset-NimbusConversation([hashtable]$State) {
+    $State.Messages.Clear()
+    # 下一个任务开启新的观察日志
+    $State.Memory = $null
+    $State.Events.Clear()
+    $State.LogCache = $null
+    $State.Pending = $null
+    $State.Live.Keyframes.Clear()
+    $State.Live.Sent = 0
+    $State.Live.Latest = $null
+    $State.Session = [Guid]::NewGuid().ToString('N')
+}
+
 function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string]$Root, [int]$Port) {
     $req = $context.Request
     $path = $req.Url.AbsolutePath
@@ -149,6 +266,12 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             }
             finally { [System.Threading.Monitor]::Exit($State.Events.SyncRoot) }
             Send-NimbusJson $context @{ events = $slice; running = $running }
+        }
+        'GET /api/log' { Send-NimbusJson $context (Get-NimbusExecutionLog $State (Get-NimbusConfig) ([int]$req.QueryString['tail'])) }
+        'POST /api/delete' {
+            # 执行中：先请求停止，客户端在任务收尾后再调用一次
+            if ($State.Running) { $State.Stop = $true; Send-NimbusJson $context @{ ok = $false; stopping = $true }; return }
+            Send-NimbusJson $context @{ ok = $true; removed = (Remove-NimbusConversation $State) }
         }
         'GET /api/live' {
             # 有人在看时画面线程才截屏；since 相同则不重复传图
@@ -233,12 +356,7 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
         }
         'POST /api/reset' {
             if ($State.Running) { Send-NimbusJson $context @{ error = '任务执行中' } 409; return }
-            $State.Messages.Clear()
-            # 下一个任务开启新的观察日志
-            $State.Memory = $null
-            $State.Events.Clear()
-            $State.Live.Keyframes.Clear()
-            $State.Live.Sent = 0
+            Reset-NimbusConversation $State
             Send-NimbusJson $context @{ ok = $true }
         }
         'POST /api/window' {
