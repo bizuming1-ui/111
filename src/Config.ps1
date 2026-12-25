@@ -28,10 +28,11 @@ function Get-NimbusHome {
 function Get-NimbusConfig {
     $config = @{
         apiKey = ''; baseUrl = $script:NimbusDefaultEndpoint; model = $script:NimbusDefaultModel; workspaceId = ''; provider = 'bailian'
-        effort = 'low'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
+        effort = 'max'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
         agent = 'general'; eager = $true; disabledSkills = @()
         race = 1; hedgeMs = 800; instant = $true; journal = $true; explicitCache = $true
         perception = $true; realtimeModel = 'qwen3.8-omni-flash-realtime'; hires = $true
+        omniMode = 'full'; profile = 2
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -43,10 +44,12 @@ function Get-NimbusConfig {
             $saved.PSObject.Properties | ForEach-Object { $map[$_.Name] = $_.Value }
             $saved = [pscustomobject](Convert-NimbusQwenConfig $map)
         }
+        # 旧版默认档位 low 升级为最高档（只做一次；主动选过的其他档位保持不变）
+        if ($saved -and $saved.profile -ne 2 -and $saved.effort -eq 'low') { $saved.effort = $null }
         # 更早的遗留配置（DeepSeek 官方接口）：保留偏好设置，但绝不把旧 Key 和旧地址用到百炼上
         $legacy = $saved -and $saved.provider -ne 'bailian'
         foreach ($name in @($config.Keys)) {
-            if ($name -eq 'apiKey' -or ($legacy -and $name -in 'baseUrl', 'model', 'provider')) { continue }
+            if ($name -in 'apiKey', 'profile' -or ($legacy -and $name -in 'baseUrl', 'model', 'provider')) { continue }
             if ($null -ne $saved.$name) { $config[$name] = $saved.$name }
         }
         if ($legacy) { $saved = $null }
@@ -88,10 +91,15 @@ function Save-NimbusConfig($incoming) {
         $saved.provider = 'bailian'
     }
     if ("$($saved.model)" -match '^deepseek') { $saved.Remove('model') }
+    if ($saved.profile -ne 2) {
+        if ($saved.effort -eq 'low') { $saved.Remove('effort') }
+        $saved.profile = 2
+    }
+    if ($incoming.omniMode -in 'full', 'observe') { $saved.omniMode = "$($incoming.omniMode)" }
     if ($null -ne $incoming.workspaceId) {
         $workspace = "$($incoming.workspaceId)".Trim()
         # 会拼进域名，只允许安全字符
-        if ($workspace -and $workspace -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw '业务空间 ID 只能包含字母、数字、下划线和连字符' }
+        if ($workspace -and $workspace -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw 'Workspace ID may only contain letters, digits, underscore and hyphen' }
         $saved.workspaceId = $workspace
     }
     $allowed = @{
@@ -113,7 +121,7 @@ function Save-NimbusConfig($incoming) {
     if ($incoming.model) { $saved.model = "$($incoming.model)".Trim() }
     if ($incoming.baseUrl) {
         $url = "$($incoming.baseUrl)".Trim()
-        if ($url -notmatch '^(https://|http://(localhost|127\.0\.0\.1)[:/])') { throw '接口地址必须以 https:// 开头' }
+        if ($url -notmatch '^(https://|http://(localhost|127\.0\.0\.1)[:/])') { throw 'Endpoint must start with https://' }
         # 更换接口地址时必须重新输入 Key，避免 Key 被发往别处
         $current = if ($saved.baseUrl) { $saved.baseUrl } else { $script:NimbusDefaultEndpoint }
         if ($url -ne $current -and -not $incoming.apiKey) { $saved.Remove('secret') }
