@@ -63,62 +63,75 @@ function Get-NimbusToolSchema {
     $int = @{ type = 'integer' }
     $str = @{ type = 'string' }
     $bool = @{ type = 'boolean' }
-    $sensitive = @{ type = 'boolean'; description = '该动作会发送消息、付款、删除、提交表单或产生不可撤销后果时设为 true' }
-    $xy = @{ type = 'integer'; description = '归一化坐标 0-1000' }
-    $mods = @{ type = 'array'; items = @{ type = 'string'; enum = @('ctrl', 'shift', 'alt', 'win') }; description = '动作期间按住的修饰键，如 ctrl 多选、shift 连选' }
+    $sensitive = @{ type = 'boolean'; description = 'true if this sends a message, pays, deletes, submits a form or is irreversible' }
+    $xy = @{ type = 'integer'; description = 'Normalized 0-1000 coordinate' }
+    $mods = @{ type = 'array'; items = @{ type = 'string'; enum = @('ctrl', 'shift', 'alt', 'win') }; description = 'Modifier keys held during the action, e.g. ctrl multi-select, shift range' }
     return @(
-        New-NimbusTool 'observe' '重新截图并读取当前窗口的无障碍树' @{}
-        New-NimbusTool 'zoom' '按原始分辨率放大屏幕的一块区域，图边的黄色刻度是全屏坐标。目标很小、很密或文字看不清时，先放大确认再点击' @{
+        New-NimbusTool 'observe' 'Take a new screenshot and read the accessibility tree' @{}
+        New-NimbusTool 'zoom' 'Zoom a screen region at native resolution; the yellow ruler shows full-screen coordinates. Use before clicking tiny or unreadable targets' @{
             x1 = $xy; y1 = $xy; x2 = $xy; y2 = $xy
         } @('x1', 'y1', 'x2', 'y2')
-        New-NimbusTool 'click' '点击元素。优先使用 element 编号（更精准），没有合适编号时才用 x,y。' @{
-            element = @{ type = 'integer'; description = '无障碍树中的元素编号' }; x = $xy; y = $xy
+        New-NimbusTool 'click' 'Click. Prefer element numbers; use x,y only when no suitable element exists.' @{
+            element = @{ type = 'integer'; description = 'Element number from the accessibility tree' }; x = $xy; y = $xy
             button = @{ type = 'string'; enum = @('left', 'right', 'middle') }
-            count = @{ type = 'integer'; description = '2 双击，3 三击（选中整行）' }; modifiers = $mods; sensitive = $sensitive
+            count = @{ type = 'integer'; description = '2 = double click, 3 = triple click (select line)' }; modifiers = $mods; sensitive = $sensitive
         }
-        New-NimbusTool 'hover' '把鼠标停在元素或坐标上，用来展开悬停菜单、显示提示气泡或悬停才出现的按钮' @{
-            element = $int; x = $xy; y = $xy; ms = @{ type = 'integer'; description = '停留毫秒，默认 600，最大 5000' }
+        New-NimbusTool 'hover' 'Hover to open menus, tooltips or hover-only buttons' @{
+            element = $int; x = $xy; y = $xy; ms = @{ type = 'integer'; description = 'Hover ms, default 600, max 5000' }
         }
-        New-NimbusTool 'type_text' '输入文字（支持中文与多行）。给出 element 时会先点击它。' @{
+        New-NimbusTool 'type_text' 'Type text (any language, multi-line). If element is given it is clicked first.' @{
             text = $str; element = $int; x = $xy; y = $xy
-            clear = @{ type = 'boolean'; description = '输入前全选清空' }
+            clear = @{ type = 'boolean'; description = 'Select all and clear first' }
             press_enter = $bool; sensitive = $sensitive
         } @('text')
-        New-NimbusTool 'press_keys' '按快捷键，如 enter、ctrl+s、alt+tab、win、win+r。可传多个依次执行。' @{
+        New-NimbusTool 'press_keys' 'Press keys, e.g. enter, ctrl+s, alt+tab, win, win+r. Multiple combos run in order.' @{
             keys = @{ type = 'array'; items = $str }; sensitive = $sensitive
-            hold_ms = @{ type = 'integer'; description = '长按毫秒，最大 5000，一般不用填' }
+            hold_ms = @{ type = 'integer'; description = 'Hold ms, max 5000, usually omitted' }
         } @('keys')
-        New-NimbusTool 'scroll' '在指定位置滚动' @{
+        New-NimbusTool 'scroll' 'Scroll at a position' @{
             x = $xy; y = $xy; element = $int
             direction = @{ type = 'string'; enum = @('up', 'down', 'left', 'right') }
-            amount = @{ type = 'integer'; description = '滚轮格数，默认 5' }; modifiers = $mods
+            amount = @{ type = 'integer'; description = 'Wheel notches, default 5' }; modifiers = $mods
         } @('direction')
-        New-NimbusTool 'drag' '按住左键从起点拖到终点（起点、终点各给元素编号或坐标）' @{
+        New-NimbusTool 'drag' 'Drag with left button from start to end (element number or coordinates for each)' @{
             from_element = $int; to_element = $int; from_x = $xy; from_y = $xy; to_x = $xy; to_y = $xy; modifiers = $mods; sensitive = $sensitive
         }
-        New-NimbusTool 'open_app' '直接启动应用、打开网址或文件（比点开始菜单快得多）。例: notepad、calc、mspaint、explorer、msedge、https://…、ms-settings:' @{
+        New-NimbusTool 'open_app' 'Launch an app, URL or file directly (much faster than Start menu). e.g. notepad, calc, mspaint, explorer, msedge, https://…, ms-settings:' @{
             target = $str; arguments = $str
         } @('target')
-        New-NimbusTool 'list_windows' '列出所有打开的窗口' @{}
-        New-NimbusTool 'focus_window' '切换到标题包含指定文字（或进程名匹配）的窗口' @{ title = $str } @('title')
-        New-NimbusTool 'run_powershell' '运行 PowerShell 7 命令并返回输出。适合文件、系统信息等无需界面的工作。' @{
+        New-NimbusTool 'list_windows' 'List open windows' @{}
+        New-NimbusTool 'focus_window' 'Focus the window whose title contains the text (or process name matches)' @{ title = $str } @('title')
+        New-NimbusTool 'run_powershell' 'Run a PowerShell 7 command and return its output; for files and system info without GUI.' @{
             command = $str
         } @('command')
-        New-NimbusTool 'wait' '等待界面加载' @{ ms = @{ type = 'integer'; description = '毫秒，最大 10000' } } @('ms')
-        New-NimbusTool 'watch' '持续观看画面一段时间（视频、动画、进度条、安装过程等动态内容），结束后把期间的关键画面按时间顺序连同当前截图一起给你，并返回画面变化情况' @{
-            seconds = @{ type = 'integer'; description = '观看秒数，1-15' }
+        New-NimbusTool 'wait' 'Wait for the UI' @{ ms = @{ type = 'integer'; description = 'Milliseconds, max 10000' } } @('ms')
+        New-NimbusTool 'watch' 'Watch the screen for a while (video, animation, progress, installs); returns key frames in order and how much changed' @{
+            seconds = @{ type = 'integer'; description = 'Seconds, 1-15' }
         } @('seconds')
-        New-NimbusTool 'wait_for' '等到当前窗口出现包含指定文字的元素（页面加载、对话框弹出时用它代替盲等）' @{
-            text = $str; timeout_ms = @{ type = 'integer'; description = '最长等待毫秒，默认 5000，最大 15000' }
+        New-NimbusTool 'wait_for' 'Wait until an element containing the text appears (use instead of blind waiting)' @{
+            text = $str; timeout_ms = @{ type = 'integer'; description = 'Max wait ms, default 5000, max 15000' }
         } @('text')
-        New-NimbusTool 'load_skill' '读取一个技能的完整操作指南（系统提示里列出了可用技能）' @{ name = $str } @('name')
-        New-NimbusTool 'recall' '取回归档的旧观察（历史里只保留【记忆 #M】摘要）。给 id 取该次完整控件树，或给 query 在全部观察里查找文字' @{
+        New-NimbusTool 'load_skill' 'Load the full guide of a skill listed in the system prompt' @{ name = $str } @('name')
+        New-NimbusTool 'recall' 'Retrieve archived observations (history keeps only [Memory #M] digests): id for the full tree, or query to search text' @{
             id = $int; query = $str
         }
-        New-NimbusTool 'ask_user' '缺少关键信息（如收件人、密码、验证码需要人工）时向用户提问' @{ question = $str } @('question')
-        New-NimbusTool 'task_done' '任务完成（或确认无法完成）时调用，给出简短总结' @{
+        New-NimbusTool 'ask_user' 'Ask the user when key information is missing (recipient, password, verification code)' @{ question = $str } @('question')
+        New-NimbusTool 'task_done' 'Call when the task is done or impossible; give a short English summary' @{
             summary = $str; success = $bool
         } @('summary', 'success')
+    )
+}
+
+# 仅在 Omni 视频流可用时提供给 Flash（单模型模式下工具列表与从前一致）
+function Get-NimbusOmniToolSchema {
+    $str = @{ type = 'string' }
+    return @(
+        New-NimbusTool 'omni_execute' 'Delegate a short, low-risk mechanical GUI sequence to the fast Omni model, which watches the live screen and acts (click, type, keys, scroll, wait). Verify the result afterwards.' @{
+            goal = @{ type = 'string'; description = 'Precise goal, including exact text to type' }
+            success_criteria = $str
+            max_steps = @{ type = 'integer'; description = '1-8, default 5' }
+            sensitive = @{ type = 'boolean'; description = 'true if the goal is irreversible' }
+        } @('goal', 'success_criteria')
     )
 }
 
@@ -130,60 +143,61 @@ function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$w
     if ($name -in $passive) { return $null }
 
     if ($name -eq 'run_powershell') {
-        if ("$($arguments.command)" -match $script:DestructivePattern) { return '该命令可能删除或修改系统数据' }
-        if ($approval -ne 'auto') { return '执行 PowerShell 命令' }
+        if ("$($arguments.command)" -match $script:DestructivePattern) { return 'This command may delete or modify system data' }
+        if ($approval -ne 'auto') { return 'Run PowerShell command' }
         return $null
     }
-    if ($name -eq 'press_keys' -and (@($arguments.keys) -join ' ') -match '(?i)shift\s*\+\s*del') { return '永久删除' }
-    if ($approval -eq 'strict') { return '严格模式：每个动作都需确认' }
+    if ($name -eq 'press_keys' -and (@($arguments.keys) -join ' ') -match '(?i)shift\s*\+\s*del') { return 'Permanent delete' }
+    if ($approval -eq 'strict') { return 'Strict mode: every action needs approval' }
     if ($approval -eq 'auto') { return $null }
 
-    if ($arguments.sensitive -eq $true) { return '模型判断这是敏感操作' }
-    if ($name -eq 'open_app' -and "$($arguments.target) $($arguments.arguments)" -match '(?i)(powershell|pwsh|\bcmd\b|regedit|\.(ps1|bat|cmd|vbs|reg|msi|scr|js)\b)') { return '启动脚本或系统工具' }
-    if ($name -in 'type_text', 'press_keys' -and $windowProcess -match '(?i)^(cmd|powershell|pwsh|WindowsTerminal|conhost|regedit)$') { return '向终端/系统工具输入' }
+    if ($arguments.sensitive -eq $true) { return 'The model marked this as sensitive' }
+    if ($name -eq 'open_app' -and "$($arguments.target) $($arguments.arguments)" -match '(?i)(powershell|pwsh|\bcmd\b|regedit|\.(ps1|bat|cmd|vbs|reg|msi|scr|js)\b)') { return 'Launching a script or system tool' }
+    if ($name -in 'type_text', 'press_keys' -and $windowProcess -match '(?i)^(cmd|powershell|pwsh|WindowsTerminal|conhost|regedit)$') { return 'Typing into a terminal or system tool' }
     return $null
 }
 
 function Get-NimbusActionLabel([string]$name, $a) {
     $target = if ($a.element) {
         $el = $script:ElementMap[[int]$a.element]
-        if ($el -and $el.Name) { "「$($el.Name)」" } else { "元素 #$($a.element)" }
+        if ($el -and $el.Name) { "'$($el.Name)'" } else { "element #$($a.element)" }
     }
     elseif ($null -ne $a.x) { "($($a.x), $($a.y))" } else { '' }
     $mods = if ($a.modifiers) { "$(@($a.modifiers) -join '+')+" } else { '' }
     switch ($name) {
-        'observe' { return '观察屏幕' }
-        'zoom' { return "放大查看 ($($a.x1), $($a.y1)) - ($($a.x2), $($a.y2))" }
+        'omni_execute' { $g = "$($a.goal)"; if ($g.Length -gt 80) { $g = $g.Substring(0, 80) + '…' }; return "Omni: $g" }
+        'observe' { return 'Observe screen' }
+        'zoom' { return "Zoom ($($a.x1), $($a.y1)) - ($($a.x2), $($a.y2))" }
         'click' {
-            $verb = if ($a.button -eq 'right') { '右键点击' } elseif ($a.count -ge 2) { '双击' } else { '点击' }
+            $verb = if ($a.button -eq 'right') { 'Right-click' } elseif ($a.count -ge 2) { 'Double-click' } else { 'Click' }
             return "$mods$verb $target"
         }
-        'hover' { return "悬停 $target" }
-        'type_text' { $t = "$($a.text)"; if ($t.Length -gt 60) { $t = $t.Substring(0, 60) + '…' }; return "输入 「$t」" }
-        'press_keys' { return "按键 $(@($a.keys) -join ' → ')$(if ($a.hold_ms) { "（长按 $($a.hold_ms) ms）" })" }
-        'scroll' { return "$($mods)向 $($a.direction) 滚动" }
+        'hover' { return "Hover $target" }
+        'type_text' { $t = "$($a.text)"; if ($t.Length -gt 60) { $t = $t.Substring(0, 60) + '…' }; return "Type '$t'" }
+        'press_keys' { return "Press $(@($a.keys) -join ' → ')$(if ($a.hold_ms) { " (hold $($a.hold_ms) ms)" })" }
+        'scroll' { return "$($mods)Scroll $($a.direction)" }
         'drag' {
             $ends = foreach ($side in 'from', 'to') {
                 $id = $a."$($side)_element"
                 if ($id) {
                     $el = $script:ElementMap[[int]$id]
-                    if ($el -and $el.Name) { "「$($el.Name)」" } else { "元素 #$id" }
+                    if ($el -and $el.Name) { "'$($el.Name)'" } else { "element #$id" }
                 }
                 else { "($($a."$($side)_x"), $($a."$($side)_y"))" }
             }
-            return "$($mods)拖动 $($ends -join ' → ')"
+            return "$($mods)Drag $($ends -join ' → ')"
         }
-        'open_app' { return "打开 $($a.target) $($a.arguments)".Trim() }
-        'list_windows' { return '查看打开的窗口' }
-        'focus_window' { return "切换到 $($a.title)" }
-        'run_powershell' { return "运行命令: $($a.command)" }
-        'wait' { return "等待 $($a.ms) ms" }
-        'wait_for' { return "等待出现「$($a.text)」" }
-        'watch' { return "观看画面 $($a.seconds) 秒" }
-        'load_skill' { return "加载技能 $($a.name)" }
-        'recall' { return "回看记忆 $(if ($a.id) { "#M$($a.id)" } else { "「$($a.query)」" })" }
-        'ask_user' { return '向你提问' }
-        'task_done' { return '完成任务' }
+        'open_app' { return "Open $($a.target) $($a.arguments)".Trim() }
+        'list_windows' { return 'List windows' }
+        'focus_window' { return "Focus $($a.title)" }
+        'run_powershell' { return "Run: $($a.command)" }
+        'wait' { return "Wait $($a.ms) ms" }
+        'wait_for' { return "Wait for '$($a.text)'" }
+        'watch' { return "Watch $($a.seconds)s" }
+        'load_skill' { return "Load skill $($a.name)" }
+        'recall' { return "Recall $(if ($a.id) { "#M$($a.id)" } else { "'$($a.query)'" })" }
+        'ask_user' { return 'Ask you' }
+        'task_done' { return 'Finish task' }
         default { return $name }
     }
 }
@@ -192,21 +206,21 @@ function Get-NimbusActionLabel([string]$name, $a) {
 function Assert-NimbusCoordinate($x, $y) {
     foreach ($v in $x, $y) {
         $n = [double]$v
-        if ([double]::IsNaN($n) -or $n -lt -5 -or $n -gt 1005) { throw "坐标 ($x, $y) 超出 0-1000 归一化范围，请按 0-1000 重新给出" }
+        if ([double]::IsNaN($n) -or $n -lt -5 -or $n -gt 1005) { throw "Coordinates ($x, $y) are outside 0-1000; give normalized 0-1000 values, not pixels" }
     }
 }
 
 function Resolve-NimbusPoint($a) {
     if ($a.element) {
         $el = $script:ElementMap[[int]$a.element]
-        if (-not $el) { throw "元素编号 $($a.element) 已失效，请先 observe" }
+        if (-not $el) { throw "Element $($a.element) is stale; observe first" }
         return Get-NimbusLivePoint $el
     }
     if ($null -ne $a.x -and $null -ne $a.y) {
         Assert-NimbusCoordinate $a.x $a.y
         return ConvertTo-ScreenPoint $a.x $a.y
     }
-    throw '需要提供 element 或 x,y'
+    throw 'element or x,y required'
 }
 
 function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
@@ -222,6 +236,8 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    # 错误流同样按 UTF-8 解码，否则中文 Windows 上的编译 / 命令错误是乱码
+    $info.StandardErrorEncoding = [Text.Encoding]::UTF8
     $process = [System.Diagnostics.Process]::Start($info)
     $out = [Nimbus.PipeDrain]::new($process.StandardOutput, 8000)
     $err = [Nimbus.PipeDrain]::new($process.StandardError, 8000)
@@ -229,35 +245,35 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     while (-not $process.WaitForExit(50)) {
         if ($script:ShouldStop -and (& $script:ShouldStop)) {
             $process.Kill($true)
-            return '用户停止了任务，命令已终止'
+            return 'Task stopped by user; command terminated'
         }
         if ($watch.Elapsed.TotalSeconds -ge $timeoutSeconds) {
             $process.Kill($true)
-            return "命令超时（$timeoutSeconds 秒），已终止"
+            return "Command timed out ($timeoutSeconds s) and was terminated"
         }
     }
     # 命令启动的后台进程可能一直握着输出管道：进程退出后最多再等 0.5 秒
     [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($out.Done, $err.Done), 500)
     $text = $out.ToString()
-    if ($process.ExitCode -ne 0) { $text += "`n[退出码 $($process.ExitCode)] $($err.ToString())" }
-    if ($text.Length -gt 8000 -or $out.Truncated) { $text = $text.Substring(0, [Math]::Min(8000, $text.Length)) + "`n…(输出已截断)" }
-    if (-not $text.Trim()) { $text = '(命令执行成功，无输出)' }
+    if ($process.ExitCode -ne 0) { $text += "`n[exit code $($process.ExitCode)] $($err.ToString())" }
+    if ($text.Length -gt 8000 -or $out.Truncated) { $text = $text.Substring(0, [Math]::Min(8000, $text.Length)) + "`n…(output truncated)" }
+    if (-not $text.Trim()) { $text = '(command succeeded, no output)' }
     return $text.Trim()
 }
 
 function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
     $speed = $config.speed
     switch ($name) {
-        'observe' { return '已重新观察' }
+        'observe' { return 'Re-observed' }
         'zoom' {
             Assert-NimbusCoordinate $a.x1 $a.y1
             Assert-NimbusCoordinate $a.x2 $a.y2
-            if (-not $config.vision) { throw '已关闭截图（视觉），无法放大' }
+            if (-not $config.vision) { throw 'Screenshots are disabled; cannot zoom' }
             $script:ZoomImage = @{
-                label = "放大区域 ($($a.x1),$($a.y1))-($($a.x2),$($a.y2))；点击坐标仍以全屏 0-1000 为准"
+                label = "Zoom region ($($a.x1),$($a.y1))-($($a.x2),$($a.y2)); clicks still use full-screen 0-1000"
                 data  = Get-NimbusZoom $a.x1 $a.y1 $a.x2 $a.y2
             }
-            return '已放大，见下方图片'
+            return 'Zoomed; see image below'
         }
         'click' {
             $p = Resolve-NimbusPoint $a
@@ -269,7 +285,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             $count = if ($a.count) { [int]$a.count } else { 1 }
             $button = if ($a.button) { $a.button } else { 'left' }
             Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusClick $p.X $p.Y $button $count $speed }
-            return '已点击'
+            return 'Clicked'
         }
         'hover' {
             $p = Resolve-NimbusPoint $a
@@ -277,7 +293,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             Move-NimbusCursor $p.X $p.Y $speed
             $ms = if ($a.ms) { [Math]::Max(100, [Math]::Min(5000, [int]$a.ms)) } else { 600 }
             Start-Sleep -Milliseconds $ms
-            return '已悬停'
+            return 'Hovered'
         }
         'type_text' {
             if ($a.element -or $null -ne $a.x) {
@@ -290,7 +306,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             if ($a.clear) { Send-NimbusKeys 'ctrl+a'; Send-NimbusKeys 'backspace' }
             Send-NimbusText "$($a.text)" $speed
             if ($a.press_enter) { Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 30 } else { 80 }); Send-NimbusKeys 'enter' }
-            return '已输入'
+            return 'Typed'
         }
         'press_keys' {
             Set-NimbusTargetFocus
@@ -302,21 +318,21 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
                 Send-NimbusKeys $combo 10 $hold
                 Start-Sleep -Milliseconds $gap
             }
-            return '已按键'
+            return 'Keys pressed'
         }
         'scroll' {
             $p = if ($a.element -or $null -ne $a.x) { Resolve-NimbusPoint $a } else { ConvertTo-ScreenPoint 500 500 }
             [void](Hide-NimbusIfCovering $p.X $p.Y)
             $amount = if ($a.amount) { [int]$a.amount } else { 5 }
             Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusScroll $p.X $p.Y $a.direction $amount $speed }
-            return '已滚动'
+            return 'Scrolled'
         }
         'drag' {
             $from = Resolve-NimbusPoint ([pscustomobject]@{ element = $a.from_element; x = $a.from_x; y = $a.from_y })
             $to = Resolve-NimbusPoint ([pscustomobject]@{ element = $a.to_element; x = $a.to_x; y = $a.to_y })
             [void](Hide-NimbusIfCovering $from.X $from.Y)
             Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusDrag $from $to $speed }
-            return '已拖动'
+            return 'Dragged'
         }
         'open_app' {
             $before = Get-NimbusForegroundHandle
@@ -324,7 +340,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             else { Start-Process -FilePath $a.target }
             Wait-NimbusForegroundChange $before
             $script:TargetHandle = 0
-            return "已启动 $($a.target)"
+            return "Launched $($a.target)"
         }
         'list_windows' { return Get-NimbusWindowList }
         'focus_window' { return Set-NimbusWindowFocus $a.title }
@@ -336,19 +352,19 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
                 if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
                 Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min(100, $ms - $watch.ElapsedMilliseconds)))
             }
-            return '等待结束'
+            return 'Wait finished'
         }
         'wait_for' { return Wait-NimbusElement "$($a.text)" ([int]$a.timeout_ms) }
         'watch' { return Watch-NimbusScreen ([int]$a.seconds) }
         'recall' { return Find-NimbusMemory $script:Memory $a.id "$($a.query)" }
         'load_skill' { return Get-NimbusSkillBody "$($a.name)" "$($config.root)" @($config.disabledSkills) }
-        default { throw "未知工具: $name" }
+        default { throw "Unknown tool: $name" }
     }
 }
 
 # 轮询无障碍树等待文字出现；结束后恢复原元素编号，避免同批后续动作错位
 function Wait-NimbusElement([string]$text, [int]$timeoutMs) {
-    if (-not $text.Trim()) { throw 'wait_for 需要 text' }
+    if (-not $text.Trim()) { throw 'wait_for requires text' }
     if ($timeoutMs -le 0) { $timeoutMs = 5000 }
     $timeoutMs = [Math]::Min(15000, $timeoutMs)
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -356,9 +372,14 @@ function Wait-NimbusElement([string]$text, [int]$timeoutMs) {
     $target = $script:TargetHandle
     try {
         while ($true) {
-            if ((Get-NimbusUiTree).IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return "已出现「$text」（$($watch.ElapsedMilliseconds) ms）" }
-            if ($watch.ElapsedMilliseconds -ge $timeoutMs) { return "等待超时：$timeoutMs ms 内没有出现「$text」" }
-            if ($script:ShouldStop -and (& $script:ShouldStop)) { return '用户停止了任务' }
+            if ((Get-NimbusUiTree).IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return "'$text' appeared ($($watch.ElapsedMilliseconds) ms)" }
+            if ($watch.ElapsedMilliseconds -ge $timeoutMs) {
+                # 自绘界面（如微信）读不到文字：让 Omni 看画面确认
+                $seen = Get-NimbusOmniLook "Is the text or element '$text' visible on screen? Use outcome=succeeded if it is, failed if not."
+                if ($seen -and $seen.outcome -eq 'succeeded') { return "'$text' is not in the accessibility tree, but Omni vision sees it: $($seen.note)" }
+                return "Timed out: '$text' did not appear within $timeoutMs ms$(if ($seen) { ". Omni sees: $($seen.note)" })"
+            }
+            if ($script:ShouldStop -and (& $script:ShouldStop)) { return 'Task stopped by user' }
             Start-Sleep -Milliseconds 150
         }
     }
@@ -366,6 +387,16 @@ function Wait-NimbusElement([string]$text, [int]$timeoutMs) {
         $script:ElementMap = $map
         $script:TargetHandle = $target
     }
+}
+
+# Omni 视频流可用时就当前画面提问；不可用、忙碌或超时返回 $null
+function Get-NimbusOmniLook([string]$question) {
+    if (-not $script:OmniLink -or -not (Get-Command Start-NimbusOmniVerify -ErrorAction Ignore)) { return $null }
+    try {
+        $job = Start-NimbusOmniVerify $script:OmniLink '' $question -Question
+        return ConvertFrom-NimbusOmniVerdict (Wait-NimbusOmniJob $job 4000 $script:ShouldStop)
+    }
+    catch { return $null }
 }
 
 # 同一批里前面的动作可能已经切换了窗口，此时旧编号的坐标会点错地方
@@ -401,6 +432,7 @@ function Watch-NimbusScreen([int]$seconds) {
         }
     }
     $script:WatchFrames = $frames.ToArray()
+    $seen = Get-NimbusOmniLook "You watched the screen for $seconds s. Describe the current progress; use state=loading if still changing."
     $ratio = if ($samples) { [int](100 * $moving / $samples) } else { 0 }
-    return "观看了 $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) 秒，其中 $ratio% 的时间画面在变化；$(if ($ratio -eq 0) { '画面静止' } else { '请结合附带的画面判断进展' })"
+    return "Watched $([Math]::Round($watch.Elapsed.TotalSeconds, 1))s; the screen changed $ratio% of the time; $(if ($ratio -eq 0) { 'screen is static' } else { 'judge progress from the attached frames' })$(if ($seen) { ". Omni: $($seen.note)" })"
 }
