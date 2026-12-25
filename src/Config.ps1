@@ -31,6 +31,7 @@ function Get-NimbusConfig {
         effort = 'low'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
         agent = 'general'; eager = $true; disabledSkills = @()
         race = 1; hedgeMs = 800; instant = $true; journal = $true; explicitCache = $true
+        perception = $true; realtimeModel = 'qwen3.8-omni-flash-realtime'; hires = $true
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -102,6 +103,9 @@ function Save-NimbusConfig($incoming) {
     if ($null -ne $incoming.instant) { $saved.instant = [bool]$incoming.instant }
     if ($null -ne $incoming.journal) { $saved.journal = [bool]$incoming.journal }
     if ($null -ne $incoming.explicitCache) { $saved.explicitCache = [bool]$incoming.explicitCache }
+    if ($null -ne $incoming.perception) { $saved.perception = [bool]$incoming.perception }
+    if ($null -ne $incoming.hires) { $saved.hires = [bool]$incoming.hires }
+    if ($incoming.realtimeModel -and "$($incoming.realtimeModel)".Trim() -match '^[A-Za-z0-9._-]{1,80}$') { $saved.realtimeModel = "$($incoming.realtimeModel)".Trim() }
     if ($null -ne $incoming.race -and [int]$incoming.race -in 1, 2, 3, 4) { $saved.race = [int]$incoming.race }
     if ($null -ne $incoming.hedgeMs -and [int]$incoming.hedgeMs -in 0, 300, 800, 2000) { $saved.hedgeMs = [int]$incoming.hedgeMs }
     if ($incoming.agent -and "$($incoming.agent)" -cmatch '^[a-z0-9-]{1,64}$') { $saved.agent = "$($incoming.agent)" }
