@@ -55,12 +55,22 @@ namespace Nimbus
         }
 
         // 全进程共用一个连接池：TLS 握手只做一次，HTTP/2 下并行竞速复用同一连接
-        static readonly HttpClient Http = new HttpClient(new SocketsHttpHandler
+        static readonly HttpClient Http = new HttpClient(KeepAlive(new SocketsHttpHandler
         {
-            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(5),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(15),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(30),
             ConnectTimeout = TimeSpan.FromSeconds(10)
-        }) { Timeout = Timeout.InfiniteTimeSpan };
+        })) { Timeout = Timeout.InfiniteTimeSpan };
+
+        // HTTP/2 PING 保活（.NET 5+；旧运行时没有这些属性就跳过）
+        static SocketsHttpHandler KeepAlive(SocketsHttpHandler handler)
+        {
+            var type = typeof(SocketsHttpHandler);
+            var delay = type.GetProperty("KeepAlivePingDelay");
+            var timeout = type.GetProperty("KeepAlivePingTimeout");
+            if (delay != null && timeout != null) { delay.SetValue(handler, TimeSpan.FromSeconds(30)); timeout.SetValue(handler, TimeSpan.FromSeconds(10)); }
+            return handler;
+        }
 
         public readonly ConcurrentQueue<string[]> Events = new ConcurrentQueue<string[]>();
         public string Key { get; private set; }
