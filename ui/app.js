@@ -253,6 +253,7 @@
       const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.lanes > 1 ? ` (${e.lanes} lanes)` : ''}` : '';
       const cache = e.hit != null ? ` · cache ${e.hit}%` : '';
       const rate = e.tps ? ` · ${e.tps} tok/s` : '';
+      $('#meter').title = e.route ? `Route: ${e.route} (${e.routes} available)` : '';
       $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.frames ? ` · ${e.frames} frames` : ''}`;
     },
     done(e) {
@@ -357,6 +358,8 @@
     form.elements.smartWait.checked = config.smartWait !== false;
     form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
+    form.elements.fastSettle.checked = config.fastSettle !== false;
+    $('#routeState').textContent = (config.routeCount ? `✓ ${config.routeCount} backup route(s) saved, encrypted · ` : '') + 'Routes are ranked by measured latency and tok/s; failing routes cool down';
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
       : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
@@ -766,10 +769,11 @@
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
-        perception: f.perception.checked, omniMode: f.omniMode.value, omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
+        routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
+      f.routes.value = '';
       closeSettings();
       await loadConfig();
       toast('Settings saved');
