@@ -312,7 +312,13 @@ function Wait-NimbusBackoff([int]$ms, [scriptblock]$ShouldStop) {
 
 # 界面四档：同时决定截图精度、历史关键帧数量和思考强度。
 # Width/Height 是发给模型的当前屏幕上限（从不放大）；LiveWidth 是实时画面与关键帧宽度
-function Get-NimbusVideoProfile([string]$effort) {
+# hires：除闪电档外一律发送原生截图（最高 4K，从不放大），Token 与上传时间随之增加
+function Get-NimbusVideoProfile([string]$effort, [bool]$hires = $false) {
+    if ($hires -and $effort -ne 'none') {
+        $base = Get-NimbusVideoProfile $effort
+        $base.Width = 3840; $base.Height = 2400
+        return $base
+    }
     switch ($effort) {
         'none' { return @{ Width = 1600; Height = 1080; LiveWidth = 1280; History = 0 } }
         'high' { return @{ Width = 2560; Height = 1600; LiveWidth = 1600; History = 1 } }
