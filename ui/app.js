@@ -45,6 +45,7 @@
     zoom: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5M11 8v6M8 11h6"/>',
     hover: '<path d="M8 4l11 7-5 1.2L11.5 17z"/><path d="M4 20h8"/>',
     drag: '<path d="M5 19L19 5M13 5h6v6"/>',
+    recall: '<path d="M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4M12 8v4l3 2"/>',
     default: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/>',
   };
 
@@ -154,7 +155,7 @@
       } catch { /* 下次再试 */ }
       liveBusy = false;
     }
-    setTimeout(liveTick, show || full ? 250 : 500);
+    setTimeout(liveTick, show || full ? 120 : 500);
   }
   $('#liveToggle').onclick = () => { livePref = !(livePref ?? running); liveSeq = 0; };
   $('#liveImage').onclick = () => { liveFull.querySelector('img').src = $('#liveImage').src; liveSeq = 0; liveFull.hidden = false; };
@@ -214,6 +215,7 @@
       const img = el('img', 'shot');
       img.src = e.image.startsWith('data:') ? e.image : 'data:image/jpeg;base64,' + e.image;
       img.alt = '屏幕截图';
+      img.decoding = 'async';
       img.onclick = () => { $('#lightbox img').src = img.src; $('#lightbox').hidden = false; };
       img.onload = follow;
       append(img);
@@ -230,7 +232,9 @@
     },
     usage(e) {
       const speed = e.ttft ? ` · 首字 ${e.ttft} ms${e.lanes > 1 ? `（${e.lanes} 路竞速）` : ''}` : '';
-      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}${e.frames ? ` · ${e.frames} 张画面` : ''}`;
+      const cache = e.hit != null ? ` · 缓存命中 ${e.hit}%` : '';
+      const rate = e.tps ? ` · ${e.tps} tok/s` : '';
+      $('#meter').textContent = `第 ${e.step} 步 · ${e.seconds} 秒 · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.frames ? ` · ${e.frames} 张画面` : ''}`;
     },
     done(e) {
       endStream();
@@ -323,6 +327,8 @@
     form.elements.vision.checked = config.vision;
     form.elements.eager.checked = config.eager !== false;
     form.elements.instant.checked = config.instant !== false;
+    form.elements.journal.checked = config.journal !== false;
+    form.elements.explicitCache.checked = config.explicitCache !== false;
     form.elements.race.value = config.race || 1;
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ 已保存（留空则保持不变）'
@@ -467,6 +473,7 @@
         apiKey: f.apiKey.value, workspaceId: f.workspaceId.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
+        journal: f.journal.checked, explicitCache: f.explicitCache.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
