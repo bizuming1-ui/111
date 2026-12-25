@@ -34,7 +34,7 @@ namespace Nimbus.Workbench
                 Release();
                 _full = new Bitmap(b.Width, b.Height);
                 _grab = Graphics.FromImage(_full);
-                int width = Math.Min(2560, b.Width);
+                int width = Math.Min(3840, b.Width);
                 _scaled = new Bitmap(width, b.Height * width / b.Width);
                 _draw = Graphics.FromImage(_scaled);
                 _draw.InterpolationMode = InterpolationMode.HighQualityBilinear;
@@ -92,8 +92,8 @@ namespace Nimbus.Workbench
                 }
                 if (previous == null || !jpeg.AsSpan().SequenceEqual(previous)) await Send(ws, 1, jpeg, cts.Token);
                 previous = jpeg;
-                // Target period of 66 ms (about 15 fps) including capture and send time.
-                await Task.Delay((int)Math.Max(10, 66 - clock.ElapsedMilliseconds), cts.Token);
+                // Target period of 33 ms (about 30 fps) including capture and send time.
+                await Task.Delay((int)Math.Max(5, 33 - clock.ElapsedMilliseconds), cts.Token);
             }
         }
     }
