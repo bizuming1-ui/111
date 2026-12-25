@@ -119,7 +119,7 @@ try {
     Assert '系统提示逐字节稳定（可命中缓存）' ($poem.requests[0].messages[0].content -ceq $poem.requests[2].messages[0].content)
     $names = $poem.requests[0].tools.function.name
     $old = 'observe zoom click type_text press_keys scroll drag open_app list_windows focus_window run_powershell wait watch wait_for load_skill ask_user task_done' -split ' '
-    Assert '原有 17 个工具全部保留，新增 hover' ($names.Count -eq 18 -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names)
+    Assert '原有 17 个工具全部保留，含 hover 与 recall' ($names.Count -eq 19 -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names -and 'recall' -in $names)
     Assert '首条消息带图片' ($poem.requests[0].messages[1].content[1].type -eq 'image_url')
 
     $calc = Invoke-Scenario 'calc'
@@ -144,6 +144,53 @@ try {
     $chatty = Invoke-Scenario 'chatty'
     $traces.chatty = @{ task = $script:scenario.task; approve = $chatty.events }
     Assert '只说不做时提醒一次，然后真正执行' ($chatty.acted -contains 'drag' -and $chatty.requests.Count -eq 3 -and ($chatty.events | Where-Object { $_.type -eq 'done' }).summary -ceq '已拖到回收区。')
+
+    # ── 记忆指针与缓存断点（真实主循环发出的请求）──
+    $script:scenario = $scenarios | Where-Object id -eq 'poem'
+    $script:treeIndex = 0; $script:approve = $true; $script:acted.Clear(); $script:state = New-NimbusState
+    Remove-Item $log -ErrorAction Ignore
+    $config = Get-NimbusConfig
+    $config.root = $root; $config.baseUrl = "http://127.0.0.1:$port/v1"; $config.apiKey = 'sc.poem.turns'; $config.explicitCache = 'force'
+    Invoke-NimbusAgent -Task $script:scenario.task -State $script:state -Config $config
+    $requests = @(Get-Content $log -Encoding utf8 | ForEach-Object { ($_ | ConvertFrom-Json).body })
+    $plain = { param($m) (ConvertTo-Json -InputObject $m -Depth 12 -Compress) -replace ',"cache_control":\{"type":"ephemeral"\}', '' }
+    $textOf = { param($m) if ($m.content -is [string]) { $m.content } else { $m.content[0].text } }
+    $stable = $true
+    for ($i = 1; $i -lt $requests.Count; $i++) {
+        $before = @($requests[$i - 1].messages); $after = @($requests[$i].messages)
+        $last = -1; for ($j = 0; $j -lt $before.Count; $j++) { if ((ConvertTo-Json -InputObject $before[$j] -Depth 12) -match 'cache_control') { $last = $j } }
+        for ($j = 0; $j -le $last; $j++) {
+            $a = & $textOf $before[$j]; $b = & $textOf $after[$j]
+            if ($a -cne $b -or $before[$j].role -cne $after[$j].role) { $stable = $false }
+        }
+    }
+    Assert '缓存断点之前的前缀在连续请求间逐字节一致' ($requests.Count -eq 3 -and $stable)
+    $marks = @($requests | ForEach-Object { ([regex]::Matches((ConvertTo-Json -InputObject $_.messages -Depth 12), 'cache_control')).Count })
+    Assert "断点数不超过接口上限 4（实际 $($marks -join '/')）" ($marks[0] -ge 1 -and ($marks | Measure-Object -Maximum).Maximum -le 4)
+    $images = @($requests | ForEach-Object { @($_.messages | ForEach-Object { if ($_.content -isnot [string]) { $_.content | Where-Object type -eq 'image_url' } }).Count })
+    Assert "每次请求只带最新一张截图（$($images -join '/')）" (($images | Where-Object { $_ -ne 1 }).Count -eq 0)
+    Assert '旧观察变成带指针的记忆摘要' ((& $textOf $requests[2].messages[1]) -match '【记忆 #M1】' -and (& $textOf $requests[2].messages[1]) -notmatch '【当前观察】')
+    $memory = $script:state.Memory
+    Assert 'recall 按编号与关键字取回' ((Find-NimbusMemory $memory 3 '') -match '秋风起处' -and (Find-NimbusMemory $memory $null '文本编辑器') -match '#M2')
+    $journal = Get-Content -LiteralPath $memory.file -Raw
+    Assert '观察日志已落盘且不含截图' ($journal -match '"kind":"observation"' -and $journal -match '"kind":"record"' -and $journal -notmatch 'base64|QUJD')
+    Assert '日志中的 Key 打码' ((Protect-NimbusText 'key=sk-abcdefgh12345') -ceq 'key=sk-***')
+    $restored = [System.Collections.ArrayList]::new()
+    Assert '重启后“继续”可找回文字记录' ((Restore-NimbusRecords (Split-Path $memory.file) $restored 'none') -gt 0 -and $restored[0].content -match '记事本')
+    $tree1 = "活动窗口: `"计算器`" [calc]`n[1] Text `"显示为 0`" @(500,300)`n[2] Button `"开始`" @(1,1)"
+    $tree2 = "活动窗口: `"计算器`" [calc]`n[1] Text `"显示为 47,508`" @(500,300)`n[2] Button `"另存为`" @(1,1)"
+    $digest = Get-NimbusDigest $tree2 $tree1 2
+    Assert '摘要保留数值与界面变化' ($digest -match '47,508' -and $digest -match '新增: .*另存为' -and $digest -match '消失: .*开始' -and $digest.Length -lt 1000)
+
+    $phrases = '复制', '请帮我刷新', '关闭当前窗口', '打开下载文件夹', '打开 baidu.com', '打开回收站'
+    Assert '本地直达新增常用说法' (@($phrases | Where-Object { -not (Resolve-NimbusInstant $_) }).Count -eq 0)
+    Assert '文件名与复合指令仍交给模型' (-not (Resolve-NimbusInstant '打开 setup.exe') -and -not (Resolve-NimbusInstant '复制这段话到记事本') -and -not (Resolve-NimbusInstant '打开 报告.docx'))
+    Assert '关闭窗口类直达仍需确认' ((Resolve-NimbusInstant '关闭窗口').function.arguments -match '"sensitive":true')
+    foreach ($cmd in 'Remove-Service x', 'Stop-Service spooler', 'Disable-NetAdapter *') {
+        Assert "自动模式下新增拦截: $cmd" ([bool](Get-NimbusRisk 'run_powershell' ([pscustomobject]@{ command = $cmd }) 'auto'))
+    }
+    Assert '只读命令不误拦' (-not (Get-NimbusRisk 'run_powershell' ([pscustomobject]@{ command = 'Get-Process | Format-Table' }) 'auto'))
+    Assert 'recall 不需要确认' (-not (Get-NimbusRisk 'recall' ([pscustomobject]@{ id = 1 }) 'strict'))
 
     # ── run_powershell：后台子进程、海量输出、错误文本 ──
     $script:ShouldStop = $null
