@@ -374,6 +374,13 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                     Add-NimbusEvent $State 'tool' @{ callId = $call.id; name = $name; label = $label }
                     # 只对同批中排在后面的元素操作做校验，第一个动作与观察结果一致
                     if ($Turn.acted -and (Test-NimbusElementStale $a)) { throw 'The window changed; element numbers are stale. Retry from the new observation' }
+                    # 记录动作前的画面：动作后画面已明显变化并静止时，可以提前进入下一步。
+                    # 启动应用与回车提交之后常有延迟加载，保持原来的最短等待
+                    if ($name -in 'click', 'type_text', 'press_keys', 'scroll', 'drag', 'focus_window' -and (Get-Command Set-NimbusSettleBaseline -ErrorAction Ignore)) {
+                        $submits = [bool]$a.press_enter -or (@($a.keys) -join ' ') -match '(?i)enter|return|f5'
+                        Set-NimbusSettleBaseline ($Config.fastSettle -ne $false -and -not $submits)
+                    }
+                    elseif ($name -eq 'open_app' -and (Get-Command Set-NimbusSettleBaseline -ErrorAction Ignore)) { Set-NimbusSettleBaseline $false }
                     $toolWatch = [System.Diagnostics.Stopwatch]::StartNew()
                     $result = if ($name -eq 'omni_execute') { Invoke-NimbusOmniExecute $a $Turn $State $Config $ShouldStop }
                     else { Invoke-NimbusTool $name $a $Config }
@@ -602,11 +609,12 @@ function Invoke-NimbusAgent {
 
         Add-NimbusEvent $State 'status' @{ text = 'Observing screen' }
         # 观察屏幕的同时完成握手：空闲超过 5 分钟后连接池里的连接已回收
-        try { [Nimbus.ChatLane]::Warm("$(Get-NimbusModelBase $Config)/models", "$($Config.apiKey)") } catch {}
+        try { Start-NimbusRouteWarm $Config } catch {}
         if ($Config.hud -eq 'mini') { Set-NimbusWindowState 'mini' }
         elseif ($Config.hud -eq 'minimize') { Set-NimbusWindowState 'minimize' }
         Set-NimbusTargetFocus
-        Start-Sleep -Milliseconds $(if ($Config.speed -in 'fast', 'turbo') { 200 } else { 350 })
+        # 只有收起了 Nimbus 窗口才需要等动画结束
+        if ($Config.hud -ne 'keep') { Start-Sleep -Milliseconds $(if ($Config.speed -in 'fast', 'turbo') { 200 } else { 350 }) }
         $script:LastCursor = $null
 
         # 实时画面开始：画面线程为模型保留变化关键帧
@@ -633,6 +641,7 @@ function Invoke-NimbusAgent {
 
         $script:ZoomImage = $null
         $script:WatchFrames = $null
+        $script:SettleBaseline = $null
         $guard = New-NimbusGuard
         $seenFrames = [System.Collections.Generic.List[object]]::new()
         $nudged = $false
@@ -687,11 +696,12 @@ function Invoke-NimbusAgent {
             $usageTotal.prompt += [long]$u.prompt_tokens; $usageTotal.cached += [long]$u.cached_tokens; $usageTotal.completion += [long]$u.completion_tokens
             # 命中率与生成速度都来自接口返回的真实用量
             $hit = if ($usageTotal.prompt -gt 0) { [int][Math]::Round(100.0 * $usageTotal.cached / $usageTotal.prompt) }
-            $generating = [int]$reply.elapsed - [int]$reply.ttft
+            # 优先用网络层实测的生成时间（首个增量到流结束），不把流式期间执行动作的耗时算进去
+            $generating = if ([int]$reply.generation -gt 0) { [int]$reply.generation } else { [int]$reply.elapsed - [int]$reply.ttft }
             $tps = if ($u.completion_tokens -gt 0 -and $generating -ge 100) { [int][Math]::Round(1000.0 * $u.completion_tokens / $generating) }
             Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent; hit = $hit; tps = $tps
                 prompt = [long]$u.prompt_tokens; cached = [long]$u.cached_tokens; completion = [long]$u.completion_tokens; cacheWrite = [long]$u.cache_creation_input_tokens
-                elapsed = [int]$reply.elapsed; finish = "$($reply.finish)"; toolCalls = @($reply.toolCalls).Count; model = "$($stepConfig.model)"; effort = "$($stepConfig.effort)" }
+                elapsed = [int]$reply.elapsed; finish = "$($reply.finish)"; toolCalls = @($reply.toolCalls).Count; model = "$($stepConfig.model)"; route = "$($reply.route)"; routes = [int]$reply.routes; effort = "$($stepConfig.effort)" }
 
             # 并行验证的结论在这里收取：记录事件；发现失败 / 弹窗 / 错误才告诉 Flash
             if ($lateJob -and $lateJob.Done) {
