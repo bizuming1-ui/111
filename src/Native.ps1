@@ -114,13 +114,18 @@ namespace Nimbus
             POINT from;
             GetCursorPos(out from);
             System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+            // 长距离移动走一条很浅的弧线（像手腕带动鼠标）；短距离与拖拽保持直线，避免划出子菜单或带偏滑块
+            double dx = x - from.X, dy = y - from.Y, length = Math.Sqrt(dx * dx + dy * dy);
+            double arc = !dragging && length > 400 ? Math.Min(24.0, length * 0.025) : 0;
+            double ax = arc > 0 ? -dy / length * arc : 0, ay = arc > 0 ? dx / length * arc : 0;
             while (durationMs > 0)
             {
                 double t = Math.Min(1.0, watch.Elapsed.TotalMilliseconds / durationMs);
                 if (t >= 1.0) break;
                 double e = t * t * t * (t * (t * 6 - 15) + 10);
-                int cx = (int)Math.Round(from.X + (x - from.X) * e);
-                int cy = (int)Math.Round(from.Y + (y - from.Y) * e);
+                double bend = Math.Sin(Math.PI * e);
+                int cx = (int)Math.Round(from.X + dx * e + ax * bend);
+                int cy = (int)Math.Round(from.Y + dy * e + ay * bend);
                 if (dragging) MoveAbsolute(cx, cy); else SetCursorPos(cx, cy);
                 System.Threading.Thread.Sleep(7);
             }
