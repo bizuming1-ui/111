@@ -34,7 +34,7 @@ def pieces(index, call_id, name, args, size=3):
         yield tool(index, args=args[i:i + size])
 
 
-USAGE = {"total_tokens": 1234, "prompt_tokens_details": {"cached_tokens": 1000}}
+USAGE = {"total_tokens": 1234, "prompt_tokens": 1180, "completion_tokens": 54, "prompt_tokens_details": {"cached_tokens": 1000, "cache_creation_input_tokens": 64}}
 # 参数里故意带花括号、引号和反斜杠，验证扫描器不会被字符串内容骗到
 TRICKY = json.dumps({"text": 'a}"{\\b 2026-01-05T10:00:00Z 中文', "press_enter": True}, ensure_ascii=False)
 
@@ -113,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": {"message": "Incorrect API key"}})
         if key == "r429" and seen == 1:
             return self.reply(429, {"error": {"message": "rate limited"}})
+        if key == "nocache" and "cache_control" in json.dumps(request):
+            return self.reply(400, {"error": {"message": "unknown field cache_control"}})
         if key == "r400":
             return self.reply(400, {"error": {"message": "invalid parameter"}})
         self.send_response(200)
