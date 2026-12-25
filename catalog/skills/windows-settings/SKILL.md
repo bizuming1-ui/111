@@ -1,9 +1,9 @@
 ---
 name: windows-settings
-title: Windows 设置直达
-description: 查看或修改系统设置（显示、网络、蓝牙、声音、更新等）时使用。
+title: Windows settings
+description: View or change system settings (display, network, Bluetooth, sound, updates).
 ---
 
-# 设置直达
-用 open_app 打开：ms-settings:display、ms-settings:network-wifi、ms-settings:bluetooth、ms-settings:sound、ms-settings:windowsupdate、ms-settings:appsfeatures、ms-settings:powersleep、ms-settings:storagesense。
-修改前记录原值并在总结中说明；涉及账户和安全的改动设 sensitive。
+# Settings shortcuts
+open_app: ms-settings:display, ms-settings:network-wifi, ms-settings:bluetooth, ms-settings:sound, ms-settings:windowsupdate, ms-settings:appsfeatures, ms-settings:powersleep, ms-settings:storagesense.
+Record the original value before changing and mention it in the summary; account and security changes are sensitive.
