@@ -1,6 +1,6 @@
 # Nimbus · Computer Use
 
-由阿里云百炼 **Qwen3.8-Flash** 驱动的 Windows 电脑操作助手：说出任务，它观看屏幕、读界面结构、操作鼠标键盘完成工作，过程全程流式可见。
+由阿里云百炼 **Qwen3.8-Flash**（规划与执行决策）+ **Qwen3.8-Omni-Flash-Realtime**（实时感知）驱动的 Windows 电脑操作助手：说出任务，它观看屏幕、读界面结构、操作鼠标键盘完成工作，过程全程流式可见。
 
 ## 一键安装并启动（PowerShell 7）
 
@@ -33,6 +33,21 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 ```
 
 需要：Windows 10/11、PowerShell 7（`winget install Microsoft.PowerShell`）、Edge 或 Chrome。无需 Node / Python。
+
+## 双模型与实时视频感知
+
+| 角色 | 模型 | 做什么 |
+| --- | --- | --- |
+| 规划与执行 | `qwen3.8-flash` | 读截图与控件树，决定并执行动作（与之前相同） |
+| 实时感知 | `qwen3.8-omni-flash-realtime` | WebSocket 长连接持续看画面，给出一行“就绪/加载中/弹窗/报错”描述 |
+
+- 感知结论只是文字参考：**不能执行任何动作**；动作之后旧结论立即作废；主循环从不等待它
+- 因此在很快的连续步骤里，结论可能还没返回，该步就不带它；`wait` / `watch` / `wait_for` 等耗时步骤最能用上
+- 链路失败（未开通、超时、鉴权失败）时，行为与单模型一致
+- 送帧遵循接口限制：JPEG ≤1080p 且 ≤256KB；动作后立即送一帧，画面变化时约 2 fps，静止不送；请求间隔 1.2 秒（上限 60 RPM）
+- 只在百炼官方域名启用；设置里可关闭。开启后画面会同时发给两个模型，额外消耗额度
+- **按住说话**：输入框旁的麦克风，识别结果只填入输入框，按回车才执行
+- **最高分辨率**（默认开）：除闪电档外发送原生截图（最高 3840×2400），Token 与上传耗时随之增加
 
 ## 能力
 
@@ -67,7 +82,7 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 | 界面档位 | 当前截图上限 | 思考（reasoning_effort） | 关键帧 |
 | --- | --- | --- | --- |
 | 闪电 | 1600×1080 | 关闭 | 0 |
-| 快速（默认） | 2560×1600 | low | 0 |
+| 快速（默认） | 2560×1600（开启“最高分辨率”时 3840×2400） | low | 0 |
 | 均衡 | 2560×1600 | medium | 1 |
 | 深度 | 3840×2400 | xhigh | 3 |
 
@@ -78,7 +93,7 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 - 本地服务只监听 `localhost`，每次启动生成一次性令牌，并校验 Host 头
 - API Key 用 Windows DPAPI 加密保存在本机，**不要提交到仓库**
-- 执行任务时，**整个主屏幕的截图**和界面文字会发送给阿里云百炼。请关闭无关的敏感窗口（等待你确认或回答时暂停记录关键帧；设置里关闭“发送截图”则不发画面）
+- 执行任务时，**整个主屏幕的截图**和界面文字会发送给阿里云百炼（开启实时感知时两个模型都会收到画面）。请关闭无关的敏感窗口（等待你确认或回答时暂停记录关键帧；设置里关闭“发送截图”则不发画面）
 - 模型可能出错。涉及金钱、账号、数据删除的任务请保持「智能」或「严格」确认
 
 ## 已知限制
@@ -105,7 +120,7 @@ irm https://api.github.com/repos/bizuming1-ui/111/contents/Verify-Nimbus.ps1 -He
 install.ps1          一键安装脚本
 Verify-Nimbus.ps1    拉取最新提交并自检
 Start-Nimbus.ps1     启动器
-src/                 Win32 · 桌面层 · 工具 · 技能 · 百炼 Qwen 客户端 · 实时画面 · Agent · 服务器
+src/                 Win32 · 桌面层 · 工具 · 技能 · 百炼 Qwen 客户端 · 实时感知与语音 · 实时画面 · Agent · 服务器
 skills/  agents/     内置技能与 Agent
 catalog/             推荐库（App 内一键安装）
 ui/                  App 界面
