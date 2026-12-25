@@ -294,6 +294,8 @@ function Wait-NimbusUiSettled([string]$speed = 'balanced') {
         'turbo' { 90, 600, 180 } 'fast' { 150, 800, 250 } 'deliberate' { 500, 1500, 500 } default { 250, 1100, 500 }
     }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    # 供主循环判断：$true 表示画面确实稳定了；超时或无法截图为 $false
+    $script:NimbusSettled = $false
     Start-Sleep -Milliseconds $min
     try {
         $previous = Get-NimbusFrame
@@ -302,7 +304,7 @@ function Wait-NimbusUiSettled([string]$speed = 'balanced') {
             Start-Sleep -Milliseconds 60
             $current = Get-NimbusFrame
             # 允许极少量像素变化（光标闪烁、时钟）
-            if ([Nimbus.Native]::DiffCount($previous, $current, 24) -le 6) { break }
+            if ([Nimbus.Native]::DiffCount($previous, $current, 24) -le 6) { $script:NimbusSettled = $true; break }
             $previous = $current
         }
     }
@@ -335,6 +337,34 @@ function Get-NimbusTargetWindow {
         if (-not $w.Minimized -and $w.Width -gt 120 -and $w.Height -gt 80 -and -not (Test-NimbusOwnWindow $w)) { return $w }
     }
     return $null
+}
+
+# ── 焦点守护：桌面整理类悬浮窗会抢走键盘焦点，导致文字打进别的窗口 ──
+function Get-NimbusWindowAt([int]$x, [int]$y) {
+    try {
+        $handle = [Nimbus.Native]::RootWindowAt($x, $y)
+        if (-not $handle) { return $null }
+        $window = [Nimbus.Native]::Describe([IntPtr]$handle)
+        return @{ Window = $window; Before = [long](Get-NimbusForegroundHandle) }
+    }
+    catch { return $null }
+}
+
+# 点击后焦点没落在被点击的窗口：返回提示文字；-Repair 时若焦点根本没移动过则切回目标窗口
+function Get-NimbusFocusNote($target, [switch]$Repair) {
+    if (-not $target) { return '' }
+    try {
+        $want = $target.Window
+        $fg = [Nimbus.Native]::Describe([Nimbus.Native]::GetForegroundWindow())
+        if ($fg.Handle -eq 0 -or $fg.ProcessId -eq $want.ProcessId -or (Test-NimbusOwnWindow $want)) { return '' }
+        if ($Repair -and [long]$fg.Handle -eq $target.Before) {
+            [void][Nimbus.Native]::Focus([IntPtr]$want.Handle)
+            Start-Sleep -Milliseconds 80
+            return " (focus was held by '$($fg.Title)'; switched back to '$($want.Title)' before typing)"
+        }
+        return " (note: keyboard focus is now on '$($fg.Title)', not the clicked window '$($want.Title)')"
+    }
+    catch { return '' }
 }
 
 # 键盘输入前确保焦点不在 Nimbus 自己身上
