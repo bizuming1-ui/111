@@ -80,6 +80,18 @@ try {
     try { [void](Invoke-Turn @{ apiKey = 'slow' } $null { $watch.ElapsedMilliseconds -gt 300 }) } catch { $message = "$_" }
     Assert "停止可立即打断（$($watch.ElapsedMilliseconds) ms）" ($message -match 'NIMBUS_STOP' -and $watch.ElapsedMilliseconds -lt 1500)
 
+    $marked = @(@{ role = 'system'; content = @(@{ type = 'text'; text = 's'; cache_control = @{ type = 'ephemeral' } }) }, @{ role = 'user'; content = 'u' })
+    $r = Invoke-NimbusModelTurn -Config ($base + @{} ) -Messages $marked -OnDelta { } -ShouldStop { $false }
+    Assert '用量含输入、输出与缓存创建' ($r.usage.prompt_tokens -eq 1180 -and $r.usage.completion_tokens -eq 54 -and $r.usage.cache_creation_input_tokens -eq 64)
+    $config = $base.Clone(); $config.apiKey = 'nocache'
+    $r = Invoke-NimbusModelTurn -Config $config -Messages $marked -OnDelta { } -ShouldStop { $false }
+    Assert '服务端拒绝缓存标记时还原格式后重发' ($r.toolCalls.Count -eq 3 -and $marked[0].content -is [string] -and $marked[0].content -ceq 's')
+    $lane = [Nimbus.ChatLane]::Start("http://127.0.0.1:$port/v1/chat/completions", 'ok', [Text.Encoding]::UTF8.GetBytes('{"messages":[]}'), [System.Threading.SemaphoreSlim]::new(0))
+    Start-Sleep -Milliseconds 600
+    $e = $null; $kinds = @(); while ($lane.TryNext([ref]$e)) { $kinds += $e[0] }
+    Assert '积压事件按原顺序取出、同类文字合并' (($kinds -join ',') -match '^reasoning,text,tool_pending,tool,')
+    Assert '显式缓存只对百炼官方域名默认开启' ((Test-NimbusExplicitCache @{ baseUrl = 'https://{workspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1' }) -and -not (Test-NimbusExplicitCache $base) -and -not (Test-NimbusExplicitCache @{ baseUrl = 'https://x.aliyuncs.com/v1'; explicitCache = $false }))
+
     $chat = [System.Collections.Generic.List[object]]::new()
     $chat.Add(@{ role = 'system'; content = 's' })
     foreach ($i in 1..4) { $m = New-NimbusUserMessage "步骤$i`n【当前观察】`n树$i" @('QQ=='); $m.observation = $true; $chat.Add($m) }
