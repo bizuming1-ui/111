@@ -99,6 +99,22 @@ namespace Nimbus
         public void Cancel() { try { cts.Cancel(); } catch (ObjectDisposedException) { } }
         public void Dispose() { Cancel(); }
 
+        // 取下一个事件；已经积压的同类文字增量合并成一条，PowerShell 落后时一次追平，从不为凑批而等待
+        public bool TryNext(out string[] e)
+        {
+            if (!Events.TryDequeue(out e)) return false;
+            if (e[0] != "reasoning" && e[0] != "text") return true;
+            string[] next;
+            StringBuilder merged = null;
+            while (Events.TryPeek(out next) && next[0] == e[0] && Events.TryDequeue(out next))
+            {
+                if (merged == null) merged = new StringBuilder(e[1]);
+                merged.Append(next[1]);
+            }
+            if (merged != null) e = new[] { e[0], merged.ToString() };
+            return true;
+        }
+
         void Emit(params string[] e)
         {
             Events.Enqueue(e);
@@ -186,7 +202,11 @@ namespace Nimbus
                     string total = usage.TryGetProperty("total_tokens", out value) ? value.GetRawText() : "0";
                     string cached = usage.TryGetProperty("prompt_tokens_details", out value) && value.ValueKind == JsonValueKind.Object
                         && value.TryGetProperty("cached_tokens", out value) ? value.GetRawText() : "0";
-                    Emit("usage", total, cached);
+                    string prompt = usage.TryGetProperty("prompt_tokens", out value) ? value.GetRawText() : "0";
+                    string completion = usage.TryGetProperty("completion_tokens", out value) ? value.GetRawText() : "0";
+                    string created = usage.TryGetProperty("prompt_tokens_details", out value) && value.ValueKind == JsonValueKind.Object
+                        && value.TryGetProperty("cache_creation_input_tokens", out value) ? value.GetRawText() : "0";
+                    Emit("usage", total, cached, prompt, completion, created);
                 }
                 if (!root.TryGetProperty("choices", out choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0) return true;
                 var choice = choices[0];
@@ -359,25 +379,83 @@ function New-NimbusUserMessage([string]$text, [string[]]$frames = @()) {
     return @{ role = 'user'; content = $parts.ToArray() }
 }
 
-# 观察消息累积到 4 条时，一次性把除最新一条外的旧截图和旧控件树换成占位。
-# 分批裁剪而不是每步裁剪：两次裁剪之间请求前缀逐字节不变，能命中服务端缓存
-function Limit-NimbusContext([System.Collections.Generic.List[object]]$Chat, [int]$max = 4) {
+# 每一步只保留最新一张截图：更早的观察换成不再变化的文字记忆摘要（含记忆指针 #M，可用 recall 取回全文）。
+# 摘要一旦生成就逐字节不变，配合缓存断点，裁剪点之前的前缀持续命中
+function Limit-NimbusContext([System.Collections.Generic.List[object]]$Chat, [int]$max = 2) {
     $heavy = @(for ($i = 0; $i -lt $Chat.Count; $i++) { if ($Chat[$i].observation) { $i } })
     if ($heavy.Count -lt $max) { return 0 }
     $trimmed = 0
     foreach ($i in $heavy[0..($heavy.Count - 2)]) {
         $text = if ($Chat[$i].content -is [string]) { $Chat[$i].content } else { $Chat[$i].content[0].text }
         $head = ($text -split '【当前观察】')[0].TrimEnd()
-        $Chat[$i] = @{ role = 'user'; content = "$head`n（较早的截图与控件树已省略，以最新观察为准）" }
+        $memo = if ($Chat[$i].digest) { $Chat[$i].digest } else { '（较早的截图与控件树已省略，以最新观察为准）' }
+        $Chat[$i] = @{ role = 'user'; content = "$head`n$memo" }
         $trimmed++
     }
     return $trimmed
 }
 
-# 发给接口前去掉本地标记字段
-function Get-NimbusWireMessages([System.Collections.Generic.List[object]]$Chat) {
-    return , @(foreach ($m in $Chat) {
-            if ($m.ContainsKey('observation')) { @{ role = $m.role; content = $m.content } } else { $m }
+# 显式缓存只对百炼官方域名默认开启；自定义代理保持原请求格式
+function Test-NimbusExplicitCache([hashtable]$Config) {
+    if ($Config.explicitCache -is [bool] -and -not $Config.explicitCache) { return $false }
+    if ("$($Config.explicitCache)" -eq 'force') { return $true }
+    return "$($Config.baseUrl)" -match '^https://[^/]+\.aliyuncs\.com/'
+}
+
+function Add-NimbusCacheMark([hashtable]$Message) {
+    if ($Message.content -is [string]) {
+        if (-not $Message.content) { return }
+        $Message.content = @(@{ type = 'text'; text = $Message.content; cache_control = @{ type = 'ephemeral' } })
+        return
+    }
+    $parts = @($Message.content)
+    if ($parts.Count -eq 0) { return }
+    $last = $parts[$parts.Count - 1].Clone()
+    $last.cache_control = @{ type = 'ephemeral' }
+    $parts[$parts.Count - 1] = $last
+    $Message.content = $parts
+}
+
+function Remove-NimbusCacheMarks([object[]]$Messages) {
+    $removed = $false
+    foreach ($m in $Messages) {
+        if ($m.content -is [string]) { continue }
+        $hit = $false
+        foreach ($part in @($m.content)) {
+            if ($part -is [System.Collections.IDictionary] -and $part.Contains('cache_control')) { $part.Remove('cache_control'); $hit = $true }
+        }
+        if (-not $hit) { continue }
+        $removed = $true
+        # 为打标记而改成数组的单段文字改回字符串
+        $parts = @($m.content)
+        if ($parts.Count -eq 1 -and $parts[0].type -eq 'text') { $m.content = $parts[0].text }
+    }
+    return $removed
+}
+
+# 发给接口前去掉本地标记字段。显式缓存断点（最多 4 个，这里用 3 个）：
+# 系统提示（含工具定义）+ 上一个稳定边界 + 当前稳定边界（最新截图之前、以后不再变化的部分）
+function Get-NimbusWireMessages([System.Collections.Generic.List[object]]$Chat, [switch]$ExplicitCache) {
+    $marks = @{}
+    if ($ExplicitCache -and $Chat.Count -gt 0) {
+        for ($i = 0; $i -lt $Chat.Count; $i++) {
+            if (-not $Chat[$i].observation) { continue }
+            $j = $i - 1
+            while ($j -gt 0 -and $Chat[$j].role -eq 'assistant') { $j-- }
+            if ($j -gt 0) { $Chat[$j].anchor = $true }
+            break
+        }
+        $anchors = @(for ($i = 1; $i -lt $Chat.Count; $i++) { if ($Chat[$i].anchor) { $i } })
+        foreach ($i in @($anchors | Select-Object -Last 2)) { $marks[$i] = $true }
+        if ($Chat[0].role -eq 'system') { $marks[0] = $true }
+    }
+    return , @(for ($i = 0; $i -lt $Chat.Count; $i++) {
+            $m = $Chat[$i]
+            if (-not $marks[$i] -and -not ($m.ContainsKey('observation') -or $m.ContainsKey('digest') -or $m.ContainsKey('anchor'))) { $m; continue }
+            $wire = @{}
+            foreach ($k in $m.Keys) { if ($k -notin 'observation', 'digest', 'anchor') { $wire[$k] = $m[$k] } }
+            if ($marks[$i]) { Add-NimbusCacheMark $wire }
+            $wire
         })
 }
 
@@ -412,6 +490,10 @@ function Invoke-NimbusModelTurn {
     $failures = 0
     $tokens = 0
     $cached = 0
+    $prompt = 0
+    $completion = 0
+    $created = 0
+    $unmarked = $false
     $ttft = 0
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $quiet = [System.Diagnostics.Stopwatch]::StartNew()
@@ -424,7 +506,8 @@ function Invoke-NimbusModelTurn {
         param($finish)
         return @{
             content = $content.ToString(); reasoning = $reasoning.ToString(); toolCalls = @($calls.Values)
-            usage = @{ total_tokens = $tokens; cached_tokens = $cached }; finish = $finish; ttft = $ttft; lanes = [Math]::Max(1, $started)
+            usage = @{ total_tokens = $tokens; cached_tokens = $cached; prompt_tokens = $prompt; completion_tokens = $completion; cache_creation_input_tokens = $created }
+            finish = $finish; ttft = $ttft; elapsed = [int]$clock.ElapsedMilliseconds; lanes = [Math]::Max(1, $started)
         }
     }
 
@@ -440,7 +523,7 @@ function Invoke-NimbusModelTurn {
             foreach ($lane in @($lanes)) {
                 if ($winner -and -not [object]::ReferenceEquals($lane, $winner)) { continue }
                 $e = $null
-                while ($lanes.Contains($lane) -and $lane.Events.TryDequeue([ref]$e)) {
+                while ($lanes.Contains($lane) -and $lane.TryNext([ref]$e)) {
                     $quiet.Restart()
                     $type = $e[0]
                     if ($type -eq 'error') {
@@ -465,7 +548,7 @@ function Invoke-NimbusModelTurn {
                             $calls[$e[1]] = $call
                             if ($OnToolCall) { & $OnToolCall $call; $quiet.Restart() }
                         }
-                        'usage' { $tokens = [long]$e[1]; $cached = [long]$e[2] }
+                        'usage' { $tokens = [long]$e[1]; $cached = [long]$e[2]; $prompt = [long]$e[3]; $completion = [long]$e[4]; $created = [long]$e[5] }
                         'done' { return & $result $e[1] }
                     }
                 }
@@ -483,6 +566,13 @@ function Invoke-NimbusModelTurn {
                     continue
                 }
                 if ($lanes.Count -gt 0) { continue }
+                # 带缓存标记的请求被拒（代理或模型不支持）时，还原成普通格式重发一次，任务不中断
+                if ($status -eq 400 -and -not $unmarked -and (Remove-NimbusCacheMarks $Messages)) {
+                    $unmarked = $true
+                    $body = New-NimbusRequestBody $Config $Messages $Tools
+                    . $open
+                    continue
+                }
                 $retryable = $status -eq 0 -or $status -eq 408 -or $status -eq 429 -or $status -ge 500
                 if (-not $retryable -or $failures -ge 3) {
                     $hint = switch ($status) {
