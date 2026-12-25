@@ -142,8 +142,19 @@ function Get-NimbusHistory {
     try { Get-Content $file -Raw | ConvertFrom-Json | Where-Object { $_.task } } catch {}
 }
 
-function Save-NimbusHistory([string]$task, [string]$summary, [bool]$success) {
-    $entry = [pscustomobject]@{ time = (Get-Date -Format 'MM-dd HH:mm'); task = $task; summary = $summary; success = $success }
+function Save-NimbusHistory([string]$task, [string]$summary, [bool]$success, [string]$session = '') {
+    $entry = [pscustomobject]@{ time = (Get-Date -Format 'MM-dd HH:mm'); task = $task; summary = $summary; success = $success; session = $session }
     $items = @($entry) + @(Get-NimbusHistory) | Select-Object -First 40
     ConvertTo-Json -InputObject @($items) -Depth 4 | Set-Content -Path (Join-Path (Get-NimbusHome) 'history.json') -Encoding utf8
+}
+
+# 删除某个会话写入的最近任务记录；没有会话编号时什么都不删
+function Remove-NimbusHistorySession([string]$session) {
+    if (-not $session) { return 0 }
+    $all = @(Get-NimbusHistory)
+    $keep = @($all | Where-Object { "$($_.session)" -ne $session })
+    if ($keep.Count -ne $all.Count) {
+        ConvertTo-Json -InputObject @($keep) -Depth 4 | Set-Content -Path (Join-Path (Get-NimbusHome) 'history.json') -Encoding utf8
+    }
+    return $all.Count - $keep.Count
 }
