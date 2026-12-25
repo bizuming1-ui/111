@@ -284,8 +284,10 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             [void](Hide-NimbusIfCovering $p.X $p.Y)
             $count = if ($a.count) { [int]$a.count } else { 1 }
             $button = if ($a.button) { $a.button } else { 'left' }
+            $under = if (Get-Command Get-NimbusWindowAt -ErrorAction Ignore) { Get-NimbusWindowAt $p.X $p.Y }
             Invoke-NimbusWithModifiers $a.modifiers { Invoke-NimbusClick $p.X $p.Y $button $count $speed }
-            return 'Clicked'
+            $note = if ($under -and $button -eq 'left') { Get-NimbusFocusNote $under }
+            return "Clicked$note"
         }
         'hover' {
             $p = Resolve-NimbusPoint $a
@@ -296,17 +298,20 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             return 'Hovered'
         }
         'type_text' {
+            $note = ''
             if ($a.element -or $null -ne $a.x) {
                 $p = Resolve-NimbusPoint $a
                 [void](Hide-NimbusIfCovering $p.X $p.Y)
+                $under = if (Get-Command Get-NimbusWindowAt -ErrorAction Ignore) { Get-NimbusWindowAt $p.X $p.Y }
                 Invoke-NimbusClick $p.X $p.Y 'left' 1 $speed
                 Start-Sleep -Milliseconds $(switch ($speed) { 'turbo' { 40 } 'fast' { 90 } default { 150 } })
+                if ($under) { $note = Get-NimbusFocusNote $under -Repair }
             }
             else { Set-NimbusTargetFocus }
             if ($a.clear) { Send-NimbusKeys 'ctrl+a'; Send-NimbusKeys 'backspace' }
             Send-NimbusText "$($a.text)" $speed
             if ($a.press_enter) { Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 30 } else { 80 }); Send-NimbusKeys 'enter' }
-            return 'Typed'
+            return "Typed$note"
         }
         'press_keys' {
             Set-NimbusTargetFocus
@@ -348,9 +353,29 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         'wait' {
             $ms = [Math]::Max(100, [Math]::Min(10000, [int]$a.ms))
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            # 智能等待：画面变化过、之后连续静止 2.5 秒就提前结束；Omni 可否决（仍在加载）。画面从未变化则等满
+            $reference = $null
+            if ($config.smartWait -ne $false -and $ms -ge 3000) { try { $reference = Get-NimbusFrame } catch {} }
+            $changedAt = $null
+            $asked = 0
             while ($watch.ElapsedMilliseconds -lt $ms) {
                 if ($script:ShouldStop -and (& $script:ShouldStop)) { break }
                 Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min(100, $ms - $watch.ElapsedMilliseconds)))
+                if ($null -eq $reference) { continue }
+                try {
+                    $current = Get-NimbusFrame
+                    # 与上次变化时的帧比较（而不是上一帧），缓慢的流式输出也能累积出差异
+                    if ([Nimbus.Native]::DiffCount($reference, $current, 10) -gt 2) { $reference = $current; $changedAt = $watch.ElapsedMilliseconds }
+                }
+                catch { $reference = $null; continue }
+                if ($null -eq $changedAt -or $watch.ElapsedMilliseconds - $changedAt -lt 2500 -or $ms - $watch.ElapsedMilliseconds -lt 700) { continue }
+                $seen = $null
+                if ($asked -lt 2) {
+                    $asked++
+                    $seen = Get-NimbusOmniLook 'Is anything on screen still loading, generating or typing? Use outcome=pending if yes, succeeded if everything has finished.'
+                }
+                if ($seen -and ($seen.outcome -eq 'pending' -or $seen.state -in 'loading', 'animating')) { $changedAt = $watch.ElapsedMilliseconds; continue }
+                return "Wait finished early after $($watch.ElapsedMilliseconds) ms: the screen changed, then stayed still$(if ($seen) { ' (Omni checked)' })"
             }
             return 'Wait finished'
         }
