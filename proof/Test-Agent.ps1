@@ -42,7 +42,7 @@ function Get-NimbusUiTree {
 function Start-NimbusScreenshot { return $null }
 function Receive-NimbusScreenshot {
     $lines = "$script:lastTree" -split "`n"
-    return @{ Full = 'QUJD'; Thumb = (New-VirtualShot ($lines[0] -replace '^活动窗口: ', '') "$($lines[1])") }
+    return @{ Full = 'QUJD'; Thumb = (New-VirtualShot ($lines[0] -replace '^Active window: ', '') "$($lines[1])") }
 }
 function Get-NimbusScreenshot { return Receive-NimbusScreenshot }
 function Get-NimbusTargetWindow { @{ Handle = 1; ProcessId = 1; Title = 'virtual' } }
@@ -57,6 +57,7 @@ function Wait-NimbusUiSettled {
     for ($i = 0; $i -lt 150 -and -not $link.Latest; $i++) { Start-Sleep -Milliseconds 20 }
 }
 function Set-NimbusTargetFocus {}
+function Get-NimbusRealtimeFrame { [Convert]::ToBase64String([byte[]](0xFF, 0xD8, 0xFF, 0xD9)) }
 function Set-NimbusWindowState {
     # 等待确认时，Agent 会先调整窗口：在这里扮演用户点“允许/拒绝”
     if ($script:state.Pending) { $script:state.Reply = @{ id = $script:state.Pending; approved = $script:approve; text = '' } }
@@ -65,10 +66,10 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
     $script:acted.Add($name)
     Add-NimbusEvent $script:state 'sim_action' @{ name = $name; args = $a }
     switch ($name) {
-        'open_app' { return "已启动 $($a.target)" }
-        'type_text' { return '已输入' }
-        'click' { return '已点击' }
-        'wait_for' { return "已出现「$($a.text)」（120 ms）" }
+        'open_app' { return "Launched $($a.target)" }
+        'type_text' { return 'Typed' }
+        'click' { return 'Clicked' }
+        'wait_for' { return "'$($a.text)' appeared (120 ms)" }
         'run_powershell' { return "Count Name`n----- ----`n   31 .jpg`n   12 .pdf`n    5 .zip" }
         default { return 'ok' }
     }
@@ -88,7 +89,7 @@ $python = 'python3', 'python' | Where-Object { try { "$(& $_ --version 2>&1)" -m
 if (-not $python) { throw '端到端测试需要 Python 3' }
 $server = Start-Process $python -ArgumentList "`"$(Join-Path $PSScriptRoot 'mock_bailian.py')`"", "$port", "`"$log`"" -PassThru -NoNewWindow
 
-function Invoke-Scenario([string]$id, [bool]$approve = $true, [string]$branch = 'turns') {
+function Invoke-Scenario([string]$id, [bool]$approve = $true, [string]$branch = 'turns', [string]$effort = '', [string]$mode = '', [string]$approval = '') {
     $script:scenario = $scenarios | Where-Object id -eq $id
     $script:treeIndex = 0
     $script:approve = $approve
@@ -99,6 +100,9 @@ function Invoke-Scenario([string]$id, [bool]$approve = $true, [string]$branch = 
     $config.root = $root
     $config.baseUrl = "http://127.0.0.1:$port/v1"
     $config.apiKey = "sc.$id.$branch"
+    if ($effort) { $config.effort = $effort }
+    if ($mode) { $config.omniMode = $mode }
+    if ($approval) { $config.approval = $approval }
     $script:state.Running = $true
     Add-NimbusEvent $script:state 'user' @{ text = $script:scenario.task }
     Invoke-NimbusAgent -Task $script:scenario.task -State $script:state -Config $config
@@ -112,7 +116,7 @@ try {
     }
 
     $default = Get-NimbusConfig
-    Assert '默认模型与地址' ($default.model -ceq 'qwen3.8-flash' -and $default.baseUrl -match 'compatible-mode/v1$' -and $default.effort -eq 'low')
+    Assert '默认模型与地址' ($default.model -ceq 'qwen3.8-flash' -and $default.baseUrl -match 'compatible-mode/v1$' -and $default.effort -eq 'max' -and $default.omniMode -eq 'full')
 
     $traces = [ordered]@{}
     $poem = Invoke-Scenario 'poem'
@@ -125,7 +129,7 @@ try {
     Assert '系统提示逐字节稳定（可命中缓存）' ($poem.requests[0].messages[0].content -ceq $poem.requests[2].messages[0].content)
     $names = $poem.requests[0].tools.function.name
     $old = 'observe zoom click type_text press_keys scroll drag open_app list_windows focus_window run_powershell wait watch wait_for load_skill ask_user task_done' -split ' '
-    Assert '原有 17 个工具全部保留，含 hover 与 recall' ($names.Count -eq 19 -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names -and 'recall' -in $names)
+    Assert '原有工具全部保留，含 hover、recall 与 omni_execute' ($names.Count -eq 20 -and 'omni_execute' -in $names -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names -and 'recall' -in $names)
     Assert '首条消息带图片' ($poem.requests[0].messages[1].content[1].type -eq 'image_url')
 
     $calc = Invoke-Scenario 'calc'
@@ -142,24 +146,38 @@ try {
     Assert '本地直达不请求模型' ($instant.requests.Count -eq 0 -and $instant.acted -contains 'open_app')
     $traces.instant = @{ task = $script:scenario.task; approve = $instant.events }
 
-    $stuck = Invoke-Scenario 'stuck'
+    $stuck = Invoke-Scenario 'stuck' $true 'turns' 'low'
     $last = $stuck.requests[3]
-    Assert '原地打转触发 Guard 提示' ((ConvertTo-Json $last.messages[-1] -Depth 6) -match '【提示】')
+    Assert '原地打转触发 Guard 提示' ((ConvertTo-Json $last.messages[-1] -Depth 6) -match '\[Hint\]')
     Assert '卡住后思考强度升一档' ($last.reasoning_effort -eq 'medium' -and $stuck.requests[0].reasoning_effort -eq 'low')
 
     $chatty = Invoke-Scenario 'chatty'
     $traces.chatty = @{ task = $script:scenario.task; approve = $chatty.events }
-    Assert '只说不做时提醒一次，然后真正执行' ($chatty.acted -contains 'drag' -and $chatty.requests.Count -eq 3 -and ($chatty.events | Where-Object { $_.type -eq 'done' }).summary -ceq '已拖到回收区。')
+    Assert '只说不做时提醒一次，然后真正执行' ($chatty.acted -contains 'drag' -and $chatty.requests.Count -eq 3 -and ($chatty.events | Where-Object { $_.type -eq 'done' }).summary -ceq 'Dragged into the recycle area.')
 
     # ── 双模型：实时感知进入 Flash 的下一次观察 ──
     $script:perceive = $true
-    $dual = Invoke-Scenario 'poem'
+    $dual = Invoke-Scenario 'poem' $true 'turns' '' 'observe'
     $script:perceive = $false
     $traces.dual = @{ task = $script:scenario.task; approve = $dual.events }
     $texts = @($dual.requests | Where-Object { $_.messages } | ForEach-Object { ConvertTo-Json -InputObject $_.messages[-1] -Depth 8 })
-    Assert '双模型：Flash 的观察里带有 Omni 实时感知' (($texts -join '') -match '【实时感知】' -and ($dual.events | Where-Object { $_.type -eq 'perception' }))
+    Assert '双模型：Flash 的观察里带有 Omni 实时感知' (($texts -join '') -match '\[Omni live view\]' -and ($dual.events | Where-Object { $_.type -eq 'perception' }))
     Assert '双模型：动作序列与单模型完全一致' (($dual.acted -join ',') -ceq 'open_app,wait_for,type_text')
     Assert '任务结束后实时链路已释放' ($null -eq $script:state.Live.Realtime)
+
+    # ── full 模式：Omni 进入执行循环 ──
+    $full = Invoke-Scenario 'poem'
+    $traces.copilot = @{ task = $script:scenario.task; approve = $full.events }
+    $texts = (@($full.requests | Where-Object { $_.messages } | ForEach-Object { ConvertTo-Json -InputObject $_.messages[-1] -Depth 8 }) -join '')
+    Assert 'Omni 验证门：Flash 的下一步带动作后的新鲜结论' ($texts -match '\[Omni live verification\] screen=ready; last action=succeeded' -and @($full.events | Where-Object { $_.type -eq 'omni' }).Count -ge 1)
+    Assert '验证门不改变动作序列' (($full.acted -join ',') -ceq 'open_app,wait_for,type_text')
+    $delegate = Invoke-Scenario 'delegate'
+    $traces.delegate = @{ task = $script:scenario.task; approve = $delegate.events }
+    Assert 'omni_execute：Omni 的动作经同一执行管线' (($delegate.acted -join ',') -ceq 'click,type_text')
+    $result = @($delegate.requests | Where-Object { $_.messages } | Select-Object -Skip 1 -First 1).messages | Where-Object role -eq 'tool'
+    Assert '委托结果回到 Flash' ("$($result[0].content)" -match 'Omni executed 2 action' -and "$($result[0].content)" -match 'success')
+    $strict = Invoke-Scenario 'delegate' $false 'turns' '' '' 'strict'
+    Assert '确认策略对委托同样生效（拒绝后零动作）' ($strict.acted.Count -eq 0 -and ($strict.events | Where-Object { $_.type -eq 'confirm' }))
 
     # ── 记忆指针与缓存断点（真实主循环发出的请求）──
     $script:scenario = $scenarios | Where-Object id -eq 'poem'
@@ -168,7 +186,7 @@ try {
     $config = Get-NimbusConfig
     $config.root = $root; $config.baseUrl = "http://127.0.0.1:$port/v1"; $config.apiKey = 'sc.poem.turns'; $config.explicitCache = 'force'
     Invoke-NimbusAgent -Task $script:scenario.task -State $script:state -Config $config
-    $requests = @(Get-Content $log -Encoding utf8 | ForEach-Object { ($_ | ConvertFrom-Json).body })
+    $requests = @(Get-Content $log -Encoding utf8 | ForEach-Object { ($_ | ConvertFrom-Json).body } | Where-Object { $_ })
     $plain = { param($m) (ConvertTo-Json -InputObject $m -Depth 12 -Compress) -replace ',"cache_control":\{"type":"ephemeral"\}', '' }
     $textOf = { param($m) if ($m.content -is [string]) { $m.content } else { $m.content[0].text } }
     $stable = $true
@@ -185,18 +203,18 @@ try {
     Assert "断点数不超过接口上限 4（实际 $($marks -join '/')）" ($marks[0] -ge 1 -and ($marks | Measure-Object -Maximum).Maximum -le 4)
     $images = @($requests | ForEach-Object { @($_.messages | ForEach-Object { if ($_.content -isnot [string]) { $_.content | Where-Object type -eq 'image_url' } }).Count })
     Assert "每次请求只带最新一张截图（$($images -join '/')）" (($images | Where-Object { $_ -ne 1 }).Count -eq 0)
-    Assert '旧观察变成带指针的记忆摘要' ((& $textOf $requests[2].messages[1]) -match '【记忆 #M1】' -and (& $textOf $requests[2].messages[1]) -notmatch '【当前观察】')
+    Assert '旧观察变成带指针的记忆摘要' ((& $textOf $requests[2].messages[1]) -match '\[Memory #M1\]' -and (& $textOf $requests[2].messages[1]) -notmatch '\[Current observation\]')
     $memory = $script:state.Memory
-    Assert 'recall 按编号与关键字取回' ((Find-NimbusMemory $memory 3 '') -match '秋风起处' -and (Find-NimbusMemory $memory $null '文本编辑器') -match '#M2')
+    Assert 'recall 按编号与关键字取回' ((Find-NimbusMemory $memory 3 '') -match '秋风起处' -and (Find-NimbusMemory $memory $null 'Text editor') -match '#M2')
     $journal = Get-Content -LiteralPath $memory.file -Raw
     Assert '观察日志已落盘且不含截图' ($journal -match '"kind":"observation"' -and $journal -match '"kind":"record"' -and $journal -notmatch 'base64|QUJD')
     Assert '日志中的 Key 打码' ((Protect-NimbusText 'key=sk-abcdefgh12345') -ceq 'key=sk-***')
     $restored = [System.Collections.ArrayList]::new()
-    Assert '重启后“继续”可找回文字记录' ((Restore-NimbusRecords (Split-Path $memory.file) $restored 'none') -gt 0 -and $restored[0].content -match '记事本')
+    Assert '重启后“继续”可找回文字记录' ((Restore-NimbusRecords (Split-Path $memory.file) $restored 'none') -gt 0 -and $restored[0].content -match 'Notepad')
     $tree1 = "活动窗口: `"计算器`" [calc]`n[1] Text `"显示为 0`" @(500,300)`n[2] Button `"开始`" @(1,1)"
     $tree2 = "活动窗口: `"计算器`" [calc]`n[1] Text `"显示为 47,508`" @(500,300)`n[2] Button `"另存为`" @(1,1)"
     $digest = Get-NimbusDigest $tree2 $tree1 2
-    Assert '摘要保留数值与界面变化' ($digest -match '47,508' -and $digest -match '新增: .*另存为' -and $digest -match '消失: .*开始' -and $digest.Length -lt 1000)
+    Assert '摘要保留数值与界面变化' ($digest -match '47,508' -and $digest -match 'Added: .*另存为' -and $digest -match 'Removed: .*开始' -and $digest.Length -lt 1000)
 
     $phrases = '复制', '请帮我刷新', '关闭当前窗口', '打开下载文件夹', '打开 baidu.com', '打开回收站'
     Assert '本地直达新增常用说法' (@($phrases | Where-Object { -not (Resolve-NimbusInstant $_) }).Count -eq 0)
@@ -215,9 +233,9 @@ try {
     $output = Invoke-NimbusShell $held 30
     Assert "后台子进程不阻塞命令返回（$($timer.ElapsedMilliseconds) ms）" ($output -ceq 'hi' -and $timer.ElapsedMilliseconds -lt 6000)
     $output = Invoke-NimbusShell '$s = ''x'' * 1000; foreach ($i in 1..20000) { $s }'
-    Assert '海量输出只保留前 8000 字' ($output.Length -lt 8100 -and $output.EndsWith('…(输出已截断)'))
+    Assert '海量输出只保留前 8000 字' ($output.Length -lt 8100 -and $output.EndsWith('…(output truncated)'))
     $output = Invoke-NimbusShell 'Write-Error boom; exit 3'
-    Assert '错误以纯文本返回（不是 CLIXML）' ($output -match '退出码 3' -and $output -match 'boom' -and $output -notmatch 'CLIXML')
+    Assert '错误以纯文本返回（不是 CLIXML）' ($output -match 'exit code 3' -and $output -match 'boom' -and $output -notmatch 'CLIXML')
 
     # ── 配置迁移与安全 ──
     $file = Join-Path $env:NIMBUS_HOME 'config.json'
@@ -245,7 +263,7 @@ try {
     Assert '相同画面沿用状态编号' ($id -eq 1 -and (Get-NimbusStateId $seen ([byte[]]@(1, 2, 3))) -eq 1)
     $script:ElementMap = @{ 1 = @{ X = 500; Y = 500; W = 40; H = 40; Role = 'Button'; Name = 'b' } }
     Assert '4K 屏吸附距离随分辨率放大' ((Find-NimbusSnapElement 537 500).Name -ceq 'b' -and -not (Find-NimbusSnapElement 560 500))
-    Assert '拖拽标签支持元素编号' ((Get-NimbusActionLabel 'drag' ([pscustomobject]@{ from_element = 1; to_x = 9; to_y = 8; modifiers = @('ctrl') })) -ceq 'ctrl+拖动 「b」 → (9, 8)')
+    Assert '拖拽标签支持元素编号' ((Get-NimbusActionLabel 'drag' ([pscustomobject]@{ from_element = 1; to_x = 9; to_y = 8; modifiers = @('ctrl') })) -ceq "ctrl+Drag 'b' → (9, 8)")
     foreach ($cmd in 'vssadmin delete shadows', 'net user x /add', 'Start-Process pwsh -Verb RunAs') {
         Assert "危险命令在自动模式下仍需确认: $cmd" ([bool](Get-NimbusRisk 'run_powershell' ([pscustomobject]@{ command = $cmd }) 'auto'))
     }
