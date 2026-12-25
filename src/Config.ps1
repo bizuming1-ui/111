@@ -30,7 +30,7 @@ function Get-NimbusConfig {
         apiKey = ''; baseUrl = $script:NimbusDefaultEndpoint; model = $script:NimbusDefaultModel; workspaceId = ''; provider = 'bailian'
         effort = 'low'; approval = 'smart'; speed = 'fast'; hud = 'mini'; vision = $true; maxSteps = 60
         agent = 'general'; eager = $true; disabledSkills = @()
-        race = 1; hedgeMs = 800; instant = $true
+        race = 1; hedgeMs = 800; instant = $true; journal = $true; explicitCache = $true
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -100,6 +100,8 @@ function Save-NimbusConfig($incoming) {
     foreach ($name in $allowed.Keys) { if ($incoming.$name -in $allowed[$name]) { $saved[$name] = $incoming.$name } }
     if ($null -ne $incoming.eager) { $saved.eager = [bool]$incoming.eager }
     if ($null -ne $incoming.instant) { $saved.instant = [bool]$incoming.instant }
+    if ($null -ne $incoming.journal) { $saved.journal = [bool]$incoming.journal }
+    if ($null -ne $incoming.explicitCache) { $saved.explicitCache = [bool]$incoming.explicitCache }
     if ($null -ne $incoming.race -and [int]$incoming.race -in 1, 2, 3, 4) { $saved.race = [int]$incoming.race }
     if ($null -ne $incoming.hedgeMs -and [int]$incoming.hedgeMs -in 0, 300, 800, 2000) { $saved.hedgeMs = [int]$incoming.hedgeMs }
     if ($incoming.agent -and "$($incoming.agent)" -cmatch '^[a-z0-9-]{1,64}$') { $saved.agent = "$($incoming.agent)" }
