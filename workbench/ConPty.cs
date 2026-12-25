@@ -45,7 +45,9 @@ namespace Nimbus.Workbench
                 // Null std handles keep the child from inheriting redirected handles of this host.
                 si.StartupInfo.dwFlags = 0x100;
                 si.lpAttributeList = attributes;
-                var command = new StringBuilder("\"" + shell + "\" -NoLogo");
+                // The terminal is English-only: set the UI culture for this session without touching the user's system locale.
+                const string english = "[cultureinfo]::DefaultThreadCurrentUICulture = 'en-US'; [cultureinfo]::CurrentUICulture = 'en-US'; $env:DOTNET_CLI_UI_LANGUAGE = 'en'; $env:VSLANG = '1033'";
+                var command = new StringBuilder("\"" + shell + "\" -NoLogo -NoExit -Command \"" + english + "\"");
                 string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 if (!CreateProcessW(null, command, IntPtr.Zero, IntPtr.Zero, false, 0x00080000, IntPtr.Zero, home, ref si, out var pi))
                     throw new Win32Exception();
