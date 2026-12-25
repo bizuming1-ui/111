@@ -39,7 +39,7 @@
 
         $launcher = Join-Path $source 'Start-Nimbus.ps1'
         if (-not (Test-Path $launcher)) { throw '仓库中缺少 Start-Nimbus.ps1，请确认所有文件已上传到仓库根目录' }
-        foreach ($required in 'src/Native.ps1', 'src/Desktop.ps1', 'src/Tools.ps1', 'src/Skills.ps1', 'src/Model.ps1', 'src/Live.ps1', 'src/Agent.ps1', 'src/Guard.psm1', 'src/Config.ps1', 'src/Server.ps1', 'ui/index.html', 'ui/app.css', 'ui/app.js') {
+        foreach ($required in 'src/Native.ps1', 'src/Desktop.ps1', 'src/Tools.ps1', 'src/Skills.ps1', 'src/Model.ps1', 'src/Realtime.ps1', 'src/Live.ps1', 'src/Agent.ps1', 'src/Guard.psm1', 'src/Config.ps1', 'src/Server.ps1', 'ui/index.html', 'ui/app.css', 'ui/app.js') {
             if (-not (Test-Path (Join-Path $source $required))) { throw "仓库中缺少 $required" }
         }
         # 替换旧版本之前先体检：上传时贴错文件、漏传模块都在这里拦下
