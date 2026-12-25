@@ -38,7 +38,10 @@ function New-NimbusState {
 # 工作运行空间常驻复用：脚本只加载一次，HTTP 连接跨任务保持，任务启动几乎零延迟
 function Get-NimbusWorkerRunspace([string]$Root) {
     # 上一个任务的管线可能还在收尾，等它结束；卡住则换新的运行空间
-    if ($script:WorkerHandle -and -not $script:WorkerHandle.AsyncWaitHandle.WaitOne(3000)) {
+    # 还在预热时耐心等它完成：丢弃半热的运行空间等于回到冷启动
+    $patience = if ($script:WorkerIsWarmup) { 30000 } else { 3000 }
+    $script:WorkerIsWarmup = $false
+    if ($script:WorkerHandle -and -not $script:WorkerHandle.AsyncWaitHandle.WaitOne($patience)) {
         # Dispose 会阻塞到管线结束，这里只发停止信号后弃用
         try { [void]$script:Worker.BeginStop($null, $null) } catch {}
         $script:Worker = $null
@@ -75,7 +78,7 @@ function Start-NimbusWarmup([string]$Root, [hashtable]$State) {
             try {
                 Initialize-NimbusDesktop
                 $config = Get-NimbusConfig
-                if ($config.apiKey) { [Nimbus.ChatLane]::Warm("$(Get-NimbusModelBase $config)/models", $config.apiKey) }
+                if ($config.apiKey) { Start-NimbusRouteWarm $config }
                 # Omni 链路启动即连接（不发画面）
                 if ($config.apiKey) { [void](Get-NimbusOmniLink $State $config '') }
             }
@@ -91,6 +94,7 @@ function Start-NimbusWarmup([string]$Root, [hashtable]$State) {
         }.ToString()).AddArgument($Root).AddArgument($script:WorkerLoader.ToString()).AddArgument($State)
     $script:Worker = $worker
     $script:WorkerHandle = $worker.BeginInvoke()
+    $script:WorkerIsWarmup = $true
 }
 
 function Start-NimbusTask([string]$task, [hashtable]$State, [hashtable]$Config, [string]$Root) {
@@ -209,7 +213,7 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
     }
     $settings = [ordered]@{}
     # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait') { $settings[$name] = $Config[$name] }
+    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait', 'fastSettle') { $settings[$name] = $Config[$name] }
     $status = if ($State.Pending) { 'waiting' } elseif ($State.Running) { 'running' } else { 'idle' }
     return [ordered]@{
         app = 'Nimbus'; format = 1; generatedAt = (Get-Date -Format 'o'); session = "$($State.Session)"
@@ -306,6 +310,8 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             $c.keyCount = (Get-NimbusApiKeys $c).Count
             $c.Remove('apiKey')
             $c.Remove('extraKeys')
+            $c.routeCount = @($c.routes).Count
+            $c.Remove('routes')
             Send-NimbusJson $context $c
         }
         'POST /api/config' {
@@ -415,12 +421,12 @@ function Start-NimbusServer {
                     try { Send-NimbusJson $context @{ error = "$($_.Exception.Message)" } 500 } catch {}
                 }
             }
-            # 空闲时每 4 分钟保活一次模型连接，下一个任务不必重新握手
-            if (-not $state.Running -and ([DateTime]::UtcNow - $warmed).TotalSeconds -gt 240) {
+            # 空闲时每 55 秒保活一次全部模型路由（GET /models，不产生 Token），下一个任务不必重新握手
+            if (-not $state.Running -and ([DateTime]::UtcNow - $warmed).TotalSeconds -gt 55) {
                 $warmed = [DateTime]::UtcNow
                 try {
                     $config = Get-NimbusConfig
-                    if ($config.apiKey) { [Nimbus.ChatLane]::Warm("$(Get-NimbusModelBase $config)/models", "$($config.apiKey)") }
+                    if ($config.apiKey) { Start-NimbusRouteWarm $config }
                 }
                 catch {}
             }
