@@ -122,6 +122,15 @@ function Get-NimbusToolSchema {
     )
 }
 
+function Get-NimbusSubAgentToolSchema {
+    return @(
+        New-NimbusTool 'delegate' 'Run 2-4 independent text-only subtasks (drafting, translating, summarizing, analyzing text you provide) on parallel sub-agents and get all results at once. They cannot see the screen or act. Do not use it for a single short answer.' @{
+            tasks = @{ type = 'array'; items = @{ type = 'string' }; description = '1-4 self-contained subtasks' }
+            context = @{ type = 'string'; description = 'Text all subtasks need, e.g. copied source material' }
+        } @('tasks')
+    )
+}
+
 # 仅在 Omni 视频流可用时提供给 Flash（单模型模式下工具列表与从前一致）
 function Get-NimbusOmniToolSchema {
     $str = @{ type = 'string' }
@@ -139,7 +148,7 @@ $script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|era
 
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
-    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill', 'watch', 'recall'
+    $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill', 'watch', 'recall', 'delegate'
     if ($name -in $passive) { return $null }
 
     if ($name -eq 'run_powershell') {
@@ -167,6 +176,7 @@ function Get-NimbusActionLabel([string]$name, $a) {
     switch ($name) {
         'omni_execute' { $g = "$($a.goal)"; if ($g.Length -gt 80) { $g = $g.Substring(0, 80) + '…' }; return "Omni: $g" }
         'observe' { return 'Observe screen' }
+        'delegate' { return "Run $(@($a.tasks).Count) sub-agent(s) in parallel" }
         'zoom' { return "Zoom ($($a.x1), $($a.y1)) - ($($a.x2), $($a.y2))" }
         'click' {
             $verb = if ($a.button -eq 'right') { 'Right-click' } elseif ($a.count -ge 2) { 'Double-click' } else { 'Click' }
@@ -261,6 +271,28 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     return $text.Trim()
 }
 
+# PATH 里的浏览器可能是损坏的副本（如“并行配置不正确”）：启动失败时改用注册表与默认安装目录里的那一份
+function Find-NimbusAppPaths([string]$target) {
+    $exe = switch -Regex ($target) { '^chrome(\.exe)?$' { 'chrome.exe' } '^(msedge|edge)(\.exe)?$' { 'msedge.exe' } default { $null } }
+    if (-not $exe) { return @() }
+    $relative = if ($exe -eq 'chrome.exe') { 'Google\Chrome\Application\chrome.exe' } else { 'Microsoft\Edge\Application\msedge.exe' }
+    $found = @(foreach ($hive in 'HKCU:', 'HKLM:') { (Get-ItemProperty -Path "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$exe" -ErrorAction Ignore).'(default)' })
+    foreach ($base in $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) { if ($base) { $found += Join-Path $base $relative } }
+    return @($found | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+}
+
+function Start-NimbusApp([string]$target, [string]$arguments) {
+    $start = { param($path) if ($arguments) { Start-Process -FilePath $path -ArgumentList $arguments -ErrorAction Stop } else { Start-Process -FilePath $path -ErrorAction Stop } }
+    try { & $start $target }
+    catch {
+        $failure = $_
+        foreach ($path in (Find-NimbusAppPaths $target)) {
+            try { & $start $path; return } catch {}
+        }
+        throw $failure
+    }
+}
+
 function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
     $speed = $config.speed
     switch ($name) {
@@ -341,8 +373,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         }
         'open_app' {
             $before = Get-NimbusForegroundHandle
-            if ($a.arguments) { Start-Process -FilePath $a.target -ArgumentList $a.arguments }
-            else { Start-Process -FilePath $a.target }
+            Start-NimbusApp "$($a.target)" "$($a.arguments)"
             Wait-NimbusForegroundChange $before
             $script:TargetHandle = 0
             return "Launched $($a.target)"
