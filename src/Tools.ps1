@@ -146,6 +146,20 @@ function Get-NimbusOmniToolSchema {
 
 $script:DestructivePattern = '(?i)((?<![-\w])(Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Remove-Partition|Initialize-Disk|Remove-LocalUser|Set-MpPreference|vssadmin|wbadmin|sdelete|fsutil|wmic|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|Remove-[A-Za-z]+|Stop-Service|Disable-[A-Za-z]+|bcdedit|schtasks|DownloadString|EncodedCommand)(?![-\w])|reg(\.exe)?\s+(delete|add)|net1?(\.exe)?\s+(user|localgroup|stop)|-Verb\s+RunAs|(\.|::)Delete\()'
 
+# 模型常把组合键拆成两项（["ctrl","l"]），逐项按下会变成“单按 Ctrl，再打字母 l”。
+# 单独的修饰键并到下一项；win 只在后面是单个字母时合并，保留“按 Win 打开开始菜单再按键”的用法
+function Join-NimbusKeyCombos($keys) {
+    $list = @($keys | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $held = ''
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $key = $list[$i]
+        $modifier = $key -match '^(ctrl|control|shift|alt)$' -or ($key -eq 'win' -and $i + 1 -lt $list.Count -and $list[$i + 1] -match '^[a-z]$')
+        if ($modifier -and $i + 1 -lt $list.Count) { $held += "$key+"; continue }
+        "$held$key"
+        $held = ''
+    }
+}
+
 # 返回需要确认的原因；$null 表示可直接执行
 function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$windowProcess = '') {
     $passive = 'observe', 'zoom', 'wait', 'task_done', 'ask_user', 'list_windows', 'wait_for', 'load_skill', 'watch', 'recall', 'delegate'
@@ -156,7 +170,7 @@ function Get-NimbusRisk([string]$name, $arguments, [string]$approval, [string]$w
         if ($approval -ne 'auto') { return 'Run PowerShell command' }
         return $null
     }
-    if ($name -eq 'press_keys' -and (@($arguments.keys) -join ' ') -match '(?i)shift\s*\+\s*del') { return 'Permanent delete' }
+    if ($name -eq 'press_keys' -and (@(Join-NimbusKeyCombos $arguments.keys) -join ' ') -match '(?i)shift\s*\+\s*del') { return 'Permanent delete' }
     if ($approval -eq 'strict') { return 'Strict mode: every action needs approval' }
     if ($approval -eq 'auto') { return $null }
 
@@ -234,7 +248,7 @@ function Resolve-NimbusPoint($a) {
 }
 
 function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
-    $wrapped = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; `$ProgressPreference='SilentlyContinue'; $command"
+    $wrapped = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; `$ProgressPreference='SilentlyContinue'; if (`$PSStyle) { `$PSStyle.OutputRendering='PlainText' }; $command"
     $info = [System.Diagnostics.ProcessStartInfo]::new()
     $info.FileName = (Get-Process -Id $PID).Path
     # -OutputFormat Text：否则 -EncodedCommand 的错误流是一大段 CLIXML
@@ -264,9 +278,21 @@ function Invoke-NimbusShell([string]$command, [int]$timeoutSeconds = 90) {
     }
     # 命令启动的后台进程可能一直握着输出管道：进程退出后最多再等 0.5 秒
     [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($out.Done, $err.Done), 500)
-    $text = $out.ToString()
-    if ($process.ExitCode -ne 0) { $text += "`n[exit code $($process.ExitCode)] $($err.ToString())" }
-    if ($text.Length -gt 8000 -or $out.Truncated) { $text = $text.Substring(0, [Math]::Min(8000, $text.Length)) + "`n…(output truncated)" }
+    return Format-NimbusShellOutput $out.ToString() $err.ToString() $process.ExitCode $out.Truncated
+}
+
+# 失败时先给退出码和错误流预留位置，再截断 stdout：错误信息永远可见
+function Format-NimbusShellOutput([string]$stdout, [string]$stderr, [int]$exitCode, [bool]$truncated = $false, [int]$limit = 8000) {
+    $tail = ''
+    if ($exitCode -ne 0) {
+        $detail = $stderr.Trim()
+        if ($detail.Length -gt 3000) { $detail = $detail.Substring(0, 3000) + '…' }
+        $tail = "`n[exit code $exitCode] $detail"
+    }
+    $room = $limit - $tail.Length
+    $text = $stdout
+    if ($text.Length -gt $room -or $truncated) { $text = $text.Substring(0, [Math]::Min($room, $text.Length)) + "`n…(output truncated)" }
+    $text += $tail
     if (-not $text.Trim()) { $text = '(command succeeded, no output)' }
     return $text.Trim()
 }
@@ -331,7 +357,11 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
         }
         'type_text' {
             $note = ''
-            if ($a.element -or $null -ne $a.x) {
+            $hasX = $null -ne $a.x
+            $hasY = $null -ne $a.y
+            # 只给了一个坐标时不能退回“打到当前焦点”，否则文字会进错地方
+            if (-not $a.element -and $hasX -ne $hasY) { throw 'type_text needs both x and y (or an element number); only one coordinate was given' }
+            if ($a.element -or ($hasX -and $hasY)) {
                 $p = Resolve-NimbusPoint $a
                 [void](Hide-NimbusIfCovering $p.X $p.Y)
                 $under = if (Get-Command Get-NimbusWindowAt -ErrorAction Ignore) { Get-NimbusWindowAt $p.X $p.Y }
@@ -341,14 +371,14 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
             }
             else { Set-NimbusTargetFocus }
             if ($a.clear) { Send-NimbusKeys 'ctrl+a'; Send-NimbusKeys 'backspace' }
-            Send-NimbusText "$($a.text)" $speed
+            $note += "$(Send-NimbusText "$($a.text)" $speed)"
             if ($a.press_enter) { Start-Sleep -Milliseconds $(if ($speed -eq 'turbo') { 30 } else { 80 }); Send-NimbusKeys 'enter' }
             return "Typed$note"
         }
         'press_keys' {
             Set-NimbusTargetFocus
             $gap = switch ($speed) { 'turbo' { 50 } 'fast' { 90 } default { 140 } }
-            foreach ($combo in @($a.keys)) {
+            foreach ($combo in @(Join-NimbusKeyCombos $a.keys)) {
                 $hold = [int]$a.hold_ms
                 # 长按 Esc 会被当成用户按停止键
                 if ($hold -gt 0 -and $combo -match '(?i)\besc(ape)?\b') { $hold = 0 }
@@ -396,7 +426,7 @@ function Invoke-NimbusTool([string]$name, $a, [hashtable]$config) {
                 try {
                     $current = Get-NimbusFrame
                     # 与上次变化时的帧比较（而不是上一帧），缓慢的流式输出也能累积出差异
-                    if ([Nimbus.Native]::DiffCount($reference, $current, 10) -gt 2) { $reference = $current; $changedAt = $watch.ElapsedMilliseconds }
+                    if ([Nimbus.Native]::DiffCount($reference, $current, 10) -gt 0) { $reference = $current; $changedAt = $watch.ElapsedMilliseconds }
                 }
                 catch { $reference = $null; continue }
                 if ($null -eq $changedAt -or $watch.ElapsedMilliseconds - $changedAt -lt 2500 -or $ms - $watch.ElapsedMilliseconds -lt 700) { continue }
@@ -478,7 +508,7 @@ function Watch-NimbusScreen([int]$seconds) {
         Start-Sleep -Milliseconds 250
         $current = Get-NimbusFrame
         $samples++
-        if ([Nimbus.Native]::DiffCount($previous, $current, 24) -gt 6) { $moving++; $changed = $true }
+        if ([Nimbus.Native]::DiffCount($previous, $current, 24) -gt 2) { $moving++; $changed = $true }
         $previous = $current
         if ($changed -and $shotClock.ElapsedMilliseconds -ge 1000) {
             $frames.Add((Get-NimbusScreenshot 1600).Full)
