@@ -344,10 +344,11 @@ impl Desk {
         let screen = win::screen();
         let now = vision::grab()?;
         let at = Point { x: p.x - screen.x, y: p.y - screen.y };
-        let old = vision::gray(seen);
-        let new = vision::gray(&now);
         let taken = Instant::now();
-        match patch::check(&old, &new, at, 260 * (screen.h / 1080).max(1)) {
+        let radius = 260 * (screen.h / 1080).max(1);
+        // 分辨率中途变了就是“内容换了”
+        let verdict = if (seen.w, seen.h) == (now.w, now.h) { patch::check_bgra((now.w, now.h), &seen.bgra, &now.bgra, at, radius) } else { Verdict::Changed };
+        match verdict {
             Verdict::Same => {
                 self.fresh = Some((taken, now));
                 Ok((p, String::new()))
@@ -359,8 +360,8 @@ impl Desk {
             Verdict::Changed => {
                 // 目标区域本身一直在动（视频、游戏）时，再截一张也一样，照原样点
                 ms(120);
-                let later = vision::gray(&vision::grab()?);
-                if patch::check(&new, &later, at, 0) != Verdict::Same {
+                let later = vision::grab()?;
+                if (later.w, later.h) != (now.w, now.h) || patch::check_bgra((now.w, now.h), &now.bgra, &later.bgra, at, 0) != Verdict::Same {
                     return Ok((p, " (area is animating)".into()));
                 }
                 Err("Not clicked: the screen around the target changed since your screenshot. Use the new observation".into())
@@ -479,8 +480,7 @@ impl Desk {
         let (p, before) = self.press_check.take()?;
         let screen = win::screen();
         let at = Point { x: p.x - screen.x, y: p.y - screen.y };
-        let old = vision::gray(&before);
-        let responded = |now: &Frame| patch::reacted(&old, &vision::gray(now), at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01;
+        let responded = |now: &Frame| (now.w, now.h) != (before.w, before.h) || patch::reacted_bgra((now.w, now.h), &before.bgra, &now.bgra, at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01;
         // 本步截图里已经看到反应就不用再抓；没看到时照旧抓最新画面确认（慢程序可能刚刚才响应）
         if self.seen.as_ref().is_some_and(|f| f.w == before.w && f.h == before.h && responded(f)) || responded(&vision::grab().ok()?) {
             return None;
