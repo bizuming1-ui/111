@@ -137,6 +137,7 @@ function New-NimbusLogCache([string]$session) {
         timeline = [System.Collections.Generic.List[object]]::new(); steps = [System.Collections.Generic.List[object]]::new()
         prompt = 0L; cached = 0L; completion = 0L; tools = 0; failed = 0; errors = 0; tasks = 0
         tpsSum = 0.0; tpsCount = 0; ttftSum = 0.0; ttftCount = 0; first = 0L; last = 0L
+        previousEnd = 0L; taskStart = 0L; gapSum = 0L; gapCount = 0; gapMax = 0L
     }
 }
 
@@ -166,12 +167,20 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
         }
         # 相邻的思考 / 回复增量合并成一条：日志可读，体积也小得多
         if ($delta) {
-            if (-not $cache.pending) { $cache.pending = [ordered]@{ seq = $e.seq; at = $e.at; type = $type; chunks = 0; text = '' } }
+            if (-not $cache.pending) {
+                # gapMs：距上一条记录结束的间隔；taskMs：距本任务开始
+                $cache.pending = [ordered]@{ seq = $e.seq; at = $e.at; type = $type; gapMs = $(if ($cache.previousEnd) { [long]$e.at - $cache.previousEnd } else { 0L }); taskMs = [long]$e.at - $cache.taskStart; durationMs = 0L; chunks = 0; text = '' }
+            }
             $cache.pending.chunks++
+            $cache.pending.durationMs = [long]$e.at - [long]$cache.pending.at
+            $cache.previousEnd = [long]$e.at
             [void]$cache.text.Append("$($e.text)")
             continue
         }
-        $item = [ordered]@{ seq = $e.seq; at = $e.at; type = $type }
+        if ($type -eq 'user') { $cache.taskStart = [long]$e.at; $cache.previousEnd = 0L }
+        elseif (-not $cache.taskStart) { $cache.taskStart = [long]$e.at }
+        $item = [ordered]@{ seq = $e.seq; at = $e.at; type = $type; gapMs = $(if ($cache.previousEnd) { [long]$e.at - $cache.previousEnd } else { 0L }); taskMs = [long]$e.at - $cache.taskStart }
+        $cache.previousEnd = [long]$e.at
         foreach ($key in $e.Keys) {
             if ($key -eq 'seq' -or $key -eq 'at' -or $key -eq 'type' -or $key -eq 'image') { continue }
             $value = $e[$key]
@@ -185,6 +194,12 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
                 $cache.prompt += [long]$e.prompt; $cache.cached += [long]$e.cached; $cache.completion += [long]$e.completion
                 if ($null -ne $e.tps) { $cache.tpsSum += $e.tps; $cache.tpsCount++ }
                 if ($null -ne $e.ttft) { $cache.ttftSum += $e.ttft; $cache.ttftCount++ }
+            }
+            'timing' {
+                if ([int]$e.step -gt 1) {
+                    $cache.gapSum += [long]$e.stepGapMs; $cache.gapCount++
+                    $cache.gapMax = [Math]::Max($cache.gapMax, [long]$e.stepGapMs)
+                }
             }
             'tool' { $cache.tools++ }
             'tool_result' { if (-not $e.ok) { $cache.failed++ } }
@@ -210,6 +225,8 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
         avgTps = $(if ($cache.tpsCount) { [Math]::Round($cache.tpsSum / $cache.tpsCount, 1) })
         avgTtftMs = $(if ($cache.ttftCount) { [int]($cache.ttftSum / $cache.ttftCount) })
         durationMs = $cache.last - $cache.first
+        avgStepGapMs = $(if ($cache.gapCount) { [int]($cache.gapSum / $cache.gapCount) })
+        maxStepGapMs = $(if ($cache.gapCount) { [long]$cache.gapMax })
     }
     $settings = [ordered]@{}
     # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
