@@ -30,7 +30,7 @@ pub fn gray(f: &Frame) -> Gray {
 
 /// 主屏原始像素（不带任何标记，供复核用）。
 pub fn grab() -> R<Frame> {
-    win::capture(win::screen())
+    crate::capture::screen()
 }
 
 fn marked(mut f: Frame) -> Frame {
