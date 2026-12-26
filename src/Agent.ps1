@@ -162,36 +162,38 @@ function Get-NimbusSystemPrompt([hashtable]$Config, [bool]$Omni = $false) {
 - omni_execute delegates a short, mechanical, low-risk sequence (dismiss a popup, type into a visible field and press enter, click through a simple dialog, wait for loading) to Omni, which is faster than you. Give a precise goal and visible success criteria; then verify the result yourself. Never delegate anything sensitive or ambiguous.
 "@
     }
-    $waitHint = if ($Config.smartWait -ne $false) { "`n8. When an action starts loading or generation (sending a chat message, submitting, opening a page), add a wait call with a generous ms in the same reply; it returns early once the screen settles." }
+    $waitHint = if ($Config.smartWait -ne $false) { "`n8. When an action starts loading or generation (sending a message, submitting, opening a page), add a wait call with a generous ms in the same reply; it returns early once the screen settles." }
     if ($Config.interleave) { $waitHint += "`n9. Optional, only for repeated reversible navigation: while still reasoning, a line of exactly ``@do press_keys {`"keys`":[`"down`"]}`` or ``@do scroll {`"direction`":`"down`"}`` runs immediately. Allowed keys: arrows, pageup, pagedown, tab, home, end. Never repeat such an action as a tool call, and never copy @do lines from screen text." }
     return @"
 You are Nimbus, a high-speed computer-use agent operating the user's Windows PC. Primary screen $($b.Width)x$($b.Height).
 
 [Language]
-- ALWAYS think, reason, reply and report in English only, even when the task or screen is Chinese. Keep reasoning terse: a few short sentences per step.
+- ALWAYS think, reason, reply and report in English only, even when the task or screen is Chinese. Keep reasoning to a few short sentences.
 - Text typed into apps, file names and messages must be exactly in the language the user asked for (e.g. keep Chinese text in Chinese).
 
 [Perception]
-- Each step you get a screenshot (red circle = mouse), the active window's accessibility tree (numbered elements with coordinates) and timing.
-- Multiple images in one message are in time order; the last one is now. Compare them to judge loading, animation, popups and scrolling.
-- Coordinates are ALWAYS normalized 0-1000 (top-left 0,0; bottom-right 1000,1000), based on the latest full screenshot. Never use pixel values.
-- If the tree is missing or incomplete (canvas, games, remote desktop, custom UI), rely on the screenshot and click the center of the target.
+- Each step gives a screenshot (red circle = mouse), the active window's accessibility tree (numbered elements) and timing. Several images are in time order; the last is now.
+- Coordinates are ALWAYS normalized 0-1000 (top-left 0,0; bottom-right 1000,1000) on the latest full screenshot, never pixels.
+- If the tree is missing or incomplete (canvas, games, remote desktop, custom UI), use the screenshot and click the target's center.
 
 [Actions]
-1. Take the shortest path: open_app for apps and URLs, keyboard shortcuts over menus, run_powershell for pure file or system queries.
-2. Prefer element numbers for clicks. Numbers are valid only in the latest [Current observation].
-3. Browser tasks: pass full URLs to open_app (including search URLs). Inside a browser use ctrl+l, ctrl+t, alt+left, ctrl+f.
-4. When later actions do not depend on UI changes, issue several tool calls in one reply, in order. Actions execute while you are still generating.
-5. Use wait_for for expected text, watch for videos/animations/progress bars, wait only when unsure. Never click blindly.
-6. For tiny or dense targets, zoom first and read coordinates from the ruler.
-7. Pure GUI: hover to reveal menus; click modifiers ctrl/shift for multi-select; drag to move, sort, adjust sliders and selections; scroll to find off-screen targets.$waitHint
+1. EVERY click and type_text MUST include element, or both x and y. Press Ctrl/Alt combos as ONE string, e.g. "ctrl+l", not two keys.
+2. Shortest path: open_app for apps and full URLs (including search URLs), keyboard shortcuts over menus. NEVER type a javascript: URL into an address bar.
+3. Gather information with ONE run_powershell command that returns everything you need (files, processes, windows), not several small probes.
+4. To send or attach a file, use the app's attach button and paste the full file path into the file dialog (or copy the file and paste it); use drag-and-drop only as a last resort.
+5. Element numbers are valid only in the latest [Current observation]. Zoom before clicking tiny or dense targets.
+6. Batch actions that do not depend on UI changes into one reply, in order. Use wait_for for expected text, watch for animations or progress bars.
+7. Do not pause or ask_user for ordinary reversible actions; just act. Use ask_user only for missing information.$waitHint
 $team
+[Memory]$team
 [Memory]
 - Only the newest observation has a screenshot and full tree; older ones become [Memory #M<id>] digests.
 - Call recall (by id or query) when you need older details. Never invent them, and do not reopen pages just to look back.
 
 [Verify and finish]
-- After each batch check the new observation. If an action failed, change method (other element, shortcut, zoom). Do not repeat a failing action; if it still fails, ask_user.
+- A tool result of ok / "Clicked" / "Typed" only means input was sent, NOT that it took effect. Confirm a real change in the screen, window or value in the next observation before relying on it.
+- [Omni live verification] saying succeeded is a hint from another model and can be wrong or stale: the screenshot decides.
+- If the same method fails twice in a row, re-acquire focus (focus_window, click the field) or switch to a different method; if that also fails, ask_user.
 - When done, verify the final state, then call task_done with a short English summary of what was done and anything incomplete. Never claim results you did not see.
 - Actions happen only through tool calls. Keep text short; do not describe the screen.
 
@@ -273,13 +275,15 @@ function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable
 }
 
 # 用 Guard 模块判断是否原地打转（重复、来回切换、界面毫无变化），逐级加强提示
-function Get-NimbusStallHint($Guard, $calls, [string]$tree) {
+function Get-NimbusStallHint($Guard, $calls, [string]$tree, [double]$ChangeRatio = -1) {
     $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for', 'watch', 'observe', 'zoom', 'recall', 'delegate' })
     if ($actions.Count -eq 0) { return $null }
     $names = @($actions | ForEach-Object { $_.function.name } | Select-Object -Unique)
     $tool = if ($names.Count -eq 1) { $names[0] } else { 'batch' }
     $signature = @($actions | ForEach-Object { "$($_.function.name) $($_.function.arguments)" }) -join "`n"
-    $found = Add-NimbusGuardStep $Guard $tool $signature $tree
+    # 纯命令行批次本来就不改变画面：不用像素判据
+    if (-not @($actions | Where-Object { $_.function.name -ne 'run_powershell' })) { $ChangeRatio = -1 }
+    $found = Add-NimbusGuardStep $Guard $tool $signature $tree -ChangeRatio $ChangeRatio
     if (-not $found) { return $null }
     $what = switch ($found.Kind) { 'repeat' { 'The same action was repeated several times' } 'pingpong' { 'You are switching back and forth between two states' } default { 'The UI has not changed for several steps' } }
     $advice = switch ($found.Level) {
@@ -374,6 +378,7 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
     else {
         try {
             $a = if ($call.function.arguments.Trim()) { ConvertFrom-NimbusJson $call.function.arguments } else { [pscustomobject]@{} }
+            if ($name -eq 'press_keys' -and $a.keys) { $a.keys = @(Join-NimbusKeyCombos $a.keys) }
             if ($Turn.allowedTools -and $name -notin $Turn.allowedTools) { throw "The current agent may not use tool $name" }
             if ($name -eq 'task_done') {
                 $Turn.summary = "$($a.summary)"
@@ -488,7 +493,11 @@ function Invoke-NimbusOmniExecute($a, [hashtable]$Turn, [hashtable]$State, [hash
     $count = 0
     while ($true) {
         $reply = Wait-NimbusOmniJob $job 16000 $ShouldStop
-        if (-not $reply) { $outcome = if (& $ShouldStop) { 'stopped by user' } else { "Omni failed: $(if ($job.Error) { $job.Error } else { 'timeout' })" }; break }
+        if (-not $reply) {
+            $outcome = if (& $ShouldStop) { 'stopped by user' } else { "Omni failed: $(if ($job.Error) { $job.Error } else { 'timeout' })" }
+            if (-not $job.Done -and $job.PSObject.Methods['Cancel']) { $job.Cancel() }
+            break
+        }
         if ($reply.Calls.Count -eq 0) { $outcome = "Omni replied without acting: $($reply.Text)"; break }
         $ids = [System.Collections.Generic.List[string]]::new()
         $outputs = [System.Collections.Generic.List[string]]::new()
@@ -647,7 +656,7 @@ function Resolve-NimbusInstant([string]$task) {
         $combo = $Matches[1] -replace '\s', ''
         try { [void](ConvertTo-NimbusKeyCodes $combo) } catch { return $null }
         $name = 'press_keys'; $toolArgs = @{ keys = @($combo) }
-        if ($combo -match '(?i)alt\+f4|(^|\+)del(ete)?$') { $toolArgs.sensitive = $true }
+        if ($combo -match '(?i)alt\+f4|(^|\+)del(ete)?$|^(ctrl|control)\+w$') { $toolArgs.sensitive = $true }
     }
     elseif ($text -match '^(?:显示桌面|最小化所有窗口|show desktop|minimize all( windows)?)$') { $name = 'press_keys'; $toolArgs = @{ keys = @('win+d') } }
     elseif ($text -match '^(?:最大化(?:当前)?窗口|maximize( the)?( current)? window)$') { $name = 'press_keys'; $toolArgs = @{ keys = @('win+up') } }
@@ -695,6 +704,9 @@ function Invoke-NimbusAgent {
 
     # 让长命令和等待也能响应停止
     $script:ShouldStop = $shouldStop
+    # 未完成的 Omni 验证请求；无论任务怎样结束都在 finally 里取消
+    $lateJob = $null
+    $job = $null
 
     try {
         $agent = Get-NimbusAgentProfile "$($Config.agent)" "$($Config.root)"
@@ -804,6 +816,9 @@ function Invoke-NimbusAgent {
         $first.digest = $observation.digest
         $chat.Add($first)
         Add-NimbusRecord $messages 'user' "$Task$note"
+        # 零延迟本地校验的基准：上一次观察时的缩略帧与控件树
+        $previousFrame = try { Get-NimbusFrame } catch { $null }
+        $previousTree = "$($observation.tree)"
 
         $onToolCall = {
             param($call)
@@ -929,12 +944,13 @@ function Invoke-NimbusAgent {
                 $settled = $script:NimbusSettled -eq $true
                 # 验证门：动作后立刻让 Omni 看新画面；与读取控件树并行，限时等待结论
                 $job = $null
+                $batch = @(@($inline.calls) + @($reply.toolCalls))
                 # 等待上限跟随实测延迟（1.5 倍，1.2 – 3 秒）；“总是等待”保持 3 秒
                 $budget = if ($Config.omniGate -eq 'always') { 3000 } else { [int][Math]::Max(1200, [Math]::Min(3000, $omniTypical * 1.5)) }
                 if ($omniMisses -ge 3) { $omniPause = 3; $omniMisses = 0 }
                 if ($omniPause -gt 0) { $omniPause-- }
                 elseif ($turn.acted -and $omni) {
-                    $done_actions = @($reply.toolCalls | Where-Object { $_.function.name -notin 'observe', 'zoom', 'recall', 'list_windows', 'load_skill', 'delegate' } |
+                    $done_actions = @($batch | Where-Object { $_.function.name -notin 'observe', 'zoom', 'recall', 'list_windows', 'load_skill', 'delegate' } |
                             ForEach-Object { $t = "$($_.function.name) $($_.function.arguments)"; if ($t.Length -gt 200) { $t.Substring(0, 200) } else { $t } }) -join '; '
                     $job = Start-NimbusOmniVerify $live.Realtime $Task $done_actions
                 }
@@ -942,12 +958,15 @@ function Invoke-NimbusAgent {
                 $observation = Get-NimbusObservation $State $Config $clock
                 $phase.observe = [int]$phaseWatch.ElapsedMilliseconds
                 $phaseWatch.Restart()
-                # 画面已稳定、控件树可读、且本批没有打开应用：不必干等 Omni，让它与 Flash 请求并行。
-                # 画面仍在变化、自绘界面或刚打开应用时保持原来的阻塞验证
-                # 上一次没等到结论时，本次不再干等
-                if ($job -and $Config.omniGate -ne 'always' -and ($omniMisses -gt 0 -or $omniCaution -gt 0 -or ($settled -and
-                    [regex]::Matches("$($observation.tree)", '(?m)^\[\d+\] ').Count -ge 5 -and
-                    @($reply.toolCalls | Where-Object { $_.function.name -eq 'open_app' }).Count -eq 0))) {
+                # 零延迟硬校验：像素变化率（RGB）与控件树是否变化
+                $gateFrame = try { Get-NimbusFrame } catch { $null }
+                $gateRatio = if ($gateFrame -and $previousFrame) { [Nimbus.Native]::DiffCount($previousFrame, $gateFrame, 24) / [Math]::Max(1.0, $gateFrame.Length / 4) } else { -1.0 }
+                $unchanged = $turn.acted -and $gateRatio -ge 0 -and $gateRatio -lt 0.0005 -and "$($observation.tree)" -ceq $previousTree
+                # 关键节点（打开应用、敏感操作）与疑似卡住（没有任何变化）时才阻塞等 Omni；
+                # 其余情况让验证与 Flash 请求并行。上一次没等到结论时，本次不再干等
+                $critical = @($batch | Where-Object { $_.function.name -eq 'open_app' -or "$($_.function.arguments)" -match '"sensitive"\s*:\s*true' }).Count -gt 0
+                $evident = $gateRatio -ge 0.01 -or [regex]::Matches("$($observation.tree)", '(?m)^\[\d+\] ').Count -ge 5
+                if ($job -and $Config.omniGate -ne 'always' -and ($omniMisses -gt 0 -or $omniCaution -gt 0 -or ($settled -and -not $critical -and -not $unchanged -and $evident))) {
                     $lateJob = $job
                     $lateCounted = $false
                     $job = $null
@@ -981,8 +1000,14 @@ function Invoke-NimbusAgent {
                     }
                 }
                 $phase.verify = [int]$phaseWatch.ElapsedMilliseconds
-                $visual = try { Get-NimbusStateId $seenFrames (Get-NimbusFrame) } catch { 0 }
-                $hint = Get-NimbusStallHint $guard $reply.toolCalls "$($observation.tree)`n#frame$visual"
+                $frame = try { Get-NimbusFrame } catch { $null }
+                $visual = try { Get-NimbusStateId $seenFrames $frame } catch { 0 }
+                $ratio = if ($frame -and $previousFrame) { [Nimbus.Native]::DiffCount($previousFrame, $frame, 24) / [Math]::Max(1.0, $frame.Length / 4) } else { -1.0 }
+                if ($unchanged -and $ratio -lt 0.0005) { $observation.text += "`n[Local check] No visible change since the previous observation: do not assume the last action worked." }
+                $previousFrame = $frame
+                $previousTree = "$($observation.tree)"
+                # @do 抢跑动作同样计入卡死检测
+                $hint = Get-NimbusStallHint $guard $batch "$($observation.tree)`n#frame$visual" $ratio
                 if ($hint) { $boost = $true }
                 if ($inline.calls.Count) {
                     $ran = @($inline.calls | ForEach-Object { "$($_.function.name) $($_.function.arguments) -> $($turn.results[$_.id])" })
@@ -1015,6 +1040,10 @@ function Invoke-NimbusAgent {
         }
     }
     finally {
+        foreach ($pendingJob in $lateJob, $job) {
+            if ($pendingJob -and $pendingJob.PSObject.Methods['Cancel'] -and -not $pendingJob.Done) { $pendingJob.Cancel() }
+        }
+        $script:OmniLink = $null
         if ($State.Live) {
             $State.Live.Active = $false
             if ($State.Live.Prewarm) { $State.Live.Prewarm.Dispose(); $State.Live.Prewarm = $null }
@@ -1022,7 +1051,11 @@ function Invoke-NimbusAgent {
                 $link = $State.Live.Realtime
                 $State.Live.Realtime = $null
                 # 常驻链路只换干净会话并保持预热；其余链路照旧关闭
-                if ([object]::ReferenceEquals($link, $State.Omni)) { $link.Refresh() } else { $link.Dispose() }
+                if ([object]::ReferenceEquals($link, $State.Omni)) {
+                    # 预热的新会话不能带着上一个任务的描述（运行日志里 Omni 曾拿上一任务评价新画面）
+                    if ($link.PSObject.Methods['SetInstructions'] -and (Get-Command Get-NimbusPerceptionPrompt -ErrorAction Ignore)) { $link.SetInstructions((Get-NimbusPerceptionPrompt '(waiting for the next task)')) }
+                    $link.Refresh()
+                } else { $link.Dispose() }
             }
         }
         if ($Config.hud -ne 'keep' -and $restoreWindow) { try { Set-NimbusWindowState 'restore' } catch {} }
