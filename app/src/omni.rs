@@ -1,8 +1,9 @@
 //! qwen3.8-omni-flash-realtime：副驾（视频流 + 验证门 + 委托执行）、语音转写、实时模型单独运行。
 use crate::config::Config;
-use crate::model::{Ev, Route};
+use crate::model::Route;
 use crate::net::{self, Socket};
 use crate::win::R;
+use nimbus_core::sse::Ev;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, Sender, channel};
