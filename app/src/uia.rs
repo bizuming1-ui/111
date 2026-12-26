@@ -74,10 +74,14 @@ impl Ui {
         let screen = win::screen();
         let mut tree = Tree { window: window.handle, ..Default::default() };
         let mut lines = vec![format!("Active window: \"{}\" [{}]", window.title, win::process_name(window.pid))];
-        let collected = self.collect(window.handle).map(|(found, truncated)| {
-            // 无障碍接口读不到可操作控件时（老式程序、组件缺失），直接枚举 Win32 子控件
-            if found.iter().any(|n| is_action(&n.el.role)) { (found, truncated) } else { (win32_controls(window.handle), false) }
-        });
+        // 无障碍接口读不到可操作控件或直接报错时（老式程序、组件缺失），枚举 Win32 子控件
+        let collected = match self.collect(window.handle) {
+            Ok((found, truncated)) if found.iter().any(|n| is_action(&n.el.role)) => Ok((found, truncated)),
+            other => {
+                let fallback = win32_controls(window.handle);
+                if fallback.is_empty() { other } else { Ok((fallback, false)) }
+            }
+        };
         match collected {
             Ok((found, truncated)) => {
                 let elements: Vec<Element> = found.iter().map(|n| n.el.clone()).collect();
