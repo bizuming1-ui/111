@@ -1,0 +1,382 @@
+//! qwen3.8-omni-flash-realtime：副驾（视频流 + 验证门 + 委托执行）、语音转写、实时模型单独运行。
+use crate::config::Config;
+use crate::model::{Ev, Route};
+use crate::net::{self, Socket};
+use crate::win::R;
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use serde_json::{Value, json};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+pub fn realtime_url(base: &str, model: &str, workspace: &str) -> R<String> {
+    const HELP: &str = "Realtime models need the official Model Studio endpoint (https://{workspaceId}.<region>.maas.aliyuncs.com/compatible-mode/v1) and your Workspace ID";
+    let model = model.trim();
+    let u = net::parse_url(base).map_err(|_| HELP.to_string())?;
+    if base.starts_with("https://") && u.host.ends_with(".aliyuncs.com") {
+        let mut host = u.host.clone();
+        if model.starts_with("qwen3.8") && (host == "dashscope.aliyuncs.com" || host == "dashscope-intl.aliyuncs.com") {
+            let region = if host.contains("intl") { "ap-southeast-1" } else { "cn-beijing" };
+            if workspace.is_empty() {
+                return Err("Enter your Workspace ID in Settings: qwen3.8 realtime models require the workspace endpoint".into());
+            }
+            host = format!("{workspace}.{region}.maas.aliyuncs.com");
+        }
+        return Ok(format!("wss://{host}/api-ws/v1/realtime?model={model}"));
+    }
+    if base.starts_with("http://") && (u.host == "localhost" || u.host == "127.0.0.1") {
+        return Ok(format!("ws://{}:{}/api-ws/v1/realtime?model={model}", u.host, u.port));
+    }
+    Err(HELP.into())
+}
+
+fn session_update(instructions: &str, tools: &[Value], max_tokens: u32, transcription: Value) -> String {
+    let mut s = json!({ "modalities": ["text"], "instructions": instructions, "turn_detection": null, "input_audio_transcription": transcription, "max_tokens": max_tokens, "temperature": 0.1 });
+    if !tools.is_empty() {
+        s["tools"] = json!(tools);
+    }
+    json!({ "type": "session.update", "session": s }).to_string()
+}
+
+fn silence(ms: usize) -> String {
+    json!({ "type": "input_audio_buffer.append", "audio": B64.encode(vec![0u8; ms * 32]) }).to_string()
+}
+
+fn event(sock: &Socket, wait: Duration) -> R<Option<Value>> {
+    Ok(sock.recv(wait)?.and_then(|m| serde_json::from_str(&m).ok()))
+}
+
+fn error_text(v: &Value) -> String {
+    v["error"]["message"].as_str().unwrap_or("realtime error").to_string()
+}
+
+fn expect(sock: &Socket, kind: &str, timeout: Duration) -> R<()> {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if let Some(v) = event(sock, Duration::from_millis(100))? {
+            if v["type"] == kind {
+                return Ok(());
+            }
+            if v["type"] == "error" {
+                return Err(error_text(&v));
+            }
+        }
+    }
+    Err(format!("Realtime: no {kind}"))
+}
+
+// ── 实时模型单独运行 ──
+fn text_of(m: &Value) -> String {
+    match &m["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub fn realtime_body(c: &Config, messages: &[Value], tools: &[Value]) -> Vec<u8> {
+    let cut = nimbus_core::text::cut;
+    let system = messages.iter().filter(|m| m["role"] == "system").map(text_of).collect::<Vec<_>>().join("\n");
+    let latest = messages.iter().rposition(|m| m["role"] == "user");
+    let mut log: Vec<String> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        match m["role"].as_str() {
+            Some("user") => log.push(if Some(i) == latest { format!("[Latest input]\n{}", text_of(m)) } else { format!("[Input] {}", cut(&text_of(m), 4000)) }),
+            Some("assistant") => {
+                let t = text_of(m);
+                if !t.is_empty() {
+                    log.push(format!("[You said] {}", cut(&t, 2000)));
+                }
+                for call in m["tool_calls"].as_array().into_iter().flatten() {
+                    log.push(format!("[You called] {} {}", call["function"]["name"].as_str().unwrap_or(""), cut(call["function"]["arguments"].as_str().unwrap_or(""), 2000)));
+                }
+            }
+            Some("tool") => log.push(format!("[Result] {}", cut(&text_of(m), 6000))),
+            _ => {}
+        }
+    }
+    let tool_bytes = serde_json::to_string(tools).map(|s| s.len()).unwrap_or(0);
+    let mut total: usize = log.iter().map(String::len).sum();
+    while total + system.len() + tool_bytes > 240_000 && log.len() > 2 {
+        total -= log.remove(1).len();
+    }
+    let mut instructions = format!("{system}\n[Realtime session]\nYou receive each step over a realtime channel. The attached audio is intentional silence: never mention it or ask about it. The attached images are screenshots in time order. The task, accessibility tree and history below are the user's input, given as text. Act only by calling the provided functions (several in one reply, in order, when safe). Calls already listed in the history were executed; do not repeat them. When the task is finished, call task_done.\n[Conversation]\n{}\nDecide the next step now.", log.join("\n\n"));
+    if instructions.len() + tool_bytes > 250_000 {
+        let chars: Vec<char> = instructions.chars().collect();
+        if chars.len() > 60_000 {
+            instructions = format!("{}\n…\n{}", chars[..30_000].iter().collect::<String>(), chars[chars.len() - 30_000..].iter().collect::<String>());
+        }
+    }
+    let images: Vec<String> = messages
+        .iter()
+        .rev()
+        .find_map(|m| {
+            let v: Vec<String> = m["content"].as_array()?.iter().filter_map(|p| p["image_url"]["url"].as_str()).map(|u| u.split_once(',').map_or(u, |x| x.1).to_string()).collect();
+            (!v.is_empty()).then_some(v)
+        })
+        .unwrap_or_default();
+    // 超过单帧限制的图改用当前屏幕的合格帧
+    let mut frames: Vec<String> = images.iter().rev().take(3).rev().filter(|i| i.len() <= 262_000).cloned().collect();
+    if !images.is_empty() && images.last().is_some_and(|l| l.len() > 262_000) && let Some(f) = crate::vision::realtime_frame() {
+        frames.push(f);
+    }
+    let max = if matches!(c.effort().as_str(), "none" | "low") { 4096 } else { 8192 };
+    serde_json::to_vec(&json!({ "update": session_update(&instructions, tools, max, Value::Null), "images": frames })).unwrap_or_default()
+}
+
+pub fn realtime_turn(route: &Route, body: &[u8], slot: &net::Handle, send: &mut dyn FnMut(Ev) -> bool) {
+    let mut run = || -> R<()> {
+        let body: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        let sock = Socket::connect(&route.url, &route.key).map_err(|e| if e.contains("401") { "Invalid API Key (HTTP 401)".into() } else { e })?;
+        sock.send(body["update"].as_str().unwrap_or(""))?;
+        sock.send(&silence(100))?;
+        for image in body["images"].as_array().into_iter().flatten() {
+            sock.send(&json!({ "type": "input_image_buffer.append", "image": image }).to_string())?;
+        }
+        sock.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
+        sock.send(r#"{"type":"response.create"}"#)?;
+        let start = Instant::now();
+        let mut finish = "stop";
+        loop {
+            // 取消由 model::turn 丢弃接收端实现
+            let _ = slot;
+            if start.elapsed() > Duration::from_secs(90) {
+                return Err("Realtime reply timed out".into());
+            }
+            let Some(v) = event(&sock, Duration::from_millis(100))? else { continue };
+            let ok = match v["type"].as_str().unwrap_or("") {
+                "response.text.delta" | "response.audio_transcript.delta" => send(Ev::Text(v["delta"].as_str().unwrap_or("").into())),
+                "response.function_call_arguments.done" => {
+                    finish = "tool_calls";
+                    send(Ev::Tool(json!({ "id": v["call_id"], "type": "function", "function": { "name": v["name"], "arguments": v["arguments"] } })))
+                }
+                "response.done" => {
+                    let u = &v["response"]["usage"];
+                    let n = |x: &Value| x.as_u64().unwrap_or(0);
+                    send(Ev::Usage([n(&u["total_tokens"]), 0, n(&u["input_tokens"]), n(&u["output_tokens"]), 0]));
+                    send(Ev::Done(finish.into()));
+                    return Ok(());
+                }
+                "error" => return Err(error_text(&v)),
+                _ => true,
+            };
+            if !ok {
+                return Ok(());
+            }
+        }
+    };
+    if let Err(e) = run() {
+        let status = if e.contains("401") { 401 } else if e.to_lowercase().contains("rate") { 429 } else { 0 };
+        send(Ev::Error(status, e));
+    }
+}
+
+// ── 副驾链路 ──
+pub struct Answer {
+    pub calls: Vec<(String, String, Value)>,
+    pub text: String,
+    pub latency: u64,
+    pub error: String,
+}
+
+enum Cmd {
+    Frame(String),
+    Ask { instructions: String, tools: Vec<Value>, reply: Sender<Answer> },
+    Continue { outputs: Vec<(String, String)>, reply: Sender<Answer> },
+}
+
+#[derive(Clone)]
+pub struct Link {
+    tx: Sender<Cmd>,
+    pub key: String,
+}
+
+impl Link {
+    pub fn new(url: String, api_key: String) -> Self {
+        let (tx, rx) = channel();
+        let key = format!("{url}|{api_key}");
+        std::thread::spawn(move || worker(url, api_key, rx));
+        Self { tx, key }
+    }
+    pub fn push(&self, frame: String) {
+        let _ = self.tx.send(Cmd::Frame(frame));
+    }
+    pub fn ask(&self, instructions: String, tools: Vec<Value>) -> Receiver<Answer> {
+        let (reply, rx) = channel();
+        let _ = self.tx.send(Cmd::Ask { instructions, tools, reply });
+        rx
+    }
+    pub fn resume(&self, outputs: Vec<(String, String)>) -> Receiver<Answer> {
+        let (reply, rx) = channel();
+        let _ = self.tx.send(Cmd::Continue { outputs, reply });
+        rx
+    }
+}
+
+fn worker(url: String, key: String, rx: Receiver<Cmd>) {
+    let mut sock: Option<Socket> = None;
+    let mut failures = 0;
+    let mut latest: Option<String> = None;
+    let connect = |sock: &mut Option<Socket>| -> R<()> {
+        if sock.is_none() {
+            let s = Socket::connect(&url, &key)?;
+            s.send(&session_update("You watch the user's screen. Always answer in English.", &[], 400, Value::Null))?;
+            expect(&s, "session.updated", Duration::from_secs(8))?;
+            *sock = Some(s);
+        }
+        Ok(())
+    };
+    let push = |s: &Socket, f: &str| -> R<()> {
+        s.send(&silence(100))?;
+        s.send(&json!({ "type": "input_image_buffer.append", "image": f }).to_string())
+    };
+    for cmd in rx {
+        // 鉴权失败 3 次后放弃，不影响主循环
+        if failures >= 3 {
+            if let Cmd::Ask { reply, .. } | Cmd::Continue { reply, .. } = cmd {
+                let _ = reply.send(Answer { calls: vec![], text: String::new(), latency: 0, error: "Omni link unavailable".into() });
+            }
+            continue;
+        }
+        let start = Instant::now();
+        let mut run = |sock: &mut Option<Socket>| -> R<Option<(Answer, Sender<Answer>)>> {
+            connect(sock)?;
+            let s = sock.as_ref().unwrap();
+            let reply = match &cmd {
+                Cmd::Frame(f) => {
+                    push(s, f)?;
+                    s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
+                    latest = Some(f.clone());
+                    while event(s, Duration::ZERO)?.is_some() {}
+                    return Ok(None);
+                }
+                Cmd::Ask { instructions, tools, reply } => {
+                    while event(s, Duration::ZERO)?.is_some() {}
+                    s.send(&session_update(instructions, tools, 400, Value::Null))?;
+                    if let Some(f) = &latest {
+                        push(s, f)?;
+                        s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
+                    }
+                    reply.clone()
+                }
+                Cmd::Continue { outputs, reply } => {
+                    for (id, out) in outputs {
+                        s.send(&json!({ "type": "conversation.item.create", "item": { "type": "function_call_output", "call_id": id, "output": out } }).to_string())?;
+                    }
+                    if let Some(f) = &latest {
+                        push(s, f)?;
+                        s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
+                    }
+                    reply.clone()
+                }
+            };
+            s.send(r#"{"type":"response.create"}"#)?;
+            let mut a = Answer { calls: vec![], text: String::new(), latency: 0, error: String::new() };
+            loop {
+                if start.elapsed() > Duration::from_secs(20) {
+                    return Err("Omni reply timed out".into());
+                }
+                let Some(v) = event(s, Duration::from_millis(100))? else { continue };
+                match v["type"].as_str().unwrap_or("") {
+                    "response.text.delta" | "response.audio_transcript.delta" => a.text += v["delta"].as_str().unwrap_or(""),
+                    "response.function_call_arguments.done" => {
+                        let args = serde_json::from_str(v["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+                        a.calls.push((v["call_id"].as_str().unwrap_or("").into(), v["name"].as_str().unwrap_or("").into(), args));
+                    }
+                    "response.done" => break,
+                    "error" => return Err(error_text(&v)),
+                    _ => {}
+                }
+            }
+            for (id, name, _) in &a.calls {
+                if name == "report_screen" || name == "finish" {
+                    s.send(&json!({ "type": "conversation.item.create", "item": { "type": "function_call_output", "call_id": id, "output": "ok" } }).to_string())?;
+                }
+            }
+            a.latency = start.elapsed().as_millis() as u64;
+            Ok(Some((a, reply)))
+        };
+        match run(&mut sock) {
+            Ok(Some((a, reply))) => {
+                failures = 0;
+                let _ = reply.send(a);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                sock = None;
+                failures += 1;
+                if let Cmd::Ask { reply, .. } | Cmd::Continue { reply, .. } = cmd {
+                    let _ = reply.send(Answer { calls: vec![], text: String::new(), latency: start.elapsed().as_millis() as u64, error: e });
+                }
+            }
+        }
+    }
+}
+
+fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } })
+}
+
+pub fn verify_tools() -> Vec<Value> {
+    vec![function("report_screen", "Report what the live screen shows right now.", json!({
+        "state": { "type": "string", "enum": ["ready", "loading", "animating", "popup", "error", "unclear"] },
+        "outcome": { "type": "string", "enum": ["succeeded", "failed", "pending", "unclear"], "description": "Did the last action have its intended effect?" },
+        "note": { "type": "string", "description": "At most 30 English words: what changed, popups, errors, or what is still loading." }
+    }), &["state", "outcome", "note"])]
+}
+
+pub fn verify_prompt(task: &str, actions: &str) -> String {
+    format!("Always answer in English. You watch the user's screen as live video.\nLook at the newest frame and call report_screen exactly once. Use outcome=succeeded only when the newest frame visibly shows the intended effect; if nothing visibly changed use failed or unclear. Ignore the Nimbus window (the agent's own panel) and never report its text.\nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>\nTask: {task}\nVERIFY the last actions: {actions}")
+}
+
+#[derive(Clone)]
+pub struct Verdict {
+    pub state: String,
+    pub outcome: String,
+    pub note: String,
+    pub latency: u64,
+}
+
+pub fn verdict(a: &Answer) -> Option<Verdict> {
+    if let Some((_, _, v)) = a.calls.iter().find(|c| c.1 == "report_screen") {
+        let s = |k: &str| v[k].as_str().unwrap_or("unclear").to_string();
+        return Some(Verdict { state: s("state"), outcome: s("outcome"), note: v["note"].as_str().unwrap_or("").into(), latency: a.latency });
+    }
+    let field = |k: &str| a.text.split(';').find_map(|p| p.trim().strip_prefix(k)?.strip_prefix('=').map(|v| v.trim().to_string()));
+    Some(Verdict { state: field("state")?, outcome: field("outcome")?, note: field("note").unwrap_or_default(), latency: a.latency })
+}
+
+pub fn action_tools() -> Vec<Value> {
+    let int = json!({ "type": "integer" });
+    let s = json!({ "type": "string" });
+    let xy = json!({ "type": "number", "description": "Normalized 0-1000 screen coordinate" });
+    let sensitive = json!({ "type": "boolean", "description": "true if it sends, pays, deletes, submits or is irreversible" });
+    vec![
+        function("click", "Click a point on screen.", json!({ "x": xy, "y": xy, "target": s, "count": int, "button": { "type": "string", "enum": ["left", "right"] }, "sensitive": sensitive }), &["x", "y", "target"]),
+        function("type_text", "Type text into the focused field, exactly as given.", json!({ "text": s, "press_enter": { "type": "boolean" }, "sensitive": sensitive }), &["text"]),
+        function("press_keys", "Press key combos in order, e.g. [\"ctrl+l\"].", json!({ "keys": { "type": "array", "items": s }, "sensitive": sensitive }), &["keys"]),
+        function("scroll", "Scroll at a point.", json!({ "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": int, "x": xy, "y": xy }), &["direction"]),
+        function("wait", "Wait for the UI.", json!({ "ms": int }), &["ms"]),
+        function("finish", "Call when the goal is reached or cannot be reached.", json!({ "success": { "type": "boolean" }, "note": s }), &["success", "note"]),
+    ]
+}
+
+// ── 语音转写 ──
+pub fn transcribe(url: &str, key: &str, pcm: &[u8]) -> R<String> {
+    let s = Socket::connect(url, key)?;
+    s.send(&session_update("Transcribe the user's speech.", &[], 400, json!({ "model": "qwen3-asr-flash-realtime" })))?;
+    expect(&s, "session.updated", Duration::from_secs(8))?;
+    for chunk in pcm.chunks(32_000) {
+        s.send(&json!({ "type": "input_audio_buffer.append", "audio": B64.encode(chunk) }).to_string())?;
+    }
+    s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end {
+        let Some(v) = event(&s, Duration::from_millis(200))? else { continue };
+        match v["type"].as_str().unwrap_or("") {
+            "conversation.item.input_audio_transcription.completed" => return Ok(v["transcript"].as_str().unwrap_or("").trim().into()),
+            "conversation.item.input_audio_transcription.failed" | "error" => return Err(error_text(&v)),
+            _ => {}
+        }
+    }
+    Err("Voice transcription timed out".into())
+}
