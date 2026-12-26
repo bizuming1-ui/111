@@ -34,6 +34,8 @@ function Get-NimbusConfig {
         perception = $true; realtimeModel = 'qwen3.8-omni-flash-realtime'; hires = $true
         omniMode = 'full'; profile = 2
         omniGate = 'auto'; smartWait = $true
+        # engine: auto | bailian | local；prewarm: auto(仅 local) | on | off
+        engine = 'auto'; prewarm = 'auto'; unified = $true; interleave = $false
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -91,7 +93,7 @@ function ConvertFrom-NimbusRouteLine([string]$line) {
     if ($parts[0] -notmatch '^(https://|http://(localhost|127\.0\.0\.1)[:/])') { throw 'Route endpoint must start with https://' }
     $route = @{ baseUrl = $parts[0]; key = $parts[1]; model = '' }
     if ($parts.Count -eq 3 -and $parts[2]) {
-        if ($parts[2] -notmatch '^[A-Za-z0-9._-]{1,80}$') { throw 'Route model name is invalid' }
+        if ($parts[2] -notmatch '^[A-Za-z0-9._:/-]{1,80}$') { throw 'Route model name is invalid' }
         $route.model = $parts[2]
     }
     return $route
@@ -117,6 +119,10 @@ function Save-NimbusConfig($incoming) {
     if ($incoming.omniMode -in 'full', 'observe') { $saved.omniMode = "$($incoming.omniMode)" }
     if ($incoming.omniGate -in 'auto', 'always') { $saved.omniGate = "$($incoming.omniGate)" }
     if ($null -ne $incoming.smartWait) { $saved.smartWait = [bool]$incoming.smartWait }
+    if ($incoming.engine -in 'auto', 'bailian', 'local') { $saved.engine = "$($incoming.engine)" }
+    if ($incoming.prewarm -in 'auto', 'on', 'off') { $saved.prewarm = "$($incoming.prewarm)" }
+    if ($null -ne $incoming.unified) { $saved.unified = [bool]$incoming.unified }
+    if ($null -ne $incoming.interleave) { $saved.interleave = [bool]$incoming.interleave }
     if ($null -ne $incoming.workspaceId) {
         $workspace = "$($incoming.workspaceId)".Trim()
         # 会拼进域名，只允许安全字符
