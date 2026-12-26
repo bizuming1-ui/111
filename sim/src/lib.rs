@@ -2,6 +2,7 @@
 use nimbus_core::geom::*;
 use nimbus_core::patch::{self, Gray};
 use nimbus_core::target::{Element, legacy_resolve, resolve};
+use nimbus_core::stream;
 use nimbus_core::text;
 use serde_json::{Value, json};
 
@@ -50,6 +51,29 @@ fn handle(v: &Value) -> Value {
             match text::instant(task) {
                 Some((name, args)) => json!({ "route": "local", "tool": name, "args": args, "confirm": text::risk(name, &args, approval, "") }),
                 None => json!({ "route": "model", "confirm": text::risk("run_powershell", &json!({ "command": task }), "auto", "") }),
+            }
+        }
+        // 边想边做：从尚未写完的 act 参数里取出已完整的步骤
+        "act" => {
+            let steps: Vec<Value> = stream::complete_steps(v["partial"].as_str().unwrap_or(""))
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let call = stream::step_to_call("call", i, s);
+                    let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+                    let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
+                    let confirm = text::risk(&name, &args, v["approval"].as_str().unwrap_or("smart"), "");
+                    json!({ "name": name, "args": args, "confirm": confirm, "runnable": name != "act" })
+                })
+                .collect();
+            json!({ "steps": steps })
+        }
+        // 视频流抽帧：与 exe 相同的取样规则
+        "clip" => {
+            let times: Vec<u64> = v["times"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            match stream::sample_clip(&times, v["now"].as_u64().unwrap_or(0), v["max"].as_u64().unwrap_or(8) as usize) {
+                Some(c) => json!({ "frames": c.frames, "fps": c.fps }),
+                None => json!({ "frames": null }),
             }
         }
         _ => json!({ "error": "unknown op" }),
