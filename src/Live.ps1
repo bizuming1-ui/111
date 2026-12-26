@@ -59,7 +59,7 @@ function Invoke-NimbusLiveLoop([hashtable]$Live) {
         try {
             # 96x54 缩略帧用于变化检测，开销远小于完整截图
             $current = Get-NimbusFrame
-            $change = if ($previous) { [Nimbus.Native]::DiffCount($previous, $current, 24) / [double]$current.Length } else { 1.0 }
+            $change = if ($previous) { [Nimbus.Native]::DiffCount($previous, $current, 24) / [Math]::Max(1.0, $current.Length / 4) } else { 1.0 }
             $previous = $current
             if ($feeding) { $Live.Change = [Math]::Min(1.0, $Live.Change + $change) }
             if ($link -and (Test-NimbusRealtimeDue $link.NeedsFrame ([int]$feedClock.ElapsedMilliseconds) $change ([bool]$link.Stream))) {
