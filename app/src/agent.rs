@@ -387,10 +387,7 @@ impl Agent {
         if turn.acted && a["element"].as_u64().is_some_and(|i| i > 0) && self.desk.target_window().is_some_and(|w| w.handle != self.desk.tree.window) {
             return Err("The window changed; element numbers are stale. Retry from the new observation".into());
         }
-        if matches!(name, "click" | "type_text" | "press_keys" | "scroll" | "drag" | "focus_window") {
-            let submits = a["press_enter"] == true || ["enter", "return", "f5"].iter().any(|k| a["keys"].to_string().to_lowercase().contains(k));
-            self.desk.set_baseline(self.c.flag("fastSettle") && !submits);
-        }
+        self.desk.arm_baseline(name, &a, &self.c);
         if let Some(t) = turn.ready_at.take() && t > Instant::now() {
             std::thread::sleep(t - Instant::now());
         }
@@ -1009,7 +1006,8 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         let mut observation = agent.observe();
         phase[2] = observing.elapsed().as_millis() as u64;
         let verifying = Instant::now();
-        let frame = vision::small_frame();
+        // 就用模型本步看到的那张图做比较，不再额外抓屏
+        let frame = agent.desk.seen.as_ref().map(|f| vision::scaled(f, 480)).or_else(vision::small_frame);
         let ratio = match (&frame, &previous_frame) {
             (Some(a), Some(b)) => change_ratio(&b.bgra, &a.bgra, 24),
             _ => -1.0,
@@ -1125,6 +1123,7 @@ pub fn run_task(task: String, state: Arc<State>, c: Config) {
     crate::capture::force_gdi(agent.c.string("capture", "auto") == "gdi");
     crate::input_watch::take_escape();
     crate::input_watch::start();
+    model::preconnect(&agent.c);
     if !agent.c.flag("userPause") {
         agent.desk.since = u64::MAX;
     }
