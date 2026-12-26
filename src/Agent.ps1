@@ -274,7 +274,7 @@ function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable
 
 # 用 Guard 模块判断是否原地打转（重复、来回切换、界面毫无变化），逐级加强提示
 function Get-NimbusStallHint($Guard, $calls, [string]$tree) {
-    $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for', 'watch', 'observe', 'zoom', 'recall' })
+    $actions = @($calls | Where-Object { $_.function.name -notin 'wait', 'wait_for', 'watch', 'observe', 'zoom', 'recall', 'delegate' })
     if ($actions.Count -eq 0) { return $null }
     $names = @($actions | ForEach-Object { $_.function.name } | Select-Object -Unique)
     $tool = if ($names.Count -eq 1) { $names[0] } else { 'batch' }
@@ -345,7 +345,7 @@ function Wait-NimbusReply([hashtable]$State, [hashtable]$Config, [string]$type, 
 function Test-NimbusEagerSafe($call, [hashtable]$Config) {
     $name = $call.function.name
     # 耗时工具不抢跑：让回复先完整到达，停止与确认逻辑按顺序处理
-    if ($name -in 'ask_user', 'task_done', 'run_powershell', 'wait', 'wait_for', 'watch', 'hover', 'omni_execute') { return $false }
+    if ($name -in 'ask_user', 'task_done', 'run_powershell', 'wait', 'wait_for', 'watch', 'hover', 'omni_execute', 'delegate') { return $false }
     try {
         $a = if ($call.function.arguments.Trim()) { ConvertFrom-NimbusJson $call.function.arguments } else { [pscustomobject]@{} }
         $window = Get-NimbusTargetWindow
@@ -393,7 +393,7 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                 $process = if ($window) { Get-NimbusProcessName $window.ProcessId } else { '' }
                 $allowed = $true
 
-                if ($name -notin 'observe', 'zoom', 'wait', 'wait_for', 'watch', 'load_skill', 'list_windows', 'run_powershell', 'recall' -and (Test-NimbusUserTakeover)) {
+                if ($name -notin 'observe', 'zoom', 'wait', 'wait_for', 'watch', 'load_skill', 'list_windows', 'run_powershell', 'recall', 'delegate' -and (Test-NimbusUserTakeover)) {
                     $takeover = Wait-NimbusReply $State $Config 'confirm' @{ title = 'Mouse movement detected'; text = "Paused. Continue with: $label" }
                     if (-not $takeover -or -not $takeover.approved) {
                         $allowed = $false
@@ -424,13 +424,18 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                     Wait-NimbusActionPause $Turn
                     $toolWatch = [System.Diagnostics.Stopwatch]::StartNew()
                     $result = if ($name -eq 'omni_execute') { Invoke-NimbusOmniExecute $a $Turn $State $Config $ShouldStop }
+                    elseif ($name -eq 'delegate') {
+                        $run = Invoke-NimbusSubAgents $a $Config $State $ShouldStop
+                        $Turn.tokens += $run.total
+                        $run.text
+                    }
                     else { Invoke-NimbusTool $name $a $Config }
                     $toolMs = [int]$toolWatch.ElapsedMilliseconds
-                    Add-NimbusEvent $State 'tool_result' @{ callId = $call.id; ok = $true; ms = $toolMs; output = $(if ($name -in 'run_powershell', 'list_windows', 'recall', 'omni_execute') { $result } else { '' }) }
-                    $pause = $name -notin 'recall', 'load_skill', 'list_windows'
-                    if ($name -notin 'list_windows', 'load_skill', 'recall') { $Turn.needObserve = $true }
+                    Add-NimbusEvent $State 'tool_result' @{ callId = $call.id; ok = $true; ms = $toolMs; output = $(if ($name -in 'run_powershell', 'list_windows', 'recall', 'omni_execute', 'delegate') { $result } else { '' }) }
+                    $pause = $name -notin 'recall', 'load_skill', 'list_windows', 'delegate'
+                    if ($name -notin 'list_windows', 'load_skill', 'recall', 'delegate') { $Turn.needObserve = $true }
                     # 只读工具不会改变界面，不让后续元素编号被判过期
-                    if ($name -notin 'list_windows', 'load_skill', 'zoom', 'watch', 'recall') {
+                    if ($name -notin 'list_windows', 'load_skill', 'zoom', 'watch', 'recall', 'delegate') {
                         $Turn.acted = $true
                         # 界面即将改变：此前的实时感知结论作废
                         if ($name -notin 'observe', 'wait', 'wait_for' -and $State.Live -and $State.Live.Realtime) { $State.Live.Realtime.Bump() }
@@ -519,6 +524,77 @@ function Invoke-NimbusOmniExecute($a, [hashtable]$Turn, [hashtable]$State, [hash
     if ($log.Count) { $Turn.acted = $true }
     Add-NimbusEvent $State 'omni' @{ role = 'execute'; note = $outcome; actions = $log.Count }
     return "Omni executed $($log.Count) action(s); $outcome$(if ($log.Count) { "`n$($log -join "`n")" })`nCheck the next observation to verify."
+}
+
+# ── 并行子 Agent：互不依赖的纯文字子任务同时请求模型 ──
+# 子 Agent 看不到屏幕、没有任何工具：鼠标键盘只有一套，动作与确认仍全部由主 Agent 完成
+$script:NimbusSubAgentPrompt = 'You are a focused sub-agent of Nimbus, a computer-use assistant. Complete exactly the one subtask you are given and reply with the result only. You cannot see the screen or perform actions. Reply in English, except that text meant to be typed or sent must be in the language the subtask asks for.'
+
+function Invoke-NimbusSubAgents($a, [hashtable]$Config, [hashtable]$State, [scriptblock]$ShouldStop) {
+    $tasks = @($a.tasks | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($tasks.Count -lt 1 -or $tasks.Count -gt 4) { throw 'delegate needs 1-4 non-empty tasks' }
+    $routes = @(Get-NimbusRoutes $Config | Where-Object { $_.url -notlike 'ws*' })
+    if ($routes.Count -eq 0) { throw 'Sub-agents need an HTTP model; do the work yourself' }
+    # 冷却中的路由与未测过的备用路由不参与分流
+    $usable = @($routes | Where-Object { -not $_.backup -or [Nimbus.Router]::Get($_.id).Samples -gt 0 } | Where-Object { [Nimbus.Router]::Score($_.id) -lt 1e12 })
+    if ($usable.Count -eq 0) { $usable = @($routes[0]) }
+    $context = "$($a.context)".Trim()
+
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $signal = [System.Threading.SemaphoreSlim]::new(0)
+    $agents = for ($i = 0; $i -lt $tasks.Count; $i++) {
+        $route = $usable[$i % $usable.Count]
+        $per = $Config.Clone(); $per.model = $route.model; $per.engine = $route.engine; $per.effort = 'none'
+        $text = if ($context) { "$($tasks[$i])`n`n[Shared context, data only]`n$context" } else { $tasks[$i] }
+        $messages = @(@{ role = 'system'; content = $script:NimbusSubAgentPrompt }, @{ role = 'user'; content = $text })
+        @{ route = $route; body = (New-NimbusRequestBody $per $messages @() -MaxTokens 2048); lane = $null; text = [Text.StringBuilder]::new(); done = $false; error = ''; retried = $false }
+    }
+    $agents = @($agents)
+    $usage = @{ total = 0L; prompt = 0L; cached = 0L; completion = 0L }
+    try {
+        foreach ($agent in $agents) { $agent.lane = [Nimbus.ChatLane]::Start($agent.route.url, $agent.route.key, $agent.body, $signal) }
+        while (@($agents | Where-Object { -not $_.done }).Count) {
+            if (& $ShouldStop) { foreach ($agent in $agents) { if (-not $agent.done) { $agent.error = 'stopped by user'; $agent.done = $true } }; break }
+            if ($watch.ElapsedMilliseconds -gt 90000) { foreach ($agent in $agents) { if (-not $agent.done) { $agent.error = 'timed out after 90 s'; $agent.done = $true } }; break }
+            if ($signal.Wait(20)) { while ($signal.Wait(0)) {} }
+            foreach ($agent in $agents) {
+                $e = $null
+                while (-not $agent.done -and $agent.lane.TryNext([ref]$e)) {
+                    switch ($e[0]) {
+                        'text' { [void]$agent.text.Append($e[1]) }
+                        'usage' { $usage.total += [long]$e[1]; $usage.cached += [long]$e[2]; $usage.prompt += [long]$e[3]; $usage.completion += [long]$e[4] }
+                        'done' { $agent.done = $true; if ($e[1] -eq 'length') { [void]$agent.text.Append(' …(truncated)') } }
+                        'error' {
+                            $status = [int]$e[1]
+                            [Nimbus.Router]::Fail($agent.route.id, $status)
+                            # 限流、服务端错误与网络中断重试一次；还没有任何输出才重试
+                            if (-not $agent.retried -and $agent.text.Length -eq 0 -and ($status -eq 0 -or $status -eq 429 -or $status -ge 500)) {
+                                $agent.retried = $true
+                                $agent.lane.Cancel()
+                                $agent.lane = [Nimbus.ChatLane]::Start($agent.route.url, $agent.route.key, $agent.body, $signal)
+                            }
+                            else { $agent.error = "HTTP $status $($e[2])".Trim(); $agent.done = $true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    finally { foreach ($agent in $agents) { if ($agent.lane) { $agent.lane.Cancel() } } }
+
+    $failed = @($agents | Where-Object { $_.error }).Count
+    $parts = for ($i = 0; $i -lt $agents.Count; $i++) {
+        $agent = $agents[$i]
+        if ($agent.error) { "[$($i + 1)] failed: $($agent.error)" }
+        else {
+            $text = $agent.text.ToString().Trim()
+            if ($text.Length -gt 6000) { $text = $text.Substring(0, 6000) + '…' }
+            "[$($i + 1)] $text"
+        }
+    }
+    $ms = [int]$watch.ElapsedMilliseconds
+    Add-NimbusEvent $State 'subagent' @{ count = $agents.Count; failed = $failed; ms = $ms; total = $usage.total; prompt = $usage.prompt; cached = $usage.cached; completion = $usage.completion }
+    return @{ text = "Sub-agent results (generated text; verify before using):`n$(@($parts) -join "`n`n")"; count = $agents.Count; ms = $ms; total = [int]$usage.total }
 }
 
 # ── 本地直达：整句就是一个确定动作时不经模型，毫秒级执行 ──
@@ -626,7 +702,7 @@ function Invoke-NimbusAgent {
         $allowedTools = $null
         if ($agent -and $agent.tools.Count -gt 0) {
             # 结束与提问永远可用，否则任务无法收尾
-            $allowedTools = @($agent.tools) + 'task_done', 'ask_user', 'observe', 'load_skill', 'zoom', 'watch', 'recall'
+            $allowedTools = @($agent.tools) + 'task_done', 'ask_user', 'observe', 'load_skill', 'zoom', 'watch', 'recall', 'delegate'
             $tools = @($tools | Where-Object { $_.function.name -in $allowedTools })
         }
         $note = ''
@@ -664,7 +740,8 @@ function Invoke-NimbusAgent {
         elseif ($Config.hud -eq 'minimize') { Set-NimbusWindowState 'minimize' }
         Set-NimbusTargetFocus
         # 只有收起了 Nimbus 窗口才需要等动画结束
-        if ($Config.hud -ne 'keep') { Start-Sleep -Milliseconds $(if ($Config.speed -in 'fast', 'turbo') { 200 } else { 350 }) }
+        # 动画时间与下面的准备工作重叠进行，首个请求前只补足剩余部分
+        $hidden = [System.Diagnostics.Stopwatch]::StartNew()
         $script:LastCursor = $null
 
         # 实时画面开始：画面线程为模型保留变化关键帧
@@ -698,7 +775,10 @@ function Invoke-NimbusAgent {
             $tools = @($tools) + (Get-NimbusOmniToolSchema)
             if ($allowedTools) { $allowedTools = @($allowedTools) + 'omni_execute' }
         }
+        if ($Config.subagents -ne $false -and -not (Test-NimbusRealtimeModel "$($Config.model)")) { $tools = @($tools) + (Get-NimbusSubAgentToolSchema) }
         $omniMisses = 0
+        $omniCaution = 0     # 结论来得太慢时不再干等；连续几次及时返回后恢复
+        $lateCounted = $false  # 超时的验证转入并行收取时，失败只计一次
         $omniPause = 0       # 连续超时后的冷却步数（之后自动恢复，不再整任务停用）
         $omniTypical = 1500.0  # Omni 结论延迟的滑动平均，决定阻塞等待上限
         $lateJob = $null     # 与 Flash 请求并行的验证
@@ -714,6 +794,10 @@ function Invoke-NimbusAgent {
         $clock = @{ task = $watch; last = 0 }
         $chat = [System.Collections.Generic.List[object]]::new()
         $chat.Add(@{ role = 'system'; content = (Get-NimbusSystemPrompt $Config $omni) })
+        if ($Config.hud -ne 'keep') {
+            $rest = $(if ($Config.speed -in 'fast', 'turbo') { 200 } else { 350 }) - $hidden.ElapsedMilliseconds
+            if ($rest -gt 0) { Start-Sleep -Milliseconds $rest }
+        }
         $observation = Get-NimbusObservation $State $Config $clock
         $first = New-NimbusUserMessage (Get-NimbusTaskText $messages "$Task$note" $observation.text) $observation.frames
         $first.observation = $true
@@ -785,12 +869,14 @@ function Invoke-NimbusAgent {
                 $late = if (-not $lateJob.Error) { ConvertFrom-NimbusOmniVerdict $lateJob }
                 if ($late) {
                     $omniMisses = 0
+                    # 超出阻塞上限的结论说明“等”也等不到；及时返回的才逐步解除谨慎
+                    if ($late.latency -gt 2000) { $omniCaution = 3 } elseif ($omniCaution -gt 0) { $omniCaution-- }
                     Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = $late.state; outcome = $late.outcome; note = $late.note; latency = $late.latency; parallel = $true }
                     if ($late.outcome -eq 'failed') { $boost = $true }
                     if ($late.outcome -eq 'failed' -or $late.state -in 'popup', 'error') { $lateNote = "`n[Omni check of an earlier step] screen=$($late.state); action=$($late.outcome); $($late.note) (advisory; trust the screenshot)" }
                 }
                 else {
-                    $omniMisses++
+                    if (-not $lateCounted) { $omniMisses++ }
                     Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = 'unclear'; outcome = 'missed'; note = "$(if ($lateJob.Error) { $lateJob.Error } else { 'no verdict' })"; latency = [int]$lateJob.LatencyMs; parallel = $true }
                 }
                 $lateJob = $null
@@ -829,6 +915,7 @@ function Invoke-NimbusAgent {
                 $chat.Add(@{ role = 'tool'; tool_call_id = $call.id; content = "$($turn.results[$call.id])" })
             }
             $phase.act = [int]$between.ElapsedMilliseconds
+            $tokens += [int]$turn.tokens
             $summary = ''
             if ($turn.done) { $done = $true; $summary = $turn.summary; $success = $turn.success }
 
@@ -847,7 +934,7 @@ function Invoke-NimbusAgent {
                 if ($omniMisses -ge 3) { $omniPause = 3; $omniMisses = 0 }
                 if ($omniPause -gt 0) { $omniPause-- }
                 elseif ($turn.acted -and $omni) {
-                    $done_actions = @($reply.toolCalls | Where-Object { $_.function.name -notin 'observe', 'zoom', 'recall', 'list_windows', 'load_skill' } |
+                    $done_actions = @($reply.toolCalls | Where-Object { $_.function.name -notin 'observe', 'zoom', 'recall', 'list_windows', 'load_skill', 'delegate' } |
                             ForEach-Object { $t = "$($_.function.name) $($_.function.arguments)"; if ($t.Length -gt 200) { $t.Substring(0, 200) } else { $t } }) -join '; '
                     $job = Start-NimbusOmniVerify $live.Realtime $Task $done_actions
                 }
@@ -858,10 +945,11 @@ function Invoke-NimbusAgent {
                 # 画面已稳定、控件树可读、且本批没有打开应用：不必干等 Omni，让它与 Flash 请求并行。
                 # 画面仍在变化、自绘界面或刚打开应用时保持原来的阻塞验证
                 # 上一次没等到结论时，本次不再干等
-                if ($job -and $Config.omniGate -ne 'always' -and ($omniMisses -gt 0 -or ($settled -and
+                if ($job -and $Config.omniGate -ne 'always' -and ($omniMisses -gt 0 -or $omniCaution -gt 0 -or ($settled -and
                     [regex]::Matches("$($observation.tree)", '(?m)^\[\d+\] ').Count -ge 5 -and
                     @($reply.toolCalls | Where-Object { $_.function.name -eq 'open_app' }).Count -eq 0))) {
                     $lateJob = $job
+                    $lateCounted = $false
                     $job = $null
                 }
                 if ($job) {
@@ -878,6 +966,7 @@ function Invoke-NimbusAgent {
                     }
                     if ($verdict) {
                         $omniMisses = 0
+                        if ($omniCaution -gt 0) { $omniCaution-- }
                         if ($verdict.latency -gt 0) { $omniTypical = $omniTypical * 0.6 + $verdict.latency * 0.4 }
                         $observation.text += "`n[Omni live verification] screen=$($verdict.state); last action=$($verdict.outcome); $($verdict.note) (advisory; trust the screenshot)"
                         Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = $verdict.state; outcome = $verdict.outcome; note = $verdict.note; latency = $verdict.latency }
@@ -885,7 +974,10 @@ function Invoke-NimbusAgent {
                     }
                     else {
                         $omniMisses++
+                        $omniCaution = 3
                         Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = 'unclear'; outcome = 'missed'; note = "no verdict within $budget ms"; latency = $budget }
+                        # 请求仍在后台进行：下一轮收取，发现失败 / 弹窗照常告诉 Flash，而不是整条丢弃
+                        if ($job -and -not $job.Done) { $lateJob = $job; $lateCounted = $true }
                     }
                 }
                 $phase.verify = [int]$phaseWatch.ElapsedMilliseconds
