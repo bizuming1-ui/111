@@ -36,6 +36,8 @@ function Get-NimbusConfig {
         omniGate = 'auto'; smartWait = $true
         # engine: auto | bailian | local；prewarm: auto(仅 local) | on | off
         engine = 'auto'; prewarm = 'auto'; unified = $true; interleave = $false
+        # 并行子 Agent；duplicateHedge: adaptive | immediate（同一路由补发请求的时机，只在 config.json 里改）
+        subagents = $true; duplicateHedge = 'adaptive'
     }
     $file = Join-Path (Get-NimbusHome) 'config.json'
     $keySource = 'none'
@@ -123,6 +125,8 @@ function Save-NimbusConfig($incoming) {
     if ($incoming.prewarm -in 'auto', 'on', 'off') { $saved.prewarm = "$($incoming.prewarm)" }
     if ($null -ne $incoming.unified) { $saved.unified = [bool]$incoming.unified }
     if ($null -ne $incoming.interleave) { $saved.interleave = [bool]$incoming.interleave }
+    if ($null -ne $incoming.subagents) { $saved.subagents = [bool]$incoming.subagents }
+    if ($incoming.duplicateHedge -in 'adaptive', 'immediate') { $saved.duplicateHedge = "$($incoming.duplicateHedge)" }
     if ($null -ne $incoming.workspaceId) {
         $workspace = "$($incoming.workspaceId)".Trim()
         # 会拼进域名，只允许安全字符
