@@ -613,6 +613,8 @@ function Get-NimbusOmniMode([hashtable]$Config) {
 
 # 任务开始时建立链路；任何前提不满足都返回 $null（即单模型模式）
 function Start-NimbusPerception([hashtable]$Config, [string]$Task) {
+    # 大脑本身就是实时模型（单独运行）：不再让同一模型旁路复核自己，省一条连接和验证等待
+    if (Test-NimbusRealtimeModel "$($Config.model)") { return $null }
     if ($Config.perception -ne $true -or -not $Config.vision -or -not $Config.apiKey -or -not $Config.realtimeModel) { return $null }
     $uri = Get-NimbusRealtimeUri $Config
     if (-not $uri) { return $null }
@@ -627,7 +629,7 @@ function Start-NimbusPerception([hashtable]$Config, [string]$Task) {
 # 常驻链路：Co-pilot 模式下链路跟随应用而不是单个任务，启动时预热，任务结束只换一个干净会话。
 # Observe 模式保持原来的每任务一条链路
 function Get-NimbusOmniLink([hashtable]$State, [hashtable]$Config, [string]$Task) {
-    $eligible = $Config.perception -eq $true -and $Config.vision -and $Config.apiKey -and $Config.realtimeModel -and (Get-NimbusOmniMode $Config) -eq 'full'
+    $eligible = -not (Test-NimbusRealtimeModel "$($Config.model)") -and $Config.perception -eq $true -and $Config.vision -and $Config.apiKey -and $Config.realtimeModel -and (Get-NimbusOmniMode $Config) -eq 'full'
     $uri = if ($eligible) { Get-NimbusRealtimeUri $Config }
     if (-not $uri) {
         Close-NimbusOmniLink $State
