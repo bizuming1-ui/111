@@ -26,6 +26,22 @@ pub fn init() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         windows::Win32::Media::timeBeginPeriod(1);
     }
+    full_speed();
+}
+
+/// Windows 11 会对没有可见窗口的后台进程降频（EcoQoS），并忽略它的 1 ms 计时精度，
+/// 让 2 ms、7 ms 的等待变成约 16 ms。任务运行时本程序正是这种进程，所以明确退出节流。
+fn full_speed() {
+    use windows::Win32::System::Threading::*;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // 旧系统不支持时忽略
+    unsafe {
+        let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const _, size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+    }
 }
 
 /// 主屏（与原版一致）。
@@ -46,6 +62,49 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// 可复用的抓图缓冲（内存 DC + DIB）。每次新建整屏 DIB 都要重新分配并缺页几千次。
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *const u8,
+    w: i32,
+    h: i32,
+}
+
+// 同一时刻只被一个线程持有（从池里取出后独占）。
+unsafe impl Send for Surface {}
+
+impl Surface {
+    fn new(screen: HDC, w: i32, h: i32) -> R<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            ..Default::default()
+        };
+        unsafe {
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| format!("Screen capture failed: {e}"))?;
+            let dc = CreateCompatibleDC(Some(screen));
+            let old = SelectObject(dc, bmp.into());
+            Ok(Surface { dc, bmp, old, bits: bits as *const u8, w, h })
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+static SURFACES: std::sync::Mutex<Vec<Surface>> = std::sync::Mutex::new(Vec::new());
+/// 主线程、录像线程、实时画面线程各一块就够。
+const POOL: usize = 3;
+
 /// 按原始分辨率截取区域。
 pub fn capture(r: Rect) -> R<Frame> {
     if r.w <= 0 || r.h <= 0 {
@@ -53,25 +112,28 @@ pub fn capture(r: Rect) -> R<Frame> {
     }
     unsafe {
         let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: r.w, biHeight: -r.h, biPlanes: 1, biBitCount: 32, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let result = match CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(bmp) => {
-                let old = SelectObject(mem, bmp.into());
-                let ok = BitBlt(mem, 0, 0, r.w, r.h, Some(screen), r.x, r.y, SRCCOPY | CAPTUREBLT);
-                let _ = GdiFlush();
-                let out = ok.map(|_| Frame { w: r.w, h: r.h, bgra: std::slice::from_raw_parts(bits as *const u8, (r.w * r.h * 4) as usize).to_vec() });
-                SelectObject(mem, old);
-                let _ = DeleteObject(bmp.into());
-                out.map_err(|e| format!("Screen capture failed: {e}"))
+        // 只缓存整屏大小；小区域（放大、复核裁图）用完即释放
+        let full = self::screen();
+        let cacheable = (r.w, r.h) == (full.w, full.h);
+        let pooled = cacheable
+            .then(|| {
+                let mut pool = SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+                pool.retain(|s| (s.w, s.h) == (full.w, full.h));
+                pool.pop()
+            })
+            .flatten();
+        let result = pooled.map_or_else(|| Surface::new(screen, r.w, r.h), Ok).and_then(|s| {
+            BitBlt(s.dc, 0, 0, r.w, r.h, Some(screen), r.x, r.y, SRCCOPY | CAPTUREBLT).map_err(|e| format!("Screen capture failed: {e}"))?;
+            let _ = GdiFlush();
+            let frame = Frame { w: r.w, h: r.h, bgra: std::slice::from_raw_parts(s.bits, (r.w * r.h * 4) as usize).to_vec() };
+            if cacheable {
+                let mut pool = SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < POOL {
+                    pool.push(s);
+                }
             }
-            Err(e) => Err(format!("Screen capture failed: {e}")),
-        };
-        let _ = DeleteDC(mem);
+            Ok(frame)
+        });
         ReleaseDC(None, screen);
         result
     }
