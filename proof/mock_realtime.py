@@ -3,10 +3,14 @@
 
 由 mock_bailian.py 在收到 /api-ws/v1/realtime 升级请求时调用。
 Key 含 "rtfail" 时握手返回 401；含 "rtslow" 时回复前等待 1.5 秒。
+会话工具里有 task_done 时扮演“主脑”（单独运行 Omni）：按历史记录决定下一步。
+主脑模式下 Key 含 "rtclose429" 时以 1007 限流关闭一次；含 "rterror" 时返回 error 事件；
+含 "idleclose" 时闲置 0.4 秒的预热连接会被服务端关闭。
 """
 import base64
 import hashlib
 import json
+import select
 import struct
 import time
 
@@ -59,6 +63,30 @@ def write_frame(out, data, opcode=1):
     out.flush()
 
 
+limited = set()
+
+
+def brain(send, instructions):
+    """单独运行 Omni 时的脚本：打开记事本 → 输入文字 → 结束。每步按历史决定，不依赖连接状态。"""
+    if "[You called] open_app" not in instructions:
+        calls = [("open_app", {"target": "notepad"}), ("type_text", {"text": "你好，Nimbus", "element": 1})]
+    else:
+        calls = [("task_done", {"summary": "Typed the greeting in Notepad", "success": True})]
+    send(type="response.created", response={})
+    time.sleep(0.03)
+    items = []
+    for i, (name, args) in enumerate(calls):
+        call_id = f"call_rt_{time.time_ns()}_{i}"
+        arguments = json.dumps(args, ensure_ascii=False)
+        item = {"type": "function_call", "call_id": call_id, "name": name, "arguments": arguments}
+        send(type="response.output_item.added", output_index=i, item={**item, "arguments": ""})
+        send(type="response.function_call_arguments.done", output_index=i, call_id=call_id, name=name, arguments=arguments)
+        items.append(item)
+        time.sleep(0.02)
+    send(type="response.done", response={"status": "completed", "output": items, "usage": {
+        "input_tokens": 1800, "output_tokens": 60, "total_tokens": 1860, "input_tokens_details": {"cached_tokens": 0}}})
+
+
 def serve(handler, log_path):
     key = handler.headers.get("Authorization", "")[7:]
     handler.close_connection = True
@@ -90,6 +118,9 @@ def serve(handler, log_path):
         send(type="response.function_call_arguments.done", call_id=f"omni_call_{calls_made}", name=name, arguments=json.dumps(args, ensure_ascii=False))
     send(type="session.created", session={})
     try:
+        if "idleclose" in key:
+            if not select.select([handler.connection], [], [], 0.4)[0]:
+                return
         while True:
             event = read_message(handler.rfile, handler.wfile)
             if event is None:
@@ -143,6 +174,17 @@ def serve(handler, log_path):
                 turns += 1
                 send(type="response.created", response={})
                 tools = [t["function"]["name"] for t in session.get("tools") or []]
+                if "task_done" in tools:
+                    images = 0
+                    if "rtclose429" in key and key not in limited:
+                        limited.add(key)
+                        write_frame(handler.wfile, struct.pack(">H", 1007) + b"Requests rate limit exceeded, please try again later.", 8)
+                        return
+                    if "rterror" in key:
+                        fail("Invalid value: session.tools")
+                        continue
+                    brain(send, session.get("instructions", ""))
+                    continue
                 if "report_screen" in tools:
                     verifies += 1
                     loading = "omniloading" in key and verifies == 1
