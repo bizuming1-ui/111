@@ -1,0 +1,38 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable-x86_64-pc-windows-msvc
+      - name: Unit tests
+        run: cargo test --release -p nimbus-core -p nimbus
+      - name: Build (static C runtime, single exe)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release -p nimbus
+      # 需要交互桌面的检查：结果仅供参考，不阻塞发布
+      - name: End-to-end and precision self-test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python tools/e2e.py "$PWD\target\release\nimbus.exe"
+          Start-Process target\release\nimbus.exe -ArgumentList selftest -Wait
+          Get-Content "$env:LOCALAPPDATA\Nimbus\selftest.txt"
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-$($env:GITHUB_SHA.Substring(0, 7))"
+          $hash = (Get-FileHash target\release\nimbus.exe -Algorithm SHA256).Hash
+          Set-Content nimbus.exe.sha256 $hash
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create $tag --title $tag --notes "Commit $env:GITHUB_SHA" --target $env:GITHUB_SHA }
+          gh release upload $tag target\release\nimbus.exe nimbus.exe.sha256 --clobber
