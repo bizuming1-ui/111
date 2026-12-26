@@ -88,6 +88,15 @@
         if (Test-Path $exe) { Copy-Item $exe "$exe.old" -Force }
         Copy-Item $new $exe -Force
 
+        # 混合显卡笔记本上，跑在独显的进程无法使用 DXGI 桌面复制（只能退回慢的 GDI）。
+        # 默认让本程序用集显；你在“设置 > 显示 > 显示卡”里自己选过的话保持不动。
+        try {
+            $gpu = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+            if (-not (Test-Path $gpu)) { New-Item -Path $gpu -Force | Out-Null }
+            if ($null -eq (Get-Item $gpu).GetValue($exe)) { New-ItemProperty -Path $gpu -Name $exe -Value 'GpuPreference=1;' -PropertyType String | Out-Null }
+        }
+        catch { Write-Host "  ! GPU preference not set: $($_.Exception.Message)" -ForegroundColor Yellow }
+
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Nimbus.lnk'))
         $shortcut.TargetPath = $exe
         $shortcut.WorkingDirectory = $base
