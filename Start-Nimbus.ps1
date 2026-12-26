@@ -8,7 +8,11 @@ param(
     [int]$Port = 0,
     [switch]$NoWindow,
     # 安装脚本用：服务就绪时写入 ok，失败时写入 error
-    [string]$ReadyFile
+    [string]$ReadyFile,
+    # 全性能档：写入一次设置（之后仍可在界面里改）。不改变确认策略
+    [switch]$Unleashed,
+    # 自建 Qwen4 服务地址，例如 http://localhost:8000/v1
+    [string]$LocalUrl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +67,13 @@ try {
     if (-not ('Nimbus.Native' -as [type])) { throw 'src/Native.ps1 is invalid (Nimbus.Native missing); reinstall' }
 
     if ($IsWindows) { Initialize-NimbusDesktop }
+
+    $profileChange = @{}
+    if ($Unleashed) {
+        $profileChange = @{ speed = 'turbo'; effort = 'low'; eager = $true; fastSettle = $true; smartWait = $true; unified = $true; prewarm = 'auto'; hires = $false; race = 2; hedgeMs = 2000 }
+    }
+    if ($LocalUrl) { $profileChange.baseUrl = $LocalUrl; $profileChange.model = 'qwen4-35b-a3b'; $profileChange.engine = 'local' }
+    if ($profileChange.Count) { Save-NimbusConfig ([pscustomobject]$profileChange) }
 
     if (-not $Port) {
         $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
