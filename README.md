@@ -54,6 +54,24 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 - 协议约束：单帧 JPEG ≤1080p 且 ≤256KB；发图前先发音频；回复生成期间新帧只在本地排队
 - **按住说话**：识别结果只填入输入框，按回车才执行
 
+## 单独运行 qwen3.8-omni-flash-realtime
+
+设置里的 **Model** 直接填 `qwen3.8-omni-flash-realtime` 即可。名称含 `realtime` 的模型自动走 WebSocket（`wss://{WorkspaceId}.<地域>.maas.aliyuncs.com/api-ws/v1/realtime`），此前发到 HTTP 接口会报 `Response stream ended early`。必须填业务空间 ID。
+
+- 每一步新建干净会话：任务、控件树与历史写入 `instructions`，画面（最高 1080p、每张 ≤256KB）经图像缓冲区发送。
+- 上一步执行动作时预先握好下一条连接，下一步只需一次 `session.update` 往返。
+- 此模式下不再开同模型的 Omni 副驾链路（也就没有 `omni_execute` 委托）。
+
+真实账号自检（两轮真实调用，会消耗少量 Token）：
+
+```powershell
+pwsh -File "$env:LOCALAPPDATA\Nimbus\app\proof\Test-LiveRealtime.ps1"
+```
+
+## 步间耗时
+
+运行日志的每条记录带 `gapMs`（距上一条）与 `taskMs`（距任务开始）；`timing` 记录把每一步的间隔拆成动作、界面稳定、观察、验证四段（毫秒）。设置里速度选“极速”间隔最短。
+
 ## 语言
 
 App 界面、状态、动作、工具结果与模型提示词全部为英文；系统提示要求模型只用英文思考与回复（需要输入的中文内容保持原文）。任务仍可用中文下达。
