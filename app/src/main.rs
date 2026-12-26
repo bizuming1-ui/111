@@ -9,7 +9,11 @@ fn main() {
 #[cfg(windows)]
 mod agent;
 #[cfg(windows)]
+mod capture;
+#[cfg(windows)]
 mod config;
+#[cfg(windows)]
+mod input_watch;
 #[cfg(windows)]
 mod model;
 #[cfg(windows)]
@@ -25,9 +29,13 @@ mod tools;
 #[cfg(windows)]
 mod uia;
 #[cfg(windows)]
+mod video;
+#[cfg(windows)]
 mod vision;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod workbench;
 
 #[cfg(windows)]
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -38,14 +46,14 @@ pub fn now_ms() -> u64 {
 }
 
 #[cfg(windows)]
-fn data_dir() -> std::path::PathBuf {
+pub(crate) fn data_dir() -> std::path::PathBuf {
     let d = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Nimbus");
     let _ = std::fs::create_dir_all(&d);
     d
 }
 
 #[cfg(windows)]
-fn find_browser() -> Option<std::path::PathBuf> {
+pub(crate) fn find_browser() -> Option<std::path::PathBuf> {
     let candidates = [
         ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
         ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
@@ -57,7 +65,7 @@ fn find_browser() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn token() -> String {
+pub(crate) fn token() -> String {
     use std::hash::{BuildHasher, Hasher};
     // RandomState 由系统安全随机数播种
     (0..3)
@@ -86,6 +94,7 @@ fn launch(args: &[String]) -> Result<(), String> {
     if !change.is_empty() {
         config::save(&serde_json::Value::Object(change))?;
     }
+    capture::force_gdi(config::Config::load().string("capture", "auto") == "gdi");
     let port = value("--port").and_then(|p| p.parse().ok()).unwrap_or(0);
     let (listener, port) = server::bind(port)?;
     let token = std::env::var("NIMBUS_TOKEN").ok().filter(|t| t.len() >= 8).unwrap_or_else(token);
@@ -130,6 +139,12 @@ fn main() {
             println!("{report}");
             // 窗口子系统下控制台不可见，同时写入文件
             let _ = std::fs::write(data_dir().join("selftest.txt"), &report);
+        }
+        Some("workbench") => {
+            if let Err(e) = workbench::run(&args[1..]) {
+                win::message_box(&format!("Nimbus Workbench failed: {e}"));
+                std::process::exit(1);
+            }
         }
         _ => {
             if let Err(e) = launch(&args) {
