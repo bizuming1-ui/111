@@ -4,5 +4,7 @@ pub mod geom;
 pub mod image;
 pub mod patch;
 pub mod policy;
+pub mod stream;
 pub mod target;
 pub mod text;
+pub mod ws;
