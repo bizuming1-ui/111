@@ -34,6 +34,29 @@ pwsh -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Nimbus\app\Start-Nimbus.ps
 
 需要：Windows 10/11、PowerShell 7（`winget install Microsoft.PowerShell`）、Edge 或 Chrome。无需 Node / Python。
 
+## Qwen4-35B-A3B（统一模态）
+
+设置顶部有三个预设：`Qwen3.8 Flash`、`Qwen4 35B · Model Studio`、`Qwen4 35B · local server`，点选后保存即可。
+
+| 方式 | 做法 |
+| --- | --- |
+| 百炼云端 | 模型 `qwen4-35b-a3b`，接口与 Key 不变（按量计费） |
+| 自建（不消耗百炼额度） | GPU 机器上 `pwsh -File serve/Start-Qwen4Server.ps1`，Nimbus 选 local 预设 |
+
+一条命令安装并以全性能档连接自建服务：
+
+```powershell
+$env:NIMBUS_UNLEASHED=1; $env:NIMBUS_LOCAL_URL='http://localhost:8000/v1'; irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
+```
+
+只要全性能档、继续用云端时，去掉 `$env:NIMBUS_LOCAL_URL` 即可。全性能档 = turbo 速度、low 思考、流式抢跑、快速稳定判定、关闭 4K、2 路竞速（2 秒后才追加）。**确认策略不变。**
+
+- **统一模态**：使用 Qwen4 时由它独自看图、决策、复核，不再开 Omni 副驾（可在设置中关闭该开关）
+- **视觉预缓存**（自建服务默认开启）：生成动作时，另有 2 路 `max_tokens=1` 请求把“稳定前缀 + 最新画面”提前送进推理服务，最高约 8 fps，忙时丢帧不排队
+- **边思考边执行**（实验，默认关闭）：思考流中的 `@do` 行只允许方向键、翻页、Tab、Home/End 与滚动。实测参考视频的同类做法总耗时更长、误操作更多，请谨慎开启
+- **语音**：Qwen4 不接收音频；按住说话仍走百炼实时转写，自建接口下不可用
+- 生成速度由推理硬件与服务决定，客户端无法保证具体 tok/s；用 `proof/Measure-Speed.ps1` 实测
+
 ## 双模型协同（qwen3.8-flash + qwen3.8-omni-flash-realtime）
 
 | 角色 | 模型 | 做什么 |
@@ -165,5 +188,6 @@ catalog/             推荐库（App 内一键安装）
 ui/                  App 界面
 tests/               Guard 单元测试（Pester 5）
 proof/               自证：模拟服务端 · 端到端测试（运行时不需要）
+serve/               自建 Qwen4 推理服务启动脚本
 workbench/           实时画面 / 标注 / 终端（C#，.NET 8）
 ```
