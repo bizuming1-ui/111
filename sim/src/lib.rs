@@ -1,6 +1,9 @@
 //! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core。
 use nimbus_core::geom::*;
 use nimbus_core::patch::{self, Gray};
+use nimbus_core::race::virtual_net::{Fate, Recorder, VirtualNet};
+use nimbus_core::race::{self, Level, Policy};
+use nimbus_core::sse::{Ev, Sse};
 use nimbus_core::target::{Element, legacy_resolve, resolve};
 use nimbus_core::stream;
 use nimbus_core::text;
@@ -76,7 +79,55 @@ fn handle(v: &Value) -> Value {
                 None => json!({ "frames": null }),
             }
         }
+        // 与 exe 相同的调度循环，网络换成虚拟时钟
+        "race" => race_run(v),
+        // 与 exe 相同的 SSE 解析器：逐行喂入，看每个动作在第几行就能执行
+        "sse" => {
+            let mut sse = Sse::new(1);
+            let lines: Vec<Value> = v["lines"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|line| {
+                let data = line.trim().strip_prefix("data:").map_or("", str::trim);
+                let events: Vec<Value> = sse.feed(data).into_iter().map(|e| match e {
+                    Ev::Reasoning(t) => json!({ "kind": "thinking", "text": t }),
+                    Ev::Text(t) => json!({ "kind": "text", "text": t }),
+                    Ev::Pending => json!({ "kind": "pending" }),
+                    Ev::Tool(c) => json!({ "kind": "tool", "calls": stream::expand(&c) }),
+                    Ev::Usage(u) => json!({ "kind": "usage", "total": u[0] }),
+                    Ev::Done(f) => json!({ "kind": "done", "text": f }),
+                    Ev::Error(s, m) => json!({ "kind": "error", "text": format!("HTTP {s} {m}") }),
+                }).collect();
+                json!(events)
+            }).collect();
+            json!({ "lines": lines })
+        }
         _ => json!({ "error": "unknown op" }),
+    }
+}
+
+fn race_run(v: &Value) -> Value {
+    let int = |k: &str, d: u64| v[k].as_u64().unwrap_or(d);
+    let fates = v["fates"].as_array().into_iter().flatten().map(|f| {
+        let ms = f["ms"].as_u64().unwrap_or(1000).min(600_000);
+        match f["kind"].as_str() {
+            Some("reply") => Fate::Reply(ms),
+            Some("fail") => Fate::Fail(ms, f["status"].as_u64().unwrap_or(500) as u32),
+            _ => Fate::Silent,
+        }
+    }).collect();
+    let stall_ms = int("stallMs", 45_000).clamp(5_000, 600_000);
+    let policy = Policy { race: int("race", 2).clamp(1, 4) as usize, hedge_ms: int("hedgeMs", 800), adaptive: true, stall_ms, rescue_ms: int("rescueMs", 15_000) };
+    let mut net = VirtualNet::new(fates, stall_ms);
+    net.stale = v["stale"].as_bool().unwrap_or(false);
+    let mut sink = Recorder::default();
+    let ids = vec!["qwen3.8-flash".to_string()];
+    let mut messages = vec![json!({ "role": "user", "content": "task" })];
+    let result = race::run(&mut net, policy, &ids, &ids, &mut messages, &mut sink);
+    let lanes: Vec<Value> = net.opened.iter().map(|o| {
+        let level = match o.level { Level::Full => "full", Level::NoVideo => "no-video", Level::Light => "light" };
+        json!({ "lane": o.lane, "at": o.at, "level": level, "fresh": o.fresh, "closed": o.closed })
+    }).collect();
+    match result {
+        Ok(r) => json!({ "ok": true, "ttft": r.ttft, "elapsed": r.elapsed, "lanes": lanes, "notes": sink.notes, "tools": sink.tools }),
+        Err(e) => json!({ "ok": false, "error": e, "elapsed": net.now, "lanes": lanes, "notes": sink.notes }),
     }
 }
 
