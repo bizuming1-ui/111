@@ -41,7 +41,8 @@ fn defaults() -> Map<String, Value> {
         "perception": true, "realtimeModel": "qwen3.8-omni-flash-realtime", "hires": true,
         "omniMode": "full", "omniGate": "auto", "smartWait": true,
         "engine": "auto", "prewarm": "auto", "unified": true, "interleave": false,
-        "subagents": true, "duplicateHedge": "adaptive", "precision": "auto"
+        "subagents": true, "duplicateHedge": "adaptive", "precision": "auto",
+        "videoStream": "auto", "videoFrames": 8, "capture": "auto", "batch": true, "userPause": true
     })
     .as_object()
     .unwrap()
@@ -256,13 +257,14 @@ pub fn save(incoming: &Value) -> R<()> {
         ("prewarm", &["auto", "on", "off"]), ("duplicateHedge", &["adaptive", "immediate"]), ("effort", &["none", "low", "high", "max"]),
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
         ("precision", &["auto", "max", "off"]),
+        ("videoStream", &["auto", "off"]), ("capture", &["auto", "gdi"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["smartWait", "unified", "interleave", "subagents", "eager", "instant", "journal", "explicitCache", "perception", "hires", "vision", "fastSettle"] {
+    for k in ["smartWait", "unified", "interleave", "subagents", "eager", "instant", "journal", "explicitCache", "perception", "hires", "vision", "fastSettle", "batch", "userPause"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
@@ -283,6 +285,9 @@ pub fn save(incoming: &Value) -> R<()> {
     }
     if let Some(h) = number("hedgeMs").filter(|h| [0, 300, 800, 2000].contains(h)) {
         saved.insert("hedgeMs".into(), json!(h));
+    }
+    if let Some(n) = number("videoFrames").filter(|n| (4..=24).contains(n)) {
+        saved.insert("videoFrames".into(), json!(n));
     }
     let agent = text("agent");
     if !agent.is_empty() && agent.len() <= 64 && agent.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
