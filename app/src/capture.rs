@@ -37,6 +37,17 @@ struct Shared {
 // COM 对象只在持有互斥锁时访问；D3D11 设备以多线程安全方式使用。
 unsafe impl Send for Duplicator {}
 
+/// 最近一次 DXGI 建立失败的原因（自检里显示）。
+static WHY: Mutex<String> = Mutex::new(String::new());
+
+fn why(step: &str, detail: impl std::fmt::Display) {
+    *WHY.lock().unwrap_or_else(|e| e.into_inner()) = format!("{step}: {detail}");
+}
+
+pub fn failure() -> String {
+    WHY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 static SHARED: Mutex<Shared> = Mutex::new(Shared { dup: None, retry_at: None, failures: 0, broken: false });
 
 fn primary() -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
@@ -62,16 +73,19 @@ fn primary() -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
 
 impl Duplicator {
     fn new(screen: Rect) -> Option<Self> {
-        let (adapter, output) = primary()?;
+        let Some((adapter, output)) = primary() else {
+            why("find primary output", "none, or the screen is rotated");
+            return None;
+        };
         unsafe {
             let (mut device, mut context) = (None, None);
-            D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).ok()?;
+            D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).map_err(|e| why("D3D11CreateDevice", e)).ok()?;
             let device = device?;
-            let duplication = output.DuplicateOutput(&device).ok()?;
+            let duplication = output.DuplicateOutput(&device).map_err(|e| why("DuplicateOutput", e)).ok()?;
             let mut me = Duplicator { device, context: context?, duplication, staging: None, last: Frame { w: screen.w, h: screen.h, bgra: Vec::new() } };
             // 第一帧可能只含鼠标信息：最多等三次
             for _ in 0..3 {
-                me.update(100).ok()?;
+                me.update(100).map_err(|e| why("first frame", e)).ok()?;
                 if !me.last.bgra.is_empty() {
                     return Some(me);
                 }
@@ -172,6 +186,7 @@ pub fn duplicated() -> Option<Frame> {
         // 对照 GDI：全黑、错位等驱动问题直接停用（动画画面容许少量差异）
         if let Ok(reference) = win::capture(screen) && mismatch(&dup.last, &reference) > 0.25 {
             s.broken = true;
+            why("compare with GDI", "first frame differs too much");
             return None;
         }
         s.dup = Some(dup);
