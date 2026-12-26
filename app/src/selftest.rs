@@ -99,7 +99,7 @@ fn capture_report() -> String {
             };
             format!("Screen capture     : DXGI {ms:.1} ms vs GDI {gdi}; pixel difference {difference:.1}%")
         }
-        None => format!("Screen capture     : GDI {gdi} (DXGI unavailable here; automatic fallback)"),
+        None => format!("Screen capture     : GDI {gdi} (DXGI unavailable here; automatic fallback) [{}]", crate::capture::failure()),
     }
 }
 
@@ -135,6 +135,7 @@ pub fn run(trials: usize) -> String {
         (seed % (range as u64 * 2 + 1)) as i32 - range
     };
     let (mut old_hits, mut new_hits, mut exact) = (0, 0, 0);
+    let mut spent = Duration::ZERO;
     for t in 0..trials {
         let i = (t * 7) % NAMES.len();
         let truth = screen_center(main, i);
@@ -156,7 +157,12 @@ pub fn run(trials: usize) -> String {
         std::thread::sleep(Duration::from_millis(40));
         desk.seen = crate::vision::grab().ok();
         CLICKED.store(0, Ordering::SeqCst);
-        let result = desk.invoke("click", &json!({ "x": nx, "y": ny, "target": NAMES[i] }), &c);
+        let args = json!({ "x": nx, "y": ny, "target": NAMES[i] });
+        // 与任务中的顺序一致：先备好稳定判定基线，再执行点击
+        let clock = std::time::Instant::now();
+        desk.arm_baseline("click", &args, &c);
+        let result = desk.invoke("click", &args, &c);
+        spent += clock.elapsed();
         new_hits += clicked_after(i) as usize;
         exact += result.is_ok() as usize;
         std::thread::sleep(Duration::from_millis(win::double_click_ms().min(120)));
@@ -179,7 +185,7 @@ pub fn run(trials: usize) -> String {
         let _ = PostMessageW(Some(win::hwnd(main)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     let pct = |n: usize| n * 100 / trials.max(1);
-    let capture = capture_report();
+    let capture = format!("Click latency      : {:.1} ms average (speed=turbo)\n{}", spent.as_secs_f64() * 1000.0 / trials.max(1) as f64, capture_report());
     format!(
         "Screen {}x{}  |  Controls read: {named}/{}\nOriginal algorithm : {old_hits}/{trials} hit ({}%)\nNimbus 2 pipeline  : {new_hits}/{trials} hit ({}%)  (executed without error: {exact})\nMoved-target check : {} ({})\n{capture}\n{}",
         screen.w,
