@@ -12,6 +12,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -120,9 +121,14 @@ namespace Nimbus
             return new Lease { Socket = await Open(url, key, ct) };
         }
 
+        // 默认编码器会把 base64 里的 '+' 写成 \u002B、把中文写成 \uXXXX，合规的图片帧因此超过 256KB，
+        // 服务端以 1009 断开。宽松编码器原样输出
+        static readonly JsonSerializerOptions Wire = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        public static byte[] Encode(object message) { return JsonSerializer.SerializeToUtf8Bytes(message, Wire); }
+
         public static Task Send(ClientWebSocket ws, object message, CancellationToken ct)
         {
-            return ws.SendAsync(new ArraySegment<byte>(JsonSerializer.SerializeToUtf8Bytes(message)), WebSocketMessageType.Text, true, ct);
+            return ws.SendAsync(new ArraySegment<byte>(Encode(message)), WebSocketMessageType.Text, true, ct);
         }
 
         public static async Task<JsonDocument> Receive(ClientWebSocket ws, byte[] buffer, CancellationToken ct)
@@ -190,7 +196,7 @@ namespace Nimbus
         }
 
         // 全进程共用一个连接池：TLS 握手只做一次，HTTP/2 下并行竞速复用同一连接
-        static readonly HttpClient Http = new HttpClient(KeepAlive(new SocketsHttpHandler
+        internal static readonly HttpClient Http = new HttpClient(KeepAlive(new SocketsHttpHandler
         {
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10),
             PooledConnectionLifetime = TimeSpan.FromMinutes(30),
@@ -540,9 +546,10 @@ namespace Nimbus
                 var choice = choices[0];
                 if (choice.TryGetProperty("delta", out delta) && delta.ValueKind == JsonValueKind.Object)
                 {
-                    if (firstMs < 0 && (delta.TryGetProperty("tool_calls", out tools) || !string.IsNullOrEmpty(Str(delta, "reasoning_content")) || !string.IsNullOrEmpty(Str(delta, "content"))))
+                    if (firstMs < 0 && (delta.TryGetProperty("tool_calls", out tools) || !string.IsNullOrEmpty(Str(delta, "reasoning_content")) || !string.IsNullOrEmpty(Str(delta, "reasoning")) || !string.IsNullOrEmpty(Str(delta, "content"))))
                         firstMs = age.ElapsedMilliseconds;
-                    string text = Str(delta, "reasoning_content");
+                    // vLLM 新版把思考内容放在 reasoning 字段
+                    string text = Str(delta, "reasoning_content") ?? Str(delta, "reasoning");
                     if (!string.IsNullOrEmpty(text)) Emit("reasoning", text);
                     text = Str(delta, "content");
                     if (!string.IsNullOrEmpty(text)) Emit("text", text);
@@ -586,7 +593,9 @@ namespace Nimbus
 
         void Release(Call call)
         {
-            if (call.Emitted || call.Id.Length == 0 || call.Name.Length == 0) return;
+            if (call.Emitted || call.Name.Length == 0) return;
+            // llama.cpp / Ollama 等兼容服务可能不给调用编号：本地补一个，否则动作永远不会执行
+            if (call.Id.Length == 0) call.Id = "call_" + Guid.NewGuid().ToString("N");
             foreach (var pair in calls)
             {
                 if (ReferenceEquals(pair.Value, call)) break;
@@ -596,6 +605,71 @@ namespace Nimbus
             string args = call.Args.ToString();
             Emit("tool", call.Id, call.Name, args.Trim().Length == 0 ? "{}" : args);
         }
+    }
+
+    // 视觉预缓存（NaivePilot 思路）：主请求生成动作时，另有 2 路用 max_tokens=1 的请求把
+    // “稳定前缀 + 最新画面”提前送进推理服务，让 ViT 特征与前缀 KV 缓存就绪。只用于自建服务
+    public sealed class VisualPrewarm : IDisposable
+    {
+        public const string Placeholder = "__NIMBUS_FRAME__";
+        readonly string url, key;
+        readonly object gate = new object();
+        readonly SemaphoreSlim slots = new SemaphoreSlim(2, 2);
+        readonly CancellationTokenSource cts = new CancellationTokenSource();
+        readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        string template, last;
+        long lastAt = -1000;
+        int sent, completed, failed, streak;
+        public int Sent { get { return sent; } }
+        public int Completed { get { return completed; } }
+        public int Failed { get { return failed; } }
+        public string Error { get; private set; }
+        public VisualPrewarm(string url, string key) { this.url = url; this.key = key; }
+
+        // 前缀换了，同一画面也值得再预热一次
+        public void SetTemplate(string json) { lock (gate) { template = json; last = null; } }
+
+        // 两路都忙、画面没变、距上次不足 120 ms（约 8 fps）时直接丢弃，绝不排队
+        public bool Offer(string frame)
+        {
+            string body;
+            lock (gate)
+            {
+                if (cts.IsCancellationRequested || template == null || streak >= 3 || string.IsNullOrEmpty(frame) || frame == last) return false;
+                if (clock.ElapsedMilliseconds - lastAt < 120 || !slots.Wait(0)) return false;
+                last = frame; lastAt = clock.ElapsedMilliseconds; sent++;
+                body = template.Replace(Placeholder, frame);
+            }
+            Task.Run(() => Post(body));
+            return true;
+        }
+
+        async Task Post(string body)
+        {
+            try
+            {
+                using (var request = new HttpRequestMessage(HttpMethod.Post, url))
+                using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                {
+                    limit.CancelAfter(15000);
+                    request.Version = new Version(2, 0);
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                    request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                    using (var response = await ChatLane.Http.SendAsync(request, limit.Token))
+                    {
+                        lock (gate)
+                        {
+                            if (response.IsSuccessStatusCode) { completed++; streak = 0; }
+                            else { failed++; streak++; Error = "HTTP " + (int)response.StatusCode; }
+                        }
+                    }
+                }
+            }
+            catch (Exception e) { if (!cts.IsCancellationRequested) lock (gate) { failed++; streak++; Error = e.GetBaseException().Message; } }
+            finally { slots.Release(); }
+        }
+
+        public void Dispose() { cts.Cancel(); }
     }
 
     // 路由网络：进程级记录每条路由的首字延迟与生成速度（指数平滑），失败路由进入冷却
@@ -718,8 +792,44 @@ function Get-NimbusVideoProfile([string]$effort, [bool]$hires = $false) {
 }
 
 # Qwen3.8 只认 low / medium / xhigh（high、max 会被服务端都当成 xhigh），界面档位需要换算
-function ConvertTo-NimbusReasoningEffort([string]$effort) {
-    switch ($effort) { 'high' { 'medium' } 'max' { 'xhigh' } default { 'low' } }
+# Qwen4 的档位是 low / high / xhigh，没有 medium
+function ConvertTo-NimbusReasoningEffort([string]$effort, [string]$model = '') {
+    $balanced = if (Test-NimbusQwen4 $model) { 'high' } else { 'medium' }
+    switch ($effort) { 'high' { $balanced } 'max' { 'xhigh' } default { 'low' } }
+}
+
+function Test-NimbusQwen4([string]$model) { return $model -match '(?i)qwen[-_:]?4' }
+
+# local = 自建 vLLM / SGLang / llama.cpp；bailian = 阿里云百炼格式。
+# auto 时只有“本机地址 + Qwen4”判为 local，其余保持原请求格式
+function Get-NimbusEngine([string]$url, [string]$model, [string]$choice = 'auto') {
+    # 阿里云地址永远按百炼处理：残留的 local 选项不能让云端请求丢掉 Key
+    if ($url -match '^https://[^/]+\.aliyuncs\.com/') { return 'bailian' }
+    if ($choice -in 'local', 'bailian') { return $choice }
+    if ($url -match '^http://(localhost|127\.0\.0\.1)[:/]' -and (Test-NimbusQwen4 $model)) { return 'local' }
+    return 'bailian'
+}
+
+# 统一模态：Qwen4 自己看图、决策、复核，不需要第二个模型旁路验证
+function Test-NimbusUnifiedModel([hashtable]$Config) {
+    return $Config.unified -ne $false -and (Test-NimbusQwen4 "$($Config.model)")
+}
+
+# 预热请求模板：稳定前缀 + 一张占位画面。返回 $null 表示不预热
+function New-NimbusPrewarmTemplate([hashtable]$Config, [System.Collections.Generic.List[object]]$Chat, $Tools) {
+    $at = -1
+    for ($i = $Chat.Count - 1; $i -ge 0; $i--) { if ($Chat[$i].observation) { $at = $i; break } }
+    if ($at -lt 1) { return $null }
+    $prefix = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $at; $i++) { $prefix.Add($Chat[$i]) }
+    # 与下一步 Limit-NimbusContext 生成的摘要逐字节一致，前缀才能命中
+    $text = if ($Chat[$at].content -is [string]) { $Chat[$at].content } else { $Chat[$at].content[0].text }
+    $memo = if ($Chat[$at].digest) { $Chat[$at].digest } else { '(older screenshot and tree omitted; rely on the latest observation)' }
+    $prefix.Add(@{ role = 'user'; content = "$(($text -split '\[Current observation\]')[0].TrimEnd())`n$memo" })
+    $prefix.Add((New-NimbusUserMessage '[Next frame]' @('/9j/__NIMBUS_FRAME__')))
+    $wire = Get-NimbusWireMessages $prefix
+    $json = [Text.Encoding]::UTF8.GetString((New-NimbusRequestBody $Config $wire $Tools -Prewarm))
+    return $json.Replace('/9j/__NIMBUS_FRAME__', '__NIMBUS_FRAME__')
 }
 
 function Get-NimbusModelBase([hashtable]$Config) {
@@ -846,9 +956,20 @@ function New-NimbusRealtimeBody([hashtable]$Config, [object[]]$Messages, $Tools)
         $images = @(foreach ($part in @($Messages[$i].content)) { if ($part.type -eq 'image_url') { "$($part.image_url.url)" -replace '^data:[^,]+,', '' } })
     }
     $images = @($images | Select-Object -Last 3 | ForEach-Object { ConvertTo-NimbusRealtimeImage $_ } | Where-Object { $_ })
+    # 整个 session.update 也受 256KB 单帧限制：按 UTF-8 字节数收紧历史（工具定义约占几 KB）
+    $toolBytes = if (@($Tools).Count -gt 0) { [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject @($Tools) -Depth 20 -Compress)) } else { 0 }
+    $limit = 120000
+    while ($true) {
+        $instructions = ConvertTo-NimbusRealtimeInstructions $Messages $limit
+        $size = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $instructions -Compress)) + $toolBytes
+        if ($size -le 250000 -or $limit -le 2000) { break }
+        $limit = [int]($limit * 0.6)
+    }
+    # 历史裁到最小仍超限（单条输入过大）：保留头尾
+    if ($size -gt 250000) { $keep = 30000; $instructions = $instructions.Substring(0, $keep) + "`n…`n" + $instructions.Substring($instructions.Length - $keep) }
     $session = [ordered]@{
         modalities                = @('text')
-        instructions              = (ConvertTo-NimbusRealtimeInstructions $Messages)
+        instructions              = $instructions
         turn_detection            = $null
         input_audio_transcription = $null
         max_tokens                = $(if ($Config.effort -in 'none', 'low') { 4096 } else { 8192 })
@@ -862,7 +983,17 @@ function Get-NimbusModelUri([hashtable]$Config) {
     return "$(Get-NimbusModelBase $Config)/chat/completions"
 }
 
-function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) {
+function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools, [switch]$Prewarm) {
+    $local = (Get-NimbusEngine "$($Config.baseUrl)" "$($Config.model)" "$($Config.engine)") -eq 'local'
+    # 自建服务不认百炼的显式缓存标记：复制后去掉，原消息不动（其他路由还要用）
+    if ($local) {
+        $Messages = @(foreach ($m in $Messages) {
+                if ($m.content -is [string] -or $null -eq $m.content) { $m; continue }
+                $copy = @{}; foreach ($k in $m.Keys) { $copy[$k] = $m[$k] }
+                $copy.content = @(foreach ($part in @($m.content)) {
+                        $p = @{}; foreach ($k in $part.Keys) { if ($k -ne 'cache_control') { $p[$k] = $part[$k] } }; $p })
+                $copy })
+    }
     $body = [ordered]@{
         model               = "$($Config.model)"
         messages            = @($Messages)
@@ -876,15 +1007,23 @@ function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) 
     if ($Config.effort -eq 'none') { $body.temperature = 0.2 }
     else {
         # 不能与 thinking_budget 同时设置
-        $body.reasoning_effort = ConvertTo-NimbusReasoningEffort "$($Config.effort)"
+        $body.reasoning_effort = ConvertTo-NimbusReasoningEffort "$($Config.effort)" "$($Config.model)"
         # 历史思考内容原样回传，多步任务的决策前后一致
         $body.preserve_thinking = $true
+    }
+    if ($local) {
+        # vLLM / SGLang 的思考开关走对话模板参数
+        $template = [ordered]@{ enable_thinking = $body.enable_thinking }
+        if ($body.Contains('reasoning_effort')) { $template.reasoning_effort = $body.reasoning_effort; $template.preserve_thinking = $true }
+        foreach ($name in 'enable_thinking', 'reasoning_effort', 'preserve_thinking', 'vl_high_resolution_images') { $body.Remove($name) }
+        $body.chat_template_kwargs = $template
     }
     if (@($Tools).Count -gt 0) {
         $body.tools = @($Tools)
         $body.tool_choice = 'auto'
         $body.parallel_tool_calls = $true
     }
+    if ($Prewarm) { $body.stream = $false; $body.max_tokens = 1; $body.Remove('stream_options') }
     return , [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $body -Depth 20 -Compress))
 }
 
@@ -898,27 +1037,33 @@ function Get-NimbusRoutes([hashtable]$Config) {
     }
     $primary = & $resolve $base "$($Config.model)"
     $list = [System.Collections.Generic.List[object]]::new()
+    $engine = Get-NimbusEngine "$($Config.baseUrl)" "$($Config.model)" "$($Config.engine)"
     $keys = Get-NimbusApiKeys $Config
+    # 百炼 Key（含环境变量里的）绝不发给自建服务；只有在设置里为该地址保存过的 Key 才发送
+    if ($engine -eq 'local') { $keys = @($(if ($Config.keySource -eq 'saved' -and $Config.apiKey) { "$($Config.apiKey)" } else { 'EMPTY' })) }
     if ($keys.Count -eq 0) { $keys = @('') }
-    foreach ($k in $keys) { $list.Add((New-NimbusRoute $primary $k "$($Config.model)")) }
+    foreach ($k in $keys) { $list.Add((New-NimbusRoute $primary $k "$($Config.model)" $engine)) }
     foreach ($r in @($Config.routes)) {
         if (-not $r -or -not $r.baseUrl -or -not $r.key) { continue }
         $base = "$($r.baseUrl)".Trim().TrimEnd('/') -replace '/chat/completions$', ''
         $base = $base.Replace('{workspaceId}', "$($Config.workspaceId)")
         $model = if ($r.model) { "$($r.model)" } else { "$($Config.model)" }
         $url = try { & $resolve $base $model } catch { continue }
-        $list.Add((New-NimbusRoute $url "$($r.key)" $model))
+        $backup = New-NimbusRoute $url "$($r.key)" $model (Get-NimbusEngine $base $model)
+        $backup.backup = $true
+        $list.Add($backup)
     }
     $order = 0
-    return , @($list | ForEach-Object { @{ Route = $_; Score = [Nimbus.Router]::Score($_.id); Order = $order++ } } |
+    # 没测过的备用路由不能抢在已测过的主路由前面；它们由对冲与故障切换来探测
+    return , @($list | ForEach-Object { $score = [Nimbus.Router]::Score($_.id); if ($score -eq 0 -and $_.backup) { $score = 1e9 }; @{ Route = $_; Score = $score; Order = $order++ } } |
             Sort-Object { $_.Score }, { $_.Order } | ForEach-Object { $_.Route })
 }
 
-function New-NimbusRoute([string]$url, [string]$key, [string]$model) {
+function New-NimbusRoute([string]$url, [string]$key, [string]$model, [string]$engine = 'bailian') {
     $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key))).Substring(0, 10)
     $hostName = try { ([Uri]$url).Authority } catch { 'endpoint' }
     # label 只含模型与主机名，可安全写进日志
-    return @{ id = "$url|$model|$hash"; url = $url; key = $key; model = $model; label = "$model@$($hostName -replace '^[^.]+\.(?=[a-z0-9-]+\.maas\.)', '')" }
+    return @{ id = "$url|$model|$hash"; engine = $engine; url = $url; key = $key; model = $model; label = "$model@$($hostName -replace '^[^.]+\.(?=[a-z0-9-]+\.maas\.)', '')" }
 }
 
 # 预热全部路由的连接（不产生 Token）
@@ -1072,12 +1217,12 @@ function Invoke-NimbusModelTurn {
 
     $open = {
         $route = $routes[$started % $routes.Count]
-        if (-not $bodies.ContainsKey($route.model)) {
-            $per = $Config
-            if ($route.model -cne "$($Config.model)") { $per = $Config.Clone(); $per.model = $route.model }
-            $bodies[$route.model] = if ($route.url -like 'ws*') { New-NimbusRealtimeBody $per $Messages $Tools } else { New-NimbusRequestBody $per $Messages $Tools }
+        $shape = "$($route.engine)|$($route.model)"
+        if (-not $bodies.ContainsKey($shape)) {
+            $per = $Config.Clone(); $per.model = $route.model; $per.engine = $route.engine
+            $bodies[$shape] = if ($route.url -like 'ws*') { New-NimbusRealtimeBody $per $Messages $Tools } else { New-NimbusRequestBody $per $Messages $Tools }
         }
-        $lane = [Nimbus.ChatLane]::Start($route.url, $route.key, $bodies[$route.model], $signal)
+        $lane = [Nimbus.ChatLane]::Start($route.url, $route.key, $bodies[$shape], $signal)
         $lane.Tag = $route
         $lanes.Add($lane)
         $started++
@@ -1180,6 +1325,10 @@ function Invoke-NimbusModelTurn {
                         404 { 'Endpoint or model not found' }
                         429 { 'Rate limited' }
                         default { 'Cannot reach Model Studio' }
+                    }
+                    # 免费额度用完不是 Key 或地址错误，换成能直接照做的提示
+                    if ("$($failed.Message)" -match '(?i)free (tier|quota)|quota (is |has been )?exhausted|AllocationQuota|FreeTierOnly') {
+                        $hint = "Free quota for $($Config.model) is used up. In the Model Studio console turn off 'use free tier only' or add funds; or pick the local Qwen4 preset in Settings"
                     }
                     throw "$hint$(if ($status) { " (HTTP $status)" }): $($failed.Message)"
                 }
