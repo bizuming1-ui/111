@@ -1,0 +1,86 @@
+//! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core。
+use nimbus_core::geom::*;
+use nimbus_core::patch::{self, Gray};
+use nimbus_core::target::{Element, legacy_resolve, resolve};
+use nimbus_core::text;
+use serde_json::{Value, json};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alloc(len: usize) -> *mut u8 {
+    let mut v = Vec::<u8>::with_capacity(len);
+    let p = v.as_mut_ptr();
+    std::mem::forget(v);
+    p
+}
+
+/// # Safety
+/// `ptr` 必须来自 `alloc(len)`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
+    drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
+}
+
+fn handle(v: &Value) -> Value {
+    let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
+    let screen = Rect::new(0, 0, n("w") as i32, n("h") as i32);
+    match v["op"].as_str().unwrap_or("") {
+        // 原版与新版对同一模型坐标的落点
+        "click" => {
+            let elements: Vec<Element> = serde_json::from_value(v["elements"].clone()).unwrap_or_default();
+            let (nx, ny) = (n("nx"), n("ny"));
+            let p = norm_to_px(screen, nx, ny);
+            let r = resolve(p, v["target"].as_str(), &elements, screen.h);
+            let old = legacy_resolve(norm_to_px(screen, nx.round(), ny.round()), &elements, screen.h);
+            let exact = |q: Point| Point { x: windows_absolute_to_px(px_to_absolute(q.x, 0, screen.w), 0, screen.w), y: windows_absolute_to_px(px_to_absolute(q.y, 0, screen.h), 0, screen.h) };
+            let rounded = |q: Point| Point { x: windows_absolute_to_px(legacy_absolute(q.x, 0, screen.w), 0, screen.w), y: windows_absolute_to_px(legacy_absolute(q.y, 0, screen.h), 0, screen.h) };
+            json!({ "raw": p, "point": exact(r.point), "how": r.how, "element": r.element, "legacy": rounded(old) })
+        }
+        "norm" => {
+            let (x, y) = px_to_norm(screen, Point { x: n("x") as i32, y: n("y") as i32 });
+            json!({ "nx": x, "ny": y })
+        }
+        "mapping" => {
+            let size = n("size") as i32;
+            let bad = |f: fn(i32, i32, i32) -> i32| (0..size).filter(|&p| windows_absolute_to_px(f(p, 0, size), 0, size) != p).count();
+            json!({ "size": size, "legacyWrong": bad(legacy_absolute), "newWrong": bad(px_to_absolute) })
+        }
+        "command" => {
+            let task = v["task"].as_str().unwrap_or("");
+            let approval = v["approval"].as_str().unwrap_or("smart");
+            match text::instant(task) {
+                Some((name, args)) => json!({ "route": "local", "tool": name, "args": args, "confirm": text::risk(name, &args, approval, "") }),
+                None => json!({ "route": "model", "confirm": text::risk("run_powershell", &json!({ "command": task }), "auto", "") }),
+            }
+        }
+        _ => json!({ "error": "unknown op" }),
+    }
+}
+
+/// 输入 UTF-8 JSON，返回 [4 字节长度][JSON]。
+///
+/// # Safety
+/// `ptr/len` 必须指向有效内存。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn call(ptr: *const u8, len: usize) -> *mut u8 {
+    let input = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let out = serde_json::from_slice::<Value>(input).map(|v| handle(&v)).unwrap_or_else(|e| json!({ "error": e.to_string() })).to_string();
+    let mut buf = Vec::with_capacity(out.len() + 4);
+    buf.extend_from_slice(&(out.len() as u32).to_le_bytes());
+    buf.extend_from_slice(out.as_bytes());
+    Box::into_raw(buf.into_boxed_slice()) as *mut u8
+}
+
+/// 点击前复核（两帧灰度图）。返回 [kind, dx, dy]：0 相同，1 平移，2 已改变。
+///
+/// # Safety
+/// 两个指针都必须指向 w*h 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify(old: *const u8, new: *const u8, w: i32, h: i32, x: i32, y: i32, out: *mut i32) {
+    let load = |p| Gray { w, h, data: unsafe { std::slice::from_raw_parts(p, (w * h) as usize) }.to_vec() };
+    let r = match patch::check(&load(old), &load(new), Point { x, y }, 260) {
+        patch::Verdict::Same => [0, 0, 0],
+        patch::Verdict::Moved { dx, dy } => [1, dx, dy],
+        patch::Verdict::Changed => [2, 0, 0],
+    };
+    unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), out, 3) };
+}
