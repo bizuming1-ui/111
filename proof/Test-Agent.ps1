@@ -129,7 +129,7 @@ try {
     Assert '系统提示逐字节稳定（可命中缓存）' ($poem.requests[0].messages[0].content -ceq $poem.requests[2].messages[0].content)
     $names = $poem.requests[0].tools.function.name
     $old = 'observe zoom click type_text press_keys scroll drag open_app list_windows focus_window run_powershell wait watch wait_for load_skill ask_user task_done' -split ' '
-    Assert '原有工具全部保留，含 hover、recall 与 omni_execute' ($names.Count -eq 20 -and 'omni_execute' -in $names -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names -and 'recall' -in $names)
+    Assert '原有工具全部保留，含 hover、recall、omni_execute 与 delegate' ($names.Count -eq 21 -and 'omni_execute' -in $names -and 'delegate' -in $names -and -not ($old | Where-Object { $_ -notin $names }) -and 'hover' -in $names -and 'recall' -in $names)
     Assert '首条消息带图片' ($poem.requests[0].messages[1].content[1].type -eq 'image_url')
 
     $calc = Invoke-Scenario 'calc'
