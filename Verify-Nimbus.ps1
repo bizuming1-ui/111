@@ -84,7 +84,7 @@
     $root = (Get-ChildItem -LiteralPath $work -Directory | Select-Object -First 1).FullName
 
     foreach ($file in 'Start-Nimbus.ps1', 'Start-Workbench.ps1', 'src/Native.ps1', 'src/Model.ps1', 'src/Realtime.ps1', 'src/Guard.psm1', 'tests/Guard.Tests.ps1',
-        'proof/Test-Model.ps1', 'proof/Test-Agent.ps1', 'proof/Test-Realtime.ps1', 'proof/Test-Qwen4.ps1', 'proof/mock_bailian.py', 'proof/mock_realtime.py', 'proof/scenarios.json', 'proof/Test-Dialog.ps1', 'proof/Test-Optimize.ps1', 'proof/Test-Omni.ps1', 'proof/Test-LiveRealtime.ps1', 'proof/Measure-Speed.ps1', 'proof/Start-Sim.ps1', 'proof/virtual-desktop.ps1',
+        'proof/Test-Model.ps1', 'proof/Test-Agent.ps1', 'proof/Test-Realtime.ps1', 'proof/Test-Qwen4.ps1', 'proof/mock_bailian.py', 'proof/mock_realtime.py', 'proof/scenarios.json', 'proof/Test-Dialog.ps1', 'proof/Test-Optimize.ps1', 'proof/Test-Omni.ps1', 'proof/Test-Latency.ps1', 'proof/mock_latency.py', 'proof/Test-LiveRealtime.ps1', 'proof/Measure-Speed.ps1', 'proof/Start-Sim.ps1', 'proof/virtual-desktop.ps1',
         'workbench/Nimbus.Workbench.csproj', 'workbench/Program.cs', 'workbench/ConPty.cs', 'workbench/Screen.cs', 'workbench/web/page.html') {
         if (-not (Test-Path -LiteralPath (Join-Path $root $file))) { throw "Missing $file" }
     }
@@ -129,7 +129,7 @@
     # The Microsoft Store alias exists without Python installed, so ask each candidate for its version.
     $pythonOk = [bool]('python3', 'python' | Where-Object { try { "$(& $_ --version 2>&1)" -match '^Python 3' } catch { $false } })
     if ($pythonOk) {
-        foreach ($test in 'proof/Test-Model.ps1', 'proof/Test-Agent.ps1', 'proof/Test-Realtime.ps1', 'proof/Test-Qwen4.ps1', 'proof/Test-Dialog.ps1', 'proof/Test-Optimize.ps1', 'proof/Test-Omni.ps1') {
+        foreach ($test in 'proof/Test-Model.ps1', 'proof/Test-Agent.ps1', 'proof/Test-Realtime.ps1', 'proof/Test-Qwen4.ps1', 'proof/Test-Dialog.ps1', 'proof/Test-Optimize.ps1', 'proof/Test-Omni.ps1', 'proof/Test-Latency.ps1') {
             & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root $test)
             if ($LASTEXITCODE -ne 0) { throw "$test failed" }
             Write-Ok $test
