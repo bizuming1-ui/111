@@ -201,6 +201,7 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
                     $cache.gapMax = [Math]::Max($cache.gapMax, [long]$e.stepGapMs)
                 }
             }
+            'subagent' { $cache.prompt += [long]$e.prompt; $cache.cached += [long]$e.cached; $cache.completion += [long]$e.completion }
             'tool' { $cache.tools++ }
             'tool_result' { if (-not $e.ok) { $cache.failed++ } }
             'error' { $cache.errors++ }
@@ -230,7 +231,7 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
     }
     $settings = [ordered]@{}
     # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait', 'fastSettle', 'engine', 'prewarm', 'unified', 'interleave') { $settings[$name] = $Config[$name] }
+    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait', 'fastSettle', 'engine', 'prewarm', 'unified', 'interleave', 'subagents', 'duplicateHedge') { $settings[$name] = $Config[$name] }
     $status = if ($State.Pending) { 'waiting' } elseif ($State.Running) { 'running' } else { 'idle' }
     return [ordered]@{
         app = 'Nimbus'; format = 1; generatedAt = (Get-Date -Format 'o'); session = "$($State.Session)"
