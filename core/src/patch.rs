@@ -12,6 +12,10 @@ const CHANGED: f64 = 0.12;
 /// 搬移后允许的残差比例。
 const MATCHED: f64 = 0.04;
 
+fn luma(p: &[u8]) -> u8 {
+    ((p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) >> 8) as u8
+}
+
 #[derive(Clone)]
 pub struct Gray {
     pub w: i32,
@@ -21,7 +25,7 @@ pub struct Gray {
 
 impl Gray {
     pub fn from_bgra(w: i32, h: i32, bgra: &[u8]) -> Self {
-        let data = bgra.chunks_exact(4).map(|p| ((p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) >> 8) as u8).collect();
+        let data = bgra.chunks_exact(4).map(luma).collect();
         Self { w, h, data }
     }
     fn at(&self, x: i32, y: i32) -> i32 {
@@ -91,17 +95,26 @@ pub enum Verdict {
 
 /// 按屏幕高度缩放的比较区域。
 pub fn region_around(p: Point, w: i32, h: i32) -> Rect {
-    let k = (h as f64 / 1080.0).max(1.0);
+    region_around_scaled(p, w, h, h)
+}
+
+fn region_around_scaled(p: Point, w: i32, h: i32, screen_h: i32) -> Rect {
+    let k = (screen_h as f64 / 1080.0).max(1.0);
     let (hw, hh) = ((HALF_W as f64 * k) as i32, (HALF_H as f64 * k) as i32);
     Rect::new(p.x - hw, p.y - hh, hw * 2, hh * 2).intersect(&Rect::new(0, 0, w, h))
 }
 
 /// 坐标为图内像素（全屏图即屏幕像素减原点）。
 pub fn check(old: &Gray, new: &Gray, p: Point, radius: i32) -> Verdict {
+    check_scaled(old, new, p, radius, old.h)
+}
+
+/// `screen_h` 决定比较区域的缩放；对裁出的局部图仍传整屏高度。
+fn check_scaled(old: &Gray, new: &Gray, p: Point, radius: i32, screen_h: i32) -> Verdict {
     if old.w != new.w || old.h != new.h {
         return Verdict::Changed;
     }
-    let r = region_around(p, old.w, old.h).intersect(&old.bounds());
+    let r = region_around_scaled(p, old.w, old.h, screen_h).intersect(&old.bounds());
     if r.w < 8 || r.h < 8 {
         return Verdict::Same;
     }
@@ -153,12 +166,48 @@ pub fn check(old: &Gray, new: &Gray, p: Point, radius: i32) -> Verdict {
 
 /// 点击之后目标附近是否有任何反应。
 pub fn reacted(old: &Gray, new: &Gray, p: Point) -> bool {
+    reacted_scaled(old, new, p, old.h)
+}
+
+fn reacted_scaled(old: &Gray, new: &Gray, p: Point, screen_h: i32) -> bool {
     if old.w != new.w || old.h != new.h {
         return true;
     }
-    let r = region_around(p, old.w, old.h);
+    let r = region_around_scaled(p, old.w, old.h, screen_h);
     let wide = Rect::new(r.x - r.w, r.y - r.h, r.w * 3, r.h * 3).intersect(&old.bounds());
     diff_ratio(old, new, wide, 0, 0, 1, 1.0) > 0.002
+}
+
+/// 从整屏 BGRA 里只把 `r` 这一块转成灰度。
+fn gray_rect(w: i32, bgra: &[u8], r: Rect) -> Gray {
+    let mut data = Vec::with_capacity((r.w * r.h) as usize);
+    for y in r.y..r.bottom() {
+        let from = ((y * w + r.x) * 4) as usize;
+        data.extend(bgra[from..from + (r.w * 4) as usize].chunks_exact(4).map(luma));
+    }
+    Gray { w: r.w, h: r.h, data }
+}
+
+/// 与 `check` 结果相同，但只处理搜索半径能碰到的那一块，不再每次把两张整屏转灰度。
+pub fn check_bgra((w, h): (i32, i32), old: &[u8], new: &[u8], p: Point, radius: i32) -> Verdict {
+    let r = region_around(p, w, h);
+    if r.w < 8 || r.h < 8 {
+        return Verdict::Same;
+    }
+    let window = Rect::new(r.x - radius, r.y - radius, r.w + 2 * radius, r.h + 2 * radius).intersect(&Rect::new(0, 0, w, h));
+    let at = Point { x: p.x - window.x, y: p.y - window.y };
+    check_scaled(&gray_rect(w, old, window), &gray_rect(w, new, window), at, radius, h)
+}
+
+/// 与 `reacted` 结果相同，同样只处理目标周围。
+pub fn reacted_bgra((w, h): (i32, i32), old: &[u8], new: &[u8], p: Point) -> bool {
+    let r = region_around(p, w, h);
+    let window = Rect::new(r.x - r.w, r.y - r.h, r.w * 3, r.h * 3).intersect(&Rect::new(0, 0, w, h));
+    if window.w <= 0 || window.h <= 0 {
+        return false;
+    }
+    let at = Point { x: p.x - window.x, y: p.y - window.y };
+    reacted_scaled(&gray_rect(w, old, window), &gray_rect(w, new, window), at, h)
 }
 
 #[cfg(test)]
@@ -204,5 +253,57 @@ mod tests {
         let mut b = scene(0);
         b.data.iter_mut().for_each(|v| *v = 90);
         assert_eq!(check(&a, &b, Point { x: 336, y: 192 }, 120), Verdict::Changed);
+    }
+
+    fn screen(seed: usize, w: i32, h: i32, shift: i32) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let yy = (y - shift).rem_euclid(h);
+                let v = (((x / 7) as usize * 31 + (yy / 5) as usize * 17 + seed) * 2_654_435_761 >> 9) as u8;
+                out.extend([v, v, v, 255]);
+            }
+        }
+        out
+    }
+
+    /// 只看局部与看整屏的结论必须一致（含屏幕边缘、屏幕外、平移、换内容）。
+    #[test]
+    fn cropped_checks_equal_full_frame_checks() {
+        let (w, h) = (1280, 1440);
+        let a = screen(1, w, h, 0);
+        let frames = [a.clone(), screen(1, w, h, 40), screen(1, w, h, -90), screen(9, w, h, 0)];
+        for b in &frames {
+            let (ga, gb) = (Gray::from_bgra(w, h, &a), Gray::from_bgra(w, h, b));
+            for (x, y) in [(640, 700), (3, 3), (1278, 1438), (60, 1400), (1250, 20), (0, 700), (-30, 50)] {
+                let p = Point { x, y };
+                for radius in [0, 260] {
+                    assert_eq!(check(&ga, &gb, p, radius), check_bgra((w, h), &a, b, p, radius), "{x},{y} r{radius}");
+                }
+                if (0..w).contains(&x) && (0..h).contains(&y) {
+                    assert_eq!(reacted(&ga, &gb, p), reacted_bgra((w, h), &a, b, p), "reacted {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// cargo test --release -p nimbus-core bench_ -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_verify() {
+        let (w, h) = (2560, 1600);
+        let a = screen(1, w, h, 0);
+        let b = a.clone();
+        let p = Point { x: 1200, y: 800 };
+        let t = std::time::Instant::now();
+        for _ in 0..40 {
+            std::hint::black_box(check(&Gray::from_bgra(w, h, std::hint::black_box(&a)), &Gray::from_bgra(w, h, &b), p, 260));
+        }
+        let full = t.elapsed() / 40;
+        let t = std::time::Instant::now();
+        for _ in 0..40 {
+            std::hint::black_box(check_bgra((w, h), std::hint::black_box(&a), &b, p, 260));
+        }
+        println!("click verify {w}x{h}: full frame {full:?}, cropped {:?}", t.elapsed() / 40);
     }
 }
