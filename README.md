@@ -91,6 +91,14 @@ $env:NIMBUS_UNLEASHED=1; $env:NIMBUS_LOCAL_URL='http://localhost:8000/v1'; irm h
 pwsh -File "$env:LOCALAPPDATA\Nimbus\app\proof\Test-LiveRealtime.ps1"
 ```
 
+## 首字延迟与并行子 Agent
+
+- **同一路由自适应对冲**：只有一条路由时，不再同时上传两份相同的画面；超过该路由实测首字延迟 2 倍（1–8 秒，无数据时 2.5 秒）仍无输出才补发。不同 Key / 备用路由仍按“对冲间隔”。恢复旧行为：在 `%APPDATA%\Nimbus\config.json` 设 `"duplicateHedge": "immediate"`
+- **Omni 结论迟到**：超时的验证转为并行收取，不再丢弃；之后几步不再干等
+- **并行子 Agent**：`delegate` 工具把起草、翻译、总结等互不依赖的文字子任务（最多 4 个）同时发给模型；子 Agent 看不到屏幕、不能操作。设置里可关闭
+- 自检：`pwsh -File proof/Test-Latency.ps1`（模型与带宽为本地模拟）
+- 想缩短步间耗时：把速度从“慢速演示 (deliberate)”改为 `turbo` 或 `fast`
+
 ## 步间耗时
 
 运行日志的每条记录带 `gapMs`（距上一条）与 `taskMs`（距任务开始）；`timing` 记录把每一步的间隔拆成动作、界面稳定、观察、验证四段（毫秒）。设置里速度选“极速”间隔最短。
