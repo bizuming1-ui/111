@@ -1360,7 +1360,8 @@ function Invoke-NimbusModelTurn {
             $failures++
             $winner = $null
             [void]$reasoning.Clear()
-            Wait-NimbusBackoff (800 * ($failures - 1)) $ShouldStop
+            # 第 1 次失败退避 800ms，之后 1600、2400（原公式首次为 0ms，会立刻撞上同一个限流）
+            Wait-NimbusBackoff (800 * $failures) $ShouldStop
             . $open
         }
     }
