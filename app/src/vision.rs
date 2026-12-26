@@ -3,7 +3,6 @@ use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use nimbus_core::geom::{Point, Rect, px_to_norm};
 use nimbus_core::image::{change_ratio, mark_cursor, resize};
-use nimbus_core::patch::Gray;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,10 +21,6 @@ pub fn scaled(f: &Frame, width: i32) -> Frame {
     }
     let h = ((f.h as i64 * width as i64) / f.w as i64).max(1) as i32;
     Frame { w: width, h, bgra: resize(&f.bgra, f.w as usize, f.h as usize, width as usize, h as usize) }
-}
-
-pub fn gray(f: &Frame) -> Gray {
-    Gray::from_bgra(f.w, f.h, &f.bgra)
 }
 
 /// 主屏原始像素（不带任何标记，供复核用）。
