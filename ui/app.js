@@ -360,6 +360,7 @@
     form.elements.prewarm.value = config.prewarm || 'auto';
     form.elements.unified.checked = config.unified !== false;
     form.elements.interleave.checked = config.interleave === true;
+    form.elements.subagents.checked = config.subagents !== false;
     form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
     form.elements.fastSettle.checked = config.fastSettle !== false;
@@ -577,6 +578,7 @@
       case 'observation': return `Observe ${e.ms} ms · ${e.frames} images · tree ${e.treeChars} chars`;
       case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model} · ${e.effort}`;
       case 'tool': return e.label;
+      case 'subagent': return `${e.count} sub-agents in parallel · ${e.ms} ms · ${e.total} tokens${e.failed ? ` · ${e.failed} failed` : ''}`;
       case 'tool_result': return `${e.ok ? 'OK' : 'Failed'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
       case 'thinking': case 'text': return `${e.text} (${e.chunks} chunks)`;
       case 'perception': return `${e.latency} ms · ${e.text}`;
@@ -786,7 +788,7 @@
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
-        engine: f.engine.value, prewarm: f.prewarm.value, unified: f.unified.checked, interleave: f.interleave.checked,
+        engine: f.engine.value, prewarm: f.prewarm.value, unified: f.unified.checked, interleave: f.interleave.checked, subagents: f.subagents.checked,
         routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
