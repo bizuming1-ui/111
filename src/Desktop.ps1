@@ -280,7 +280,7 @@ function Get-NimbusFrame {
 # 卡死检测靠它区分“控件树没变但画面变了”（画布、游戏、网页绘图等纯图形界面）
 function Get-NimbusStateId([System.Collections.Generic.List[object]]$seen, [byte[]]$frame) {
     foreach ($item in $seen) {
-        if ([Nimbus.Native]::DiffCount($item.Frame, $frame, 24) -le 6) { return $item.Id }
+        if ([Nimbus.Native]::DiffCount($item.Frame, $frame, 24) -le 2) { return $item.Id }
     }
     $id = if ($seen.Count) { $seen[$seen.Count - 1].Id + 1 } else { 1 }
     $seen.Add(@{ Id = $id; Frame = $frame })
@@ -319,9 +319,9 @@ function Wait-NimbusUiSettled([string]$speed = 'balanced') {
                 $current = Get-NimbusFrame
                 $now = $watch.ElapsedMilliseconds
                 # 与上次明显变化时的帧比较，缓慢动画的差异会累积，不会被误认为静止
-                if ([Nimbus.Native]::DiffCount($reference, $current, 24) -gt 6) { $movedAt = $now; $reference = $current }
+                if ([Nimbus.Native]::DiffCount($reference, $current, 24) -gt 2) { $movedAt = $now; $reference = $current }
                 # 变化量需超过约 1% 的画面（菜单、对话框、翻页）；按钮高亮之类的小变化不算
-                if (-not $changed -and [Nimbus.Native]::DiffCount($baseline, $current, 24) -gt 200) { $changed = $true }
+                if (-not $changed -and [Nimbus.Native]::DiffCount($baseline, $current, 24) -gt 52) { $changed = $true }
                 $still = $now - $movedAt
                 if ($changed -and $now -ge $floor -and $still -ge $quiet) { $script:NimbusSettled = $true; break }
                 # 画面没有明显变化时，沿用原来的最短等待与静止判定
@@ -339,7 +339,7 @@ function Wait-NimbusUiSettled([string]$speed = 'balanced') {
             Start-Sleep -Milliseconds 60
             $current = Get-NimbusFrame
             # 允许极少量像素变化（光标闪烁、时钟）
-            if ([Nimbus.Native]::DiffCount($previous, $current, 24) -le 6) { $script:NimbusSettled = $true; break }
+            if ([Nimbus.Native]::DiffCount($previous, $current, 24) -le 2) { $script:NimbusSettled = $true; break }
             $previous = $current
         }
     }
@@ -432,7 +432,37 @@ function Get-NimbusTreeCondition {
     return $script:TreeCondition
 }
 
-function Get-NimbusUiTree([int]$limit = 160) {
+# 超过上限时按价值挑选可操作控件：当前焦点 > 按钮/输入框等主控件 > 链接/列表项 > 已禁用；
+# 同级内保持文档顺序。纯文字只占剩余名额。输出仍按原文档顺序
+function Select-NimbusUiCandidates($candidates, [int]$limit) {
+    $keep = [bool[]]::new($candidates.Count)
+    $tiers = foreach ($i in 0..3) { , [System.Collections.Generic.List[int]]::new() }
+    $texts = [System.Collections.Generic.List[int]]::new()
+    for ($i = 0; $i -lt $candidates.Count; $i++) {
+        $c = $candidates[$i]
+        if (-not $c.Action) { $texts.Add($i); continue }
+        $tier = if ($c.Focused) { 0 }
+        elseif (-not $c.Enabled) { 3 }
+        elseif ($c.Role -in 'Button', 'Edit', 'ComboBox', 'CheckBox', 'RadioButton', 'TabItem', 'MenuItem', 'SplitButton', 'Slider') { 1 }
+        else { 2 }
+        $tiers[$tier].Add($i)
+    }
+    $used = 0
+    $overflow = $false
+    foreach ($tier in $tiers) {
+        foreach ($i in $tier) {
+            if ($used -lt $limit) { $keep[$i] = $true; $used++ } else { $overflow = $true }
+        }
+    }
+    foreach ($i in $texts) {
+        if ($used -lt $limit) { $keep[$i] = $true; $used++ } else { $overflow = $true }
+    }
+    $items = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $candidates.Count; $i++) { if ($keep[$i]) { $items.Add($candidates[$i]) } }
+    return @{ Items = $items; Overflow = $overflow }
+}
+
+function Get-NimbusUiTree([int]$limit = 200) {
     $script:ElementMap = @{}
     $window = Get-NimbusTargetWindow
     if (-not $window) { return '(no visible target window; probably on the desktop)' }
@@ -453,12 +483,11 @@ function Get-NimbusUiTree([int]$limit = 160) {
 
         $interactive = '^(Button|Edit|ComboBox|CheckBox|RadioButton|Hyperlink|ListItem|MenuItem|TabItem|TreeItem|Slider|SplitButton|DataItem|Document)$'
         $b = Get-NimbusBounds
-        # 第一遍只挑出可见元素；超过上限时先保住可操作控件，纯文字让位
+        # 第一遍收集视口内的可见元素（最多扫描 3000 个），超过上限时再按价值挑选
         $candidates = [System.Collections.Generic.List[object]]::new()
-        $actionable = 0
         $overflow = $false
         foreach ($el in $found) {
-            if ($actionable -ge $limit -or $candidates.Count -ge 800) { $overflow = $true; break }
+            if ($candidates.Count -ge 3000) { $overflow = $true; break }
             $info = $el.Cached
             $role = $info.ControlType.ProgrammaticName -replace '^ControlType\.', ''
             $name = "$($info.Name)" -replace '\s+', ' '
@@ -469,16 +498,12 @@ function Get-NimbusUiTree([int]$limit = 160) {
             $cx = $r.X + $r.Width / 2
             $cy = $r.Y + $r.Height / 2
             if ($cx -lt $b.X -or $cy -lt $b.Y -or $cx -gt ($b.X + $b.Width) -or $cy -gt ($b.Y + $b.Height)) { continue }
-            if ($isAction) { $actionable++ }
-            $candidates.Add(@{ El = $el; Info = $info; Role = $role; Name = $name; X = $cx; Y = $cy; Action = $isAction })
+            $candidates.Add(@{ El = $el; Info = $info; Role = $role; Name = $name; X = $cx; Y = $cy; Action = $isAction; Focused = [bool]$info.HasKeyboardFocus; Enabled = [bool]$info.IsEnabled })
         }
-        $textSlots = [Math]::Max(0, $limit - $actionable)
+        $selected = Select-NimbusUiCandidates $candidates $limit
+        if ($selected.Overflow) { $overflow = $true }
         $id = 0
-        foreach ($item in $candidates) {
-            if (-not $item.Action) {
-                if ($textSlots -le 0) { $overflow = $true; continue }
-                $textSlots--
-            }
+        foreach ($item in $selected.Items) {
             $el = $item.El
             $info = $item.Info
             $role = $item.Role
@@ -550,34 +575,69 @@ function Find-NimbusSnapElement([int]$x, [int]$y, [int]$reach = 0) {
     return $best
 }
 
-# 点击处的蓝色光圈提示（鼠标穿透、不抢焦点）
-function Show-NimbusPulse([int]$x, [int]$y, [string]$speed = 'balanced') {
-    try {
+# 点击处的蓝色光圈提示（鼠标穿透、不抢焦点）。
+# 只创建一个覆盖窗口并在独立线程里反复使用：点击调用立即返回，不再为动画阻塞 40–180ms
+$script:Pulse = @{ Runspace = $null; Shell = $null; Handle = $null; Warned = $false }
+$script:PulseScript = {
+    param([int]$x, [int]$y, [string]$speed)
+    if (-not $global:PulseForm -or $global:PulseForm.IsDisposed) {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         $form = [System.Windows.Forms.Form]::new()
         $form.FormBorderStyle = 'None'
         $form.ShowInTaskbar = $false
         $form.StartPosition = 'Manual'
         $form.BackColor = [System.Drawing.Color]::FromArgb(10, 132, 255)
-        $handle = $form.Handle
         # LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
-        $style = [Nimbus.Native]::GetWindowLong($handle, -20)
-        [void][Nimbus.Native]::SetWindowLong($handle, -20, $style -bor 0x80000 -bor 0x20 -bor 0x80 -bor 0x08000000)
-        $form.Opacity = 0.85
-        # 极快模式只播两帧，每次点击少阻塞约 140ms
-        $sizes, $delay = if ($speed -eq 'fast') { @(30, 46), 20 } else { @(22, 32, 42, 50), 45 }
-        foreach ($size in $sizes) {
-            $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $path.AddEllipse(0, 0, $size, $size)
-            $path.AddEllipse(5, 5, $size - 10, $size - 10)
-            $form.Region = [System.Drawing.Region]::new($path)
-            [void][Nimbus.Native]::SetWindowPos($handle, [IntPtr](-1), $x - $size / 2, $y - $size / 2, $size, $size, 0x0050)
-            [System.Windows.Forms.Application]::DoEvents()
-            Start-Sleep -Milliseconds $delay
-            $form.Opacity = [Math]::Max(0.2, $form.Opacity - 0.18)
-        }
-        $form.Dispose()
+        $style = [Nimbus.Native]::GetWindowLong($form.Handle, -20)
+        [void][Nimbus.Native]::SetWindowLong($form.Handle, -20, $style -bor 0x80000 -bor 0x20 -bor 0x80 -bor 0x08000000)
+        # WDA_EXCLUDEFROMCAPTURE：光圈不进入截图，也不干扰画面变化检测（Windows 10 2004+）
+        [void][Nimbus.Native]::SetWindowDisplayAffinity($form.Handle, 0x11)
+        $global:PulseForm = $form
     }
-    catch {}
+    $form = $global:PulseForm
+    $handle = $form.Handle
+    $form.Opacity = 0.85
+    $sizes, $delay = if ($speed -eq 'fast') { @(30, 46), 20 } else { @(22, 32, 42, 50), 45 }
+    foreach ($size in $sizes) {
+        $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
+        $path.AddEllipse(0, 0, $size, $size)
+        $path.AddEllipse(5, 5, $size - 10, $size - 10)
+        $old = $form.Region
+        $form.Region = [System.Drawing.Region]::new($path)
+        if ($old) { $old.Dispose() }
+        $path.Dispose()
+        [void][Nimbus.Native]::SetWindowPos($handle, [IntPtr](-1), $x - $size / 2, $y - $size / 2, $size, $size, 0x0050)
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds $delay
+        $form.Opacity = [Math]::Max(0.2, $form.Opacity - 0.18)
+    }
+    [void][Nimbus.Native]::ShowWindow($handle, 0)
+}
+
+function Show-NimbusPulse([int]$x, [int]$y, [string]$speed = 'balanced') {
+    try {
+        $pulse = $script:Pulse
+        # 上一个动画还没播完就跳过本次：提示不值得让操作排队
+        if ($pulse.Handle -and -not $pulse.Handle.IsCompleted) { return }
+        if ($pulse.Shell) {
+            if ($pulse.Shell.HadErrors -and -not $pulse.Warned) { $pulse.Warned = $true; Write-Warning "Click pulse overlay failed: $($pulse.Shell.Streams.Error | Select-Object -First 1)" }
+            $pulse.Shell.Dispose(); $pulse.Shell = $null
+        }
+        if (-not $pulse.Runspace -or $pulse.Runspace.RunspaceStateInfo.State -ne 'Opened') {
+            $pulse.Runspace = [runspacefactory]::CreateRunspace()
+            $pulse.Runspace.ApartmentState = 'STA'
+            $pulse.Runspace.ThreadOptions = 'ReuseThread'
+            $pulse.Runspace.Open()
+        }
+        $pulse.Shell = [powershell]::Create()
+        $pulse.Shell.Runspace = $pulse.Runspace
+        [void]$pulse.Shell.AddScript($script:PulseScript.ToString()).AddArgument($x).AddArgument($y).AddArgument($speed)
+        $pulse.Handle = $pulse.Shell.BeginInvoke()
+    }
+    catch {
+        # 纯视觉提示：失败不影响点击，但只报告一次而不是静默吞掉
+        if (-not $script:Pulse.Warned) { $script:Pulse.Warned = $true; Write-Warning "Click pulse overlay unavailable: $($_.Exception.Message)" }
+    }
 }
 
 function Get-NimbusCursor {
@@ -624,7 +684,12 @@ function Invoke-NimbusWithModifiers($modifiers, [scriptblock]$action) {
         & $action
     }
     finally {
-        for ($i = $down.Count - 1; $i -ge 0; $i--) { [Nimbus.Native]::Key($down[$i], $true, ($down[$i] -eq 0x5B)) }
+        $releaseError = $null
+        for ($i = $down.Count - 1; $i -ge 0; $i--) {
+            # 某个键释放失败时仍继续释放其余按键，最后把错误报告出去
+            try { [Nimbus.Native]::Key($down[$i], $true, ($down[$i] -eq 0x5B)) } catch { $releaseError = $_ }
+        }
+        if ($releaseError) { throw $releaseError }
     }
 }
 
@@ -707,7 +772,11 @@ function Send-NimbusKeys([string]$combo, [int]$holdMs = 10, [int]$durationMs = 0
         }
     }
     finally {
-        for ($i = $codes.Length - 1; $i -ge 0; $i--) { [Nimbus.Native]::Key($codes[$i], $true, ($codes[$i] -in $extended)) }
+        $releaseError = $null
+        for ($i = $codes.Length - 1; $i -ge 0; $i--) {
+            try { [Nimbus.Native]::Key($codes[$i], $true, ($codes[$i] -in $extended)) } catch { $releaseError = $_ }
+        }
+        if ($releaseError) { throw $releaseError }
     }
 }
 
@@ -715,16 +784,27 @@ function Send-NimbusText([string]$text, [string]$speed = 'balanced') {
     $text = $text -replace "`r`n", "`n"
     # 含制表符的表格数据也走粘贴，才能正确落到单元格
     if ($text.Length -gt 40 -or $text.Contains("`n") -or $text.Contains("`t")) {
-        # 长文本走剪贴板，速度快且不受输入法影响
-        $previous = $null
-        try { $previous = Get-Clipboard -Raw } catch {}
-        Set-Clipboard -Value $text
-        Start-Sleep -Milliseconds 60
-        Send-NimbusKeys 'ctrl+v'
-        # 需要还原剪贴板时，必须等目标应用读完；没有可还原的内容就不必干等
-        if ($previous) { Start-Sleep -Milliseconds 250; Set-Clipboard -Value $previous }
-        else { Start-Sleep -Milliseconds 40 }
-        return
+        # 长文本走剪贴板，速度快且不受输入法影响。
+        # 先备份全部剪贴板格式（图片、文件列表、富文本…），粘贴后原样还原
+        $backup = [Nimbus.Native]::SaveClipboard()
+        $note = ''
+        try {
+            Set-Clipboard -Value $text
+            Start-Sleep -Milliseconds 60
+            Send-NimbusKeys 'ctrl+v'
+            # 需要还原剪贴板时，必须等目标应用读完；没有可还原的内容就不必干等
+            Start-Sleep -Milliseconds $(if ($backup.Count) { 250 } else { 40 })
+        }
+        finally {
+            if ($backup.Count) {
+                try { [Nimbus.Native]::RestoreClipboard($backup) }
+                catch {
+                    $note = " (warning: the original clipboard could not be restored: $($_.Exception.Message))"
+                    Write-Warning $note
+                }
+            }
+        }
+        return $note
     }
     if ($speed -eq 'deliberate') {
         foreach ($ch in $text.ToCharArray()) {
