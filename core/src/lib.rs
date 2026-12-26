@@ -8,3 +8,5 @@ pub mod stream;
 pub mod target;
 pub mod text;
 pub mod ws;
+pub mod race;
+pub mod sse;
