@@ -3,10 +3,12 @@ use crate::config::{self, Config};
 use crate::model::{self, Sink};
 use crate::omni::{self, Link};
 use crate::tools::{self, Desk};
+use crate::video::Recorder;
 use crate::vision;
 use crate::win::{self, Frame, R};
 use nimbus_core::image::change_ratio;
 use nimbus_core::policy::Guard;
+use nimbus_core::stream;
 use nimbus_core::text::{self, cut, protect};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -113,7 +115,8 @@ impl State {
     }
     pub fn stopped(&self) -> bool {
         // 按住 Esc 停止
-        if win::key_down(0x1B) && self.running.load(Ordering::Relaxed) {
+        let tapped = crate::input_watch::take_escape();
+        if (tapped || win::key_down(0x1B)) && self.running.load(Ordering::Relaxed) {
             self.stop.store(true, Ordering::Relaxed);
         }
         self.stop.load(Ordering::Relaxed)
@@ -161,9 +164,11 @@ fn restore_records(state: &State) {
     }
 }
 
-fn system_prompt(c: &Config, omni: bool, extras: &str) -> String {
+fn system_prompt(c: &Config, omni: bool, video: bool, extras: &str) -> String {
     let s = win::screen();
     let team = if omni { "\n[Omni co-pilot]\n- A second model (Qwen3.8-Omni-Flash-Realtime) watches the screen as live video. After your actions it reports [Omni live verification] with screen state and whether the last action worked. Use it to decide faster; if it conflicts with the screenshot, trust the screenshot.\n- omni_execute delegates a short, mechanical, low-risk sequence (dismiss a popup, type into a visible field and press enter, click through a simple dialog, wait for loading) to Omni, which is faster than you. Give a precise goal and visible success criteria; then verify the result yourself. Never delegate anything sensitive or ambiguous.\n" } else { "" };
+    let watching = if video { "\n- A short video clip (fps states the time between frames) may precede the screenshot: it shows what happened since your previous step (loading, popups, animations, whether your action took effect). The last full screenshot is now; only it defines click coordinates." } else { "" };
+    let batching = if c.flag("batch") { "\n- Speed: when the next several actions are predictable from the current screenshot (form filling, keypads, menus with known shortcuts), put them all into ONE act call, ordered. A refused or failed step cancels the rest, so batching is safe." } else { "" };
     let mut hints = String::new();
     if c.flag("smartWait") {
         hints += "\n8. When an action starts loading or generation (sending a message, submitting, opening a page), add a wait call with a generous ms in the same reply; it returns early once the screen settles.";
@@ -179,7 +184,7 @@ fn system_prompt(c: &Config, omni: bool, extras: &str) -> String {
 - Text typed into apps, file names and messages must be exactly in the language the user asked for (e.g. keep Chinese text in Chinese).
 
 [Perception]
-- Each step gives a screenshot (short red ticks around the mouse position; its centre is left uncovered), the active window's accessibility tree (numbered elements) and timing. Several images are in time order; the last full screenshot is now.
+- Each step gives a screenshot (short red ticks around the mouse position; its centre is left uncovered), the active window's accessibility tree (numbered elements) and timing. Several images are in time order; the last full screenshot is now.{watching}
 - Coordinates are ALWAYS normalized 0-1000 (top-left 0,0; bottom-right 1000,1000) on the latest full screenshot, never pixels. One decimal is allowed and helps on small targets.
 - If the tree is missing or incomplete (canvas, games, remote desktop, custom UI), use the screenshot and click the target's center.
 
@@ -194,7 +199,7 @@ fn system_prompt(c: &Config, omni: bool, extras: &str) -> String {
 3. Gather information with ONE run_powershell command that returns everything you need (files, processes, windows), not several small probes.
 4. To send or attach a file, use the app's attach button and paste the full file path into the file dialog (or copy the file and paste it); use drag-and-drop only as a last resort.
 5. Element numbers are valid only in the latest [Current observation].
-6. Batch actions that do not depend on UI changes into one reply, in order. Use wait_for for expected text, watch for animations or progress bars.
+6. Batch actions that do not depend on UI changes into one reply, in order. Use wait_for for expected text, watch for animations or progress bars.{batching}
 7. Do not pause or ask_user for ordinary reversible actions; just act. Use ask_user only for missing information.{hints}
 {team}
 [Memory]
@@ -244,6 +249,7 @@ struct Agent {
     c: Config,
     desk: Desk,
     link: Option<Link>,
+    video: Option<Recorder>,
 }
 
 fn name_of(call: &Value) -> &str {
@@ -285,6 +291,10 @@ impl Agent {
                     std::thread::sleep(Duration::from_millis(300));
                 }
                 self.desk.last_cursor = None;
+                if self.desk.since != u64::MAX {
+                    // 回答卡片本身的点击与按键不算接管
+                    self.desk.since = crate::now_ms() + 250;
+                }
                 return Some((approved, text));
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -563,12 +573,16 @@ impl Agent {
         let tree = self.desk.read_tree();
         let mut frames = Vec::new();
         let mut note = String::new();
+        let max = self.c.int("videoFrames", 8).clamp(4, 24) as usize;
+        let mut clip = None;
         match shot.join().unwrap_or_else(|_| Err("capture thread failed".into())) {
             Ok((raw, (full, thumb))) => {
+                clip = self.video.as_ref().and_then(|v| v.take(&raw, max));
                 self.desk.seen = Some(raw);
                 if self.c.flag("vision") {
                     let keys = std::mem::take(&mut self.state.live.lock().unwrap().keyframes);
-                    let history = match effort.as_str() { "high" => 1, "max" => 3, _ => 0 };
+                    // 有视频片段时它已包含历史画面，不再重复发关键帧
+                    let history = match effort.as_str() { _ if clip.is_some() => 0, "high" => 1, "max" => 3, _ => 0 };
                     let skip = keys.len().saturating_sub(history);
                     frames.extend(keys.into_iter().skip(skip));
                     frames.append(&mut self.desk.watch_frames);
@@ -584,6 +598,9 @@ impl Agent {
                 note += &format!("\n(Screenshot failed: {e}. The screen may be locked.)");
             }
         }
+        if let Some((f, fps)) = &clip {
+            note += &format!("\n(the video clip holds {} frames at {fps} fps since your previous step; the screenshot after it is now)", f.len());
+        }
         if let Some(r) = self.desk.reaction() {
             note += &r;
         }
@@ -592,15 +609,16 @@ impl Agent {
             frames.push(image);
         }
         let digest = self.state.memory.lock().unwrap().as_mut().map(|m| m.add(&tree)).unwrap_or_default();
-        self.state.event("observation", json!({ "ms": watch.elapsed().as_millis() as u64, "frames": frames.len(), "treeChars": tree.len() }));
+        self.state.event("observation", json!({ "ms": watch.elapsed().as_millis() as u64, "frames": frames.len(), "video": clip.as_ref().map_or(0, |c| c.0.len()), "treeChars": tree.len() }));
         let text = format!("[Current observation] {}\n{tree}{note}", win::local_time("clock"));
-        Observation { text, frames, tree, digest }
+        Observation { text, frames, clip, tree, digest }
     }
 }
 
 struct Observation {
     text: String,
     frames: Vec<String>,
+    clip: Option<(Vec<String>, f64)>,
     tree: String,
     digest: String,
 }
@@ -615,11 +633,14 @@ fn wait_answer(rx: &Receiver<omni::Answer>, state: &State, limit: Duration) -> O
     None
 }
 
-fn user_message(text: &str, frames: &[String]) -> Value {
-    if frames.is_empty() {
+fn user_message(text: &str, clip: Option<&(Vec<String>, f64)>, frames: &[String]) -> Value {
+    if frames.is_empty() && clip.is_none() {
         return json!({ "role": "user", "content": text });
     }
     let mut parts = vec![json!({ "type": "text", "text": text })];
+    if let Some((jpegs, fps)) = clip {
+        parts.push(stream::video_part(&jpegs.iter().map(String::as_str).collect::<Vec<_>>(), *fps));
+    }
     for f in frames {
         let mime = if f.starts_with("iVBOR") { "image/png" } else { "image/jpeg" };
         parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{f}") } }));
@@ -723,7 +744,7 @@ impl Sink for Stream<'_> {
 fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String, success: &mut bool, tokens: &mut u64, restore: &mut bool) -> R<()> {
     let state = agent.state.clone();
     let (extras, allowed_tools) = config::prompt_extras(&agent.c);
-    let allowed: Vec<String> = if allowed_tools.is_empty() { vec![] } else { allowed_tools.into_iter().chain(["task_done", "ask_user", "observe", "load_skill", "zoom", "watch", "recall", "delegate"].map(String::from)).collect() };
+    let allowed: Vec<String> = if allowed_tools.is_empty() { vec![] } else { allowed_tools.into_iter().chain(["act", "task_done", "ask_user", "observe", "load_skill", "zoom", "watch", "recall", "delegate"].map(String::from)).collect() };
     let mut note = String::new();
     if agent.c.flag("instant") && let Some((name, args)) = text::instant(task).filter(|(n, _)| allowed.is_empty() || allowed.iter().any(|a| a == n)) {
         let start = Instant::now();
@@ -762,7 +783,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         agent.link = slot.clone();
     }
     let full = agent.link.is_some() && agent.c.string("omniMode", "full") == "full";
-    let mut schema = tools::schema(full, agent.c.flag("subagents"));
+    let mut schema = tools::schema(full, agent.c.flag("subagents"), agent.c.flag("batch"));
     if !allowed.is_empty() {
         schema.retain(|t| allowed.iter().any(|a| t["function"]["name"] == a.as_str()));
     }
@@ -814,14 +835,20 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     }
     let _feeding = StopFeeding(feeding);
 
-    let mut chat = vec![Entry::plain(json!({ "role": "system", "content": system_prompt(&agent.c, full, &extras) }))];
+    let engine = agent.c.engine_of(&agent.c.base_url(), &agent.c.model());
+    let video = agent.c.flag("vision") && agent.c.string("videoStream", "auto") != "off" && stream::accepts_video(&agent.c.model(), &engine);
+    if video {
+        let state = state.clone();
+        agent.video = Some(Recorder::start(move || state.live.lock().unwrap().paused));
+    }
+    let mut chat = vec![Entry::plain(json!({ "role": "system", "content": system_prompt(&agent.c, full, video, &extras) }))];
     let observation = agent.observe();
     let log: String = state.messages.lock().unwrap().iter().map(|(r, c)| format!("{}: {c}\n", match r.as_str() { "user" => "User", "assistant" => "You", _ => "Action result" })).collect();
     let mut head = format!("Current time {}\n", win::local_time("full"));
     if !log.is_empty() {
         head += &format!("\n[Session log] (do not repeat completed actions)\n{log}");
     }
-    chat.push(Entry { message: user_message(&format!("{head}\n[Current task] {task}{note}\n{}", observation.text), &observation.frames), observation: true, digest: observation.digest.clone(), anchor: false });
+    chat.push(Entry { message: user_message(&format!("{head}\n[Current task] {task}{note}\n{}", observation.text), observation.clip.as_ref(), &observation.frames), observation: true, digest: observation.digest.clone(), anchor: false });
     record(&state, "user", &format!("{task}{note}"));
     // 自建服务的视觉预缓存：生成动作时把“稳定前缀 + 最新画面”提前送进推理服务（忙时丢帧）
     let prefix: Arc<Mutex<Vec<Value>>> = Default::default();
@@ -844,7 +871,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
                 }
                 previous = Some(small);
                 let Some(frame) = vision::realtime_frame() else { continue };
-                messages.push(user_message("[Next frame]", &[frame]));
+                messages.push(user_message("[Next frame]", None, &[frame]));
                 let mut body: Value = serde_json::from_slice(&model::request_body(&c, &route, &messages, &schema, 1)).unwrap_or_default();
                 body["stream"] = json!(false);
                 body.as_object_mut().map(|o| o.remove("stream_options"));
@@ -1066,7 +1093,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             late_note += &format!("\n[Executed while you were thinking] {}", ran.join("; "));
         }
         let text = format!("{}{}", observation.text, std::mem::take(&mut late_note));
-        chat.push(Entry { message: user_message(&text, &observation.frames), observation: true, digest: observation.digest, anchor: false });
+        chat.push(Entry { message: user_message(&text, observation.clip.as_ref(), &observation.frames), observation: true, digest: observation.digest, anchor: false });
     }
     if state.stopped() {
         *summary = "Task stopped".into();
@@ -1094,7 +1121,13 @@ pub fn run_task(task: String, state: Arc<State>, c: Config) {
     }
     let stop_state = state.clone();
     let desk = Desk::new(Arc::new(move || stop_state.stopped()));
-    let mut agent = Agent { state: state.clone(), c, desk, link: None };
+    let mut agent = Agent { state: state.clone(), c, desk, link: None, video: None };
+    crate::capture::force_gdi(agent.c.string("capture", "auto") == "gdi");
+    crate::input_watch::take_escape();
+    crate::input_watch::start();
+    if !agent.c.flag("userPause") {
+        agent.desk.since = u64::MAX;
+    }
     let (mut summary, mut success, mut tokens, mut restore) = (String::new(), false, 0, true);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loop(&mut agent, &task, watch, &mut summary, &mut success, &mut tokens, &mut restore)));
     let result = result.unwrap_or_else(|_| Err("Internal error; see launch.log".into()));
@@ -1109,6 +1142,7 @@ pub fn run_task(task: String, state: Arc<State>, c: Config) {
         }
     }
     state.live.lock().unwrap().active = false;
+    agent.video = None;
     // 任务结束换干净会话，下一个任务不带着上一个任务的画面历史
     agent.link = None;
     *state.omni.lock().unwrap() = None;
