@@ -193,3 +193,25 @@ mod tests {
         assert_eq!(m[0]["content"].as_array().unwrap().len(), 1);
     }
 }
+
+/// 去掉显式缓存标记（服务端拒绝或自建服务时）。
+pub fn strip_cache_marks(messages: &mut [Value]) -> bool {
+    let mut removed = false;
+    for m in messages {
+        let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        let mut hit = false;
+        for p in parts.iter_mut() {
+            if let Some(o) = p.as_object_mut() {
+                hit |= o.remove("cache_control").is_some();
+            }
+        }
+        if hit {
+            removed = true;
+            if parts.len() == 1 && parts[0]["type"] == "text" {
+                let t = parts[0]["text"].clone();
+                m["content"] = t;
+            }
+        }
+    }
+    removed
+}
