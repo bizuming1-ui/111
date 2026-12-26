@@ -2,10 +2,13 @@
 use crate::config::Config;
 use crate::net;
 use crate::win::R;
-use nimbus_core::stream;
+use nimbus_core::race::{self, Level, Policy, Transport};
+pub use nimbus_core::race::{Reply, Sink};
+use nimbus_core::sse::{Ev, Sse};
+use nimbus_core::stream::{self, strip_cache_marks};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -113,27 +116,6 @@ pub fn preconnect(c: &Config) {
     });
 }
 
-pub fn strip_cache_marks(messages: &mut [Value]) -> bool {
-    let mut removed = false;
-    for m in messages {
-        let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) else { continue };
-        let mut hit = false;
-        for p in parts.iter_mut() {
-            if let Some(o) = p.as_object_mut() {
-                hit |= o.remove("cache_control").is_some();
-            }
-        }
-        if hit {
-            removed = true;
-            if parts.len() == 1 && parts[0]["type"] == "text" {
-                let t = parts[0]["text"].clone();
-                m["content"] = t;
-            }
-        }
-    }
-    removed
-}
-
 pub fn mark_cache(m: &mut Value) {
     let ephemeral = json!({ "type": "ephemeral" });
     if let Some(s) = m["content"].as_str() {
@@ -185,17 +167,6 @@ pub fn request_body(c: &Config, route: &Route, messages: &[Value], tools: &[Valu
     serde_json::to_vec(&body).unwrap_or_default()
 }
 
-#[derive(Debug)]
-pub enum Ev {
-    Reasoning(String),
-    Text(String),
-    Pending,
-    Tool(Value),
-    Usage([u64; 5]),
-    Done(String),
-    Error(u32, String),
-}
-
 fn lane(route: Route, body: Arc<Vec<u8>>, tx: Sender<(usize, Ev)>, id: usize, slot: Arc<net::Handle>, stall_ms: i32) {
     std::thread::spawn(move || {
         let send = |e: Ev| tx.send((id, e)).is_ok();
@@ -218,7 +189,7 @@ fn lane(route: Route, body: Arc<Vec<u8>>, tx: Sender<(usize, Ev)>, id: usize, sl
             send(Ev::Error(response.status, msg));
             return;
         }
-        let mut sse = Sse::default();
+        let mut sse = Sse::new(crate::now_ms());
         let mut pending = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
@@ -251,300 +222,102 @@ fn lane(route: Route, body: Arc<Vec<u8>>, tx: Sender<(usize, Ev)>, id: usize, sl
     });
 }
 
-/// 流式增量累积；某个工具调用的参数一完整就立刻交出（边生成边执行）。
-#[derive(Default)]
-struct Sse {
-    calls: Vec<(String, String, String, bool)>,
-    finish: String,
-    /// `act` 调用里已经交出去的步骤数
-    released: HashMap<usize, usize>,
+struct WinNet<'a> {
+    c: &'a Config,
+    routes: &'a [Route],
+    tools: &'a [Value],
+    stall_ms: i32,
+    clock: Instant,
+    tx: Sender<(usize, Ev)>,
+    rx: Receiver<(usize, Ev)>,
+    slots: Vec<Arc<net::Handle>>,
+    /// 同一路由、同一档位的请求体只序列化一次（对冲时不再重复处理几 MB 的截图）
+    bodies: HashMap<(usize, Level), Arc<Vec<u8>>>,
 }
 
-impl Sse {
-    /// `act` 的步骤写完一个就交出一个：模型还在思考后续步骤时，前面的已经在执行。
-    fn steps(&mut self, i: usize) -> Vec<Ev> {
-        let c = &mut self.calls[i];
-        if c.0.is_empty() {
-            c.0 = format!("call_{i}_{}", crate::now_ms());
+impl WinNet<'_> {
+    fn body(&self, route: &Route, level: Level, messages: &[Value]) -> Vec<u8> {
+        let mut c = self.c.clone();
+        let mut messages = std::borrow::Cow::Borrowed(messages);
+        if level != Level::Full {
+            stream::strip_video(messages.to_mut());
         }
-        let steps = stream::complete_steps(&c.2);
-        let done = self.released.entry(i).or_default();
-        let out = steps.iter().enumerate().skip(*done).map(|(n, s)| Ev::Tool(stream::step_to_call(&c.0, n, s))).collect();
-        *done = (*done).max(steps.len());
-        out
-    }
-
-    fn complete(&mut self, upto: usize) -> Vec<Ev> {
-        let mut out = Vec::new();
-        for i in 0..upto.min(self.calls.len()) {
-            if !self.calls[i].3 && self.calls[i].1 == "act" {
-                out.extend(self.steps(i));
-                if self.released.get(&i).copied().unwrap_or(0) > 0 {
-                    self.calls[i].3 = true;
-                }
-            }
-            let c = &mut self.calls[i];
-            if !c.3 && !c.1.is_empty() {
-                let args = if c.2.trim().is_empty() { "{}".to_string() } else { c.2.clone() };
-                if serde_json::from_str::<Value>(&args).is_ok() {
-                    c.3 = true;
-                    let id = if c.0.is_empty() { format!("call_{i}_{}", crate::now_ms()) } else { c.0.clone() };
-                    out.push(Ev::Tool(json!({ "id": id, "type": "function", "function": { "name": c.1, "arguments": args } })));
-                }
-            }
+        if level == Level::Light && c.effort() != "none" {
+            c.set("effort", json!("low"));
         }
-        out
-    }
-
-    fn feed(&mut self, data: &str) -> Vec<Ev> {
-        if data == "[DONE]" {
-            return self.close();
-        }
-        let Ok(v) = serde_json::from_str::<Value>(data) else { return vec![] };
-        if let Some(e) = v.get("error") {
-            return vec![Ev::Error(e["status"].as_u64().unwrap_or(0) as u32, e["message"].as_str().unwrap_or("server error").into())];
-        }
-        let mut out = Vec::new();
-        let choice = &v["choices"][0];
-        let delta = &choice["delta"];
-        if let Some(t) = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|t| !t.is_empty()) {
-            out.push(Ev::Reasoning(t.into()));
-        }
-        if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
-            out.push(Ev::Text(t.into()));
-        }
-        for tc in delta["tool_calls"].as_array().into_iter().flatten() {
-            let index = tc["index"].as_u64().unwrap_or(0) as usize;
-            if index >= 64 {
-                continue;
-            }
-            if index >= self.calls.len() {
-                out.extend(self.complete(self.calls.len()));
-                self.calls.resize(index + 1, Default::default());
-                out.push(Ev::Pending);
-            }
-            let c = &mut self.calls[index];
-            if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
-                c.0 = id.into();
-            }
-            if let Some(n) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
-                c.1 = n.into();
-            }
-            if let Some(a) = tc["function"]["arguments"].as_str() {
-                c.2.push_str(a);
-                if c.1 == "act" {
-                    if a.contains('}') {
-                        out.extend(self.steps(index));
-                    }
-                } else if a.trim_end().ends_with('}') {
-                    out.extend(self.complete(index + 1));
-                }
-            }
-        }
-        if let Some(f) = choice["finish_reason"].as_str() {
-            self.finish = f.into();
-            // 长度截断时残缺命令绝不执行
-            if f != "length" {
-                out.extend(self.complete(self.calls.len()));
-            }
-        }
-        if v["usage"].is_object() {
-            let u = &v["usage"];
-            let n = |x: &Value| x.as_u64().unwrap_or(0);
-            out.push(Ev::Usage([
-                n(&u["total_tokens"]),
-                n(&u["prompt_tokens_details"]["cached_tokens"]),
-                n(&u["prompt_tokens"]),
-                n(&u["completion_tokens"]),
-                n(&u["prompt_tokens_details"]["cache_creation_input_tokens"]),
-            ]));
-        }
-        out
-    }
-
-    fn close(&mut self) -> Vec<Ev> {
-        if self.finish.is_empty() {
-            return vec![Ev::Error(0, "Response stream ended early".into())];
-        }
-        vec![Ev::Done(self.finish.clone())]
+        if route.url.starts_with("ws") { crate::omni::realtime_body(&c, &messages, self.tools) } else { request_body(&c, route, &messages, self.tools, 32768) }
     }
 }
 
-#[derive(Default)]
-pub struct Reply {
-    pub content: String,
-    pub reasoning: String,
-    pub calls: Vec<Value>,
-    pub usage: [u64; 5],
-    pub finish: String,
-    pub ttft: u64,
-    pub elapsed: u64,
-    pub lanes: usize,
-    pub route: String,
-    pub routes: usize,
+impl Transport for WinNet<'_> {
+    fn now_ms(&mut self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+    fn open(&mut self, lane_id: usize, route: usize, level: Level, fresh: bool, messages: &[Value]) {
+        if fresh {
+            net::rotate();
+        }
+        let r = self.routes[route].clone();
+        // 消息只在服务端以 400 拒绝（缓存标记 / 视频）时被改写，那时缓存已在 failed() 里清空
+        let body = match self.bodies.get(&(route, level)) {
+            Some(b) => b.clone(),
+            None => {
+                let b = Arc::new(self.body(&r, level, messages));
+                self.bodies.insert((route, level), b.clone());
+                b
+            }
+        };
+        let slot = Arc::new(net::Handle::default());
+        lane(r, body, self.tx.clone(), lane_id, slot.clone(), self.stall_ms);
+        self.slots.push(slot);
+    }
+    fn close(&mut self, lane_id: usize) {
+        if let Some(h) = self.slots.get(lane_id) {
+            h.close();
+        }
+    }
+    fn recv(&mut self, wait_ms: u64) -> Option<(usize, Ev)> {
+        self.rx.recv_timeout(Duration::from_millis(wait_ms)).ok()
+    }
+    fn sleep(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    fn typical_ttft(&mut self, route: usize) -> f64 {
+        stat(&self.routes[route].id()).ttft
+    }
+    fn succeeded(&mut self, route: usize, ttft_ms: u64) {
+        note_success(&self.routes[route].id(), ttft_ms as f64);
+    }
+    fn failed(&mut self, route: usize, status: u32) {
+        // 请求体可能即将被改写（去缓存标记 / 去视频），下一次重新序列化
+        if status == 400 {
+            self.bodies.clear();
+        }
+        note_failure(&self.routes[route].id(), status);
+    }
 }
 
-pub trait Sink {
-    fn delta(&mut self, kind: &str, text: &str);
-    fn tool(&mut self, call: &Value);
-    fn stop(&self) -> bool;
-}
-
-/// 一轮模型调用。首个产出内容的路由胜出，其余取消，只执行胜者的动作。
+/// 一轮模型调用。调度逻辑在 `nimbus_core::race`（模拟器编译的是同一份），这里只接网络。
 pub fn turn(c: &Config, messages: &mut Vec<Value>, tools: &[Value], sink: &mut dyn Sink) -> R<Reply> {
     let routes = routes(c)?;
-    let distinct = routes.iter().map(Route::id).collect::<std::collections::HashSet<_>>().len();
+    let ids: Vec<String> = routes.iter().map(Route::id).collect();
+    let labels: Vec<String> = routes.iter().map(Route::label).collect();
     let mut race = c.int("race", 2).clamp(1, 4) as usize;
-    if routes[0].url.starts_with("ws") && distinct < 2 {
+    if routes[0].url.starts_with("ws") && ids.iter().collect::<std::collections::HashSet<_>>().len() < 2 {
         race = 1;
     }
-    let hedge = c.int("hedgeMs", 800).max(0) as u128;
     let stall_ms = c.int("stallMs", 45_000).max(5_000) as i32;
-    let clock = Instant::now();
-    let (tx, rx) = channel::<(usize, Ev)>();
-    let mut lanes: Vec<Option<(Route, Arc<net::Handle>)>> = Vec::new();
-    let mut winner: Option<usize> = None;
-    let mut reply = Reply { routes: routes.len(), ..Default::default() };
-    let mut failures = 0;
-    let mut unmarked = false;
-    let mut unvideoed = false;
-    let mut started = 0usize;
-    macro_rules! open {
-        () => {{
-            let route = routes[started % routes.len()].clone();
-            let body = if route.url.starts_with("ws") {
-                Arc::new(crate::omni::realtime_body(c, messages, tools))
-            } else {
-                Arc::new(request_body(c, &route, messages, tools, 32768))
-            };
-            let slot = Arc::new(net::Handle::default());
-            lane(route.clone(), body, tx.clone(), lanes.len(), slot.clone(), stall_ms);
-            lanes.push(Some((route, slot)));
-            started += 1;
-        }};
-    }
-    let cancel = |lanes: &mut Vec<Option<(Route, Arc<net::Handle>)>>, keep: Option<usize>| {
-        for (i, l) in lanes.iter_mut().enumerate() {
-            if Some(i) != keep && let Some((_, h)) = l.take() {
-                h.close();
-            }
-        }
+    let rescue = c.int("rescueMs", 15_000);
+    let policy = Policy {
+        race,
+        hedge_ms: c.int("hedgeMs", 800).max(0) as u64,
+        adaptive: c.string("duplicateHedge", "adaptive") != "immediate",
+        stall_ms: stall_ms as u64,
+        rescue_ms: if rescue <= 0 { 0 } else { rescue.max(5_000) as u64 },
     };
-    open!();
-    loop {
-        if sink.stop() {
-            cancel(&mut lanes, None);
-            return Err("NIMBUS_STOP".into());
-        }
-        let live = lanes.iter().filter(|l| l.is_some()).count();
-        if winner.is_none() && race > 1 && live < race && started < race {
-            let next = routes[started % routes.len()].id();
-            let mut wait = hedge;
-            if c.string("duplicateHedge", "adaptive") != "immediate" && lanes.iter().flatten().any(|l| l.0.id() == next) {
-                let t = stat(&next).ttft;
-                wait = wait.max(if t <= 0.0 { 2500 } else { (2.0 * t).clamp(1000.0, 8000.0) as u128 });
-            }
-            if clock.elapsed().as_millis() >= wait * started as u128 {
-                open!();
-            }
-        }
-        if winner.is_none() && clock.elapsed().as_millis() > stall_ms as u128 + 5_000 {
-            cancel(&mut lanes, None);
-            return Err("The model did not respond in time".into());
-        }
-        let Ok((id, e)) = rx.recv_timeout(Duration::from_millis(20)) else { continue };
-        if lanes[id].is_none() || winner.is_some_and(|w| w != id) {
-            continue;
-        }
-        if let Ev::Error(status, message) = e {
-            let (route, handle) = lanes[id].take().unwrap();
-            handle.close();
-            note_failure(&route.id(), status);
-            failures += 1;
-            // 服务端拒绝缓存标记：还原格式后重发
-            if status == 400 && !unmarked && message.to_lowercase().contains("cache") && strip_cache_marks(messages) {
-                unmarked = true;
-                winner = None;
-                open!();
-                continue;
-            }
-            // 接口不接受视频帧序列：去掉视频、只用截图重发
-            if status == 400 && !unvideoed && stream::strip_video(messages) {
-                unvideoed = true;
-                winner = None;
-                open!();
-                continue;
-            }
-            // 已经吐出内容的流中断：保留完整动作，不重发
-            if winner == Some(id) {
-                if !reply.calls.is_empty() {
-                    reply.finish = "interrupted".into();
-                    break;
-                }
-                if !reply.content.is_empty() {
-                    reply.finish = "interrupted".into();
-                    break;
-                }
-                winner = None;
-            }
-            if lanes.iter().any(Option::is_some) {
-                continue;
-            }
-            let retryable = status == 0 || status == 429 || status >= 500 || ((status == 401 || status == 403) && distinct > failures);
-            if !retryable || failures >= 4.max(distinct + 1) {
-                let explain = match status {
-                    401 => "Invalid API Key (HTTP 401). Check the key and region in Settings. ",
-                    403 => "Access denied or free quota exhausted (HTTP 403). Check billing in the Model Studio console. ",
-                    429 => "Rate limited (HTTP 429). ",
-                    _ => "",
-                };
-                return Err(format!("{explain}HTTP {status}: {message}"));
-            }
-            if status == 429 || status == 0 || status >= 500 {
-                let until = Instant::now() + Duration::from_millis(400 * failures as u64);
-                while Instant::now() < until && !sink.stop() {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-            }
-            open!();
-            continue;
-        }
-        if winner.is_none() {
-            winner = Some(id);
-            reply.ttft = clock.elapsed().as_millis() as u64;
-            let route = lanes[id].as_ref().unwrap().0.clone();
-            reply.route = route.label();
-            note_success(&route.id(), reply.ttft as f64);
-            cancel(&mut lanes, winner);
-        }
-        match e {
-            Ev::Reasoning(t) => {
-                reply.reasoning.push_str(&t);
-                sink.delta("thinking", &t);
-            }
-            Ev::Text(t) => {
-                reply.content.push_str(&t);
-                sink.delta("text", &t);
-            }
-            Ev::Pending => sink.delta("tool_pending", ""),
-            Ev::Tool(call) => {
-                for call in stream::expand(&call) {
-                    reply.calls.push(call.clone());
-                    sink.tool(&call);
-                }
-            }
-            Ev::Usage(u) => reply.usage = u,
-            Ev::Done(f) => {
-                reply.finish = f;
-                break;
-            }
-            Ev::Error(..) => unreachable!(),
-        }
-    }
-    cancel(&mut lanes, None);
-    reply.elapsed = clock.elapsed().as_millis() as u64;
-    reply.lanes = started.max(1);
-    Ok(reply)
+    let (tx, rx) = channel();
+    let mut net = WinNet { c, routes: &routes, tools, stall_ms, clock: Instant::now(), tx, rx, slots: vec![], bodies: Default::default() };
+    race::run(&mut net, policy, &ids, &labels, messages, sink)
 }
 
 /// 单次无工具文本请求（子 Agent、精确定位复核用）。
@@ -591,29 +364,5 @@ pub fn warm(c: &Config) {
                 let _ = resp.body(200_000);
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_runs_when_arguments_complete_and_not_when_truncated() {
-        let mut s = Sse::default();
-        let ev = s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"click","arguments":"{\"x\":1}"}}]}}]}"#);
-        assert!(ev.iter().any(|e| matches!(e, Ev::Tool(_))));
-        let mut s = Sse::default();
-        s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run_powershell","arguments":"{\"command\":\"Remove"}}]},"finish_reason":"length"}]}"#);
-        assert!(s.close().iter().all(|e| !matches!(e, Ev::Tool(_))));
-    }
-
-    #[test]
-    fn batch_steps_are_released_while_the_reply_is_still_streaming() {
-        let mut s = Sse::default();
-        let ev = s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"act","arguments":"{\"steps\":[{\"do\":\"click\",\"x\":1},"}}]}}]}"#);
-        assert_eq!(ev.iter().filter(|e| matches!(e, Ev::Tool(_))).count(), 1);
-        let ev = s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"do\":\"wait\",\"ms\":5}]}"}}]},"finish_reason":"tool_calls"}]}"#);
-        assert_eq!(ev.iter().filter(|e| matches!(e, Ev::Tool(_))).count(), 1);
     }
 }
