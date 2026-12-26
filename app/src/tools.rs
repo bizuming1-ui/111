@@ -23,7 +23,7 @@ fn function(name: &str, description: &str, properties: Value, required: &[&str])
     json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } })
 }
 
-pub fn schema(omni: bool, subagents: bool) -> Vec<Value> {
+pub fn schema(omni: bool, subagents: bool, batch: bool) -> Vec<Value> {
     let int = json!({ "type": "integer" });
     let s = json!({ "type": "string" });
     let b = json!({ "type": "boolean" });
@@ -56,6 +56,16 @@ pub fn schema(omni: bool, subagents: bool) -> Vec<Value> {
         function("ask_user", "Ask the user when key information is missing (recipient, password, verification code)", json!({ "question": s }), &["question"]),
         function("task_done", "Call when the task is done or impossible; give a short English summary", json!({ "summary": s, "success": b }), &["summary", "success"]),
     ];
+    if batch {
+        let mut step = serde_json::Map::new();
+        for f in t.iter().filter(|f| nimbus_core::stream::STEP_TOOLS.iter().any(|n| f["function"]["name"] == *n)) {
+            if let Some(p) = f["function"]["parameters"]["properties"].as_object() {
+                step.extend(p.clone());
+            }
+        }
+        step.insert("do".into(), json!({ "type": "string", "enum": nimbus_core::stream::STEP_TOOLS }));
+        t.insert(0, function("act", "Preferred for 2 or more actions: do them in one call, in order. Each step runs the moment you finish writing it. Every step is {\"do\": <action>, ...that action's own parameters}. Stop the list before anything that depends on seeing the result.", json!({ "steps": { "type": "array", "items": { "type": "object", "properties": step, "required": ["do"] } } }), &["steps"]));
+    }
     if subagents {
         t.push(function("delegate", "Run 2-4 independent text-only subtasks (drafting, translating, summarizing, analyzing text you provide) on parallel sub-agents and get all results at once. They cannot see the screen or act. Do not use it for a single short answer.", json!({ "tasks": { "type": "array", "items": s, "description": "1-4 self-contained subtasks" }, "context": { "type": "string", "description": "Text all subtasks need, e.g. copied source material" } }), &["tasks"]));
     }
@@ -116,6 +126,8 @@ pub struct Desk {
     pub target: isize,
     pub last_cursor: Option<Point>,
     pub press_check: Option<(Point, Frame)>,
+    /// 这个时刻之后用户亲手操作过就视为接管；u64::MAX 表示关闭
+    pub since: u64,
     presses: Vec<Point>,
     baseline: Option<Frame>,
     pub settled: bool,
@@ -188,7 +200,7 @@ pub fn send_combo(combo: &str, hold_ms: u64, stop: &dyn Fn() -> bool) -> R<()> {
 
 impl Desk {
     pub fn new(stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, presses: vec![], baseline: None, settled: false, stop, refine_log: Default::default() }
+        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, since: crate::now_ms(), presses: vec![], baseline: None, settled: false, stop, refine_log: Default::default() }
     }
 
     pub fn target_window(&self) -> Option<win::Window> {
@@ -244,6 +256,9 @@ impl Desk {
     }
 
     pub fn takeover(&self) -> bool {
+        if crate::input_watch::acted_since(self.since, 0) && crate::input_watch::acted_since(self.since, own_window().map_or(0, |w| w.handle)) {
+            return true;
+        }
         self.last_cursor.is_some_and(|l| {
             let c = win::cursor();
             (c.x - l.x).abs() + (c.y - l.y).abs() > 90
@@ -500,6 +515,7 @@ impl Desk {
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match name {
             "observe" => Ok("Re-observed".into()),
+            "act" => Err(format!("act needs a \"steps\" array; each step is {{\"do\": one of {}}}", nimbus_core::stream::STEP_TOOLS.join(", "))),
             "zoom" => {
                 if !c.flag("vision") {
                     return Err("Screenshots are disabled; cannot zoom".into());
