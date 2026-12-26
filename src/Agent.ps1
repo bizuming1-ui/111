@@ -180,6 +180,8 @@ function Get-NimbusObservation([hashtable]$State, [hashtable]$Config, [hashtable
     $observeWatch = [System.Diagnostics.Stopwatch]::StartNew()
     # 先发起截图，再在本线程读取无障碍树，两者同时进行
     $video = Get-NimbusVideoProfile $Config.effort ([bool]$Config.hires)
+    # 实时接口最高 1080p：直接按上限截图，省掉 4K 编码与二次压缩
+    if (Test-NimbusRealtimeModel "$($Config.model)") { $video.Width = [Math]::Min($video.Width, 1920); $video.Height = [Math]::Min($video.Height, 1080) }
     $pending = Start-NimbusScreenshot $video.Width $video.Height
     $tree = Get-NimbusUiTree
     $frames = [System.Collections.Generic.List[string]]::new()
@@ -325,6 +327,14 @@ function Test-NimbusEagerSafe($call, [hashtable]$Config) {
     catch { return $false }
 }
 
+# 补足上一个动作之后尚未走完的停顿
+function Wait-NimbusActionPause([hashtable]$Turn) {
+    if (-not $Turn.readyAt) { return }
+    $rest = [long]$Turn.readyAt - [Environment]::TickCount64
+    $Turn.readyAt = $null
+    if ($rest -gt 0) { Start-Sleep -Milliseconds ([int]$rest) }
+}
+
 # 执行一个工具调用（含停止、接管、确认、失败处理），结果按顺序记入 $Turn
 function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtable]$Config, [scriptblock]$ShouldStop) {
     $name = $call.function.name
@@ -381,6 +391,7 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                         Set-NimbusSettleBaseline ($Config.fastSettle -ne $false -and -not $submits)
                     }
                     elseif ($name -eq 'open_app' -and (Get-Command Set-NimbusSettleBaseline -ErrorAction Ignore)) { Set-NimbusSettleBaseline $false }
+                    Wait-NimbusActionPause $Turn
                     $toolWatch = [System.Diagnostics.Stopwatch]::StartNew()
                     $result = if ($name -eq 'omni_execute') { Invoke-NimbusOmniExecute $a $Turn $State $Config $ShouldStop }
                     else { Invoke-NimbusTool $name $a $Config }
@@ -395,7 +406,8 @@ function Invoke-NimbusCall($call, [hashtable]$Turn, [hashtable]$State, [hashtabl
                         if ($name -notin 'observe', 'wait', 'wait_for' -and $State.Live -and $State.Live.Realtime) { $State.Live.Realtime.Bump() }
                     }
                     # 只读查询不改变界面，不需要动作后的停顿
-                    if ($pause) { Start-Sleep -Milliseconds $(switch ($Config.speed) { 'turbo' { 25 } 'fast' { 60 } default { 120 } }) }
+                    # 停顿推迟到下一个动作之前再补足：模型生成与界面稳定等待的时间一并算数，不再重复等
+                    if ($pause) { $Turn.readyAt = [Environment]::TickCount64 + $(switch ($Config.speed) { 'turbo' { 25 } 'fast' { 60 } default { 120 } }) }
                 }
                 else {
                     $Turn.skipReason = 'previous action was denied'
@@ -622,6 +634,10 @@ function Invoke-NimbusAgent {
         $live = $State.Live
         $live.Width = $video.LiveWidth
         $live.History = $video.History
+        if (Test-NimbusRealtimeModel "$($Config.model)") {
+            $live.Width = [Math]::Min($video.LiveWidth, 1920)
+            $live.History = [Math]::Min($video.History, 1)
+        }
         $live.Keyframes.Clear()
         $live.Change = 0.0
         $live.Paused = $false
@@ -664,6 +680,9 @@ function Invoke-NimbusAgent {
         }
 
         $done = $false
+        # 步间计时（毫秒）：上一轮回复结束 → 下一次请求发出
+        $between = [System.Diagnostics.Stopwatch]::StartNew()
+        $phase = @{ act = 0; settle = 0; observe = 0; verify = 0 }
         for ($step = 1; $step -le $Config.maxSteps -and -not $done; $step++) {
             if (& $shouldStop) { break }
             Add-NimbusEvent $State 'status' @{ text = "Step $step · thinking" }
@@ -682,6 +701,9 @@ function Invoke-NimbusAgent {
                 Config = $stepConfig; Messages = (Get-NimbusWireMessages $chat -ExplicitCache:(Test-NimbusExplicitCache $stepConfig)); Tools = $tools; OnDelta = $onDelta; ShouldStop = $shouldStop
             }
             if ($Config.eager) { $request.OnToolCall = $onToolCall }
+            $gap = if ($step -eq 1) { [int]$watch.ElapsedMilliseconds } else { [int]$between.ElapsedMilliseconds }
+            Add-NimbusEvent $State 'timing' @{ step = $step; stepGapMs = $gap; actMs = $phase.act; settleMs = $phase.settle; observeMs = $phase.observe; verifyMs = $phase.verify }
+            $phase = @{ act = 0; settle = 0; observe = 0; verify = 0 }
             try { $reply = Invoke-NimbusModelTurn @request }
             catch {
                 # 回复中途断开时，已经执行过的动作必须留在记录里，避免下次重复执行
@@ -691,6 +713,7 @@ function Invoke-NimbusAgent {
                 }
                 throw
             }
+            $between.Restart()
             if ($reply.usage) { $tokens += [int]$reply.usage.total_tokens }
             $u = $reply.usage
             $usageTotal.prompt += [long]$u.prompt_tokens; $usageTotal.cached += [long]$u.cached_tokens; $usageTotal.completion += [long]$u.completion_tokens
@@ -701,7 +724,8 @@ function Invoke-NimbusAgent {
             $tps = if ($u.completion_tokens -gt 0 -and $generating -ge 100) { [int][Math]::Round(1000.0 * $u.completion_tokens / $generating) }
             Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent; hit = $hit; tps = $tps
                 prompt = [long]$u.prompt_tokens; cached = [long]$u.cached_tokens; completion = [long]$u.completion_tokens; cacheWrite = [long]$u.cache_creation_input_tokens
-                elapsed = [int]$reply.elapsed; finish = "$($reply.finish)"; toolCalls = @($reply.toolCalls).Count; model = "$($stepConfig.model)"; route = "$($reply.route)"; routes = [int]$reply.routes; effort = "$($stepConfig.effort)" }
+                elapsed = [int]$reply.elapsed; finish = "$($reply.finish)"; toolCalls = @($reply.toolCalls).Count; model = "$($stepConfig.model)"; route = "$($reply.route)"; routes = [int]$reply.routes; effort = "$($stepConfig.effort)"
+                connectMs = [int]$reply.connectMs; reused = [bool]$reply.reused }
 
             # 并行验证的结论在这里收取：记录事件；发现失败 / 弹窗 / 错误才告诉 Flash
             if ($lateJob -and $lateJob.Done) {
@@ -751,13 +775,17 @@ function Invoke-NimbusAgent {
                 # 每个 tool_call 都必须有对应回复
                 $chat.Add(@{ role = 'tool'; tool_call_id = $call.id; content = "$($turn.results[$call.id])" })
             }
+            $phase.act = [int]$between.ElapsedMilliseconds
             $summary = ''
             if ($turn.done) { $done = $true; $summary = $turn.summary; $success = $turn.success }
 
             if (-not $done -and -not (& $shouldStop) -and $turn.needObserve) {
                 # 本批没有任何改变界面的动作时（放大、回看、重新观察）不必等界面稳定
                 $script:NimbusSettled = $null
-                if ($turn.acted -or $turn.skipReason) { Wait-NimbusUiSettled $Config.speed }
+                $phaseWatch = [System.Diagnostics.Stopwatch]::StartNew()
+                if ($turn.acted -or $turn.skipReason) { Wait-NimbusUiSettled $Config.speed; $turn.readyAt = $null }
+                else { Wait-NimbusActionPause $turn }
+                $phase.settle = [int]$phaseWatch.ElapsedMilliseconds
                 $settled = $script:NimbusSettled -eq $true
                 # 验证门：动作后立刻让 Omni 看新画面；与读取控件树并行，限时等待结论
                 $job = $null
@@ -768,7 +796,10 @@ function Invoke-NimbusAgent {
                             ForEach-Object { $t = "$($_.function.name) $($_.function.arguments)"; if ($t.Length -gt 200) { $t.Substring(0, 200) } else { $t } }) -join '; '
                     $job = Start-NimbusOmniVerify $live.Realtime $Task $done_actions
                 }
+                $phaseWatch.Restart()
                 $observation = Get-NimbusObservation $State $Config $clock
+                $phase.observe = [int]$phaseWatch.ElapsedMilliseconds
+                $phaseWatch.Restart()
                 # 画面已稳定、控件树可读、且本批没有打开应用：不必干等 Omni，让它与 Flash 请求并行。
                 # 画面仍在变化、自绘界面或刚打开应用时保持原来的阻塞验证
                 if ($job -and $Config.omniGate -ne 'always' -and $settled -and
@@ -800,6 +831,7 @@ function Invoke-NimbusAgent {
                         Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = 'unclear'; outcome = 'missed'; note = 'no verdict within 3 s'; latency = 3000 }
                     }
                 }
+                $phase.verify = [int]$phaseWatch.ElapsedMilliseconds
                 $visual = try { Get-NimbusStateId $seenFrames (Get-NimbusFrame) } catch { 0 }
                 $hint = Get-NimbusStallHint $guard $reply.toolCalls "$($observation.tree)`n#frame$visual"
                 if ($hint) { $boost = $true }
