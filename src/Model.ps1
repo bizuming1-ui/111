@@ -10,8 +10,10 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -43,6 +45,139 @@ namespace Nimbus
         }
     }
 
+    public sealed class RealtimeFault : Exception
+    {
+        public readonly int Status;
+        public RealtimeFault(int status, string message) : base(message) { Status = status; }
+    }
+
+    // Realtime 预热连接池：上一步还在执行动作时，下一步的 TCP / TLS / WebSocket 握手已经完成
+    public static class RealtimePool
+    {
+        sealed class Slot
+        {
+            public Task<ClientWebSocket> Socket;
+            public readonly System.Diagnostics.Stopwatch Age = System.Diagnostics.Stopwatch.StartNew();
+        }
+        public sealed class Lease { public ClientWebSocket Socket; public bool Reused; }
+
+        const int MaxAgeSeconds = 50;
+        static readonly ConcurrentDictionary<string, Slot> Slots = new ConcurrentDictionary<string, Slot>();
+
+        static bool Fresh(Slot slot) { return slot.Age.Elapsed.TotalSeconds < MaxAgeSeconds && !slot.Socket.IsFaulted && !slot.Socket.IsCanceled; }
+
+        static void Drop(Slot slot)
+        {
+            slot.Socket.ContinueWith(t => { if (t.Status == TaskStatus.RanToCompletion) t.Result.Dispose(); else { var ignored = t.Exception; } });
+        }
+
+        static async Task<ClientWebSocket> Open(string url, string key, CancellationToken ct)
+        {
+            var ws = new ClientWebSocket();
+            try
+            {
+                ws.Options.SetRequestHeader("Authorization", "Bearer " + key);
+                await ws.ConnectAsync(new Uri(url), ct);
+                await Expect(ws, "session.created", ct);
+                return ws;
+            }
+            catch { ws.Dispose(); throw; }
+        }
+
+        // 预热：只握手，不发送任何内容，不产生 Token
+        public static void Prepare(string url, string key)
+        {
+            string id = url + "|" + key;
+            Slot old;
+            if (Slots.TryGetValue(id, out old) && Fresh(old)) return;
+            var slot = new Slot { Socket = Task.Run(async () => { using (var limit = new CancellationTokenSource(10000)) return await Open(url, key, limit.Token); }) };
+            Slots.AddOrUpdate(id, slot, (_, previous) => { Drop(previous); return slot; });
+        }
+
+        public static bool IsPrepared(string url, string key)
+        {
+            Slot slot;
+            return Slots.TryGetValue(url + "|" + key, out slot) && Fresh(slot);
+        }
+
+        public static void Reset() { foreach (var id in Slots.Keys) { Slot slot; if (Slots.TryRemove(id, out slot)) Drop(slot); } }
+
+        public static async Task<Lease> Take(string url, string key, bool usePrepared, CancellationToken ct)
+        {
+            Slot slot;
+            if (usePrepared && Slots.TryRemove(url + "|" + key, out slot))
+            {
+                if (Fresh(slot))
+                {
+                    // 预热还在进行时等它完成，仍然比从头握手快
+                    var done = await Task.WhenAny(slot.Socket, Task.Delay(Timeout.Infinite, ct));
+                    ct.ThrowIfCancellationRequested();
+                    if (done == slot.Socket && slot.Socket.Status == TaskStatus.RanToCompletion && slot.Socket.Result.State == WebSocketState.Open)
+                        return new Lease { Socket = slot.Socket.Result, Reused = true };
+                }
+                Drop(slot);
+            }
+            return new Lease { Socket = await Open(url, key, ct) };
+        }
+
+        public static Task Send(ClientWebSocket ws, object message, CancellationToken ct)
+        {
+            return ws.SendAsync(new ArraySegment<byte>(JsonSerializer.SerializeToUtf8Bytes(message)), WebSocketMessageType.Text, true, ct);
+        }
+
+        public static async Task<JsonDocument> Receive(ClientWebSocket ws, byte[] buffer, CancellationToken ct)
+        {
+            using (var message = new MemoryStream())
+            {
+                WebSocketReceiveResult result;
+                do
+                {
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        string reason = result.CloseStatusDescription ?? "";
+                        int status = reason.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0 ? 429
+                            : reason.IndexOf("Access denied", StringComparison.OrdinalIgnoreCase) >= 0 ? 403 : 0;
+                        throw new RealtimeFault(status, "Realtime connection closed: " + ((int?)result.CloseStatus) + " " + reason);
+                    }
+                    message.Write(buffer, 0, result.Count);
+                } while (!result.EndOfMessage);
+                return JsonDocument.Parse(message.ToArray());
+            }
+        }
+
+        public static RealtimeFault Fault(JsonElement root)
+        {
+            JsonElement error, value;
+            if (!root.TryGetProperty("error", out error) || error.ValueKind != JsonValueKind.Object) return new RealtimeFault(0, "Realtime API error");
+            string message = error.TryGetProperty("message", out value) ? value.ToString() : error.GetRawText();
+            string kind = (error.TryGetProperty("type", out value) ? value.ToString() : "") + " " + (error.TryGetProperty("code", out value) ? value.ToString() : "") + " " + message;
+            kind = kind.ToLowerInvariant();
+            int status = kind.Contains("rate limit") || kind.Contains("rate_limit") || kind.Contains("throttl") ? 429
+                : kind.Contains("api key") || kind.Contains("api_key") || kind.Contains("authentication") ? 401
+                : kind.Contains("access denied") || kind.Contains("access_denied") ? 403
+                : kind.Contains("arrear") ? 402
+                : kind.Contains("server_error") || kind.Contains("internal") ? 500
+                : 400;
+            return new RealtimeFault(status, message);
+        }
+
+        public static async Task Expect(ClientWebSocket ws, string type, CancellationToken ct)
+        {
+            var buffer = new byte[16384];
+            while (true)
+            {
+                using (var doc = await Receive(ws, buffer, ct))
+                {
+                    JsonElement value;
+                    string got = doc.RootElement.TryGetProperty("type", out value) ? value.GetString() : null;
+                    if (got == type) return;
+                    if (got == "error") throw Fault(doc.RootElement);
+                }
+            }
+        }
+    }
+
     // 一次流式请求。事件为字符串数组：[类型, 参数...]
     public sealed class ChatLane : IDisposable
     {
@@ -51,7 +186,7 @@ namespace Nimbus
             public string Id = "", Name = "";
             public readonly StringBuilder Args = new StringBuilder();
             public readonly JsonObjectScanner Scan = new JsonObjectScanner();
-            public bool Emitted, Announced;
+            public bool Emitted, Announced, Ready;
         }
 
         // 全进程共用一个连接池：TLS 握手只做一次，HTTP/2 下并行竞速复用同一连接
@@ -75,6 +210,11 @@ namespace Nimbus
         public readonly ConcurrentQueue<string[]> Events = new ConcurrentQueue<string[]>();
         public string Key { get; private set; }
         public object Tag { get; set; }
+        // Realtime 通道：本次建立会话耗时与是否用了预热连接（HTTP 通道恒为 -1 / false）
+        long connectMs = -1;
+        volatile bool reused;
+        public long ConnectMs { get { return Interlocked.Read(ref connectMs); } }
+        public bool Reused { get { return reused; } }
         // 网络层计时（与 PowerShell 执行动作的耗时无关）：首个增量、流结束、最后一次收到数据
         readonly System.Diagnostics.Stopwatch age = System.Diagnostics.Stopwatch.StartNew();
         long firstMs = -1, activeMs;
@@ -89,7 +229,8 @@ namespace Nimbus
         public static ChatLane Start(string url, string key, byte[] body, SemaphoreSlim signal)
         {
             var lane = new ChatLane(key, signal);
-            Task.Run(() => lane.Run(url, body));
+            if (url.StartsWith("ws", StringComparison.OrdinalIgnoreCase)) Task.Run(() => lane.RunRealtime(url, body));
+            else Task.Run(() => lane.Run(url, body));
             return lane;
         }
 
@@ -165,16 +306,22 @@ namespace Nimbus
                         using (var reader = new StreamReader(await response.Content.ReadAsStreamAsync(), Encoding.UTF8))
                         {
                             string line, finish = null;
+                            var other = new StringBuilder();
                             while ((line = await reader.ReadLineAsync()) != null)
                             {
                                 if (cts.IsCancellationRequested) return;
                                 Interlocked.Exchange(ref activeMs, age.ElapsedMilliseconds);
-                                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                                if (!line.StartsWith("data:", StringComparison.Ordinal))
+                                {
+                                    // 200 但不是事件流时，留下原文说明原因
+                                    if (other.Length < 600 && line.Length > 0 && line[0] != ':' && !line.StartsWith("event:", StringComparison.Ordinal)) other.Append(line);
+                                    continue;
+                                }
                                 string data = line.Substring(5).Trim();
                                 if (data == "[DONE]") break;
                                 if (!Chunk(data, ref finish)) return;
                             }
-                            if (finish == null) { Emit("error", "0", "Response stream ended early"); return; }
+                            if (finish == null) { Emit("error", "0", other.Length > 0 ? "Response stream ended early: " + ErrorText(other.ToString()) : "Response stream ended early"); return; }
                             // 被长度截断的参数是残缺的，绝不能执行
                             if (finish != "length") Flush(int.MaxValue);
                             Emit("done", finish, (firstMs < 0 ? 0 : age.ElapsedMilliseconds - firstMs).ToString());
@@ -186,6 +333,170 @@ namespace Nimbus
             {
                 if (!cts.IsCancellationRequested) Emit("error", "0", e.GetBaseException().Message);
             }
+        }
+
+        // Realtime（WebSocket）通道：产出与 HTTP 通道完全相同的事件，主循环无需区分
+        async Task RunRealtime(string url, byte[] body)
+        {
+            bool emitted = false;
+            try
+            {
+                using (var plan = JsonDocument.Parse(body))
+                {
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        ClientWebSocket ws = null;
+                        bool prepared = false;
+                        try
+                        {
+                            long begun = age.ElapsedMilliseconds;
+                            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                            {
+                                limit.CancelAfter(10000);
+                                var lease = await RealtimePool.Take(url, Key, attempt == 0, limit.Token);
+                                ws = lease.Socket; prepared = lease.Reused;
+                                Interlocked.Exchange(ref activeMs, age.ElapsedMilliseconds);
+                                // 协议要求：收到 session.updated 之后才能发送输入
+                                await RealtimePool.Send(ws, new { type = "session.update", session = plan.RootElement.GetProperty("session") }, limit.Token);
+                                await RealtimePool.Expect(ws, "session.updated", limit.Token);
+                            }
+                            reused = prepared;
+                            Interlocked.Exchange(ref connectMs, age.ElapsedMilliseconds - begun);
+                            Interlocked.Exchange(ref activeMs, age.ElapsedMilliseconds);
+
+                            var ct = cts.Token;
+                            // 协议要求：发图之前必须先发过音频（100 ms 静音），图片与音频一起提交
+                            string silence = Convert.ToBase64String(new byte[3200]);
+                            await RealtimePool.Send(ws, new { type = "input_audio_buffer.append", audio = silence }, ct);
+                            bool first = true;
+                            foreach (var image in plan.RootElement.GetProperty("images").EnumerateArray())
+                            {
+                                if (!first) await RealtimePool.Send(ws, new { type = "input_audio_buffer.append", audio = silence }, ct);
+                                first = false;
+                                await RealtimePool.Send(ws, new { type = "input_image_buffer.append", image = image.GetString() }, ct);
+                            }
+                            await RealtimePool.Send(ws, new { type = "input_audio_buffer.commit" }, ct);
+                            await RealtimePool.Send(ws, new { type = "response.create" }, ct);
+
+                            var buffer = new byte[65536];
+                            var index = new Dictionary<string, int>();
+                            while (true)
+                            {
+                                using (var doc = await RealtimePool.Receive(ws, buffer, ct))
+                                {
+                                    Interlocked.Exchange(ref activeMs, age.ElapsedMilliseconds);
+                                    var root = doc.RootElement;
+                                    string type = Str(root, "type");
+                                    if (type == "error") throw RealtimePool.Fault(root);
+                                    if (type == "response.text.delta" || type == "response.audio_transcript.delta")
+                                    {
+                                        string delta = Str(root, "delta");
+                                        if (string.IsNullOrEmpty(delta)) continue;
+                                        MarkFirst(); emitted = true; Emit("text", delta);
+                                    }
+                                    else if (type == "response.output_item.added")
+                                    {
+                                        JsonElement item;
+                                        if (root.TryGetProperty("item", out item) && Str(item, "type") == "function_call")
+                                        {
+                                            MarkFirst(); emitted = true;
+                                            RealtimeCall(index, root, item);
+                                        }
+                                    }
+                                    else if (type == "response.function_call_arguments.done")
+                                    {
+                                        MarkFirst(); emitted = true;
+                                        Complete(RealtimeCall(index, root, root), Str(root, "arguments"));
+                                    }
+                                    else if (type == "response.done") { RealtimeDone(root, index); break; }
+                                }
+                            }
+                            // 有动作就意味着还有下一步：现在就把下一条连接握好
+                            if (calls.Count > 0) RealtimePool.Prepare(url, Key);
+                            return;
+                        }
+                        // 预热连接可能已被服务端悄悄关闭：还没有任何输出时换新连接重发一次
+                        catch (Exception) when (!cts.IsCancellationRequested && attempt == 0 && prepared && !emitted) { }
+                        finally { if (ws != null) ws.Dispose(); }
+                    }
+                }
+            }
+            catch (RealtimeFault e) { if (!cts.IsCancellationRequested) Emit("error", e.Status.ToString(), e.Message); }
+            catch (OperationCanceledException) { if (!cts.IsCancellationRequested) Emit("error", "408", "Realtime handshake timed out after 10 s"); }
+            catch (Exception e)
+            {
+                if (cts.IsCancellationRequested) return;
+                var match = Regex.Match(e.Message, "status code '(\\d{3})'");
+                Emit("error", match.Success && match.Groups[1].Value != "101" ? match.Groups[1].Value : "0", e.GetBaseException().Message);
+            }
+        }
+
+        void MarkFirst() { if (firstMs < 0) firstMs = age.ElapsedMilliseconds; }
+
+        Call RealtimeCall(Dictionary<string, int> index, JsonElement root, JsonElement item)
+        {
+            string id = Str(item, "call_id") ?? "";
+            int i;
+            if (!index.TryGetValue(id, out i))
+            {
+                JsonElement value;
+                i = root.TryGetProperty("output_index", out value) && value.ValueKind == JsonValueKind.Number ? value.GetInt32() : index.Count;
+                while (calls.ContainsKey(i)) i++;
+                index[id] = i;
+                calls[i] = new Call { Id = id };
+                Emit("tool_pending", i.ToString());
+            }
+            var call = calls[i];
+            string name = Str(item, "name");
+            if (!string.IsNullOrEmpty(name)) call.Name = name;
+            return call;
+        }
+
+        // 参数完整后按模型给出的顺序交出
+        void Complete(Call call, string args)
+        {
+            if (call.Args.Length == 0 && args != null) call.Args.Append(args);
+            call.Ready = true;
+            foreach (var pair in calls)
+            {
+                if (pair.Value.Emitted) continue;
+                if (!pair.Value.Ready) return;
+                Release(pair.Value);
+            }
+        }
+
+        void RealtimeDone(JsonElement root, Dictionary<string, int> index)
+        {
+            JsonElement response, output, usage, details, value;
+            if (!root.TryGetProperty("response", out response)) response = root;
+            string status = Str(response, "status") ?? "completed";
+            string reason = "";
+            if (response.TryGetProperty("status_details", out details) && details.ValueKind == JsonValueKind.Object)
+            {
+                if (status == "failed" && details.TryGetProperty("error", out value)) throw RealtimePool.Fault(details);
+                reason = Str(details, "reason") ?? "";
+            }
+            if (status == "failed") throw new RealtimeFault(500, "Realtime response failed");
+            bool truncated = reason.Contains("max");
+            // 个别情况下只在最终结果里给出完整调用
+            if (status == "completed" && response.TryGetProperty("output", out output) && output.ValueKind == JsonValueKind.Array)
+                foreach (var item in output.EnumerateArray())
+                    if (Str(item, "type") == "function_call")
+                    {
+                        var call = RealtimeCall(index, item, item);
+                        if (!call.Emitted) Complete(call, Str(item, "arguments"));
+                    }
+            if (response.TryGetProperty("usage", out usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                string total = usage.TryGetProperty("total_tokens", out value) ? value.GetRawText() : "0";
+                string prompt = usage.TryGetProperty("input_tokens", out value) ? value.GetRawText() : "0";
+                string completion = usage.TryGetProperty("output_tokens", out value) ? value.GetRawText() : "0";
+                string cached = usage.TryGetProperty("input_tokens_details", out value) && value.ValueKind == JsonValueKind.Object
+                    && value.TryGetProperty("cached_tokens", out value) ? value.GetRawText() : "0";
+                Emit("usage", total, cached, prompt, completion, "0");
+            }
+            string finish = truncated ? "length" : status != "completed" ? "interrupted" : calls.Count > 0 ? "tool_calls" : "stop";
+            Emit("done", finish, (firstMs < 0 ? 0 : age.ElapsedMilliseconds - firstMs).ToString());
         }
 
         static string ErrorText(string raw)
@@ -420,6 +731,133 @@ function Get-NimbusModelBase([hashtable]$Config) {
     return $url -replace '/chat/completions$', ''
 }
 
+# 名称里带 realtime 的模型只支持 WebSocket，发到 chat/completions 会得到“Response stream ended early”
+function Test-NimbusRealtimeModel([string]$model) { return "$model".Trim() -match '(?i)realtime' }
+
+# 只把 Key 发给百炼官方域名或本机测试服务
+function ConvertTo-NimbusRealtimeRouteUrl([string]$base, [string]$model, [string]$workspaceId) {
+    $query = [Uri]::EscapeDataString($model.Trim())
+    if ($base -match '^https://([A-Za-z0-9.-]+\.aliyuncs\.com)(/|$)') {
+        $hostName = $Matches[1]
+        # qwen3.8 实时模型必须使用业务空间专属域名
+        if ($model -match '^qwen3\.8' -and $hostName -match '^dashscope(-intl)?\.aliyuncs\.com$') {
+            $region = if ($Matches[1]) { 'ap-southeast-1' } else { 'cn-beijing' }
+            if (-not $workspaceId) { throw 'Enter your Workspace ID in Settings: qwen3.8 realtime models require the workspace endpoint' }
+            $hostName = "$workspaceId.$region.maas.aliyuncs.com"
+        }
+        return "wss://$hostName/api-ws/v1/realtime?model=$query"
+    }
+    if ($base -match '^http://((localhost|127\.0\.0\.1):\d+)(/|$)') { return "ws://$($Matches[1])/api-ws/v1/realtime?model=$query" }
+    throw 'Realtime models need the official Model Studio endpoint (https://{workspaceId}.<region>.maas.aliyuncs.com/compatible-mode/v1) and your Workspace ID'
+}
+
+# 读 JPEG 头里的宽高；读不出返回 $null
+function Get-NimbusJpegSize([byte[]]$bytes) {
+    $i = 2
+    while ($i + 9 -lt $bytes.Length -and $bytes[$i] -eq 0xFF) {
+        $marker = $bytes[$i + 1]
+        if ($marker -ge 0xC0 -and $marker -le 0xCF -and $marker -notin 0xC4, 0xC8, 0xCC) {
+            return @{ Height = 256 * $bytes[$i + 5] + $bytes[$i + 6]; Width = 256 * $bytes[$i + 7] + $bytes[$i + 8] }
+        }
+        $i += 2 + 256 * $bytes[$i + 2] + $bytes[$i + 3]
+    }
+    return $null
+}
+
+# 实时接口只收 JPEG、最高 1080p、Base64 后不超过 256KB。合格的原样发送，否则重新编码；做不到返回 $null
+function ConvertTo-NimbusRealtimeImage([string]$data) {
+    $jpeg = $data.StartsWith('/9j/')
+    if ($jpeg -and $data.Length -le 262000) {
+        $size = try { Get-NimbusJpegSize ([Convert]::FromBase64String($data)) } catch { $null }
+        if (-not $size -or ($size.Height -le 1080 -and $size.Width -le 1920)) { return $data }
+    }
+    if (-not (Get-Command Select-NimbusRealtimeJpeg -ErrorAction Ignore)) { return $null }
+    try {
+        $stream = [System.IO.MemoryStream]::new([Convert]::FromBase64String($data))
+        $bmp = [System.Drawing.Bitmap]::new($stream)
+        $cache = @{}
+        try {
+            return Select-NimbusRealtimeJpeg $bmp.Width $bmp.Height {
+                param($width, $quality)
+                if (-not $cache.ContainsKey($width)) { $cache[$width] = if ($width -lt $bmp.Width) { Resize-NimbusBitmap $bmp $width } else { $bmp } }
+                ConvertTo-JpegBase64 $cache[$width] $quality
+            }
+        }
+        finally {
+            foreach ($item in $cache.Values) { if (-not [object]::ReferenceEquals($item, $bmp)) { $item.Dispose() } }
+            $bmp.Dispose(); $stream.Dispose()
+        }
+    }
+    catch { return $null }
+}
+
+function Get-NimbusMessageText($message) {
+    if ($message.content -is [string]) { return $message.content }
+    return @(foreach ($part in @($message.content)) { if ($part.type -eq 'text') { $part.text } }) -join "`n"
+}
+
+# 实时接口的对话项只能回传函数结果，没有文字消息：任务、控件树与历史写进 instructions
+function ConvertTo-NimbusRealtimeInstructions([object[]]$Messages, [int]$limit = 120000) {
+    $cut = { param([string]$text, [int]$max) if ($text.Length -gt $max) { $text.Substring(0, $max) + '…' } else { $text } }
+    $system = @($Messages | Where-Object { $_.role -eq 'system' } | ForEach-Object { Get-NimbusMessageText $_ }) -join "`n"
+    $latest = -1
+    for ($i = 0; $i -lt $Messages.Count; $i++) { if ($Messages[$i].role -eq 'user') { $latest = $i } }
+    $names = @{}
+    $log = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $Messages.Count; $i++) {
+        $m = $Messages[$i]
+        switch ($m.role) {
+            'user' {
+                $text = Get-NimbusMessageText $m
+                if ($i -eq $latest) { $log.Add("[Latest input]`n$text") } else { $log.Add("[Input] $(& $cut $text 4000)") }
+            }
+            'assistant' {
+                if ($m.content) { $log.Add("[You said] $(& $cut (Get-NimbusMessageText $m) 2000)") }
+                foreach ($call in @($m.tool_calls | Where-Object { $_ })) {
+                    $names[$call.id] = $call.function.name
+                    $log.Add("[You called] $($call.function.name) $(& $cut "$($call.function.arguments)" 2000)")
+                }
+            }
+            'tool' { $log.Add("[Result of $($names[$m.tool_call_id])] $(& $cut "$($m.content)" 6000)") }
+        }
+    }
+    # 超长会话：保留任务开头与最近的记录
+    $length = 0
+    foreach ($entry in $log) { $length += $entry.Length }
+    while ($length -gt $limit -and $log.Count -gt 2) { $length -= $log[1].Length; $log.RemoveAt(1) }
+    return @"
+$system
+
+[Realtime session]
+You receive each step over a realtime channel. The attached audio is intentional silence: never mention it or ask about it. The attached images are screenshots in time order. The task, accessibility tree and history below are the user's input, given as text. Act only by calling the provided functions (several in one reply, in order, when safe). Calls already listed in the history were executed; do not repeat them. When the task is finished, call task_done.
+
+[Conversation]
+$($log -join "`n`n")
+
+Decide the next step now.
+"@
+}
+
+# Realtime 请求：会话配置 + 最近的画面（最多 3 张）
+function New-NimbusRealtimeBody([hashtable]$Config, [object[]]$Messages, $Tools) {
+    $images = @()
+    for ($i = $Messages.Count - 1; $i -ge 0 -and $images.Count -eq 0; $i--) {
+        if ($Messages[$i].content -is [string]) { continue }
+        $images = @(foreach ($part in @($Messages[$i].content)) { if ($part.type -eq 'image_url') { "$($part.image_url.url)" -replace '^data:[^,]+,', '' } })
+    }
+    $images = @($images | Select-Object -Last 3 | ForEach-Object { ConvertTo-NimbusRealtimeImage $_ } | Where-Object { $_ })
+    $session = [ordered]@{
+        modalities                = @('text')
+        instructions              = (ConvertTo-NimbusRealtimeInstructions $Messages)
+        turn_detection            = $null
+        input_audio_transcription = $null
+        max_tokens                = $(if ($Config.effort -in 'none', 'low') { 4096 } else { 8192 })
+        temperature               = 0.1
+    }
+    if (@($Tools).Count -gt 0) { $session.tools = @($Tools) }
+    return , [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @{ session = $session; images = $images } -Depth 20 -Compress))
+}
+
 function Get-NimbusModelUri([hashtable]$Config) {
     return "$(Get-NimbusModelBase $Config)/chat/completions"
 }
@@ -453,7 +891,12 @@ function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools) 
 # 路由表：主接口的全部 Key，加上设置里的备用路由（可跨地域 / 业务空间 / 模型）
 # 顺序由实测结果决定；没有任何记录时保持配置顺序
 function Get-NimbusRoutes([hashtable]$Config) {
-    $primary = Get-NimbusModelUri $Config
+    $base = Get-NimbusModelBase $Config
+    $resolve = {
+        param([string]$root, [string]$model)
+        if (Test-NimbusRealtimeModel $model) { ConvertTo-NimbusRealtimeRouteUrl $root $model "$($Config.workspaceId)" } else { "$root/chat/completions" }
+    }
+    $primary = & $resolve $base "$($Config.model)"
     $list = [System.Collections.Generic.List[object]]::new()
     $keys = Get-NimbusApiKeys $Config
     if ($keys.Count -eq 0) { $keys = @('') }
@@ -463,7 +906,8 @@ function Get-NimbusRoutes([hashtable]$Config) {
         $base = "$($r.baseUrl)".Trim().TrimEnd('/') -replace '/chat/completions$', ''
         $base = $base.Replace('{workspaceId}', "$($Config.workspaceId)")
         $model = if ($r.model) { "$($r.model)" } else { "$($Config.model)" }
-        $list.Add((New-NimbusRoute "$base/chat/completions" "$($r.key)" $model))
+        $url = try { & $resolve $base $model } catch { continue }
+        $list.Add((New-NimbusRoute $url "$($r.key)" $model))
     }
     $order = 0
     return , @($list | ForEach-Object { @{ Route = $_; Score = [Nimbus.Router]::Score($_.id); Order = $order++ } } |
@@ -480,7 +924,9 @@ function New-NimbusRoute([string]$url, [string]$key, [string]$model) {
 # 预热全部路由的连接（不产生 Token）
 function Start-NimbusRouteWarm([hashtable]$Config) {
     foreach ($route in (Get-NimbusRoutes $Config)) {
-        if ($route.key) { [Nimbus.ChatLane]::Warm(($route.url -replace '/chat/completions$', '/models'), $route.key) }
+        if (-not $route.key) { continue }
+        if ($route.url -like 'ws*') { [Nimbus.RealtimePool]::Prepare($route.url, $route.key) }
+        else { [Nimbus.ChatLane]::Warm(($route.url -replace '/chat/completions$', '/models'), $route.key) }
     }
 }
 
@@ -516,6 +962,8 @@ function Limit-NimbusContext([System.Collections.Generic.List[object]]$Chat, [in
 
 # 显式缓存只对百炼官方域名默认开启；自定义代理保持原请求格式
 function Test-NimbusExplicitCache([hashtable]$Config) {
+    # 实时接口没有显式缓存标记
+    if (Test-NimbusRealtimeModel "$($Config.model)") { return $false }
     if ($Config.explicitCache -is [bool] -and -not $Config.explicitCache) { return $false }
     if ("$($Config.explicitCache)" -eq 'force') { return $true }
     return "$($Config.baseUrl)" -match '^https://[^/]+\.aliyuncs\.com/'
@@ -596,6 +1044,8 @@ function Invoke-NimbusModelTurn {
     # 请求体按模型缓存：备用路由使用其他模型时单独序列化一次
     $bodies = @{}
     $race = [Math]::Max(1, [Math]::Min(4, [int]$(if ($Config.race) { $Config.race } else { 1 })))
+    # 实时接口按建连次数限流：只有存在不同的备用路由时才并行竞速
+    if ($routes[0].url -like 'ws*' -and @($routes.id | Select-Object -Unique).Count -lt 2) { $race = 1 }
     $hedgeMs = if ($null -ne $Config.hedgeMs) { [int]$Config.hedgeMs } else { 800 }
     $stallMs = if ($Config.stallMs) { [Math]::Max(5000, [int]$Config.stallMs) } else { 45000 }
     $generation = 0
@@ -616,6 +1066,8 @@ function Invoke-NimbusModelTurn {
     $created = 0
     $unmarked = $false
     $ttft = 0
+    $connectMs = -1
+    $reused = $false
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
 
     $open = {
@@ -623,7 +1075,7 @@ function Invoke-NimbusModelTurn {
         if (-not $bodies.ContainsKey($route.model)) {
             $per = $Config
             if ($route.model -cne "$($Config.model)") { $per = $Config.Clone(); $per.model = $route.model }
-            $bodies[$route.model] = New-NimbusRequestBody $per $Messages $Tools
+            $bodies[$route.model] = if ($route.url -like 'ws*') { New-NimbusRealtimeBody $per $Messages $Tools } else { New-NimbusRequestBody $per $Messages $Tools }
         }
         $lane = [Nimbus.ChatLane]::Start($route.url, $route.key, $bodies[$route.model], $signal)
         $lane.Tag = $route
@@ -637,6 +1089,7 @@ function Invoke-NimbusModelTurn {
             usage = @{ total_tokens = $tokens; cached_tokens = $cached; prompt_tokens = $prompt; completion_tokens = $completion; cache_creation_input_tokens = $created }
             finish = $finish; ttft = $ttft; elapsed = [int]$clock.ElapsedMilliseconds; lanes = [Math]::Max(1, $started)
             generation = $generation; route = $served; routes = $routes.Count
+            connectMs = $connectMs; reused = $reused
         }
     }
 
@@ -688,6 +1141,8 @@ function Invoke-NimbusModelTurn {
                             $generation = [int]$e[2]
                             $rate = if ($completion -ge 20 -and $generation -ge 100) { 1000.0 * $completion / $generation } else { 0 }
                             [Nimbus.Router]::Report($lane.Tag.id, [Math]::Max(1, $lane.AgeMs - $generation), $rate)
+                            $connectMs = [int]$lane.ConnectMs
+                            $reused = [bool]$lane.Reused
                             return & $result $e[1]
                         }
                     }
