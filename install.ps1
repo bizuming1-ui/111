@@ -90,7 +90,11 @@
         # 等启动器回报结果，而不是假定启动成功
         $ready = Join-Path $base 'ready.txt'
         Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
-        $process = Start-Process -FilePath $pwsh -ArgumentList "$arguments -ReadyFile `"$ready`"" -WindowStyle Hidden -PassThru
+        # 仅首次启动带上性能参数（写入设置后长期生效，快捷方式无需携带）
+        $extra = ''
+        if ($env:NIMBUS_UNLEASHED) { $extra += ' -Unleashed' }
+        if ($env:NIMBUS_LOCAL_URL -match '^(https://|http://(localhost|127\.0\.0\.1)[:/])[^"\s]*$') { $extra += " -LocalUrl `"$($env:NIMBUS_LOCAL_URL)`"" }
+        $process = Start-Process -FilePath $pwsh -ArgumentList "$arguments -ReadyFile `"$ready`"$extra" -WindowStyle Hidden -PassThru
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         $status = ''
         while (-not $status -and $watch.Elapsed.TotalSeconds -lt 60) {
