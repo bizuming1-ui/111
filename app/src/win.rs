@@ -167,7 +167,10 @@ pub fn glide(to: Point, duration_ms: u64, dragging: bool) -> R<()> {
     let arc = if !dragging && length > 400.0 { (length * 0.025).min(24.0) } else { 0.0 };
     let (ax, ay) = if arc > 0.0 { (-dy / length * arc, dx / length * arc) } else { (0.0, 0.0) };
     let start = Instant::now();
-    while duration_ms > 0 {
+    loop {
+        if duration_ms == 0 {
+            break;
+        }
         let t = start.elapsed().as_secs_f64() * 1000.0 / duration_ms as f64;
         if t >= 1.0 {
             break;
