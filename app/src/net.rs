@@ -1,6 +1,6 @@
 //! WinHTTP：HTTP/2 流式请求与 WebSocket。系统代理、证书、TLS 全交给 Windows。
 use crate::win::{R, wide};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -38,18 +38,35 @@ impl Drop for Handle {
     }
 }
 
-fn session() -> *mut std::ffi::c_void {
-    static SESSION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SESSION.get_or_init(|| unsafe {
+fn new_session() -> Arc<Handle> {
+    unsafe {
         let agent = wide("Nimbus/2.0");
         let mut s = WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if s.is_null() {
             s = WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         }
-        let h2 = 1u32; // WINHTTP_PROTOCOL_FLAG_HTTP2
-        let _ = WinHttpSetOption(Some(s), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&h2.to_le_bytes()));
-        s as usize
-    }) as *mut _
+        let option = |name: u32, value: u32| {
+            // 旧版 Windows 不认识的选项直接忽略
+            let _ = WinHttpSetOption(Some(s), name, Some(&value.to_le_bytes()));
+        };
+        option(WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 1); // WINHTTP_PROTOCOL_FLAG_HTTP2
+        // 步与步之间空闲的 HTTP/2 连接定时探活，僵死的连接不再等到下一次请求才发现
+        option(WINHTTP_OPTION_HTTP2_KEEPALIVE, 15_000);
+        // IPv6 不通的网络上立即并行尝试 IPv4
+        option(WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1);
+        Arc::new(Handle::new(s))
+    }
+}
+
+static SESSION: Mutex<Option<Arc<Handle>>> = Mutex::new(None);
+
+fn session() -> Arc<Handle> {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(new_session).clone()
+}
+
+/// 换一个连接池：之后的请求重新建 TCP/TLS。进行中的请求持有旧会话，不受影响。
+pub fn rotate() {
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_session());
 }
 
 pub struct Url {
@@ -73,10 +90,11 @@ pub fn parse_url(url: &str) -> R<Url> {
     Ok(Url { secure, host: host.into(), port, path: path.into() })
 }
 
-fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, websocket: bool, body: &[u8], slot: &Handle) -> R<Handle> {
+fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, websocket: bool, body: &[u8], slot: &Handle) -> R<(Handle, Arc<Handle>)> {
     unsafe {
         let host = wide(&url.host);
-        let connect = Handle::new(WinHttpConnect(session(), PCWSTR(host.as_ptr()), url.port, 0));
+        let pool = session();
+        let connect = Handle::new(WinHttpConnect(pool.get(), PCWSTR(host.as_ptr()), url.port, 0));
         if connect.get().is_null() {
             return Err(err("Connect failed"));
         }
@@ -96,7 +114,7 @@ fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, websocket: bool
         }
         WinHttpSendRequest(request, None, Some(body.as_ptr() as *const _), body.len() as u32, body.len() as u32, 0).map_err(|e| format!("Network error: {e}"))?;
         WinHttpReceiveResponse(request, std::ptr::null_mut()).map_err(|e| format!("Network error: {e}"))?;
-        Ok(connect)
+        Ok((connect, pool))
     }
 }
 
@@ -104,6 +122,16 @@ pub struct Response {
     pub status: u32,
     pub handle: Arc<Handle>,
     _connect: Handle,
+    // 字段顺序即释放顺序：请求、连接，最后才是会话
+    _session: Arc<Handle>,
+}
+
+/// WinHTTP 要求子句柄先关：请求必须早于连接与（可能已被轮换掉的）会话。
+/// `close` 是原子交换，调用方持有的同一个 `Handle` 之后再关也不会重复关闭。
+impl Drop for Response {
+    fn drop(&mut self) {
+        self.handle.close();
+    }
 }
 
 impl Response {
@@ -132,19 +160,20 @@ impl Response {
 /// `slot` 在请求发出前就拿到句柄，其他线程可随时取消。
 pub fn request(method: &str, url: &str, headers: &str, body: &[u8], timeout_ms: i32, slot: Arc<Handle>) -> R<Response> {
     let url = parse_url(url)?;
-    let connect = open(method, &url, headers, timeout_ms, false, body, &slot)?;
+    let (connect, pool) = open(method, &url, headers, timeout_ms, false, body, &slot)?;
     let mut status = 0u32;
     let mut len = 4u32;
     unsafe {
         WinHttpQueryHeaders(slot.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut()).map_err(|e| e.to_string())?;
     }
-    Ok(Response { status, handle: slot, _connect: connect })
+    Ok(Response { status, handle: slot, _connect: connect, _session: pool })
 }
 
 /// WebSocket：后台线程收消息，主线程带超时读取。
 pub struct Socket {
     ws: Arc<Handle>,
     _connect: Handle,
+    _session: Arc<Handle>,
     inbox: Receiver<R<String>>,
 }
 
@@ -153,7 +182,7 @@ impl Socket {
         let url = parse_url(url)?;
         let slot = Handle::default();
         let headers = format!("Authorization: Bearer {key}\r\n");
-        let connect = open("GET", &url, &headers, 60_000, true, &[], &slot)?;
+        let (connect, pool) = open("GET", &url, &headers, 60_000, true, &[], &slot)?;
         let ws = unsafe { WinHttpWebSocketCompleteUpgrade(slot.get(), None) };
         if ws.is_null() {
             let mut status = 0u32;
@@ -190,7 +219,7 @@ impl Socket {
                 }
             }
         });
-        Ok(Self { ws, _connect: connect, inbox })
+        Ok(Self { ws, _connect: connect, _session: pool, inbox })
     }
 
     pub fn send(&self, text: &str) -> R<()> {
