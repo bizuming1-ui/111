@@ -93,7 +93,20 @@ namespace Nimbus
                 batch[n * 2 + 1] = batch[n * 2];
                 batch[n * 2 + 1].U.ki.dwFlags = 6;
             }
-            return SendInput((uint)batch.Length, batch, Marshal.SizeOf(typeof(INPUT))) == batch.Length;
+            SendChecked(batch);
+            return true;
+        }
+
+        // SendInput 返回实际插入的事件数；少于请求数即失败，带原因抛给调用层（工具结果记为 ok=false）
+        static void SendChecked(INPUT[] inputs)
+        {
+            uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            if (sent != (uint)inputs.Length) throw new InvalidOperationException(DescribeInputFailure(sent, inputs.Length, Marshal.GetLastWin32Error()));
+        }
+
+        public static string DescribeInputFailure(uint sent, int requested, int error)
+        {
+            return "Input blocked by Windows: SendInput inserted " + sent + " of " + requested + " events (Win32 error " + error + "); the target may be running as administrator or the desktop is locked";
         }
 
         // 绝对坐标移动事件（覆盖整个虚拟桌面），拖拽时应用能收到连续的移动消息
@@ -130,10 +143,13 @@ namespace Nimbus
                 System.Threading.Thread.Sleep(7);
             }
             if (dragging) MoveAbsolute(x, y);
-            SetCursorPos(x, y);
+            if (!SetCursorPos(x, y)) throw new InvalidOperationException("Cannot move the cursor: the desktop is locked or not accessible");
+            POINT at;
+            if (GetCursorPos(out at) && (at.X != x || at.Y != y)) SetCursorPos(x, y);
         }
 
-        // 两帧缩略图中明显变化的字节数，用于判断界面是否已经稳定
+        // 两帧 32 位 BGRA 缩略图中明显变化的“像素”数：R/G/B 任一通道差值超过阈值记 1 个，Alpha 不参与。
+        // 总像素数 = Length / 4
         public static int DiffCount(byte[] a, byte[] b, int threshold)
         {
             if (a == null || b == null || a.Length != b.Length) return int.MaxValue;
@@ -142,22 +158,21 @@ namespace Nimbus
             if (System.Numerics.Vector.IsHardwareAccelerated && threshold >= 0 && threshold < 255)
             {
                 var limit = new System.Numerics.Vector<byte>((byte)threshold);
-                var one = System.Numerics.Vector<byte>.One;
-                while (i <= a.Length - width)
+                var rgb = new System.Numerics.Vector<uint>(0x00FFFFFFu);
+                var one = System.Numerics.Vector<uint>.One;
+                var lanes = System.Numerics.Vector<uint>.Zero;
+                for (; i <= a.Length - width; i += width)
                 {
-                    // 每个字节通道最多累加 255 次再汇总，避免溢出
-                    var lanes = System.Numerics.Vector<byte>.Zero;
-                    for (int round = 0; round < 255 && i <= a.Length - width; round++, i += width)
-                    {
-                        var x = new System.Numerics.Vector<byte>(a, i);
-                        var y = new System.Numerics.Vector<byte>(b, i);
-                        var diff = System.Numerics.Vector.Max(x, y) - System.Numerics.Vector.Min(x, y);
-                        lanes += System.Numerics.Vector.GreaterThan(diff, limit) & one;
-                    }
-                    for (int k = 0; k < width; k++) count += lanes[k];
+                    var x = new System.Numerics.Vector<byte>(a, i);
+                    var y = new System.Numerics.Vector<byte>(b, i);
+                    var diff = System.Numerics.Vector.Max(x, y) - System.Numerics.Vector.Min(x, y);
+                    var over = System.Numerics.Vector.AsVectorUInt32(System.Numerics.Vector.GreaterThan(diff, limit)) & rgb;
+                    lanes += System.Numerics.Vector.Min(over, one);
                 }
+                for (int k = 0; k < System.Numerics.Vector<uint>.Count; k++) count += (int)lanes[k];
             }
-            for (; i < a.Length; i++) if (Math.Abs(a[i] - b[i]) > threshold) count++;
+            for (; i + 3 < a.Length; i += 4)
+                if (Math.Abs(a[i] - b[i]) > threshold || Math.Abs(a[i + 1] - b[i + 1]) > threshold || Math.Abs(a[i + 2] - b[i + 2]) > threshold) count++;
             return count;
         }
 
@@ -219,7 +234,7 @@ namespace Nimbus
 
         static void Send(INPUT input)
         {
-            SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT)));
+            SendChecked(new INPUT[] { input });
         }
 
         public static void Mouse(uint flags, int data)
@@ -290,6 +305,105 @@ namespace Nimbus
             return list;
         }
 
+        [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+
+        [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr owner);
+        [DllImport("user32.dll")] static extern bool CloseClipboard();
+        [DllImport("user32.dll")] static extern bool EmptyClipboard();
+        [DllImport("user32.dll")] static extern uint EnumClipboardFormats(uint format);
+        [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+        [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetClipboardData(uint format, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClipboardFormatName(uint format, StringBuilder name, int max);
+        [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+        [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
+        [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+        [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr h);
+        [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr h);
+
+        public class ClipItem { public uint Format; public byte[] Data; }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWindowEx(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hWnd);
+
+        static void OpenClipboardRetry(IntPtr owner)
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                if (OpenClipboard(owner)) return;
+                System.Threading.Thread.Sleep(15);
+            }
+            throw new InvalidOperationException("Clipboard is locked by another program");
+        }
+
+        // 只有以全局内存保存的格式能按字节备份。位图句柄类格式跳过：图片另有 CF_DIB / CF_DIBV5 / PNG，系统会从中合成 CF_BITMAP
+        public static bool IsMemoryClipboardFormat(uint format)
+        {
+            if (format == 2 || format == 3 || format == 9 || format == 14) return false;
+            if (format >= 0x80 && format <= 0x8E) return false;
+            if (format >= 0x200 && format <= 0x3FF) return false;
+            return true;
+        }
+
+        // 备份剪贴板的全部内存格式（文字、图片、文件列表、HTML、RTF…）。与线程单元模式（STA/MTA）无关
+        public static List<ClipItem> SaveClipboard()
+        {
+            var items = new List<ClipItem>();
+            OpenClipboardRetry(IntPtr.Zero);
+            try
+            {
+                for (uint f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f))
+                {
+                    if (!IsMemoryClipboardFormat(f)) continue;
+                    if (f >= 0xC000)
+                    {
+                        var name = new StringBuilder(128);
+                        GetClipboardFormatName(f, name, name.Capacity);
+                        if (name.ToString() == "DataObject" || name.ToString() == "Ole Private Data") continue;
+                    }
+                    IntPtr h = GetClipboardData(f);
+                    if (h == IntPtr.Zero) continue;
+                    long size = (long)GlobalSize(h).ToUInt64();
+                    if (size <= 0 || size > 268435456) continue;
+                    IntPtr p = GlobalLock(h);
+                    if (p == IntPtr.Zero) continue;
+                    try { var data = new byte[size]; Marshal.Copy(p, data, 0, (int)size); items.Add(new ClipItem { Format = f, Data = data }); }
+                    finally { GlobalUnlock(h); }
+                }
+            }
+            finally { CloseClipboard(); }
+            return items;
+        }
+
+        public static void RestoreClipboard(List<ClipItem> items)
+        {
+            if (items == null || items.Count == 0) return;
+            // 以 NULL 打开再 EmptyClipboard 会让 SetClipboardData 失败，因此用一个仅消息窗口作为所有者
+            IntPtr owner = CreateWindowEx(0, "STATIC", null, 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (owner == IntPtr.Zero) throw new InvalidOperationException("Cannot create the clipboard owner window");
+            try
+            {
+            OpenClipboardRetry(owner);
+            try
+            {
+                EmptyClipboard();
+                int failed = 0;
+                foreach (var item in items)
+                {
+                    IntPtr h = GlobalAlloc(0x0002, (UIntPtr)(ulong)item.Data.Length);
+                    IntPtr p = h == IntPtr.Zero ? IntPtr.Zero : GlobalLock(h);
+                    if (p == IntPtr.Zero) { if (h != IntPtr.Zero) GlobalFree(h); failed++; continue; }
+                    Marshal.Copy(item.Data, 0, p, item.Data.Length);
+                    GlobalUnlock(h);
+                    // 成功后内存归系统所有；失败时由我们释放
+                    if (SetClipboardData(item.Format, h) == IntPtr.Zero) { GlobalFree(h); failed++; }
+                }
+                if (failed > 0) throw new InvalidOperationException(failed + " clipboard format(s) could not be restored");
+            }
+            finally { CloseClipboard(); }
+            }
+            finally { DestroyWindow(owner); }
+        }
+
         public static bool Focus(IntPtr h)
         {
             if (IsIconic(h)) ShowWindow(h, 9);
@@ -303,8 +417,11 @@ namespace Nimbus
             if (!ok)
             {
                 // 模拟一次 Alt 以解除前台锁定
-                Key(0x12, false, false);
-                Key(0x12, true, false);
+                // 尽力而为：这里失败由下面 SetForegroundWindow 的返回值体现，不抛异常
+                INPUT[] alt = new INPUT[2];
+                alt[0].type = 1; alt[0].U.ki.wVk = 0x12;
+                alt[1] = alt[0]; alt[1].U.ki.dwFlags = 2;
+                SendInput(2, alt, Marshal.SizeOf(typeof(INPUT)));
                 ok = SetForegroundWindow(h);
             }
             return ok;
