@@ -43,7 +43,7 @@ fn marked(mut f: Frame) -> Frame {
 /// 控制上传体积：Base64 超过约 3 MB 时先降质量，再缩小（坐标是归一化的，不受影响）。
 fn model_jpeg(f: &Frame) -> R<String> {
     let mut quality = 90;
-    let mut current = f.clone();
+    let mut current = std::borrow::Cow::Borrowed(f);
     loop {
         let data = jpeg(&current, quality)?;
         if data.len() <= 3_000_000 || current.w <= 640 {
@@ -52,7 +52,7 @@ fn model_jpeg(f: &Frame) -> R<String> {
         if quality > 66 {
             quality -= 8;
         } else {
-            current = scaled(&current, current.w * 85 / 100);
+            current = std::borrow::Cow::Owned(scaled(&current, current.w * 85 / 100));
         }
     }
 }
@@ -61,9 +61,13 @@ fn model_jpeg(f: &Frame) -> R<String> {
 pub fn screenshot(raw: &Frame, max_w: i32, max_h: i32) -> R<(String, String)> {
     let f = marked(raw.clone());
     let width = (max_w as i64).min(f.w as i64 * max_h as i64 / f.h as i64).min(f.w as i64) as i32;
-    let full = scaled(&f, width);
-    let thumb = scaled(&full, 560);
-    Ok((model_jpeg(&full)?, jpeg(&thumb, 62)?))
+    let full = if width >= f.w { f } else { scaled(&f, width) };
+    // 缩略图与大图并行编码
+    std::thread::scope(|s| {
+        let thumb = s.spawn(|| jpeg(&scaled(&full, 560), 62));
+        let model = model_jpeg(&full)?;
+        Ok((model, thumb.join().unwrap_or_else(|_| Err("thumbnail encoding failed".into()))?))
+    })
 }
 
 /// 实时接口单帧：最高 1080p、Base64 ≤ 256KB；同一宽度先降画质。
