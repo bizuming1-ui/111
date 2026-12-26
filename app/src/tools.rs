@@ -126,6 +126,10 @@ pub struct Desk {
     pub target: isize,
     pub last_cursor: Option<Point>,
     pub press_check: Option<(Point, Frame)>,
+    /// 复核刚抓到的整屏：紧接着的点击直接拿它当“点击前画面”，不必再抓一次。
+    fresh: Option<(Instant, Frame)>,
+    /// 本次点击需要用点击前画面做稳定判定基线。
+    settle_from_press: bool,
     /// 这个时刻之后用户亲手操作过就视为接管；u64::MAX 表示关闭
     pub since: u64,
     presses: Vec<Point>,
@@ -200,7 +204,7 @@ pub fn send_combo(combo: &str, hold_ms: u64, stop: &dyn Fn() -> bool) -> R<()> {
 
 impl Desk {
     pub fn new(stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, since: crate::now_ms(), presses: vec![], baseline: None, settled: false, stop, refine_log: Default::default() }
+        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], baseline: None, settled: false, stop, refine_log: Default::default() }
     }
 
     pub fn target_window(&self) -> Option<win::Window> {
@@ -333,7 +337,7 @@ impl Desk {
     }
 
     /// 点击前复核。返回跟随后的位置与提示。
-    fn verify(&self, p: Point) -> R<(Point, String)> {
+    fn verify(&mut self, p: Point) -> R<(Point, String)> {
         let Some(seen) = &self.seen else { return Ok((p, String::new())) };
         // 确认卡片等自身窗口盖住目标时先收起，否则复核会误判画面变了
         hide_if_covering(p);
@@ -342,9 +346,16 @@ impl Desk {
         let at = Point { x: p.x - screen.x, y: p.y - screen.y };
         let old = vision::gray(seen);
         let new = vision::gray(&now);
+        let taken = Instant::now();
         match patch::check(&old, &new, at, 260 * (screen.h / 1080).max(1)) {
-            Verdict::Same => Ok((p, String::new())),
-            Verdict::Moved { dx, dy } => Ok((Point { x: p.x + dx, y: p.y + dy }, format!(" (target had moved by {dx},{dy} px; followed it)"))),
+            Verdict::Same => {
+                self.fresh = Some((taken, now));
+                Ok((p, String::new()))
+            }
+            Verdict::Moved { dx, dy } => {
+                self.fresh = Some((taken, now));
+                Ok((Point { x: p.x + dx, y: p.y + dy }, format!(" (target had moved by {dx},{dy} px; followed it)")))
+            }
             Verdict::Changed => {
                 // 目标区域本身一直在动（视频、游戏）时，再截一张也一样，照原样点
                 ms(120);
@@ -428,13 +439,22 @@ impl Desk {
 
     fn click(&mut self, c: &Config, a: &Value) -> R<String> {
         let speed = c.speed();
+        self.fresh = None;
+        let settle = std::mem::take(&mut self.settle_from_press);
         let (p, mut note) = self.aim(c, a, true)?;
         hide_if_covering(p);
         self.wait_modifiers()?;
         let button = a["button"].as_str().unwrap_or("left").to_string();
         let count = a["count"].as_i64().unwrap_or(1);
         let under = win::root_window_at(p);
-        let before = vision::grab().ok();
+        // 复核帧还新鲜就直接用；元素编号点击、等过修饰键等情况照旧重新抓
+        let before = match self.fresh.take() {
+            Some((at, f)) if at.elapsed() < Duration::from_millis(60) => Some(f),
+            _ => vision::grab().ok(),
+        };
+        if settle {
+            self.baseline = before.as_ref().map(|f| vision::scaled(f, 480));
+        }
         with_modifiers(&a["modifiers"], || self.press(p, &button, count, &speed))?;
         if speed != "turbo" {
             win::pulse(p);
@@ -457,10 +477,12 @@ impl Desk {
     /// 观察时判断上一次点击有没有反应；没有就附上该处放大图。
     pub fn reaction(&mut self) -> Option<String> {
         let (p, before) = self.press_check.take()?;
-        let now = vision::grab().ok()?;
         let screen = win::screen();
         let at = Point { x: p.x - screen.x, y: p.y - screen.y };
-        if patch::reacted(&vision::gray(&before), &vision::gray(&now), at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01 {
+        let old = vision::gray(&before);
+        let responded = |now: &Frame| patch::reacted(&old, &vision::gray(now), at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01;
+        // 本步截图里已经看到反应就不用再抓；没看到时照旧抓最新画面确认（慢程序可能刚刚才响应）
+        if self.seen.as_ref().is_some_and(|f| f.w == before.w && f.h == before.h && responded(f)) || responded(&vision::grab().ok()?) {
             return None;
         }
         let (nx, ny) = nimbus_core::geom::px_to_norm(screen, p);
@@ -474,6 +496,17 @@ impl Desk {
     /// 记录动作前画面，稳定判定可在“变化后静止”时提前结束。
     pub fn set_baseline(&mut self, on: bool) {
         self.baseline = if on { vision::small_frame() } else { None };
+    }
+
+    /// 动作前调用。点击的基线推迟到按下前那一帧（同一画面，少抓一次整屏）。
+    pub fn arm_baseline(&mut self, name: &str, a: &Value, c: &Config) {
+        if !matches!(name, "click" | "type_text" | "press_keys" | "scroll" | "drag" | "focus_window") {
+            return;
+        }
+        let submits = a["press_enter"] == true || ["enter", "return", "f5"].iter().any(|k| a["keys"].to_string().to_lowercase().contains(k));
+        let on = c.flag("fastSettle") && !submits;
+        self.settle_from_press = on && name == "click";
+        self.set_baseline(on && name != "click");
     }
 
     pub fn wait_settled(&mut self, speed: &str) {
