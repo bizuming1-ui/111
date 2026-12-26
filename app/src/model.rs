@@ -2,6 +2,7 @@
 use crate::config::Config;
 use crate::net;
 use crate::win::R;
+use nimbus_core::stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::mpsc::{Sender, channel};
@@ -243,12 +244,34 @@ fn lane(route: Route, body: Arc<Vec<u8>>, tx: Sender<(usize, Ev)>, id: usize, sl
 struct Sse {
     calls: Vec<(String, String, String, bool)>,
     finish: String,
+    /// `act` 调用里已经交出去的步骤数
+    released: HashMap<usize, usize>,
 }
 
 impl Sse {
+    /// `act` 的步骤写完一个就交出一个：模型还在思考后续步骤时，前面的已经在执行。
+    fn steps(&mut self, i: usize) -> Vec<Ev> {
+        let c = &mut self.calls[i];
+        if c.0.is_empty() {
+            c.0 = format!("call_{i}_{}", crate::now_ms());
+        }
+        let steps = stream::complete_steps(&c.2);
+        let done = self.released.entry(i).or_default();
+        let out = steps.iter().enumerate().skip(*done).map(|(n, s)| Ev::Tool(stream::step_to_call(&c.0, n, s))).collect();
+        *done = (*done).max(steps.len());
+        out
+    }
+
     fn complete(&mut self, upto: usize) -> Vec<Ev> {
         let mut out = Vec::new();
-        for (i, c) in self.calls.iter_mut().enumerate().take(upto) {
+        for i in 0..upto.min(self.calls.len()) {
+            if !self.calls[i].3 && self.calls[i].1 == "act" {
+                out.extend(self.steps(i));
+                if self.released.get(&i).copied().unwrap_or(0) > 0 {
+                    self.calls[i].3 = true;
+                }
+            }
+            let c = &mut self.calls[i];
             if !c.3 && !c.1.is_empty() {
                 let args = if c.2.trim().is_empty() { "{}".to_string() } else { c.2.clone() };
                 if serde_json::from_str::<Value>(&args).is_ok() {
@@ -297,7 +320,11 @@ impl Sse {
             }
             if let Some(a) = tc["function"]["arguments"].as_str() {
                 c.2.push_str(a);
-                if a.trim_end().ends_with('}') {
+                if c.1 == "act" {
+                    if a.contains('}') {
+                        out.extend(self.steps(index));
+                    }
+                } else if a.trim_end().ends_with('}') {
                     out.extend(self.complete(index + 1));
                 }
             }
@@ -368,6 +395,7 @@ pub fn turn(c: &Config, messages: &mut Vec<Value>, tools: &[Value], sink: &mut d
     let mut reply = Reply { routes: routes.len(), ..Default::default() };
     let mut failures = 0;
     let mut unmarked = false;
+    let mut unvideoed = false;
     let mut started = 0usize;
     macro_rules! open {
         () => {{
@@ -428,6 +456,13 @@ pub fn turn(c: &Config, messages: &mut Vec<Value>, tools: &[Value], sink: &mut d
                 open!();
                 continue;
             }
+            // 接口不接受视频帧序列：去掉视频、只用截图重发
+            if status == 400 && !unvideoed && stream::strip_video(messages) {
+                unvideoed = true;
+                winner = None;
+                open!();
+                continue;
+            }
             // 已经吐出内容的流中断：保留完整动作，不重发
             if winner == Some(id) {
                 if !reply.calls.is_empty() {
@@ -481,8 +516,10 @@ pub fn turn(c: &Config, messages: &mut Vec<Value>, tools: &[Value], sink: &mut d
             }
             Ev::Pending => sink.delta("tool_pending", ""),
             Ev::Tool(call) => {
-                reply.calls.push(call.clone());
-                sink.tool(&call);
+                for call in stream::expand(&call) {
+                    reply.calls.push(call.clone());
+                    sink.tool(&call);
+                }
             }
             Ev::Usage(u) => reply.usage = u,
             Ev::Done(f) => {
@@ -557,5 +594,14 @@ mod tests {
         let mut s = Sse::default();
         s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run_powershell","arguments":"{\"command\":\"Remove"}}]},"finish_reason":"length"}]}"#);
         assert!(s.close().iter().all(|e| !matches!(e, Ev::Tool(_))));
+    }
+
+    #[test]
+    fn batch_steps_are_released_while_the_reply_is_still_streaming() {
+        let mut s = Sse::default();
+        let ev = s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"act","arguments":"{\"steps\":[{\"do\":\"click\",\"x\":1},"}}]}}]}"#);
+        assert_eq!(ev.iter().filter(|e| matches!(e, Ev::Tool(_))).count(), 1);
+        let ev = s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"do\":\"wait\",\"ms\":5}]}"}}]},"finish_reason":"tool_calls"}]}"#);
+        assert_eq!(ev.iter().filter(|e| matches!(e, Ev::Tool(_))).count(), 1);
     }
 }
