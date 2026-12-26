@@ -19,7 +19,7 @@ fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).parent().unwrap();
     let mut out = String::from("pub static ASSETS: &[(&str, &[u8])] = &[\n");
-    for dir in ["ui", "skills", "agents", "catalog"] {
+    for dir in ["ui", "skills", "agents", "catalog", "workbench/web"] {
         walk(&root.join(dir), root, &mut out);
         println!("cargo:rerun-if-changed={}", root.join(dir).display());
     }
