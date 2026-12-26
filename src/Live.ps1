@@ -5,7 +5,7 @@ function New-NimbusLive {
             Active = $false; Paused = $false; Quit = $false; Width = 1600; History = 0
             ViewedAt = [DateTime]::MinValue; Latest = $null; Seq = 0
             Keyframes = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
-            Change = 0.0; Sent = 0; Realtime = $null
+            Change = 0.0; Sent = 0; Realtime = $null; Prewarm = $null; Height = 1600
         })
 }
 
@@ -52,9 +52,10 @@ function Invoke-NimbusLiveLoop([hashtable]$Live) {
         $feeding = $Live.Active -and -not $Live.Paused
         $link = if ($feeding) { $Live.Realtime }
         if ($link -and $link.Dead) { $link = $null }
+        $warm = if ($feeding) { $Live.Prewarm }
         $frameClock.Restart()
         # 没人看、也不需要关键帧时完全不截屏
-        if (-not $viewing -and -not ($feeding -and $Live.History -gt 0) -and -not $link) { $previous = $null; Start-Sleep -Milliseconds 150; continue }
+        if (-not $viewing -and -not ($feeding -and $Live.History -gt 0) -and -not $link -and -not $warm) { $previous = $null; Start-Sleep -Milliseconds 150; continue }
         try {
             # 96x54 缩略帧用于变化检测，开销远小于完整截图
             $current = Get-NimbusFrame
@@ -67,8 +68,10 @@ function Invoke-NimbusLiveLoop([hashtable]$Live) {
                 if ($frame -and -not $Live.Paused) { $link.PushFrame($frame); $feedClock.Restart() }
             }
             $due = $feeding -and $Live.History -gt 0 -and (Test-NimbusKeyframeDue ([int]$keyClock.ElapsedMilliseconds) $change)
-            if ($due -or ($viewing -and ($change -gt 0 -or $shotClock.ElapsedMilliseconds -ge 1000))) {
-                $shot = Get-NimbusScreenshot $Live.Width
+            if ($due -or ($warm -and ($change -gt 0 -or $shotClock.ElapsedMilliseconds -ge 1000)) -or ($viewing -and ($change -gt 0 -or $shotClock.ElapsedMilliseconds -ge 1000))) {
+                # 预缓存画面必须与观察截图逐字节一致，所以用同样的宽高上限
+                $shot = Get-NimbusScreenshot $Live.Width $(if ($warm) { $Live.Height } else { 1600 })
+                if ($warm -and -not $Live.Paused) { [void]$warm.Offer($shot.Full) }
                 $shotClock.Restart()
                 $Live.Seq++
                 $Live.Latest = @{ seq = $Live.Seq; full = $shot.Full; thumb = $shot.Thumb; change = [Math]::Round($change * 100, 1); at = [DateTime]::UtcNow }
@@ -83,7 +86,7 @@ function Invoke-NimbusLiveLoop([hashtable]$Live) {
             Start-Sleep -Milliseconds 800
         }
         # 按帧周期补齐而不是固定休眠：截图耗时不再叠加到帧间隔上。观看时目标 30 fps
-        $period = if ($viewing) { 33 } elseif ($link) { 120 } else { 200 }
+        $period = if ($viewing) { 33 } elseif ($link -or $warm) { 120 } else { 200 }
         Start-Sleep -Milliseconds ([Math]::Max(5, $period - [int]$frameClock.ElapsedMilliseconds))
     }
 }
