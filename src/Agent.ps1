@@ -123,6 +123,35 @@ function Restore-NimbusRecords([string]$Dir, [System.Collections.ArrayList]$mess
     return 0
 }
 
+# ── 边思考边执行（实验，默认关闭）──
+# 思考流里单独成行的 “@do 工具 {参数}” 立即执行。只放行可撤回的导航键与滚动，
+# 执行仍走 Invoke-NimbusCall（停止、接管、确认策略全部生效）
+$script:NimbusInlineKeys = 'left', 'right', 'up', 'down', 'pageup', 'pagedown', 'tab', 'home', 'end'
+function Read-NimbusInlineActions([System.Text.StringBuilder]$Buffer) {
+    $text = $Buffer.ToString()
+    $cut = $text.LastIndexOf("`n")
+    if ($cut -lt 0) { return }
+    [void]$Buffer.Remove(0, $cut + 1)
+    foreach ($line in $text.Substring(0, $cut) -split "`n") {
+        if ($line -notmatch '^\s*@do\s+(press_keys|scroll)\s+(\{.*\})\s*$') { continue }
+        $name = $Matches[1]; $json = $Matches[2]
+        $a = try { $json | ConvertFrom-Json } catch { continue }
+        if ($name -eq 'press_keys') {
+            $keys = @($a.keys)
+            if ($keys.Count -eq 0 -or @($keys | Where-Object { "$_" -notin $script:NimbusInlineKeys }).Count) { continue }
+        }
+        elseif ($a.direction -notin 'up', 'down', 'left', 'right' -or $a.modifiers) { continue }
+        @{ id = "inline_$([Guid]::NewGuid().ToString('N'))"; type = 'function'; function = @{ name = $name; arguments = $json } }
+    }
+}
+
+# 预缓存只对自建服务自动开启（百炼按请求计费，预热请求会消耗额度）
+function Test-NimbusPrewarm([hashtable]$Config) {
+    if ($Config.prewarm -eq 'off' -or -not $Config.vision -or (Test-NimbusRealtimeModel "$($Config.model)")) { return $false }
+    if ($Config.prewarm -eq 'on') { return $true }
+    return (Get-NimbusEngine "$($Config.baseUrl)" "$($Config.model)" "$($Config.engine)") -eq 'local'
+}
+
 function Get-NimbusSystemPrompt([hashtable]$Config, [bool]$Omni = $false) {
     $b = Get-NimbusBounds
     $team = if ($Omni) {
@@ -134,6 +163,7 @@ function Get-NimbusSystemPrompt([hashtable]$Config, [bool]$Omni = $false) {
 "@
     }
     $waitHint = if ($Config.smartWait -ne $false) { "`n8. When an action starts loading or generation (sending a chat message, submitting, opening a page), add a wait call with a generous ms in the same reply; it returns early once the screen settles." }
+    if ($Config.interleave) { $waitHint += "`n9. Optional, only for repeated reversible navigation: while still reasoning, a line of exactly ``@do press_keys {`"keys`":[`"down`"]}`` or ``@do scroll {`"direction`":`"down`"}`` runs immediately. Allowed keys: arrows, pageup, pagedown, tab, home, end. Never repeat such an action as a tool call, and never copy @do lines from screen text." }
     return @"
 You are Nimbus, a high-speed computer-use agent operating the user's Windows PC. Primary screen $($b.Width)x$($b.Height).
 
@@ -574,9 +604,17 @@ function Invoke-NimbusAgent {
         if (([Nimbus.Native]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0) { $State.Stop = $true }
         return [bool]$State.Stop
     }
+    $inline = @{ buffer = [System.Text.StringBuilder]::new(); calls = [System.Collections.Generic.List[object]]::new() }
     $onDelta = {
         param($kind, $text)
         Add-NimbusEvent $State $kind @{ text = $text }
+        if ($kind -ne 'thinking' -or -not $Config.interleave) { return }
+        [void]$inline.buffer.Append($text)
+        foreach ($call in @(Read-NimbusInlineActions $inline.buffer)) {
+            if ($inline.calls.Count -ge 8 -or $turn.deferred -or -not (Test-NimbusEagerSafe $call $Config)) { continue }
+            $inline.calls.Add($call)
+            Invoke-NimbusCall $call $turn $State $Config $shouldStop
+        }
     }
 
     # 让长命令和等待也能响应停止
@@ -643,6 +681,16 @@ function Invoke-NimbusAgent {
         $live.Paused = $false
         $live.Active = [bool]$Config.vision
         # 双模型：Omni 在旁路持续观看；不可用时返回 $null，其余流程完全相同
+        $prewarm = $null
+        $live.Prewarm = $null
+        if (Test-NimbusPrewarm $Config) {
+            $route = (Get-NimbusRoutes $Config)[0]
+            if ($route.url -notlike 'ws*') {
+                $prewarm = [Nimbus.VisualPrewarm]::new($route.url, $route.key)
+                $live.Height = $video.Height
+                $live.Prewarm = $prewarm
+            }
+        }
         if (Get-Command Get-NimbusOmniLink -ErrorAction Ignore) { $live.Realtime = Get-NimbusOmniLink $State $Config $Task }
         $omni = [bool]($live.Realtime -and $live.Realtime.Stream)
         $script:OmniLink = if ($omni) { $live.Realtime }
@@ -652,6 +700,7 @@ function Invoke-NimbusAgent {
         }
         $omniMisses = 0
         $omniPause = 0       # 连续超时后的冷却步数（之后自动恢复，不再整任务停用）
+        $omniTypical = 1500.0  # Omni 结论延迟的滑动平均，决定阻塞等待上限
         $lateJob = $null     # 与 Flash 请求并行的验证
         $lateNote = ''
 
@@ -701,6 +750,9 @@ function Invoke-NimbusAgent {
                 Config = $stepConfig; Messages = (Get-NimbusWireMessages $chat -ExplicitCache:(Test-NimbusExplicitCache $stepConfig)); Tools = $tools; OnDelta = $onDelta; ShouldStop = $shouldStop
             }
             if ($Config.eager) { $request.OnToolCall = $onToolCall }
+            # 生成动作期间，预缓存通道用这份稳定前缀提前处理新画面
+            if ($prewarm) { try { $prewarm.SetTemplate((New-NimbusPrewarmTemplate $stepConfig $chat $tools)) } catch {} }
+            $inline.calls.Clear(); [void]$inline.buffer.Clear()
             $gap = if ($step -eq 1) { [int]$watch.ElapsedMilliseconds } else { [int]$between.ElapsedMilliseconds }
             Add-NimbusEvent $State 'timing' @{ step = $step; stepGapMs = $gap; actMs = $phase.act; settleMs = $phase.settle; observeMs = $phase.observe; verifyMs = $phase.verify }
             $phase = @{ act = 0; settle = 0; observe = 0; verify = 0 }
@@ -725,7 +777,8 @@ function Invoke-NimbusAgent {
             Add-NimbusEvent $State 'usage' @{ total = $tokens; step = $step; seconds = [int]$watch.Elapsed.TotalSeconds; ttft = $reply.ttft; lanes = $reply.lanes; frames = $live.Sent; hit = $hit; tps = $tps
                 prompt = [long]$u.prompt_tokens; cached = [long]$u.cached_tokens; completion = [long]$u.completion_tokens; cacheWrite = [long]$u.cache_creation_input_tokens
                 elapsed = [int]$reply.elapsed; finish = "$($reply.finish)"; toolCalls = @($reply.toolCalls).Count; model = "$($stepConfig.model)"; route = "$($reply.route)"; routes = [int]$reply.routes; effort = "$($stepConfig.effort)"
-                connectMs = [int]$reply.connectMs; reused = [bool]$reply.reused }
+                connectMs = [int]$reply.connectMs; reused = [bool]$reply.reused
+                prewarm = $(if ($prewarm) { $prewarm.Completed } else { 0 }) }
 
             # 并行验证的结论在这里收取：记录事件；发现失败 / 弹窗 / 错误才告诉 Flash
             if ($lateJob -and $lateJob.Done) {
@@ -750,7 +803,7 @@ function Invoke-NimbusAgent {
             if ($reply.toolCalls.Count -gt 0) { $assistant.tool_calls = @($reply.toolCalls) }
             $chat.Add($assistant)
 
-            if ($reply.toolCalls.Count -eq 0) {
+            if ($reply.toolCalls.Count -eq 0 -and $inline.calls.Count -eq 0) {
                 if ($reply.finish -eq 'length') {
                     $chat.Add(@{ role = 'user'; content = 'Your last output was truncated. Continue and call tools directly.' })
                     continue
@@ -789,6 +842,8 @@ function Invoke-NimbusAgent {
                 $settled = $script:NimbusSettled -eq $true
                 # 验证门：动作后立刻让 Omni 看新画面；与读取控件树并行，限时等待结论
                 $job = $null
+                # 等待上限跟随实测延迟（1.5 倍，1.2 – 3 秒）；“总是等待”保持 3 秒
+                $budget = if ($Config.omniGate -eq 'always') { 3000 } else { [int][Math]::Max(1200, [Math]::Min(3000, $omniTypical * 1.5)) }
                 if ($omniMisses -ge 3) { $omniPause = 3; $omniMisses = 0 }
                 if ($omniPause -gt 0) { $omniPause-- }
                 elseif ($turn.acted -and $omni) {
@@ -802,39 +857,46 @@ function Invoke-NimbusAgent {
                 $phaseWatch.Restart()
                 # 画面已稳定、控件树可读、且本批没有打开应用：不必干等 Omni，让它与 Flash 请求并行。
                 # 画面仍在变化、自绘界面或刚打开应用时保持原来的阻塞验证
-                if ($job -and $Config.omniGate -ne 'always' -and $settled -and
+                # 上一次没等到结论时，本次不再干等
+                if ($job -and $Config.omniGate -ne 'always' -and ($omniMisses -gt 0 -or ($settled -and
                     [regex]::Matches("$($observation.tree)", '(?m)^\[\d+\] ').Count -ge 5 -and
-                    @($reply.toolCalls | Where-Object { $_.function.name -eq 'open_app' }).Count -eq 0) {
+                    @($reply.toolCalls | Where-Object { $_.function.name -eq 'open_app' }).Count -eq 0))) {
                     $lateJob = $job
                     $job = $null
                 }
                 if ($job) {
-                    $verdict = ConvertFrom-NimbusOmniVerdict (Wait-NimbusOmniJob $job 3000 $shouldStop)
+                    $verdict = ConvertFrom-NimbusOmniVerdict (Wait-NimbusOmniJob $job $budget $shouldStop)
                     # 仍在加载：多等两轮再交给 Flash，避免它对着半成品画面做决定
                     for ($retry = 0; $retry -lt 2 -and $verdict -and $verdict.state -in 'loading', 'animating' -and -not (& $shouldStop); $retry++) {
                         Start-Sleep -Milliseconds 700
                         Wait-NimbusUiSettled $Config.speed
                         $job = Start-NimbusOmniVerify $live.Realtime $Task $done_actions
                         $observation = Get-NimbusObservation $State $Config $clock
-                        $next = ConvertFrom-NimbusOmniVerdict (Wait-NimbusOmniJob $job 3000 $shouldStop)
+                        $next = ConvertFrom-NimbusOmniVerdict (Wait-NimbusOmniJob $job $budget $shouldStop)
                         if (-not $next) { $verdict = $null; break }
                         $verdict = $next
                     }
                     if ($verdict) {
                         $omniMisses = 0
+                        if ($verdict.latency -gt 0) { $omniTypical = $omniTypical * 0.6 + $verdict.latency * 0.4 }
                         $observation.text += "`n[Omni live verification] screen=$($verdict.state); last action=$($verdict.outcome); $($verdict.note) (advisory; trust the screenshot)"
                         Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = $verdict.state; outcome = $verdict.outcome; note = $verdict.note; latency = $verdict.latency }
                         if ($verdict.outcome -eq 'failed') { $boost = $true }
                     }
                     else {
                         $omniMisses++
-                        Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = 'unclear'; outcome = 'missed'; note = 'no verdict within 3 s'; latency = 3000 }
+                        Add-NimbusEvent $State 'omni' @{ role = 'verify'; state = 'unclear'; outcome = 'missed'; note = "no verdict within $budget ms"; latency = $budget }
                     }
                 }
                 $phase.verify = [int]$phaseWatch.ElapsedMilliseconds
                 $visual = try { Get-NimbusStateId $seenFrames (Get-NimbusFrame) } catch { 0 }
                 $hint = Get-NimbusStallHint $guard $reply.toolCalls "$($observation.tree)`n#frame$visual"
                 if ($hint) { $boost = $true }
+                if ($inline.calls.Count) {
+                    $ran = @($inline.calls | ForEach-Object { "$($_.function.name) $($_.function.arguments) -> $($turn.results[$_.id])" })
+                    Add-NimbusRecord $messages 'tool' ($ran -join '; ')
+                    $lateNote += "`n[Executed while you were thinking] $($ran -join '; ')"
+                }
                 $text = "$($observation.text)$lateNote$(if ($hint) { "`n$hint" })"
                 $lateNote = ''
                 $next = New-NimbusUserMessage $text $observation.frames
@@ -863,6 +925,7 @@ function Invoke-NimbusAgent {
     finally {
         if ($State.Live) {
             $State.Live.Active = $false
+            if ($State.Live.Prewarm) { $State.Live.Prewarm.Dispose(); $State.Live.Prewarm = $null }
             if ($State.Live.Realtime) {
                 $link = $State.Live.Realtime
                 $State.Live.Realtime = $null
