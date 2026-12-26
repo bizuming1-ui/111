@@ -1,13 +1,40 @@
 //! 图像处理（BGRA）。
 /// 面积平均缩放：缩小时比双三次更能保住细文字的笔画。
+/// 大图按行分给多个线程，逐行独立计算，输出与单线程逐字节一致。
 pub fn resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     if sw == dw && sh == dh {
         return src.to_vec();
     }
     let mut out = vec![0u8; dw * dh * 4];
+    let threads = threads(sw * sh);
+    if threads < 2 || dh < threads {
+        resize_rows(src, (sw, sh), (dw, dh), 0, &mut out);
+    } else {
+        let rows = dh.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (i, band) in out.chunks_mut(rows * dw * 4).enumerate() {
+                s.spawn(move || resize_rows(src, (sw, sh), (dw, dh), i * rows, band));
+            }
+        });
+    }
+    out
+}
+
+/// 小图开线程不划算；浏览器（WASM）没有线程。
+fn threads(source_pixels: usize) -> usize {
+    if cfg!(target_arch = "wasm32") || source_pixels < 500_000 {
+        return 1;
+    }
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
+}
+
+/// 计算目标图中从 `top` 行开始、填满 `out` 的那些行。
+fn resize_rows(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), top: usize, out: &mut [u8]) {
+    let rows = out.chunks_exact_mut(dw * 4).enumerate().map(|(i, row)| (top + i, row));
     if dw > sw || dh > sh {
         // 放大：双线性
-        for y in 0..dh {
+        for (y, row) in rows {
             let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).max(0.0);
             let (y0, ty) = (fy as usize, fy.fract());
             let y1 = (y0 + 1).min(sh - 1);
@@ -18,14 +45,14 @@ pub fn resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8>
                 for c in 0..4 {
                     let g = |xx: usize, yy: usize| src[(yy * sw + xx) * 4 + c] as f32;
                     let v = (g(x0, y0) * (1.0 - tx) + g(x1, y0) * tx) * (1.0 - ty) + (g(x0, y1) * (1.0 - tx) + g(x1, y1) * tx) * ty;
-                    out[(y * dw + x) * 4 + c] = v.round() as u8;
+                    row[x * 4 + c] = v.round() as u8;
                 }
             }
         }
-        return out;
+        return;
     }
     let xs: Vec<(usize, usize)> = (0..dw).map(|x| (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1))).collect();
-    for y in 0..dh {
+    for (y, row) in rows {
         let (y0, y1) = (y * sh / dh, ((y + 1) * sh / dh).max(y * sh / dh + 1));
         for (x, &(x0, x1)) in xs.iter().enumerate() {
             let mut sum = [0u32; 3];
@@ -37,14 +64,13 @@ pub fn resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8>
                 }
             }
             let n = ((y1 - y0) * (x1 - x0)) as u32;
-            let o = (y * dw + x) * 4;
-            out[o] = (sum[0] / n) as u8;
-            out[o + 1] = (sum[1] / n) as u8;
-            out[o + 2] = (sum[2] / n) as u8;
-            out[o + 3] = 255;
+            let o = x * 4;
+            row[o] = (sum[0] / n) as u8;
+            row[o + 1] = (sum[1] / n) as u8;
+            row[o + 2] = (sum[2] / n) as u8;
+            row[o + 3] = 255;
         }
     }
-    out
 }
 
 /// 明显变化的像素占比（任一通道差值超过阈值）。尺寸不同返回 -1。
@@ -71,6 +97,43 @@ pub fn mark_cursor(img: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
             put(x - d, y + t);
             put(x + t, y + d);
             put(x + t, y - d);
+        }
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_resize_matches_single_thread() {
+        let (sw, sh) = (2560, 1600);
+        let src: Vec<u8> = (0..sw * sh * 4).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        for (dw, dh) in [(1920, 1200), (1024, 640), (560, 350), (480, 300), (2600, 1625)] {
+            let mut serial = vec![0u8; dw * dh * 4];
+            resize_rows(&src, (sw, sh), (dw, dh), 0, &mut serial);
+            assert!(serial == resize(&src, sw, sh, dw, dh), "{dw}x{dh}");
+        }
+    }
+
+    /// cargo test --release -p nimbus-core bench_ -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_resize() {
+        let (sw, sh) = (2560, 1600);
+        let src: Vec<u8> = (0..sw * sh * 4).map(|i: usize| i as u8).collect();
+        for (dw, dh) in [(1024, 640), (560, 350), (480, 300)] {
+            let mut out = vec![0u8; dw * dh * 4];
+            let t = std::time::Instant::now();
+            for _ in 0..40 {
+                resize_rows(std::hint::black_box(&src), (sw, sh), (dw, dh), 0, &mut out);
+            }
+            let serial = t.elapsed() / 40;
+            let t = std::time::Instant::now();
+            for _ in 0..40 {
+                std::hint::black_box(resize(std::hint::black_box(&src), sw, sh, dw, dh));
+            }
+            println!("resize {sw}x{sh}->{dw}x{dh}: single {serial:?}, parallel {:?} ({} threads)", t.elapsed() / 40, threads(sw * sh));
         }
     }
 }
