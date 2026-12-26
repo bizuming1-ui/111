@@ -220,6 +220,8 @@ namespace Nimbus
         long connectMs = -1;
         volatile bool reused;
         public long ConnectMs { get { return Interlocked.Read(ref connectMs); } }
+        // 网络层首个增量到达的时间（毫秒）；-1 表示还没有输出
+        public long FirstMs { get { return Interlocked.Read(ref firstMs); } }
         public bool Reused { get { return reused; } }
         // 网络层计时（与 PowerShell 执行动作的耗时无关）：首个增量、流结束、最后一次收到数据
         readonly System.Diagnostics.Stopwatch age = System.Diagnostics.Stopwatch.StartNew();
@@ -983,7 +985,7 @@ function Get-NimbusModelUri([hashtable]$Config) {
     return "$(Get-NimbusModelBase $Config)/chat/completions"
 }
 
-function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools, [switch]$Prewarm) {
+function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools, [switch]$Prewarm, [int]$MaxTokens = 32768) {
     $local = (Get-NimbusEngine "$($Config.baseUrl)" "$($Config.model)" "$($Config.engine)") -eq 'local'
     # 自建服务不认百炼的显式缓存标记：复制后去掉，原消息不动（其他路由还要用）
     if ($local) {
@@ -999,7 +1001,7 @@ function New-NimbusRequestBody([hashtable]$Config, [object[]]$Messages, $Tools, 
         messages            = @($Messages)
         stream              = $true
         stream_options      = @{ include_usage = $true }
-        max_tokens          = 32768
+        max_tokens          = $MaxTokens
         enable_thinking     = $Config.effort -ne 'none'
         # 默认每张图最多约 262 万像素，超出会被服务端缩小；开启后上限约 1677 万像素
         vl_high_resolution_images = $true
@@ -1171,6 +1173,14 @@ function Get-NimbusWireMessages([System.Collections.Generic.List[object]]$Chat, 
         })
 }
 
+# 向“同一条路由”补发相同请求前至少等多久：两份请求共享上行带宽，立即补发会让画面上传变慢。
+# 按该路由实测首字延迟的 2 倍（1 – 8 秒）补发；还没有数据时等 2.5 秒。不同路由仍按 hedgeMs
+function Get-NimbusDuplicateHedgeMs([string]$id) {
+    $typical = [Nimbus.Router]::Get($id).Ttft
+    if ($typical -le 0) { return 2500 }
+    return [int][Math]::Max(1000, [Math]::Min(8000, 2 * $typical))
+}
+
 # 执行一轮回复。
 # race > 1 时为“对冲竞速”：hedgeMs 内无输出就并行追加请求，先出字者胜出，其余立即取消；只执行胜者的动作
 function Invoke-NimbusModelTurn {
@@ -1242,7 +1252,14 @@ function Invoke-NimbusModelTurn {
         . $open
         while ($true) {
             if (& $ShouldStop) { throw 'NIMBUS_STOP' }
-            if (-not $winner -and $race -gt 1 -and $lanes.Count -lt $race -and $started -lt $race -and $clock.ElapsedMilliseconds -ge $hedgeMs * $started) { . $open }
+            if (-not $winner -and $race -gt 1 -and $lanes.Count -lt $race -and $started -lt $race) {
+                $next = $routes[$started % $routes.Count]
+                $wait = $hedgeMs
+                if ($Config.duplicateHedge -ne 'immediate' -and @($lanes | Where-Object { $_.Tag.id -ceq $next.id }).Count) {
+                    $wait = [Math]::Max($hedgeMs, (Get-NimbusDuplicateHedgeMs $next.id))
+                }
+                if ($clock.ElapsedMilliseconds -ge $wait * $started) { . $open }
+            }
             # 有事件立即醒来；清掉累积计数，避免空转
             if ($signal.Wait(20)) { while ($signal.Wait(0)) {} }
 
@@ -1285,7 +1302,9 @@ function Invoke-NimbusModelTurn {
                         'done' {
                             $generation = [int]$e[2]
                             $rate = if ($completion -ge 20 -and $generation -ge 100) { 1000.0 * $completion / $generation } else { 0 }
-                            [Nimbus.Router]::Report($lane.Tag.id, [Math]::Max(1, $lane.AgeMs - $generation), $rate)
+                            # 用网络层时间戳：边接收边执行动作时，“当前时间 − 生成时间”会把动作耗时算进首字延迟
+                            $first = if ($lane.FirstMs -ge 0) { $lane.FirstMs } else { $lane.AgeMs - $generation }
+                            [Nimbus.Router]::Report($lane.Tag.id, [Math]::Max(1, $first), $rate)
                             $connectMs = [int]$lane.ConnectMs
                             $reused = [bool]$lane.Reused
                             return & $result $e[1]
