@@ -162,7 +162,7 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
     let mut settings = Map::new();
     // 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    for k in ["model", "effort", "speed", "approval", "race", "hedgeMs", "vision", "hires", "perception", "omniMode", "explicitCache", "eager", "instant", "maxSteps", "omniGate", "smartWait", "fastSettle", "engine", "prewarm", "unified", "interleave", "subagents", "duplicateHedge", "precision", "videoStream", "videoFrames", "capture", "batch", "userPause"] {
+    for k in ["model", "effort", "speed", "approval", "race", "hedgeMs", "rescueMs", "vision", "hires", "perception", "omniMode", "explicitCache", "eager", "instant", "maxSteps", "omniGate", "smartWait", "fastSettle", "engine", "prewarm", "unified", "interleave", "subagents", "duplicateHedge", "precision", "videoStream", "videoFrames", "capture", "batch", "userPause"] {
         settings.insert(k.into(), c.values.get(k).cloned().unwrap_or(Value::Null));
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
