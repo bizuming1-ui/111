@@ -83,6 +83,26 @@ fn clicked_after(expected: usize) -> bool {
     false
 }
 
+/// 两种截屏方式的实际耗时与像素一致性。
+fn capture_report() -> String {
+    let timed = |f: &dyn Fn() -> bool| {
+        let clock = std::time::Instant::now();
+        let ok = (0..10).filter(|_| f()).count() == 10;
+        ok.then(|| clock.elapsed().as_secs_f64() * 100.0)
+    };
+    let gdi = timed(&|| win::capture(win::screen()).is_ok()).map_or("failed".into(), |ms| format!("{ms:.1} ms"));
+    match timed(&|| crate::capture::duplicated().is_some()) {
+        Some(ms) => {
+            let difference = match (crate::capture::duplicated(), win::capture(win::screen())) {
+                (Some(a), Ok(b)) => crate::capture::mismatch(&a, &b) * 100.0,
+                _ => 100.0,
+            };
+            format!("Screen capture     : DXGI {ms:.1} ms vs GDI {gdi}; pixel difference {difference:.1}%")
+        }
+        None => format!("Screen capture     : GDI {gdi} (DXGI unavailable here; automatic fallback)"),
+    }
+}
+
 pub fn run(trials: usize) -> String {
     open_window();
     for _ in 0..200 {
@@ -159,8 +179,9 @@ pub fn run(trials: usize) -> String {
         let _ = PostMessageW(Some(win::hwnd(main)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     let pct = |n: usize| n * 100 / trials.max(1);
+    let capture = capture_report();
     format!(
-        "Screen {}x{}  |  Controls read: {named}/{}\nOriginal algorithm : {old_hits}/{trials} hit ({}%)\nNimbus 2 pipeline  : {new_hits}/{trials} hit ({}%)  (executed without error: {exact})\nMoved-target check : {} ({})\n{}",
+        "Screen {}x{}  |  Controls read: {named}/{}\nOriginal algorithm : {old_hits}/{trials} hit ({}%)\nNimbus 2 pipeline  : {new_hits}/{trials} hit ({}%)  (executed without error: {exact})\nMoved-target check : {} ({})\n{capture}\n{}",
         screen.w,
         screen.h,
         NAMES.len(),
