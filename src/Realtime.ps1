@@ -117,6 +117,10 @@ namespace Nimbus
         internal string Instructions, Tools;
         internal string[][] Outputs;
         internal bool Retried;
+        internal readonly CancellationTokenSource Abort = new CancellationTokenSource();
+        public bool Cancelled { get { return Abort.IsCancellationRequested; } }
+        // 放弃这个请求：排队中的直接丢弃，进行中的中断连接，不计入链路失败次数
+        public void Cancel() { try { Abort.Cancel(); } catch (ObjectDisposedException) { } }
     }
 
     // 实时感知链路：后台线程独占连接，任何异常只记录在 Error，绝不抛给主循环
@@ -140,6 +144,11 @@ namespace Nimbus
         readonly SemaphoreSlim wake = new SemaphoreSlim(0);
         readonly CancellationTokenSource cts = new CancellationTokenSource();
         PerceptionReport latest;
+        DateTime pushedAt = DateTime.MinValue;
+        volatile bool pipeline = true;   // 会话中途的 session.update 不等确认，省一个往返；出错后退回等待
+        public bool Pipelining { get { return pipeline; } }
+        // 当前界面纪元里最近一帧已送入链路多久（毫秒）；没有则 -1
+        public int FrameAgeMs { get { lock (gate) return pushedEpoch == epoch && pushedAt != DateTime.MinValue ? (int)(DateTime.UtcNow - pushedAt).TotalMilliseconds : -1; } }
         int epoch, pushedEpoch = -1, reports, sent, asks;
         readonly Queue<OmniJob> jobs = new Queue<OmniJob>();
         volatile bool busy;
@@ -202,6 +211,7 @@ namespace Nimbus
                 frames.Enqueue(new Frame { Data = jpegBase64, Epoch = epoch, At = DateTime.UtcNow });
                 while (frames.Count > (stream ? 4 : QueueLimit)) frames.Dequeue();
                 pushedEpoch = epoch;
+                pushedAt = DateTime.UtcNow;
             }
             Wake();
         }
@@ -263,6 +273,7 @@ namespace Nimbus
             long lastFrame = 0, lastUsed = 0, opened = 0;
             OmniJob retry = null;
             Frame[] retryFrames = null;
+            Frame lastSent = null;
             Action drop = () => { if (wire != null) wire.Dispose(); wire = null; connected = false; toolTurn = false; sessionFrames = 0; pending = 0; };
             try
             {
@@ -310,10 +321,11 @@ namespace Nimbus
                         }
                         if (retryFrames != null) { if (batch.Length == 0) batch = retryFrames; retryFrames = null; }
                         if (job == null && batch.Length == 0) break;
-                        bool requeued = false;
+                        if (job != null && job.Cancelled) { job.Error = "cancelled"; job.Done = true; busy = false; job = null; if (batch.Length == 0) continue; }
+                        bool requeued = false, piped = false;
                         try
                         {
-                            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, job != null ? job.Abort.Token : CancellationToken.None))
                             {
                                 limit.CancelAfter(15000);
                                 var ct = limit.Token;
@@ -334,8 +346,12 @@ namespace Nimbus
                                 {
                                     prompt = job.Instructions; tools = job.Tools;
                                     await wire.Send(Session(prompt, tools), ct);
-                                    await wire.Expect("session.updated", ct);
+                                    // WebSocket 按序处理：紧接着发送本轮数据即可。session.updated / error 由 ReadReply 读到
+                                    if (pipeline) piped = true; else await wire.Expect("session.updated", ct);
                                 }
+                                // 复用了刚送过的画面，但会话已换新：新会话里补发这一帧，结论才有画面依据
+                                if (job != null && !continuing && batch.Length == 0 && sessionFrames == 0 && lastSent != null && lastSent.Epoch == Epoch)
+                                    batch = new[] { lastSent };
                                 if (continuing)
                                 {
                                     foreach (var pair in job.Outputs)
@@ -351,6 +367,7 @@ namespace Nimbus
                                     await wire.Send(new { type = "input_image_buffer.append", image = frame.Data }, ct);
                                     Interlocked.Increment(ref sent);
                                     sessionFrames++; pending++;
+                                    lastSent = frame;
                                 }
                                 lastUsed = clock.ElapsedMilliseconds;
                                 if (job == null)
@@ -382,8 +399,16 @@ namespace Nimbus
                                 Error = null;
                             }
                         }
+                        catch (Exception) when (!cts.IsCancellationRequested && job != null && job.Cancelled)
+                        {
+                            job.Error = "cancelled";
+                            drop();
+                            lock (gate) pushedEpoch = -1;
+                            warmRequested = true; Wake();
+                        }
                         catch (Exception e) when (!cts.IsCancellationRequested)
                         {
+                            if (piped && !(e is OperationCanceledException)) pipeline = false;
                             Error = e is OperationCanceledException ? "Omni response timed out" : e.GetBaseException().Message;
                             drop();
                             lock (gate) pushedEpoch = -1;
@@ -595,10 +620,12 @@ function Get-NimbusRealtimeUri([hashtable]$Config) {
     $base = try { Get-NimbusModelBase $Config } catch { return $null }
     # 自建服务没有实时接口
     if ((Get-NimbusEngine "$($Config.baseUrl)" "$($Config.model)" "$($Config.engine)") -eq 'local') { return $null }
-    $model = [Uri]::EscapeDataString("$($Config.realtimeModel)")
-    if ($base -match '^https://([A-Za-z0-9.-]+\.aliyuncs\.com)/') { return "wss://$($Matches[1])/api-ws/v1/realtime?model=$model" }
-    if ($base -match '^http://((localhost|127\.0\.0\.1):\d+)/') { return "ws://$($Matches[1])/api-ws/v1/realtime?model=$model" }
-    return $null
+    # 与 Model.ps1 的实时路由用同一套域名规则（含 qwen3.8 业务空间专属域名改写与本机测试地址）
+    try { return ConvertTo-NimbusRealtimeRouteUrl $base "$($Config.realtimeModel)" "$($Config.workspaceId)" }
+    catch {
+        Write-Warning "Omni realtime endpoint unavailable: $($_.Exception.Message)"
+        return $null
+    }
 }
 
 function Get-NimbusPerceptionPrompt([string]$task) {
@@ -717,17 +744,24 @@ function Wait-NimbusOmniJob($Job, [int]$BudgetMs, [scriptblock]$ShouldStop) {
 function Start-NimbusOmniVerify($Link, [string]$Task, [string]$Actions, [switch]$Question) {
     if (-not $Link -or $Link.Dead -or -not $Link.Stream -or $Link.Busy) { return $null }
     try {
-        if (Get-Command Get-NimbusRealtimeFrame -ErrorAction Ignore) {
+        # 画面线程刚送过当前界面的帧（300ms 内）就直接复用，不在主线程重复截屏编码
+        $age = $Link.FrameAgeMs
+        if (($null -eq $age -or $age -lt 0 -or $age -gt 300) -and (Get-Command Get-NimbusRealtimeFrame -ErrorAction Ignore)) {
             $frame = Get-NimbusRealtimeFrame
             if ($frame) { $Link.PushFrame($frame) }
         }
     }
-    catch {}
+    catch { Write-Verbose "Omni verify frame capture failed: $($_.Exception.Message)" }
     $ask = if ($Question) { "QUESTION: $Actions" } else { "VERIFY: the agent just performed: $Actions" }
+    return $Link.Ask("$(Get-NimbusOmniVerifyInstructions $Link)`n$ask", (Get-NimbusOmniVerifyTools))
+}
+
+# 会话级固定指令（逐字节不变，可命中缓存）。实时接口的对话项只接受函数结果、不支持文字消息，
+# 所以本轮要验证的动作只能附在指令末尾；链路以流水线方式发送 session.update，不为它等待往返
+function Get-NimbusOmniVerifyInstructions($Link) {
     # 基础提示要求“只输出一行 state=…”，与函数调用冲突，会导致结论恒为 unclear；验证请求去掉这一行
     $base = $Link.BaseInstructions -replace '(?m)^Always answer in English\. Unless asked otherwise.*$', 'Always answer in English.'
-    $prompt = "$base`n$ask`nLook at the newest frame and call report_screen exactly once. Ignore the Nimbus window (the agent's own panel) and never report its text.`nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>"
-    return $Link.Ask($prompt, (Get-NimbusOmniVerifyTools))
+    return "$base`nThe last line below is this turn's request (VERIFY or QUESTION). Look at the newest frame and call report_screen exactly once. Use outcome=succeeded only when the newest frame visibly shows the intended effect; if nothing visibly changed use failed or unclear. Ignore the Nimbus window (the agent's own panel) and never report its text.`nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>"
 }
 
 # 把回复整理成 {state, outcome, note}；模型没有调用函数时从文字里解析
