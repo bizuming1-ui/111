@@ -566,15 +566,30 @@ impl Agent {
             (w, h) = (w.min(1920), h.min(1080));
         }
         // 截图与读取控件树并行
-        let shot = std::thread::spawn(move || vision::grab().and_then(|raw| vision::screenshot(&raw, w, h).map(|s| (raw, s))));
-        let tree = self.desk.read_tree();
+        let max = self.c.int("videoFrames", 8).clamp(4, 24) as usize;
+        let video = self.video.as_ref();
+        // 视频末帧与截图并行编码，不再排在截图后面
+        let (shot, tree) = std::thread::scope(|s| {
+            let shot = s.spawn(move || {
+                vision::grab().and_then(|raw| {
+                    std::thread::scope(|inner| {
+                        let clip = inner.spawn(|| video.and_then(|v| v.take(&raw, max)));
+                        let shot = vision::screenshot(&raw, w, h);
+                        let clip = clip.join().unwrap_or(None);
+                        shot.map(|shot| (shot, clip))
+                    })
+                    .map(|(shot, clip)| (raw, shot, clip))
+                })
+            });
+            let tree = self.desk.read_tree();
+            (shot.join(), tree)
+        });
         let mut frames = Vec::new();
         let mut note = String::new();
-        let max = self.c.int("videoFrames", 8).clamp(4, 24) as usize;
         let mut clip = None;
-        match shot.join().unwrap_or_else(|_| Err("capture thread failed".into())) {
-            Ok((raw, (full, thumb))) => {
-                clip = self.video.as_ref().and_then(|v| v.take(&raw, max));
+        match shot.unwrap_or_else(|_| Err("capture thread failed".into())) {
+            Ok((raw, (full, thumb), taken)) => {
+                clip = taken;
                 self.desk.seen = Some(raw);
                 if self.c.flag("vision") {
                     let keys = std::mem::take(&mut self.state.live.lock().unwrap().keyframes);
