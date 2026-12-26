@@ -1,0 +1,193 @@
+//! 截图编码、放大标尺、实时画面线程。
+use crate::win::{self, Frame, R};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use nimbus_core::geom::{Point, Rect, px_to_norm};
+use nimbus_core::image::{change_ratio, mark_cursor, resize};
+use nimbus_core::patch::Gray;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub fn jpeg(f: &Frame, quality: u8) -> R<String> {
+    let mut out = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    // 高画质时不做色度抽样：彩色小字与细图标更清楚
+    enc.set_sampling_factor(if quality >= 85 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 });
+    enc.encode(&f.bgra, f.w as u16, f.h as u16, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
+    Ok(B64.encode(out))
+}
+
+pub fn scaled(f: &Frame, width: i32) -> Frame {
+    if width >= f.w {
+        return f.clone();
+    }
+    let h = ((f.h as i64 * width as i64) / f.w as i64).max(1) as i32;
+    Frame { w: width, h, bgra: resize(&f.bgra, f.w as usize, f.h as usize, width as usize, h as usize) }
+}
+
+pub fn gray(f: &Frame) -> Gray {
+    Gray::from_bgra(f.w, f.h, &f.bgra)
+}
+
+/// 主屏原始像素（不带任何标记，供复核用）。
+pub fn grab() -> R<Frame> {
+    win::capture(win::screen())
+}
+
+fn marked(mut f: Frame) -> Frame {
+    let p = win::cursor();
+    let s = win::screen();
+    mark_cursor(&mut f.bgra, f.w, f.h, p.x - s.x, p.y - s.y);
+    f
+}
+
+/// 控制上传体积：Base64 超过约 3 MB 时先降质量，再缩小（坐标是归一化的，不受影响）。
+fn model_jpeg(f: &Frame) -> R<String> {
+    let mut quality = 90;
+    let mut current = f.clone();
+    loop {
+        let data = jpeg(&current, quality)?;
+        if data.len() <= 3_000_000 || current.w <= 640 {
+            return Ok(data);
+        }
+        if quality > 66 {
+            quality -= 8;
+        } else {
+            current = scaled(&current, current.w * 85 / 100);
+        }
+    }
+}
+
+/// (模型图, 缩略图)
+pub fn screenshot(raw: &Frame, max_w: i32, max_h: i32) -> R<(String, String)> {
+    let f = marked(raw.clone());
+    let width = (max_w as i64).min(f.w as i64 * max_h as i64 / f.h as i64).min(f.w as i64) as i32;
+    let full = scaled(&f, width);
+    let thumb = scaled(&full, 560);
+    Ok((model_jpeg(&full)?, jpeg(&thumb, 62)?))
+}
+
+/// 实时接口单帧：最高 1080p、Base64 ≤ 256KB；同一宽度先降画质。
+pub fn realtime_jpeg(f: &Frame) -> Option<String> {
+    let top = (f.w as i64).min(1920).min(f.w as i64 * 1080 / f.h as i64) as i32;
+    let widths = std::iter::once(top).chain([1600, 1366, 1280, 960].into_iter().filter(|w| *w < top));
+    for w in widths {
+        let s = scaled(f, w);
+        for q in [85, 72, 60, 50, 40] {
+            let data = jpeg(&s, q).ok()?;
+            if data.len() <= 262_000 {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+pub fn realtime_frame() -> Option<String> {
+    realtime_jpeg(&marked(grab().ok()?))
+}
+
+/// 放大图：原始分辨率截取，最多放大 4 倍，外侧刻度为全屏 0-1000 坐标。返回 (图, 区域)。
+pub fn zoom(x1: f64, y1: f64, x2: f64, y2: f64) -> R<(String, Rect)> {
+    let screen = win::screen();
+    let a = nimbus_core::geom::norm_to_px(screen, x1.min(x2), y1.min(y2));
+    let z = nimbus_core::geom::norm_to_px(screen, x1.max(x2), y1.max(y2));
+    let region = Rect::new(a.x, a.y, z.x - a.x + 1, z.y - a.y + 1);
+    if region.w < 8 || region.h < 8 {
+        return Err("Zoom region too small".into());
+    }
+    let raw = win::capture(region)?;
+    let scale = 4f64.min(2048.0 / region.w as f64).min(1536.0 / region.h as f64);
+    let (w, h) = ((region.w as f64 * scale) as i32, (region.h as f64 * scale) as i32);
+    let img = Frame { w, h, bgra: resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize) };
+    let (left, top) = (46, 24);
+    let mut canvas = Frame { w: w + left, h: h + top, bgra: vec![0; ((w + left) * (h + top) * 4) as usize] };
+    for y in 0..h {
+        let src = (y * w * 4) as usize;
+        let dst = (((y + top) * canvas.w + left) * 4) as usize;
+        canvas.bgra[dst..dst + (w * 4) as usize].copy_from_slice(&img.bgra[src..src + (w * 4) as usize]);
+    }
+    let (mut labels, mut lines) = (Vec::new(), Vec::new());
+    let parts = 5;
+    for i in 0..=parts {
+        let px = region.x + (region.w - 1) * i / parts;
+        let x = left + (w - 1) * i / parts;
+        labels.push(((x - 14).min(canvas.w - 36), 2, format!("{:.0}", px_to_norm(screen, Point { x: px, y: 0 }).0)));
+        lines.push((x, top - 7, x, top));
+        let py = region.y + (region.h - 1) * i / parts;
+        let y = top + (h - 1) * i / parts;
+        labels.push((2, (y - 8).min(canvas.h - 16), format!("{:.0}", px_to_norm(screen, Point { x: 0, y: py }).1)));
+        lines.push((left - 7, y, left, y));
+    }
+    win::draw_labels(&mut canvas, &labels, &lines);
+    Ok((model_jpeg(&canvas)?, region))
+}
+
+/// 界面稳定判定用的低分辨率帧。
+pub fn small_frame() -> Option<Frame> {
+    Some(scaled(&grab().ok()?, 480))
+}
+
+#[derive(Default)]
+pub struct LiveData {
+    pub active: bool,
+    pub paused: bool,
+    pub viewed: Option<Instant>,
+    pub seq: u64,
+    pub sent: u64,
+    pub change: f64,
+    pub full: String,
+    pub thumb: String,
+    pub at: Option<Instant>,
+    pub keyframes: Vec<String>,
+}
+
+pub type Live = Arc<Mutex<LiveData>>;
+
+/// 有人在看或任务执行时才截屏；任务中画面明显变化时保留关键帧。
+pub fn start_live(live: Live) {
+    std::thread::spawn(move || {
+        let mut previous: Option<Frame> = None;
+        let mut last_key = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let (active, viewed) = {
+                let l = live.lock().unwrap();
+                (l.active && !l.paused, l.viewed.is_some_and(|v| v.elapsed() < Duration::from_secs(3)))
+            };
+            if !active && !viewed {
+                previous = None;
+                continue;
+            }
+            let Ok(raw) = grab() else { continue };
+            let small = scaled(&raw, 480);
+            let change = previous.as_ref().map_or(1.0, |p| change_ratio(&p.bgra, &small.bgra, 24));
+            if previous.is_some() && change < 0.001 {
+                continue;
+            }
+            previous = Some(small);
+            let thumb_frame = scaled(&raw, 560);
+            let thumb = jpeg(&thumb_frame, 60).unwrap_or_default();
+            let full = if viewed { jpeg(&scaled(&raw, 1600), 75).unwrap_or_default() } else { String::new() };
+            let key = if active && change > 0.08 && last_key.elapsed() > Duration::from_millis(600) {
+                last_key = Instant::now();
+                jpeg(&scaled(&raw, 1280), 70).ok()
+            } else {
+                None
+            };
+            let mut l = live.lock().unwrap();
+            l.seq += 1;
+            l.change = change;
+            l.thumb = thumb;
+            l.full = full;
+            l.at = Some(Instant::now());
+            if active {
+                l.sent += 1;
+            }
+            if let Some(k) = key {
+                l.keyframes.push(k);
+                let excess = l.keyframes.len().saturating_sub(3);
+                l.keyframes.drain(..excess);
+            }
+        }
+    });
+}
