@@ -356,6 +356,10 @@
     form.elements.omniMode.value = config.omniMode || 'full';
     form.elements.omniGate.value = config.omniGate || 'auto';
     form.elements.smartWait.checked = config.smartWait !== false;
+    form.elements.engine.value = config.engine || 'auto';
+    form.elements.prewarm.value = config.prewarm || 'auto';
+    form.elements.unified.checked = config.unified !== false;
+    form.elements.interleave.checked = config.interleave === true;
     form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
     form.elements.fastSettle.checked = config.fastSettle !== false;
@@ -760,6 +764,17 @@
   };
   $('#agent').onchange = (e) => libraryAction('/api/config', { agent: e.target.value }, 'Applies from the next task');
 
+  const cloud = 'https://{workspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+  const presets = {
+    flash: { model: 'qwen3.8-flash', baseUrl: cloud, engine: 'auto' },
+    qwen4: { model: 'qwen4-35b-a3b', baseUrl: cloud, engine: 'auto' },
+    local: { model: 'qwen4-35b-a3b', baseUrl: 'http://localhost:8000/v1', engine: 'local' },
+  };
+  document.querySelectorAll('[data-preset]').forEach((b) => {
+    b.onclick = () => {
+      for (const [name, value] of Object.entries(presets[b.dataset.preset])) $('#settings').elements[name].value = value;
+    };
+  });
   $('#openSettings').onclick = openSettings;
   $('#closeSettings').onclick = closeSettings;
   $('#settings').onsubmit = async (ev) => {
@@ -771,6 +786,7 @@
         speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
+        engine: f.engine.value, prewarm: f.prewarm.value, unified: f.unified.checked, interleave: f.interleave.checked,
         routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
@@ -795,7 +811,7 @@
   $('.title').ondblclick = openSettings;
 
   resize();
-  loadConfig().then(() => { if (!config.hasKey) openSettings(); }).catch((e) => toast(e.message));
+  loadConfig().then(() => { if (!config.hasKey && config.engine !== 'local') openSettings(); }).catch((e) => toast(e.message));
   loadHistory();
   loadLibrary().catch(() => {});
   poll();
