@@ -1,5 +1,9 @@
 # Nimbus 一键安装 / 更新 / 启动（PowerShell 7）
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
+#
+# 开关（管道给 iex 时只能用环境变量）：
+#   $env:NIMBUS_UNLEASHED = '1'   全性能档（speed=turbo、并行路由等，不改变确认策略）
+#   $env:NIMBUS_NOTOOLS   = '1'   不检测 / 不安装任何开发工具
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -18,6 +22,49 @@
 
     $base = Join-Path $env:LOCALAPPDATA 'Nimbus'
     $app = Join-Path $base 'app'
+
+    # ── 语言环境与编辑器：先检测，缺了才用 winget 安装。运行应用本身只需要 PowerShell 7 + Edge/Chrome，
+    #    这些工具用于编译工作台（.NET 8）、运行端到端测试（Python 3）和改代码（Git、VS Code），
+    #    装不上只提示，不影响应用安装
+    function Update-NimbusPath {
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    }
+    function Test-NimbusTool([string]$tool) {
+        switch ($tool) {
+            'git' { return [bool](Get-Command git -ErrorAction Ignore) }
+            'dotnet8' {
+                if (-not (Get-Command dotnet -ErrorAction Ignore)) { return $false }
+                return [bool](@(& dotnet --list-sdks 2>$null) | Where-Object { $_ -match '^(\d+)\.' -and [int]$Matches[1] -ge 8 })
+            }
+            # 微软商店的占位 python.exe 不算已安装：要求能报出版本号
+            'python' { return [bool]('python', 'python3', 'py' | Where-Object { try { "$(& $_ --version 2>&1)" -match '^Python 3' } catch { $false } }) }
+            'vscode' { return [bool](Get-Command code -ErrorAction Ignore) -or (Test-Path "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe") -or (Test-Path "$env:ProgramFiles\Microsoft VS Code\Code.exe") }
+        }
+    }
+    function Install-NimbusToolchain {
+        $tools = @(
+            @{ Key = 'git'; Name = 'Git'; Id = 'Git.Git' }
+            @{ Key = 'dotnet8'; Name = '.NET 8 SDK (C#)'; Id = 'Microsoft.DotNet.SDK.8' }
+            @{ Key = 'python'; Name = 'Python 3'; Id = 'Python.Python.3.12' }
+            @{ Key = 'vscode'; Name = 'Visual Studio Code'; Id = 'Microsoft.VisualStudioCode' }
+        )
+        $winget = Get-Command winget -ErrorAction Ignore
+        foreach ($tool in $tools) {
+            if (Test-NimbusTool $tool.Key) { Write-Host "  [OK]      $($tool.Name)" -ForegroundColor Green; continue }
+            if (-not $winget) { Write-Host "  [MISSING] $($tool.Name): winget not found; install 'App Installer' from the Microsoft Store, then rerun" -ForegroundColor Yellow; continue }
+            Write-Host "  [INSTALL] $($tool.Name) (winget $($tool.Id); a UAC prompt may appear)" -ForegroundColor Cyan
+            & winget install --id $tool.Id -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
+            $code = $LASTEXITCODE
+            Update-NimbusPath
+            if (Test-NimbusTool $tool.Key) { Write-Host "  [OK]      $($tool.Name)" -ForegroundColor Green }
+            else { Write-Host "  [FAILED]  $($tool.Name) (winget exit $code). Nimbus still works; install it later with: winget install --id $($tool.Id) -e" -ForegroundColor Yellow }
+        }
+    }
+    if ($env:NIMBUS_NOTOOLS) { Write-Host '  * Toolchain check skipped (NIMBUS_NOTOOLS)' -ForegroundColor DarkGray }
+    else {
+        Write-Host '  * Checking languages and editor...' -ForegroundColor Cyan
+        try { Install-NimbusToolchain } catch { Write-Host "  [WARN] toolchain check failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
     # 解压到安装目录同一磁盘，避免 TEMP 在其他盘时无法移动文件夹
     $temp = Join-Path $base "staging-$([Guid]::NewGuid().ToString('N'))"
     $backup = Join-Path $base 'app.old'
