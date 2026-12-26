@@ -128,6 +128,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
+        # 实时模型不支持 HTTP 接口：流里没有任何结束标记（复现“Response stream ended early”）
+        if "realtime" in str(request.get("model", "")):
+            self.close_connection = True
+            return
         try:
             for part in scenario(key, seen, request):
                 self.wfile.write(part.encode())
