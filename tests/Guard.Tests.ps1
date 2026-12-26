@@ -52,6 +52,22 @@ Describe 'Stuck detector' {
         foreach ($i in 1..2) { $null = Add-NimbusGuardStep $g click 'y' 'same2' }
         (Add-NimbusGuardStep $g click 'y' 'same2').Level | Should -Be 'hint'
     }
+    It 'does not flag a canvas that changed under an identical tree' {
+        foreach ($i in 1..4) { Add-NimbusGuardStep $g click "$i" 'same' -ChangeRatio 0.2 | Should -BeNullOrEmpty }
+    }
+    It 'flags frozen pixels even when a clock ticks in the tree' {
+        $null = Add-NimbusGuardStep $g click '1' 'Time 10:00:01' -ChangeRatio 0
+        $null = Add-NimbusGuardStep $g click '2' 'Time 10:00:02' -ChangeRatio 0
+        (Add-NimbusGuardStep $g click '3' 'Time 10:00:03' -ChangeRatio 0).Kind | Should -Be 'noop'
+    }
+    It 'ignores small flicker from a timer' {
+        $null = Add-NimbusGuardStep $g click '1' "Ad ends in 0:09`n#frame1" -ChangeRatio 0.005
+        $null = Add-NimbusGuardStep $g click '2' "Ad ends in 0:07`n#frame2" -ChangeRatio 0.005
+        (Add-NimbusGuardStep $g click '3' "Ad ends in 0:05`n#frame3" -ChangeRatio 0.005).Kind | Should -Be 'noop'
+    }
+    It 'keeps quiet progress that changes the tree' {
+        foreach ($i in 1..4) { Add-NimbusGuardStep $g click "$i" "Display is $i" -ChangeRatio 0.003 | Should -BeNullOrEmpty }
+    }
     It 'a real action resets the text-only counter' {
         $null = Add-NimbusGuardText $g
         $null = Add-NimbusGuardText $g
