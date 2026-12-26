@@ -37,7 +37,7 @@ fn defaults() -> Map<String, Value> {
         "baseUrl": DEFAULT_ENDPOINT, "model": DEFAULT_MODEL, "workspaceId": "", "provider": "bailian",
         "effort": "max", "approval": "smart", "speed": "fast", "hud": "mini", "vision": true, "maxSteps": 60,
         "agent": "general", "eager": true, "disabledSkills": [],
-        "race": 2, "hedgeMs": 800, "fastSettle": true, "instant": true, "journal": true, "explicitCache": true,
+        "race": 2, "hedgeMs": 800, "rescueMs": 15000, "fastSettle": true, "instant": true, "journal": true, "explicitCache": true,
         "perception": true, "realtimeModel": "qwen3.8-omni-flash-realtime", "hires": true,
         "omniMode": "full", "omniGate": "auto", "smartWait": true,
         "engine": "auto", "prewarm": "auto", "unified": true, "interleave": false,
