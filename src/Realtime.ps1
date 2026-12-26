@@ -13,6 +13,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,9 +39,12 @@ namespace Nimbus
             catch { wire.Dispose(); throw; }
         }
 
+        // 默认编码器把 base64 的 '+' 写成 6 个字节，合规画面会超过 256KB 单帧上限（1009 断开）
+        static readonly JsonSerializerOptions Relaxed = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
         public Task Send(object message, CancellationToken ct)
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(message);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(message, Relaxed);
             return ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
         }
 
@@ -192,7 +196,7 @@ namespace Nimbus
 
         public void PushFrame(string jpegBase64)
         {
-            if (string.IsNullOrEmpty(jpegBase64) || jpegBase64.Length > 262144 || Dead) return;
+            if (string.IsNullOrEmpty(jpegBase64) || jpegBase64.Length > 262000 || Dead) return;
             lock (gate)
             {
                 frames.Enqueue(new Frame { Data = jpegBase64, Epoch = epoch, At = DateTime.UtcNow });
@@ -589,6 +593,8 @@ namespace Nimbus
 # 只把 Key 发给百炼官方域名或本机测试服务；自定义代理地址不推导实时接口
 function Get-NimbusRealtimeUri([hashtable]$Config) {
     $base = try { Get-NimbusModelBase $Config } catch { return $null }
+    # 自建服务没有实时接口
+    if ((Get-NimbusEngine "$($Config.baseUrl)" "$($Config.model)" "$($Config.engine)") -eq 'local') { return $null }
     $model = [Uri]::EscapeDataString("$($Config.realtimeModel)")
     if ($base -match '^https://([A-Za-z0-9.-]+\.aliyuncs\.com)/') { return "wss://$($Matches[1])/api-ws/v1/realtime?model=$model" }
     if ($base -match '^http://((localhost|127\.0\.0\.1):\d+)/') { return "ws://$($Matches[1])/api-ws/v1/realtime?model=$model" }
@@ -615,6 +621,7 @@ function Get-NimbusOmniMode([hashtable]$Config) {
 function Start-NimbusPerception([hashtable]$Config, [string]$Task) {
     # 大脑本身就是实时模型（单独运行）：不再让同一模型旁路复核自己，省一条连接和验证等待
     if (Test-NimbusRealtimeModel "$($Config.model)") { return $null }
+    if (Test-NimbusUnifiedModel $Config) { return $null }
     if ($Config.perception -ne $true -or -not $Config.vision -or -not $Config.apiKey -or -not $Config.realtimeModel) { return $null }
     $uri = Get-NimbusRealtimeUri $Config
     if (-not $uri) { return $null }
@@ -629,7 +636,7 @@ function Start-NimbusPerception([hashtable]$Config, [string]$Task) {
 # 常驻链路：Co-pilot 模式下链路跟随应用而不是单个任务，启动时预热，任务结束只换一个干净会话。
 # Observe 模式保持原来的每任务一条链路
 function Get-NimbusOmniLink([hashtable]$State, [hashtable]$Config, [string]$Task) {
-    $eligible = -not (Test-NimbusRealtimeModel "$($Config.model)") -and $Config.perception -eq $true -and $Config.vision -and $Config.apiKey -and $Config.realtimeModel -and (Get-NimbusOmniMode $Config) -eq 'full'
+    $eligible = -not (Test-NimbusRealtimeModel "$($Config.model)") -and -not (Test-NimbusUnifiedModel $Config) -and $Config.perception -eq $true -and $Config.vision -and $Config.apiKey -and $Config.realtimeModel -and (Get-NimbusOmniMode $Config) -eq 'full'
     $uri = if ($eligible) { Get-NimbusRealtimeUri $Config }
     if (-not $uri) {
         Close-NimbusOmniLink $State
