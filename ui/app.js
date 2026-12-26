@@ -569,8 +569,9 @@
 
   function describe(e) {
     switch (e.type) {
+      case 'timing': return `Step ${e.step} interval ${e.stepGapMs} ms · act ${e.actMs} · settle ${e.settleMs} · observe ${e.observeMs} · verify ${e.verifyMs}`;
       case 'observation': return `Observe ${e.ms} ms · ${e.frames} images · tree ${e.treeChars} chars`;
-      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · ${e.model} · ${e.effort}`;
+      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model} · ${e.effort}`;
       case 'tool': return e.label;
       case 'tool_result': return `${e.ok ? 'OK' : 'Failed'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
       case 'thinking': case 'text': return `${e.text} (${e.chunks} chunks)`;
@@ -595,7 +596,7 @@
     for (const [label, value] of [
       ['Model', log.settings.model], ['Steps', s.steps], ['Speed', show(s.avgTps, ' tok/s')], ['TTFT', show(s.avgTtftMs, ' ms')],
       ['Cache hit', show(s.hitPercent, '%')], ['Input / Output', `${s.prompt.toLocaleString()} / ${s.completion.toLocaleString()}`],
-      ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', (s.durationMs / 1000).toFixed(1) + ' s'],
+      ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', s.durationMs + ' ms'], ['Step gap avg / max', `${show(s.avgStepGapMs, ' ms')} / ${show(s.maxStepGapMs, ' ms')}`],
     ]) {
       const tile = el('div');
       tile.append(el('small', '', label), el('b', '', String(value ?? '—')));
@@ -613,7 +614,7 @@
     // 面板只取最近 300 条，导出文件包含全部
     for (const e of log.timeline) {
       const item = el('li', 'ev-' + e.type);
-      item.append(el('time', '', clockTime(e.at)), el('i', '', e.type), el('span', '', describe(e)));
+      item.append(el('time', '', clockTime(e.at)), el('em', '', `+${e.gapMs} ms`), el('i', '', e.type), el('span', '', describe(e)));
       list.append(item);
     }
     if (!log.timeline.length) list.append(el('li', 'empty', 'No run records in this chat yet'));
@@ -646,8 +647,9 @@
     const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     const lines = ['# Nimbus run log', '', `Exported: ${log.generatedAt}  State: ${stateNames[log.state] || log.state}`, '',
       `Model ${log.settings.model} · steps ${s.steps} · ${show(s.avgTps, ' tok/s')} · TTFT ${show(s.avgTtftMs, ' ms')} · cache ${show(s.hitPercent, '%')} · input ${s.prompt} / output ${s.completion} · actions ${s.tools} (failed ${s.failed})`,
-      '', '| Time | Type | Content |', '| --- | --- | --- |'];
-    for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | ${e.type} | ${cell(describe(e))} |`);
+      `Step gap avg ${show(s.avgStepGapMs, ' ms')} · max ${show(s.maxStepGapMs, ' ms')} · total ${s.durationMs} ms`,
+      '', '| Time | Gap ms | Since task start ms | Type | Content |', '| --- | ---: | ---: | --- | --- |'];
+    for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | +${e.gapMs} | ${e.taskMs} | ${e.type} | ${cell(describe(e))} |`);
     return lines.join('\n') + '\n';
   }
 
