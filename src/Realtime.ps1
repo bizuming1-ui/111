@@ -726,7 +726,7 @@ function Start-NimbusOmniVerify($Link, [string]$Task, [string]$Actions, [switch]
     $ask = if ($Question) { "QUESTION: $Actions" } else { "VERIFY: the agent just performed: $Actions" }
     # 基础提示要求“只输出一行 state=…”，与函数调用冲突，会导致结论恒为 unclear；验证请求去掉这一行
     $base = $Link.BaseInstructions -replace '(?m)^Always answer in English\. Unless asked otherwise.*$', 'Always answer in English.'
-    $prompt = "$base`n$ask`nLook at the newest frame and call report_screen exactly once.`nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>"
+    $prompt = "$base`n$ask`nLook at the newest frame and call report_screen exactly once. Ignore the Nimbus window (the agent's own panel) and never report its text.`nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>"
     return $Link.Ask($prompt, (Get-NimbusOmniVerifyTools))
 }
 
