@@ -230,7 +230,7 @@ function Get-NimbusExecutionLog([hashtable]$State, [hashtable]$Config, [int]$Tai
     }
     $settings = [ordered]@{}
     # 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait', 'fastSettle') { $settings[$name] = $Config[$name] }
+    foreach ($name in 'model', 'effort', 'speed', 'approval', 'race', 'hedgeMs', 'vision', 'hires', 'perception', 'omniMode', 'explicitCache', 'eager', 'instant', 'maxSteps', 'omniGate', 'smartWait', 'fastSettle', 'engine', 'prewarm', 'unified', 'interleave') { $settings[$name] = $Config[$name] }
     $status = if ($State.Pending) { 'waiting' } elseif ($State.Running) { 'running' } else { 'idle' }
     return [ordered]@{
         app = 'Nimbus'; format = 1; generatedAt = (Get-Date -Format 'o'); session = "$($State.Session)"
@@ -377,7 +377,7 @@ function Invoke-NimbusRoute($context, [hashtable]$State, [string]$Token, [string
             if ($State.Running) { Send-NimbusJson $context @{ error = 'A task is already running' } 409; return }
             $config = Get-NimbusConfig
             $config.root = $Root
-            if (-not $config.apiKey) { Send-NimbusJson $context @{ error = 'Enter your DashScope API Key in Settings first' } 400; return }
+            if (-not $config.apiKey -and (Get-NimbusEngine $config.baseUrl $config.model $config.engine) -ne 'local') { Send-NimbusJson $context @{ error = 'Enter your DashScope API Key in Settings first' } 400; return }
             try { [void](Get-NimbusModelUri $config) }
             catch { Send-NimbusJson $context @{ error = "$($_.Exception.Message) (set it in Settings)" } 400; return }
             $script:Worker = Start-NimbusTask $task $State $config $Root
