@@ -101,6 +101,18 @@ pub fn routes(c: &Config) -> R<Vec<Route>> {
     Ok(scored.into_iter().map(|x| x.2).collect())
 }
 
+/// 任务开始时先把 TLS/HTTP2 连接建好（第一次观察的同时进行），第一步请求不再等握手。
+/// 只发一个空 GET（接口回 4xx，不计费），失败直接忽略。
+pub fn preconnect(c: &Config) {
+    let Some(route) = routes(c).ok().and_then(|r| r.into_iter().find(|r| r.url.starts_with("http"))) else { return };
+    std::thread::spawn(move || {
+        let headers = format!("Authorization: Bearer {}\r\n", route.key);
+        if let Ok(r) = net::request("GET", &route.url, &headers, &[], 5_000, Default::default()) {
+            let _ = r.body(4_096);
+        }
+    });
+}
+
 pub fn strip_cache_marks(messages: &mut [Value]) -> bool {
     let mut removed = false;
     for m in messages {
