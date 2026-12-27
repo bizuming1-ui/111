@@ -73,6 +73,16 @@ fn resize_rows(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), t
     }
 }
 
+/// 抽样判断画面中纯黑像素的占比（DXGI 尚未填充的首帧是全黑的）。
+pub fn blank_ratio(bgra: &[u8]) -> f64 {
+    let (mut blank, mut total) = (0usize, 0usize);
+    for p in bgra.chunks_exact(4).step_by(97) {
+        total += 1;
+        blank += (p[0] == 0 && p[1] == 0 && p[2] == 0) as usize;
+    }
+    if total == 0 { 1.0 } else { blank as f64 / total as f64 }
+}
+
 /// 明显变化的像素占比（任一通道差值超过阈值）。尺寸不同返回 -1。
 pub fn change_ratio(a: &[u8], b: &[u8], threshold: u8) -> f64 {
     if a.len() != b.len() || a.is_empty() {
