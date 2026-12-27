@@ -1,8 +1,7 @@
 //! 本地 HTTP 服务（仅回环地址；所有接口需要一次性令牌并校验 Host 头）。接口与原版一致。
 use crate::agent::{self, State};
 use crate::config::{self, Config};
-use crate::{model, omni, tools};
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use crate::tools;
 use nimbus_core::text::protect;
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -11,18 +10,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
-struct Voice {
-    done: bool,
-    text: String,
-    error: String,
-}
-
 pub struct Server {
     pub state: Arc<State>,
     token: String,
     port: u16,
-    voice: Arc<Mutex<Option<Voice>>>,
     pub last_seen: Mutex<Instant>,
 }
 
@@ -162,12 +153,12 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
     let mut settings = Map::new();
     // 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    for k in ["model", "effort", "speed", "approval", "race", "hedgeMs", "rescueMs", "vision", "hires", "perception", "omniMode", "omniFps", "explicitCache", "eager", "instant", "maxSteps", "omniGate", "smartWait", "fastSettle", "engine", "prewarm", "unified", "interleave", "subagents", "duplicateHedge", "precision", "videoStream", "videoFrames", "capture", "batch", "userPause"] {
+    for k in ["speed", "approval", "streamFps", "frameWidth", "idleSec", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause"] {
         settings.insert(k.into(), c.values.get(k).cloned().unwrap_or(Value::Null));
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
     json!({
-        "app": "Nimbus", "format": 1, "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
+        "app": "Nimbus", "format": 1, "model": nimbus_core::vl::MODEL, "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
         "summary": { "tasks": tasks, "steps": steps.len(), "prompt": prompt, "cached": cached, "completion": completion, "tools": tools_n, "failed": failed, "errors": errors,
             "hitPercent": (prompt > 0).then(|| (1000.0 * cached as f64 / prompt as f64).round() / 10.0), "avgTps": avg(&tps), "avgTtftMs": avg(&ttft), "durationMs": last - first,
             "avgStepGapMs": avg(&gaps), "maxStepGapMs": gaps.iter().max() },
@@ -222,7 +213,6 @@ impl Server {
             ("GET", "/api/config") => Ok((200, Config::load().public())),
             ("POST", "/api/config") => {
                 config::save(&body)?;
-                apply_talk_key();
                 ok
             }
             ("GET", "/api/library") => Ok((200, config::library(&Config::load()))),
@@ -247,51 +237,25 @@ impl Server {
                 }
                 config::remove_item(&text("kind"), &text("name")).and(ok)
             }
-            ("POST", "/api/voice") => {
-                let c = Config::load();
-                let url = c.model_base().ok().filter(|_| c.engine_of(&c.base_url(), &c.model()) != "local").and_then(|b| omni::realtime_url(&b, &c.string("realtimeModel", "qwen3.8-omni-flash-realtime"), &c.workspace()).ok());
-                let Some(url) = url.filter(|_| !c.api_key.is_empty()) else { return fail(400, "Voice input requires a Model Studio API Key, Workspace ID and the official endpoint") };
-                if text("audio").len() > 2_700_000 {
-                    return fail(400, "Recording too long (max 60 s)");
-                }
-                let pcm = B64.decode(text("audio")).map_err(|e| e.to_string())?;
-                if pcm.len() < 6400 {
-                    return fail(400, "Recording too short");
-                }
-                *self.voice.lock().unwrap() = Some(Voice::default());
-                let voice = self.voice.clone();
-                std::thread::spawn(move || {
-                    let result = omni::transcribe(&url, &c.api_key, &pcm);
-                    let v = match result {
-                        Ok(t) => Voice { done: true, text: t, error: String::new() },
-                        Err(e) => Voice { done: true, text: String::new(), error: e },
-                    };
-                    *voice.lock().unwrap() = Some(v);
-                });
-                ok
-            }
-            ("GET", "/api/voice") => Ok((200, match self.voice.lock().unwrap().as_ref() {
-                Some(v) => json!({ "done": v.done, "text": v.text, "error": v.error }),
-                None => json!({ "done": true, "text": "", "error": "No recording" }),
-            })),
             ("GET", "/api/history") => Ok((200, json!({ "items": config::history().into_iter().filter(|h| h["task"].as_str().is_some_and(|t| !t.is_empty())).collect::<Vec<_>>() }))),
             ("POST", "/api/task") => {
                 let task = text("task").trim().to_string();
                 if task.is_empty() {
                     return fail(400, "Task is empty");
                 }
-                match start_task(state, task, Config::load(), false) {
+                match start_task(state, task, Config::load()) {
                     Ok(()) => ok,
                     Err((status, e)) => fail(status, &e),
                 }
             }
-            ("GET", "/api/moss") => {
-                let s = crate::moss::get().map(|m| m.status()).unwrap_or_default();
+            ("GET", "/api/vl") => {
+                let s = crate::vl::status();
                 let c = Config::load();
-                Ok((200, json!({ "configured": !c.moss_key.is_empty(), "talkKey": c.string("talkKey", "space"), "state": s.state, "talking": s.talking, "video": s.video, "heard": s.heard, "said": s.said, "error": s.error, "sessionCredits": s.session_credits, "todayCredits": s.today_credits, "limit": c.int("mossDailyCredits", 300), "frames": s.frames })))
+                Ok((200, json!({ "model": nimbus_core::vl::MODEL, "configured": !c.api_key.is_empty(), "state": s.state, "frames": s.frames, "sessionSecs": s.session_secs, "contextTokens": s.context_tokens, "ttftMs": s.ttft_ms, "error": s.error, "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
             }
-            ("POST", "/api/talk") => {
-                crate::moss::send(crate::moss::Msg::Talk(body["down"] == true));
+            // 用户开始打字时预热会话
+            ("POST", "/api/warm") => {
+                crate::vl::warm(&Config::load());
                 ok
             }
             ("POST", "/api/stop") => {
@@ -363,78 +327,28 @@ pub fn bind(port: u16) -> Result<(TcpListener, u16), String> {
     Ok((l, port))
 }
 
-/// 界面提交与语音指令共用的任务入口（同一套校验与确认策略）。
-fn start_task(state: &Arc<State>, task: String, mut c: Config, voice: bool) -> Result<(), (u16, String)> {
-    if c.api_key.is_empty() && c.engine_of(&c.base_url(), &c.model()) != "local" {
-        return Err((400, "Enter your DashScope API Key in Settings first".into()));
-    }
-    if let Err(e) = c.model_base() {
-        return Err((400, format!("{e} (set it in Settings)")));
+fn start_task(state: &Arc<State>, task: String, c: Config) -> Result<(), (u16, String)> {
+    // 本地能直接执行的单步指令不需要模型
+    let instant = c.flag("instant") && nimbus_core::text::instant(&task).is_some();
+    if c.api_key.is_empty() && !instant {
+        return Err((400, "Enter your MOSS API Key in Settings first".into()));
     }
     if state.running.swap(true, Ordering::SeqCst) {
         return Err((409, "A task is already running".into()));
     }
     state.stop.store(false, Ordering::SeqCst);
-    // 语音指令要求快：默认降低思考强度（卡住时代理仍会自动升一档）
-    let effort = c.string("voiceEffort", "low");
-    if voice && effort != "keep" {
-        c.set("effort", json!(effort));
-    }
     let state = state.clone();
-    std::thread::spawn(move || {
-        // 只有语音任务让 MOSS 盯屏幕；打字任务不产生 MOSS 费用
-        if voice {
-            crate::moss::send(crate::moss::Msg::Task(true));
-        }
-        let from = state.events.lock().unwrap().len();
-        agent::run_task(task, state.clone(), c);
-        let summary = state.events.lock().unwrap().iter().skip(from).rev().find_map(|e| match e["type"].as_str() {
-            Some("done") => e["summary"].as_str().map(String::from),
-            Some("error") => e["text"].as_str().map(String::from),
-            _ => None,
-        });
-        if voice {
-            crate::moss::send(crate::moss::Msg::Task(false));
-            if let Some(s) = summary {
-                crate::moss::send(crate::moss::Msg::Say(s));
-            }
-        }
-    });
+    std::thread::spawn(move || agent::run_task(task, state, c));
     Ok(())
-}
-
-fn apply_talk_key() {
-    let c = Config::load();
-    // 没配置 MOSS Key 时完全不拦截任何按键
-    let mode = if c.moss_key.is_empty() { nimbus_core::talk::Mode::Off } else { nimbus_core::talk::Mode::parse(&c.string("talkKey", "space")) };
-    crate::input_watch::set_talk_mode(mode);
-}
-
-fn start_voice(state: Arc<State>) {
-    crate::moss::start(Arc::new(move |call| match call {
-        crate::moss::HostCall::Run(task) => match start_task(&state, task, Config::load(), true) {
-            Ok(()) => "Started. The result will be announced when finished.".into(),
-            Err((409, _)) => "Busy: a task is already running. The user can say stop.".into(),
-            Err((_, e)) => format!("Failed: {e}"),
-        },
-        crate::moss::HostCall::Stop => {
-            state.stop.store(true, Ordering::SeqCst);
-            "Stopping".into()
-        }
-    }));
-    crate::input_watch::on_talk(|down| crate::moss::send(crate::moss::Msg::Talk(down)));
-    crate::input_watch::start();
-    apply_talk_key();
 }
 
 /// 运行直到收到关闭请求，或窗口关闭且 75 秒无人轮询。
 pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Option<std::process::Child>) {
     let state = Arc::new(State::new());
     crate::vision::start_live(state.live.clone());
-    start_voice(state.clone());
-    let server = Arc::new(Server { state: state.clone(), token, port, voice: Default::default(), last_seen: Mutex::new(Instant::now()) });
+    crate::input_watch::start();
+    let server = Arc::new(Server { state: state.clone(), token, port, last_seen: Mutex::new(Instant::now()) });
     let _ = listener.set_nonblocking(true);
-    let mut warmed = Instant::now() - Duration::from_secs(60);
     while !state.quit.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -444,21 +358,13 @@ pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Optio
             }
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
-        // 空闲时每 55 秒保活模型路由
-        if !state.running.load(Ordering::SeqCst) && warmed.elapsed() > Duration::from_secs(55) {
-            warmed = Instant::now();
-            let c = Config::load();
-            if !c.api_key.is_empty() {
-                model::warm(&c);
-            }
-        }
         if let Some(b) = browser.as_mut() && matches!(b.try_wait(), Ok(Some(_))) && server.last_seen.lock().unwrap().elapsed() > Duration::from_secs(75) && !state.running.load(Ordering::SeqCst) {
             break;
         }
     }
     state.stop.store(true, Ordering::SeqCst);
     // 先挂断 MOSS，停止计费
-    crate::moss::send(crate::moss::Msg::Shutdown);
+    crate::vl::shutdown();
     std::thread::sleep(Duration::from_millis(800));
     if let Some(mut b) = browser && state.quit.load(Ordering::SeqCst) && let Some(own) = tools::own_window() {
         unsafe {
