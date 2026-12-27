@@ -1,9 +1,10 @@
-# Nimbus 2（Rust）一键安装 / 更新 / 启动 —— PowerShell 7
+# Nimbus 3（Rust · MOSS-VL-Realtime-1.0）一键安装 / 更新 / 启动 —— PowerShell 7
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 开关（环境变量）：
 #   $env:NIMBUS_UNLEASHED='1'   全性能档（不改变确认策略）
 #   $env:NIMBUS_SELFTEST='1'    安装后运行真机点击精度自检
 #   $env:NIMBUS_BUILD='1'       强制本地编译（不下载 GitHub Release）
+#   $env:MOSS_API_KEY='sk-…'    MOSS Key（也可启动后在设置里填，DPAPI 加密保存）
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -116,7 +117,7 @@
         for ($i = 0; $i -lt 150 -and -not (Test-Path $ready) -and -not $process.HasExited; $i++) { Start-Sleep -Milliseconds 200 }
         $status = if (Test-Path $ready) { "$(Get-Content $ready -Raw)".Trim() } else { 'no response' }
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
-        Write-Host "  [OK] Nimbus 2 is running ($($version.Trim())); desktop shortcut created" -ForegroundColor Green
+        Write-Host "  [OK] Nimbus 3 is running ($($version.Trim())); desktop shortcut created" -ForegroundColor Green
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
     finally { Remove-Item $temp -Recurse -Force -ErrorAction Ignore }
