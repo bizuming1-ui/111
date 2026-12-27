@@ -30,6 +30,7 @@ pub struct Config {
     pub extra_keys: Vec<String>,
     pub routes: Vec<RouteCfg>,
     pub key_source: String,
+    pub moss_key: String,
 }
 
 fn defaults() -> Map<String, Value> {
@@ -42,7 +43,8 @@ fn defaults() -> Map<String, Value> {
         "omniMode": "translate", "omniGate": "auto", "omniFps": 2, "smartWait": true,
         "engine": "auto", "prewarm": "auto", "unified": true, "interleave": false,
         "subagents": true, "duplicateHedge": "adaptive", "precision": "auto",
-        "videoStream": "auto", "videoFrames": 8, "capture": "auto", "batch": true, "userPause": true
+        "videoStream": "auto", "videoFrames": 8, "capture": "auto", "batch": true, "userPause": true,
+        "translator": "auto", "talkKey": "space", "mossIdleSec": 8, "mossDailyCredits": 300, "mossVoiceReply": true, "mossLongSide": 1280, "voiceEffort": "low", "mossUrl": ""
     })
     .as_object()
     .unwrap()
@@ -112,6 +114,7 @@ impl Config {
             if saved.get("profile").and_then(Value::as_i64) != Some(2) && saved.get("effort").and_then(Value::as_str) == Some("low") {
                 saved.remove("effort");
             }
+            c.moss_key = saved.get("mossSecret").and_then(Value::as_str).and_then(|s| win::unprotect_secret(s).ok()).unwrap_or_default();
             let legacy = saved.get("provider").and_then(Value::as_str) != Some("bailian");
             for (k, v) in c.values.iter_mut() {
                 if legacy && matches!(k.as_str(), "baseUrl" | "model" | "provider") {
@@ -137,6 +140,9 @@ impl Config {
         if c.api_key.is_empty() && let Ok(k) = std::env::var("DASHSCOPE_API_KEY") && !k.is_empty() {
             c.api_key = k;
             c.key_source = "env".into();
+        }
+        if c.moss_key.is_empty() && let Ok(k) = std::env::var("MOSS_API_KEY") {
+            c.moss_key = k;
         }
         if c.workspace().is_empty() && let Ok(w) = std::env::var("DASHSCOPE_WORKSPACE_ID") {
             c.set("workspaceId", json!(w));
@@ -221,6 +227,7 @@ impl Config {
         v.insert("keyCount".into(), json!(self.api_keys().len()));
         v.insert("routeCount".into(), json!(self.routes.len()));
         v.insert("keySource".into(), json!(self.key_source));
+        v.insert("hasMossKey".into(), json!(!self.moss_key.is_empty()));
         v.insert("profile".into(), json!(2));
         Value::Object(v)
     }
@@ -258,13 +265,14 @@ pub fn save(incoming: &Value) -> R<()> {
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
         ("precision", &["auto", "max", "off"]),
         ("videoStream", &["auto", "off"]), ("capture", &["auto", "gdi"]),
+        ("translator", &["auto", "omni"]), ("talkKey", &["space", "ctrl+space", "off"]), ("voiceEffort", &["keep", "none", "low", "high", "max"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["smartWait", "unified", "interleave", "subagents", "eager", "instant", "journal", "explicitCache", "perception", "hires", "vision", "fastSettle", "batch", "userPause"] {
+    for k in ["smartWait", "unified", "interleave", "subagents", "eager", "instant", "journal", "explicitCache", "perception", "hires", "vision", "fastSettle", "batch", "userPause", "mossVoiceReply"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
@@ -291,6 +299,14 @@ pub fn save(incoming: &Value) -> R<()> {
     }
     if let Some(n) = number("omniFps").filter(|n| (1..=8).contains(n)) {
         saved.insert("omniFps".into(), json!(n));
+    }
+    for (k, range) in [("mossIdleSec", 5..=120), ("mossDailyCredits", 0..=100_000), ("mossLongSide", 640..=1920)] {
+        if let Some(n) = number(k).filter(|n| range.contains(n)) {
+            saved.insert(k.into(), json!(n));
+        }
+    }
+    if !text("mossKey").is_empty() {
+        saved.insert("mossSecret".into(), json!(win::protect_secret(text("mossKey"))?));
     }
     let agent = text("agent");
     if !agent.is_empty() && agent.len() <= 64 && agent.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
