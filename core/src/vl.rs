@@ -99,6 +99,9 @@ pub struct Driver {
     owe_frame: bool,
     pending: u64,
     last_frame_ms: Option<u64>,
+    /// 节拍：上一帧占用的时间槽与帧间隔。按槽推进，轮询抖动不累积成掉帧
+    slot_ms: Option<u64>,
+    interval_ms: u64,
     last_ts: f64,
     max_new_tokens: u32,
 }
@@ -121,6 +124,8 @@ impl Driver {
             owe_frame: false,
             pending: 0,
             last_frame_ms: None,
+            slot_ms: None,
+            interval_ms: 100,
             last_ts: -1.0,
             max_new_tokens,
         }
@@ -145,22 +150,37 @@ impl Driver {
         self.ask != Ask::None
     }
 
-    /// 现在该不该抓一帧送出。`changed`：桌面自上一帧后有变化；`fps`：变化时的上限帧率。
-    pub fn wants_frame(&self, now_ms: u64, changed: bool, fps: u32) -> bool {
+    /// 提问或回答正等着下一帧：不受节拍限制。
+    pub fn urgent(&self) -> bool {
+        matches!(self.ask, Ask::NeedFrame(_)) || self.owe_frame
+    }
+
+    /// 帧头已发、还没收到 ready：这时预抓下一帧为时过早。
+    pub fn awaiting_ready(&self) -> bool {
+        self.frame == Frame::AwaitReady
+    }
+
+    /// 距下一个节拍还有多少毫秒（0 = 现在就该送）。
+    pub fn due_in(&self, now_ms: u64) -> u64 {
+        if self.urgent() { 0 } else { self.slot_ms.map_or(0, |t| (t + self.interval_ms).saturating_sub(now_ms)) }
+    }
+
+    /// 现在该不该抓一帧送出。`changed`：桌面自上一帧后有变化（恒速推流时传 true）；`fps`：帧率上限。
+    pub fn wants_frame(&mut self, now_ms: u64, changed: bool, fps: u32) -> bool {
+        self.interval_ms = 1000 / fps.clamp(1, 10) as u64;
         if !self.ready || self.closed || self.frame != Frame::Idle || self.unacked {
             return false;
         }
-        if matches!(self.ask, Ask::NeedFrame(_)) || self.owe_frame {
+        if self.urgent() {
             return true;
         }
         if self.pending >= MAX_PENDING {
             return false;
         }
         let since = self.last_frame_ms.map_or(u64::MAX, |t| now_ms.saturating_sub(t));
-        let interval = 1000 / fps.clamp(1, 10) as u64;
         // 静止时 1 秒一帧心跳；等回答时 0.5 秒，让模型尽快开口
         let heartbeat = if self.ask == Ask::Waiting { 500 } else { 1000 };
-        (changed && since >= interval) || since >= heartbeat
+        (changed && self.due_in(now_ms) == 0) || since >= heartbeat
     }
 
     pub fn frame(&mut self, now_ms: u64, jpeg: Vec<u8>) -> Vec<Out> {
@@ -170,6 +190,12 @@ impl Driver {
         let ts = (now_ms as f64 / 1000.0).max(self.last_ts + 0.001);
         self.last_ts = ts;
         self.last_frame_ms = Some(now_ms);
+        // 晚到不超过一个间隔就沿用原节拍；提前（提问插帧）或久停后从现在重新起拍
+        let next = self.slot_ms.map(|t| t + self.interval_ms);
+        self.slot_ms = Some(match next {
+            Some(n) if n <= now_ms && now_ms - n < self.interval_ms => n,
+            _ => now_ms,
+        });
         self.data = jpeg;
         self.frame = Frame::AwaitReady;
         vec![Out::Text(json!({ "type": "input.frame", "seq_no": self.seq, "timestamp": ts, "mime_type": "image/jpeg" }).to_string())]
@@ -340,8 +366,36 @@ fn collect(v: Value, out: &mut Vec<(String, Value)>) {
         }
     }
     if let Some(name) = name.filter(|n| !n.is_empty()) {
-        out.push((name, nested.unwrap_or(Value::Object(m))));
+        out.push((name, normalize(nested.unwrap_or(Value::Object(m)))));
     }
+}
+
+/// 11B 模型没有原生工具调用，常把数字和布尔写成字符串或小数（`"element":"3"`、`"sensitive":"true"`）。
+/// 执行层按类型读取，不归一化会丢参数；`sensitive` 读不出来还会绕过确认，所以除明确的“否”外一律按敏感处理。
+fn normalize(mut args: Value) -> Value {
+    let Some(m) = args.as_object_mut() else { return args };
+    for (key, v) in m.iter_mut() {
+        let word = v.as_str().map(|s| s.trim().to_ascii_lowercase());
+        match key.as_str() {
+            "element" | "from_element" | "to_element" | "amount" | "ms" | "count" | "id" | "timeout_ms" | "seconds" | "hold_ms" => {
+                let n = word.as_deref().map(|s| s.trim_start_matches('#')).and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64());
+                if let Some(n) = n.filter(|n| n.fract() == 0.0 && (0.0..1e9).contains(n)) {
+                    *v = json!(n as u64);
+                }
+            }
+            "sensitive" => {
+                let no = matches!(v, Value::Null | Value::Bool(false)) || v.as_f64() == Some(0.0) || matches!(word.as_deref(), Some("" | "false" | "no" | "0" | "否"));
+                *v = json!(!no);
+            }
+            "press_enter" | "clear" | "success" => match word.as_deref() {
+                Some("true" | "yes") => *v = json!(true),
+                Some("false" | "no") => *v = json!(false),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    args
 }
 
 /// 模型控制符不进日志和界面。
@@ -514,6 +568,45 @@ mod tests {
         assert_eq!(first[1].1["text"], "a } { \" 中文");
         let act = a.feed(r#"{"do":"act","steps":[{"do":"wait","ms":5}]} {"name":"observe","arguments":{}}"#);
         assert_eq!(act.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["wait", "observe"]);
+    }
+
+    /// 按给定往返时延跑 10 秒，返回服务端接受的帧数。`jitter`：调用方的轮询周期。
+    fn stream_for_10s(rtt: u64, poll: u64) -> u64 {
+        let mut d = Driver::new(64);
+        d.on_message(r#"{"type":"session.ready"}"#);
+        let mut inbox: Option<(u64, &str)> = None;
+        for now in 0..10_000u64 {
+            if let Some((at, m)) = inbox && now >= at {
+                inbox = None;
+                if !d.on_message(m).0.is_empty() {
+                    inbox = Some((now + rtt, r#"{"type":"input.frame.accepted","pending_events":0}"#));
+                }
+            }
+            if now % poll == 0 && d.wants_frame(now, true, 10) {
+                d.frame(now, vec![1]);
+                inbox = Some((now + rtt, r#"{"type":"input.frame.ready"}"#));
+            }
+        }
+        d.frames
+    }
+
+    #[test]
+    fn steady_ten_fps_when_two_round_trips_fit_in_100ms() {
+        for (rtt, poll) in [(1, 1), (20, 1), (45, 1), (30, 4), (30, 7)] {
+            let n = stream_for_10s(rtt, poll);
+            assert!((99..=101).contains(&n), "rtt {rtt} poll {poll}: {n}");
+        }
+        // 协议每帧要两次往返：往返 80 ms 时上限约 6 帧/秒，任何客户端都一样
+        assert!((60..=64).contains(&stream_for_10s(80, 1)));
+    }
+
+    #[test]
+    fn model_argument_types_are_normalized() {
+        let got = Actions::default().feed(r##"{"do":"click","element":"#3","sensitive":"true","target":"7"} {"do":"wait","ms":500.0} {"do":"type_text","text":"12","press_enter":"false","sensitive":"no"}"##);
+        assert_eq!(got[0].1, json!({ "element": 3, "sensitive": true, "target": "7" }));
+        assert_eq!(got[1].1, json!({ "ms": 500 }));
+        assert_eq!(got[2].1, json!({ "text": "12", "press_enter": false, "sensitive": false }));
+        assert!(crate::text::risk("click", &got[0].1, "smart", "").is_some());
     }
 
     #[test]
