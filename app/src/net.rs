@@ -64,11 +64,6 @@ fn session() -> Arc<Handle> {
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(new_session).clone()
 }
 
-/// 换一个连接池：之后的请求重新建 TCP/TLS。进行中的请求持有旧会话，不受影响。
-pub fn rotate() {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_session());
-}
-
 pub struct Url {
     pub secure: bool,
     pub host: String,
@@ -183,14 +178,21 @@ impl Socket {
         let slot = Handle::default();
         let headers = format!("Authorization: Bearer {key}\r\n");
         let (connect, pool) = open("GET", &url, &headers, 60_000, true, &[], &slot)?;
+        // 先看握手状态码：鉴权失败时要让用户看懂原因
+        let mut status = 0u32;
+        let mut len = 4u32;
+        unsafe {
+            let _ = WinHttpQueryHeaders(slot.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut());
+        }
+        match status {
+            101 => {}
+            401 | 403 => return Err(format!("API Key rejected (HTTP {status})")),
+            429 => return Err("Rate limited, or another realtime session is already open (HTTP 429)".into()),
+            _ => return Err(format!("HTTP {status} WebSocket upgrade refused")),
+        }
         let ws = unsafe { WinHttpWebSocketCompleteUpgrade(slot.get(), None) };
         if ws.is_null() {
-            let mut status = 0u32;
-            let mut len = 4u32;
-            unsafe {
-                let _ = WinHttpQueryHeaders(slot.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut());
-            }
-            return Err(format!("HTTP {status} WebSocket upgrade refused"));
+            return Err(err("WebSocket upgrade failed"));
         }
         slot.close();
         let ws = Arc::new(Handle::new(ws));
