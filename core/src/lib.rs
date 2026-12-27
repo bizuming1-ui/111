@@ -7,6 +7,7 @@ pub mod policy;
 pub mod stream;
 pub mod target;
 pub mod text;
+pub mod translator;
 pub mod ws;
 pub mod race;
 pub mod sse;
