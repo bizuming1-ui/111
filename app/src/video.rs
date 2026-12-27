@@ -15,7 +15,7 @@ const KEEP: usize = 48;
 struct Tape {
     times: Vec<u64>,
     jpegs: Vec<String>,
-    previous: Option<Vec<u8>>,
+    previous: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Tape {
