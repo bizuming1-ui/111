@@ -71,8 +71,18 @@
         Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\nimbus.exe') $out -Force
     }
 
+    # GitHub API 匿名访问每小时只有 60 次，超限返回 403：改从提交订阅源读最新提交号
+    function Get-LatestSha {
+        try { return "$(Invoke-RestMethod "https://api.github.com/repos/$repo/commits/main" -Headers ($headers + @{ Accept = 'application/vnd.github.sha' }))".Trim() }
+        catch {
+            $feed = (Invoke-WebRequest "https://github.com/$repo/commits/main.atom" -Headers $headers).Content
+            if ("$feed" -match 'Commit/([0-9a-f]{40})') { return $Matches[1] }
+            throw
+        }
+    }
+
     try {
-        $sha = "$(Invoke-RestMethod "https://api.github.com/repos/$repo/commits/main" -Headers ($headers + @{ Accept = 'application/vnd.github.sha' }))".Trim()
+        $sha = Get-LatestSha
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $new = Join-Path $temp 'nimbus.exe'
         if ($env:NIMBUS_BUILD -or -not (Get-Prebuilt $sha $new)) { Build-Local $sha $new }
