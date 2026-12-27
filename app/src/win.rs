@@ -59,7 +59,8 @@ fn virtual_screen() -> Rect {
 pub struct Frame {
     pub w: i32,
     pub h: i32,
-    pub bgra: Vec<u8>,
+    /// 共享像素：复制一帧不再复制整屏内存，改写时才真正复制
+    pub bgra: std::sync::Arc<Vec<u8>>,
 }
 
 /// 可复用的抓图缓冲（内存 DC + DIB）。每次新建整屏 DIB 都要重新分配并缺页几千次。
@@ -125,7 +126,7 @@ pub fn capture(r: Rect) -> R<Frame> {
         let result = pooled.map_or_else(|| Surface::new(screen, r.w, r.h), Ok).and_then(|s| {
             BitBlt(s.dc, 0, 0, r.w, r.h, Some(screen), r.x, r.y, SRCCOPY | CAPTUREBLT).map_err(|e| format!("Screen capture failed: {e}"))?;
             let _ = GdiFlush();
-            let frame = Frame { w: r.w, h: r.h, bgra: std::slice::from_raw_parts(s.bits, (r.w * r.h * 4) as usize).to_vec() };
+            let frame = Frame { w: r.w, h: r.h, bgra: std::slice::from_raw_parts(s.bits, (r.w * r.h * 4) as usize).to_vec().into() };
             if cacheable {
                 let mut pool = SURFACES.lock().unwrap_or_else(|e| e.into_inner());
                 if pool.len() < POOL {
@@ -167,7 +168,7 @@ pub fn draw_labels(frame: &mut Frame, labels: &[(i32, i32, String)], lines: &[(i
             SelectObject(mem, previous);
             let _ = DeleteObject(pen.into());
             let _ = GdiFlush();
-            frame.bgra.copy_from_slice(dst);
+            std::sync::Arc::make_mut(&mut frame.bgra).copy_from_slice(dst);
             SelectObject(mem, old);
             let _ = DeleteObject(bmp.into());
         }
