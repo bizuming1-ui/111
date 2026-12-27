@@ -28,10 +28,37 @@ pub fn grab() -> R<Frame> {
     crate::capture::screen()
 }
 
+static SHARED: std::sync::Mutex<Option<(Instant, Arc<Frame>)>> = std::sync::Mutex::new(None);
+
+/// 后台消费者（录像、实时画面、翻译官送帧）共用的画面：`max_age` 内抓过就直接复用。
+/// 持锁抓取，让同时到来的请求合并成一次整屏复制。点击复核与稳定判定仍用 `grab()` 实时抓。
+pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, f)) = shared.as_ref()
+        && at.elapsed() <= max_age
+    {
+        return Ok(f.clone());
+    }
+    let taken = Instant::now();
+    let f = Arc::new(grab()?);
+    *shared = Some((taken, f.clone()));
+    Ok(f)
+}
+
+/// 翻译官用的帧：720p 档（官方推荐分辨率），一次编码即可满足 256 KB 上限，上传与推理都更快。
+pub fn translator_jpeg(f: &Frame) -> Option<String> {
+    let width = 1280.min(f.w);
+    let s = marked(scaled(f, width));
+    let data = jpeg(&s, 70).ok()?;
+    if data.len() <= 262_000 { Some(data) } else { realtime_jpeg(&s) }
+}
+
 fn marked(mut f: Frame) -> Frame {
     let p = win::cursor();
     let s = win::screen();
-    mark_cursor(&mut f.bgra, f.w, f.h, p.x - s.x, p.y - s.y);
+    // 缩小后的画面按比例换算光标位置
+    let at = |v: i32, len: i32, full: i32| (v as i64 * len as i64 / full.max(1) as i64) as i32;
+    mark_cursor(&mut f.bgra, f.w, f.h, at(p.x - s.x, f.w, s.w), at(p.y - s.y, f.h, s.h));
     f
 }
 
@@ -157,7 +184,7 @@ pub fn start_live(live: Live) {
                 previous = None;
                 continue;
             }
-            let Ok(raw) = grab() else { continue };
+            let Ok(raw) = recent(Duration::from_millis(200)) else { continue };
             let small = scaled(&raw, 480);
             let change = previous.as_ref().map_or(1.0, |p| change_ratio(&p.bgra, &small.bgra, 24));
             if previous.is_some() && change < 0.001 {
