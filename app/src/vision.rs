@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn jpeg(f: &Frame, quality: u8) -> R<String> {
+    let (Ok(w), Ok(h)) = (u16::try_from(f.w), u16::try_from(f.h)) else {
+        return Err(format!("Image {}x{} is too large to encode", f.w, f.h));
+    };
     let mut out = Vec::new();
     let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
     // 高画质时不做色度抽样：彩色小字与细图标更清楚
     enc.set_sampling_factor(if quality >= 85 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 });
-    enc.encode(&f.bgra, f.w as u16, f.h as u16, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
+    enc.encode(&f.bgra, w, h, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
     Ok(B64.encode(out))
 }
 
@@ -20,7 +23,7 @@ pub fn scaled(f: &Frame, width: i32) -> Frame {
         return f.clone();
     }
     let h = ((f.h as i64 * width as i64) / f.w as i64).max(1) as i32;
-    Frame { w: width, h, bgra: resize(&f.bgra, f.w as usize, f.h as usize, width as usize, h as usize) }
+    Frame { w: width, h, bgra: resize(&f.bgra, f.w as usize, f.h as usize, width as usize, h as usize).into() }
 }
 
 /// 主屏原始像素（不带任何标记，供复核用）。
@@ -58,7 +61,7 @@ fn marked(mut f: Frame) -> Frame {
     let s = win::screen();
     // 缩小后的画面按比例换算光标位置
     let at = |v: i32, len: i32, full: i32| (v as i64 * len as i64 / full.max(1) as i64) as i32;
-    mark_cursor(&mut f.bgra, f.w, f.h, at(p.x - s.x, f.w, s.w), at(p.y - s.y, f.h, s.h));
+    mark_cursor(Arc::make_mut(&mut f.bgra).as_mut_slice(), f.w, f.h, at(p.x - s.x, f.w, s.w), at(p.y - s.y, f.h, s.h));
     f
 }
 
@@ -124,14 +127,16 @@ pub fn zoom(x1: f64, y1: f64, x2: f64, y2: f64) -> R<(String, Rect)> {
     let raw = win::capture(region)?;
     let scale = 4f64.min(2048.0 / region.w as f64).min(1536.0 / region.h as f64);
     let (w, h) = ((region.w as f64 * scale) as i32, (region.h as f64 * scale) as i32);
-    let img = Frame { w, h, bgra: resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize) };
+    let img = resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize);
     let (left, top) = (46, 24);
-    let mut canvas = Frame { w: w + left, h: h + top, bgra: vec![0; ((w + left) * (h + top) * 4) as usize] };
+    let (cw, ch) = (w + left, h + top);
+    let mut pixels = vec![0u8; (cw * ch * 4) as usize];
     for y in 0..h {
         let src = (y * w * 4) as usize;
-        let dst = (((y + top) * canvas.w + left) * 4) as usize;
-        canvas.bgra[dst..dst + (w * 4) as usize].copy_from_slice(&img.bgra[src..src + (w * 4) as usize]);
+        let dst = (((y + top) * cw + left) * 4) as usize;
+        pixels[dst..dst + (w * 4) as usize].copy_from_slice(&img[src..src + (w * 4) as usize]);
     }
+    let mut canvas = Frame { w: cw, h: ch, bgra: pixels.into() };
     let (mut labels, mut lines) = (Vec::new(), Vec::new());
     let parts = 5;
     for i in 0..=parts {
@@ -148,9 +153,21 @@ pub fn zoom(x1: f64, y1: f64, x2: f64, y2: f64) -> R<(String, Rect)> {
     Ok((model_jpeg(&canvas)?, region))
 }
 
-/// 界面稳定判定用的低分辨率帧。
+/// 界面稳定判定用的低分辨率帧。DXGI 报告画面没变时直接复用上一张，不再缩放整屏。
 pub fn small_frame() -> Option<Frame> {
-    Some(scaled(&grab().ok()?, 480))
+    static LAST: Mutex<Option<(u64, Frame)>> = Mutex::new(None);
+    let generation = crate::capture::poll();
+    if let Some(g) = generation
+        && let Some((at, f)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *at == g
+    {
+        return Some(f.clone());
+    }
+    let frame = scaled(&grab().ok()?, 480);
+    if let Some(g) = generation {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((g, frame.clone()));
+    }
+    Some(frame)
 }
 
 #[derive(Default)]
