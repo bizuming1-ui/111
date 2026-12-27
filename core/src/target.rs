@@ -84,6 +84,27 @@ pub fn name_score(target: &str, name: &str) -> f64 {
     0.0
 }
 
+/// 翻译官只给出控件文字时，找到本次控件树里唯一对应的控件编号；有重名或不确定就返回 None。
+pub fn find_label(label: &str, elements: &[Element]) -> Option<u32> {
+    let mut best: Option<(u32, f64)> = None;
+    let mut tied = false;
+    for e in elements.iter().filter(|e| is_action(&e.role) && e.enabled) {
+        let score = name_score(label, &e.name);
+        if score < 0.9 {
+            continue;
+        }
+        match best {
+            Some((_, s)) if score < s => {}
+            Some((_, s)) if score == s => tied = true,
+            _ => {
+                best = Some((e.id, score));
+                tied = false;
+            }
+        }
+    }
+    best.filter(|_| !tied).map(|b| b.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum How {
@@ -211,5 +232,21 @@ mod tests {
     fn far_points_stay() {
         let els = [el(1, "OK", 100, 100, 40, 20)];
         assert_eq!(resolve(Point { x: 600, y: 600 }, Some("canvas spot"), &els, 1080).how, How::Raw);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn translator_label_maps_to_exactly_one_control() {
+        let e = |id, name: &str, role: &str| Element { id, rect: Rect::new(0, id as i32 * 30, 80, 24), name: name.into(), role: role.into(), enabled: true, focused: false };
+        let list = [e(1, "Save", "Button"), e(2, "Save as", "Button"), e(3, "Open", "Button"), e(4, "Open", "Button"), e(5, "Title", "Text")];
+        assert_eq!(find_label("Save", &list), Some(1));
+        assert_eq!(find_label("Save button", &list), Some(1));
+        assert_eq!(find_label("Open", &list), None, "duplicate names are ambiguous");
+        assert_eq!(find_label("Title", &list), None, "plain text is not clickable");
+        assert_eq!(find_label("Quit", &list), None);
     }
 }
