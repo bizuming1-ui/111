@@ -4,9 +4,11 @@ use crate::model::Route;
 use crate::net::{self, Socket};
 use crate::win::R;
 use nimbus_core::sse::Ev;
+use nimbus_core::translator::{Out, Request, Translator, session_update};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 pub fn realtime_url(base: &str, model: &str, workspace: &str) -> R<String> {
@@ -30,16 +32,8 @@ pub fn realtime_url(base: &str, model: &str, workspace: &str) -> R<String> {
     Err(HELP.into())
 }
 
-fn session_update(instructions: &str, tools: &[Value], max_tokens: u32, transcription: Value) -> String {
-    let mut s = json!({ "modalities": ["text"], "instructions": instructions, "turn_detection": null, "input_audio_transcription": transcription, "max_tokens": max_tokens, "temperature": 0.1 });
-    if !tools.is_empty() {
-        s["tools"] = json!(tools);
-    }
-    json!({ "type": "session.update", "session": s }).to_string()
-}
-
 fn silence(ms: usize) -> String {
-    json!({ "type": "input_audio_buffer.append", "audio": B64.encode(vec![0u8; ms * 32]) }).to_string()
+    nimbus_core::translator::silence_event(ms)
 }
 
 fn event(sock: &Socket, wait: Duration) -> R<Option<Value>> {
@@ -171,18 +165,12 @@ pub fn realtime_turn(route: &Route, body: &[u8], slot: &net::Handle, send: &mut 
     }
 }
 
-// ── 副驾链路 ──
-pub struct Answer {
-    pub calls: Vec<(String, String, Value)>,
-    pub text: String,
-    pub latency: u64,
-    pub error: String,
-}
+// ── 翻译官链路：状态机在 nimbus_core::translator，这里只接网络与线程 ──
+pub use nimbus_core::translator::Answer;
 
 enum Cmd {
     Frame(String),
-    Ask { instructions: String, tools: Vec<Value>, reply: Sender<Answer> },
-    Continue { outputs: Vec<(String, String)>, reply: Sender<Answer> },
+    Request(Request, Sender<Answer>),
 }
 
 #[derive(Clone)]
@@ -192,121 +180,160 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(url: String, api_key: String) -> Self {
+    /// `fps` 是送给实时模型的最高帧率。
+    pub fn new(url: String, api_key: String, fps: u64) -> Self {
         let (tx, rx) = channel();
-        let key = format!("{url}|{api_key}");
-        std::thread::spawn(move || worker(url, api_key, rx));
+        let key = format!("{url}|{api_key}|{fps}");
+        std::thread::spawn(move || worker(url, api_key, 1000 / fps.clamp(1, 8), rx));
         Self { tx, key }
     }
     pub fn push(&self, frame: String) {
         let _ = self.tx.send(Cmd::Frame(frame));
     }
-    pub fn ask(&self, instructions: String, tools: Vec<Value>) -> Receiver<Answer> {
+    fn request(&self, request: Request) -> Receiver<Answer> {
         let (reply, rx) = channel();
-        let _ = self.tx.send(Cmd::Ask { instructions, tools, reply });
+        let _ = self.tx.send(Cmd::Request(request, reply));
         rx
     }
+    pub fn ask(&self, instructions: String, tools: Vec<Value>) -> Receiver<Answer> {
+        self.request(Request::Ask { instructions, tools })
+    }
     pub fn resume(&self, outputs: Vec<(String, String)>) -> Receiver<Answer> {
-        let (reply, rx) = channel();
-        let _ = self.tx.send(Cmd::Continue { outputs, reply });
-        rx
+        self.request(Request::Resume { outputs })
     }
 }
 
-fn worker(url: String, key: String, rx: Receiver<Cmd>) {
+fn open_session(url: &str, key: &str) -> R<Socket> {
+    let s = Socket::connect(url, key)?;
+    s.send(&session_update("You watch the user's screen. Always answer in English.", &[], 400, Value::Null))?;
+    expect(&s, "session.updated", Duration::from_secs(8))?;
+    Ok(s)
+}
+
+fn worker(url: String, key: String, min_gap_ms: u64, rx: Receiver<Cmd>) {
+    let clock = Instant::now();
+    let now = || clock.elapsed().as_millis() as u64;
+    let mut t = Translator::new(min_gap_ms);
     let mut sock: Option<Socket> = None;
-    let mut failures = 0;
-    let mut latest: Option<String> = None;
-    let connect = |sock: &mut Option<Socket>| -> R<()> {
-        if sock.is_none() {
-            let s = Socket::connect(&url, &key)?;
-            s.send(&session_update("You watch the user's screen. Always answer in English.", &[], 400, Value::Null))?;
-            expect(&s, "session.updated", Duration::from_secs(8))?;
-            *sock = Some(s);
-        }
-        Ok(())
-    };
-    let push = |s: &Socket, f: &str| -> R<()> {
-        s.send(&silence(100))?;
-        s.send(&json!({ "type": "input_image_buffer.append", "image": f }).to_string())
-    };
-    for cmd in rx {
-        // 鉴权失败 3 次后放弃，不影响主循环
-        if failures >= 3 {
-            if let Cmd::Ask { reply, .. } | Cmd::Continue { reply, .. } = cmd {
-                let _ = reply.send(Answer { calls: vec![], text: String::new(), latency: 0, error: "Omni link unavailable".into() });
-            }
-            continue;
-        }
-        let start = Instant::now();
-        let mut run = |sock: &mut Option<Socket>| -> R<Option<(Answer, Sender<Answer>)>> {
-            connect(sock)?;
-            let s = sock.as_ref().unwrap();
-            let reply = match &cmd {
-                Cmd::Frame(f) => {
-                    push(s, f)?;
-                    s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
-                    latest = Some(f.clone());
-                    while event(s, Duration::ZERO)?.is_some() {}
-                    return Ok(None);
-                }
-                Cmd::Ask { instructions, tools, reply } => {
-                    while event(s, Duration::ZERO)?.is_some() {}
-                    s.send(&session_update(instructions, tools, 400, Value::Null))?;
-                    if let Some(f) = &latest {
-                        push(s, f)?;
-                        s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
-                    }
-                    reply.clone()
-                }
-                Cmd::Continue { outputs, reply } => {
-                    for (id, out) in outputs {
-                        s.send(&json!({ "type": "conversation.item.create", "item": { "type": "function_call_output", "call_id": id, "output": out } }).to_string())?;
-                    }
-                    if let Some(f) = &latest {
-                        push(s, f)?;
-                        s.send(r#"{"type":"input_audio_buffer.commit"}"#)?;
-                    }
-                    reply.clone()
-                }
-            };
-            s.send(r#"{"type":"response.create"}"#)?;
-            let mut a = Answer { calls: vec![], text: String::new(), latency: 0, error: String::new() };
-            loop {
-                if start.elapsed() > Duration::from_secs(20) {
-                    return Err("Omni reply timed out".into());
-                }
-                let Some(v) = event(s, Duration::from_millis(100))? else { continue };
-                match v["type"].as_str().unwrap_or("") {
-                    "response.text.delta" | "response.audio_transcript.delta" => a.text += v["delta"].as_str().unwrap_or(""),
-                    "response.function_call_arguments.done" => {
-                        let args = serde_json::from_str(v["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-                        a.calls.push((v["call_id"].as_str().unwrap_or("").into(), v["name"].as_str().unwrap_or("").into(), args));
-                    }
-                    "response.done" => break,
-                    "error" => return Err(error_text(&v)),
-                    _ => {}
-                }
-            }
-            for (id, name, _) in &a.calls {
-                if name == "report_screen" || name == "finish" {
-                    s.send(&json!({ "type": "conversation.item.create", "item": { "type": "function_call_output", "call_id": id, "output": "ok" } }).to_string())?;
-                }
-            }
-            a.latency = start.elapsed().as_millis() as u64;
-            Ok(Some((a, reply)))
+    let mut standby: Option<Receiver<R<Socket>>> = None;
+    let mut replies: HashMap<u64, Sender<Answer>> = HashMap::new();
+    let (mut next_id, mut failures) = (0u64, 0u32);
+    let mut retry_at = 0u64;
+    loop {
+        // 回复生成中要紧盯套接字；空闲时在命令队列上多等一会儿
+        let first = match rx.recv_timeout(Duration::from_millis(if t.busy() { 2 } else { 20 })) {
+            Ok(c) => Some(c),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
-        match run(&mut sock) {
-            Ok(Some((a, reply))) => {
-                failures = 0;
-                let _ = reply.send(a);
+        let mut outs = Vec::new();
+        for cmd in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            if sock.is_none() && now() >= retry_at {
+                match open_session(&url, &key) {
+                    Ok(s) => {
+                        sock = Some(s);
+                        outs.extend(t.connected(now()));
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        // 鉴权错误不会自行恢复；其他故障稍后再试，不再永久放弃
+                        retry_at = now() + if failures >= 3 { 30_000 } else { 500 };
+                    }
+                }
             }
-            Ok(None) => {}
-            Err(e) => {
-                sock = None;
-                failures += 1;
-                if let Cmd::Ask { reply, .. } | Cmd::Continue { reply, .. } = cmd {
-                    let _ = reply.send(Answer { calls: vec![], text: String::new(), latency: start.elapsed().as_millis() as u64, error: e });
+            match cmd {
+                Cmd::Frame(f) if sock.is_some() => outs.extend(t.frame(now(), f)),
+                Cmd::Frame(_) => {}
+                Cmd::Request(request, reply) if sock.is_some() => {
+                    next_id += 1;
+                    replies.insert(next_id, reply);
+                    outs.extend(t.request(now(), next_id, request));
+                }
+                Cmd::Request(_, reply) => {
+                    let _ = reply.send(Answer::failed("Omni link unavailable", 0));
+                }
+            }
+        }
+        if let Some(s) = &sock {
+            loop {
+                match event(s, Duration::ZERO) {
+                    Ok(Some(v)) => {
+                        if v["type"] == "response.done" {
+                            failures = 0;
+                        }
+                        outs.extend(t.server(now(), &v));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        outs.extend(t.server(now(), &json!({ "type": "error", "error": { "message": e } })));
+                        break;
+                    }
+                }
+            }
+        }
+        outs.extend(t.tick(now()));
+        if t.can_swap() {
+            match standby.as_ref().map(Receiver::try_recv) {
+                Some(Ok(Ok(fresh))) => {
+                    sock = Some(fresh);
+                    standby = None;
+                    outs.extend(t.connected(now()));
+                }
+                Some(Ok(Err(_))) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    standby = None;
+                    t.standby_failed();
+                }
+                _ => {}
+            }
+        }
+        let mut queue: std::collections::VecDeque<Out> = outs.into();
+        while let Some(out) = queue.pop_front() {
+            match out {
+                Out::Send(m) => {
+                    if let Some(s) = &sock
+                        && let Err(e) = s.send(&m)
+                    {
+                        queue.clear();
+                        queue.extend(t.server(now(), &json!({ "type": "error", "error": { "message": e } })));
+                        sock = None;
+                    }
+                }
+                Out::Reply(id, a) => {
+                    if let Some(tx) = replies.remove(&id) {
+                        let _ = tx.send(a);
+                    }
+                }
+                Out::Reconnect => {
+                    sock = None;
+                    failures += 1;
+                    retry_at = now() + if failures >= 3 { 30_000 } else { 0 };
+                }
+                Out::Standby => {
+                    let (tx, ready) = channel();
+                    let (url, key) = (url.clone(), key.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(open_session(&url, &key));
+                    });
+                    standby = Some(ready);
+                }
+            }
+        }
+        // 断线时有提问在排队：立即重连发出，连不上就如实回复
+        if sock.is_none() && t.waiting() {
+            match open_session(&url, &key) {
+                Ok(s) => {
+                    for o in t.connected(now()) {
+                        if let Out::Send(m) = o {
+                            let _ = s.send(&m);
+                        }
+                    }
+                    sock = Some(s);
+                }
+                Err(e) => {
+                    for (_, tx) in replies.drain() {
+                        let _ = tx.send(Answer::failed(&e, 0));
+                    }
+                    t = Translator::new(min_gap_ms);
                 }
             }
         }
@@ -321,12 +348,13 @@ pub fn verify_tools() -> Vec<Value> {
     vec![function("report_screen", "Report what the live screen shows right now.", json!({
         "state": { "type": "string", "enum": ["ready", "loading", "animating", "popup", "error", "unclear"] },
         "outcome": { "type": "string", "enum": ["succeeded", "failed", "pending", "unclear"], "description": "Did the last action have its intended effect?" },
-        "note": { "type": "string", "description": "At most 30 English words: what changed, popups, errors, or what is still loading." }
+        "note": { "type": "string", "description": "At most 30 English words: what changed, popups, errors, or what is still loading." },
+        "next": { "type": "string", "description": "Visible label of the control that should be operated next for the task, exactly as written on screen. Empty if unsure." }
     }), &["state", "outcome", "note"])]
 }
 
 pub fn verify_prompt(task: &str, actions: &str) -> String {
-    format!("Always answer in English. You watch the user's screen as live video.\nLook at the newest frame and call report_screen exactly once. Use outcome=succeeded only when the newest frame visibly shows the intended effect; if nothing visibly changed use failed or unclear. Ignore the Nimbus window (the agent's own panel) and never report its text.\nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>\nTask: {task}\nVERIFY the last actions: {actions}")
+    format!("Always answer in English. You are the translator: you watch the user's screen as live video and turn what you see into facts for the executor model, which does all the clicking.\nCompare the recent frames, judge from the newest one and call report_screen exactly once. Use outcome=succeeded only when the newest frame visibly shows the intended effect; if nothing visibly changed use failed or unclear. Ignore the Nimbus window (the agent's own panel) and never report its text.\nIf you cannot call the function, reply with exactly one line: state=<ready|loading|animating|popup|error|unclear>; outcome=<succeeded|failed|pending|unclear>; note=<at most 30 words>\nTask: {task}\nVERIFY the last actions: {actions}")
 }
 
 #[derive(Clone)]
@@ -334,16 +362,18 @@ pub struct Verdict {
     pub state: String,
     pub outcome: String,
     pub note: String,
+    /// 翻译官建议执行官接下来操作的控件文字（仅提示，可为空）
+    pub next: String,
     pub latency: u64,
 }
 
 pub fn verdict(a: &Answer) -> Option<Verdict> {
     if let Some((_, _, v)) = a.calls.iter().find(|c| c.1 == "report_screen") {
         let s = |k: &str| v[k].as_str().unwrap_or("unclear").to_string();
-        return Some(Verdict { state: s("state"), outcome: s("outcome"), note: v["note"].as_str().unwrap_or("").into(), latency: a.latency });
+        return Some(Verdict { state: s("state"), outcome: s("outcome"), note: v["note"].as_str().unwrap_or("").into(), next: nimbus_core::text::cut(v["next"].as_str().unwrap_or(""), 80), latency: a.latency });
     }
     let field = |k: &str| a.text.split(';').find_map(|p| p.trim().strip_prefix(k)?.strip_prefix('=').map(|v| v.trim().to_string()));
-    Some(Verdict { state: field("state")?, outcome: field("outcome")?, note: field("note").unwrap_or_default(), latency: a.latency })
+    Some(Verdict { state: field("state")?, outcome: field("outcome")?, note: field("note").unwrap_or_default(), next: field("next").unwrap_or_default(), latency: a.latency })
 }
 
 pub fn action_tools() -> Vec<Value> {
