@@ -184,7 +184,8 @@ impl Link {
     pub fn new(url: String, api_key: String, fps: u64) -> Self {
         let (tx, rx) = channel();
         let key = format!("{url}|{api_key}|{fps}");
-        std::thread::spawn(move || worker(url, api_key, 1000 / fps.clamp(1, 8), rx));
+        // 送帧节奏由调用方的 FrameGate 把关；这里留 1/8 余量，避免两个时钟的抖动把帧挡掉
+        std::thread::spawn(move || worker(url, api_key, 875 / fps.clamp(1, 8), rx));
         Self { tx, key }
     }
     pub fn push(&self, frame: String) {
@@ -293,7 +294,8 @@ fn worker(url: String, key: String, min_gap_ms: u64, rx: Receiver<Cmd>) {
                     if let Some(s) = &sock
                         && let Err(e) = s.send(&m)
                     {
-                        queue.clear();
+                        // 只丢弃发不出去的事件；已经得出的结论照常交给提问方
+                        queue.retain(|o| !matches!(o, Out::Send(_)));
                         queue.extend(t.server(now(), &json!({ "type": "error", "error": { "message": e } })));
                         sock = None;
                     }
