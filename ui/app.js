@@ -353,7 +353,8 @@
     form.elements.explicitCache.checked = config.explicitCache !== false;
     form.elements.perception.checked = config.perception !== false;
     form.elements.hires.checked = config.hires !== false;
-    form.elements.omniMode.value = config.omniMode || 'full';
+    form.elements.omniMode.value = config.omniMode || 'translate';
+    form.elements.omniFps.value = String(config.omniFps || 2);
     form.elements.omniGate.value = config.omniGate || 'auto';
     form.elements.smartWait.checked = config.smartWait !== false;
     form.elements.engine.value = config.engine || 'auto';
@@ -789,7 +790,7 @@
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
         engine: f.engine.value, prewarm: f.prewarm.value, unified: f.unified.checked, interleave: f.interleave.checked, subagents: f.subagents.checked,
-        routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
+        routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniFps: Number(f.omniFps.value), omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
