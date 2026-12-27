@@ -23,7 +23,7 @@ fn function(name: &str, description: &str, properties: Value, required: &[&str])
     json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } })
 }
 
-pub fn schema(omni: bool, subagents: bool, batch: bool) -> Vec<Value> {
+pub fn schema(subagents: bool, batch: bool) -> Vec<Value> {
     let int = json!({ "type": "integer" });
     let s = json!({ "type": "string" });
     let b = json!({ "type": "boolean" });
@@ -58,19 +58,16 @@ pub fn schema(omni: bool, subagents: bool, batch: bool) -> Vec<Value> {
     ];
     if batch {
         let mut step = serde_json::Map::new();
-        for f in t.iter().filter(|f| nimbus_core::stream::STEP_TOOLS.iter().any(|n| f["function"]["name"] == *n)) {
+        for f in t.iter().filter(|f| nimbus_core::vl::STEP_TOOLS.iter().any(|n| f["function"]["name"] == *n)) {
             if let Some(p) = f["function"]["parameters"]["properties"].as_object() {
                 step.extend(p.clone());
             }
         }
-        step.insert("do".into(), json!({ "type": "string", "enum": nimbus_core::stream::STEP_TOOLS }));
+        step.insert("do".into(), json!({ "type": "string", "enum": nimbus_core::vl::STEP_TOOLS }));
         t.insert(0, function("act", "Preferred for 2 or more actions: do them in one call, in order. Each step runs the moment you finish writing it. Every step is {\"do\": <action>, ...that action's own parameters}. Stop the list before anything that depends on seeing the result.", json!({ "steps": { "type": "array", "items": { "type": "object", "properties": step, "required": ["do"] } } }), &["steps"]));
     }
     if subagents {
         t.push(function("delegate", "Run 2-4 independent text-only subtasks (drafting, translating, summarizing, analyzing text you provide) on parallel sub-agents and get all results at once. They cannot see the screen or act. Do not use it for a single short answer.", json!({ "tasks": { "type": "array", "items": s, "description": "1-4 self-contained subtasks" }, "context": { "type": "string", "description": "Text all subtasks need, e.g. copied source material" } }), &["tasks"]));
-    }
-    if omni {
-        t.push(function("omni_execute", "Delegate a short, low-risk mechanical GUI sequence to the fast Omni model, which watches the live screen and acts (click, type, keys, scroll, wait). Verify the result afterwards.", json!({ "goal": { "type": "string", "description": "Precise goal, including exact text to type" }, "success_criteria": s, "max_steps": { "type": "integer", "description": "1-8, default 5" }, "sensitive": { "type": "boolean", "description": "true if the goal is irreversible" } }), &["goal", "success_criteria"]));
     }
     t
 }
@@ -88,7 +85,6 @@ pub fn label(desk: &Desk, name: &str, a: &Value) -> String {
     };
     let mods = a["modifiers"].as_array().map(|m| m.iter().filter_map(Value::as_str).map(|m| format!("{m}+")).collect::<String>()).unwrap_or_default();
     match name {
-        "omni_execute" => format!("Omni: {}", cut(s("goal"), 80)),
         "observe" => "Observe screen".into(),
         "delegate" => format!("Run {} sub-agent(s) in parallel", a["tasks"].as_array().map_or(0, Vec::len)),
         "zoom" => format!("Zoom ({}, {}) - ({}, {})", a["x1"], a["y1"], a["x2"], a["y2"]),
@@ -570,7 +566,7 @@ impl Desk {
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match name {
             "observe" => Ok("Re-observed".into()),
-            "act" => Err(format!("act needs a \"steps\" array; each step is {{\"do\": one of {}}}", nimbus_core::stream::STEP_TOOLS.join(", "))),
+            "act" => Err(format!("act needs a \"steps\" array; each step is {{\"do\": one of {}}}", nimbus_core::vl::STEP_TOOLS.join(", "))),
             "zoom" => {
                 if !c.flag("vision") {
                     return Err("Screenshots are disabled; cannot zoom".into());
