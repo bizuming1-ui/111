@@ -470,6 +470,12 @@ impl Desk {
         if settle {
             self.baseline = before.as_ref().map(|f| vision::scaled(f, 480));
         }
+        // 移动鼠标期间若别的程序弹窗盖住了目标（通知、置顶窗口），宁可不点
+        self.move_to(p, &speed, false)?;
+        let covering = win::root_window_at(p);
+        if covering != under && covering != 0 && under != 0 && win::describe(win::hwnd(covering)).pid != win::describe(win::hwnd(under)).pid {
+            return Err("Not clicked: another window appeared over the target while moving. Use the new observation".into());
+        }
         with_modifiers(&a["modifiers"], || self.press(p, &button, count, &speed))?;
         if speed != "turbo" {
             win::pulse(p);
