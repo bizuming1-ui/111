@@ -334,7 +334,7 @@
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
     for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'mossUrl', 'streamFps', 'frameWidth', 'idleSec', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'steadyStream']) form.elements[name].checked = config[name] !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
       : config.keySource === 'env' ? '✓ From env MOSS_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
@@ -682,7 +682,7 @@
         apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, mossUrl: f.mossUrl.value, streamFps: Number(f.streamFps.value), frameWidth: Number(f.frameWidth.value),
         idleSec: Number(f.idleSec.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
-        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked,
+        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, steadyStream: f.steadyStream.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
@@ -713,7 +713,7 @@
       bar.hidden = m.state === 'off' && !m.error;
       if (!bar.hidden) {
         const state = m.state === 'live' ? '● 实时观看桌面' : m.state === 'connecting' ? '连接中…' : '已断开';
-        bar.textContent = `${state} · ${m.capture} · ${m.frames} 帧 · ${m.sessionSecs}s ≈ ¥${(m.sessionSecs / 60 * 0.04).toFixed(3)}${m.ttftMs ? ` · 首字 ${m.ttftMs} ms` : ''}${m.error ? ` · ${m.error}` : ''}`;
+        bar.textContent = `${state} · ${m.capture} · ${m.fps} fps · 往返 ${m.rttMs} ms · 抓屏编码 ${m.encodeMs} ms · ${m.frames} 帧 · ${m.sessionSecs}s ≈ ¥${(m.sessionSecs / 60 * 0.04).toFixed(3)}${m.ttftMs ? ` · 首字 ${m.ttftMs} ms` : ''}${m.error ? ` · ${m.error}` : ''}`;
         delay = 700;
       }
     } catch { /* 服务退出中 */ }
