@@ -270,7 +270,7 @@ impl Desk {
     }
 
     /// 用户按着的修饰键会把点击变成别的操作。
-    fn wait_modifiers(&self) -> R<()> {
+    fn wait_modifiers(&self) -> R<bool> {
         let start = Instant::now();
         while [0x10, 0x11, 0x12, 0x5B].iter().any(|&k| win::key_down(k)) {
             if start.elapsed() > Duration::from_millis(1500) {
@@ -278,7 +278,7 @@ impl Desk {
             }
             ms(20);
         }
-        Ok(())
+        Ok(start.elapsed() > Duration::from_millis(100))
     }
 
     fn press(&mut self, p: Point, button: &str, count: i64, speed: &str) -> R<()> {
@@ -309,7 +309,7 @@ impl Desk {
             ms(hold);
             win::mouse(up, 0)?;
         }
-        ms(gap);
+        // 抬键后的等待由调用方负责（左键的焦点检查本身就要等 40 ms，不再叠加）
         Ok(())
     }
 
@@ -374,7 +374,13 @@ impl Desk {
         let screen = win::screen();
         if let Some(id) = a["element"].as_u64().filter(|&i| i > 0) {
             let node = self.tree.get(id as u32).ok_or(format!("Element {id} is stale; observe first"))?;
-            return self.ui.live_point(node);
+            let (p, note, live) = self.ui.live_point(node)?;
+            // 控件改了名、读不到实时位置或来自 Win32 枚举：旧坐标要过画面复核才能点
+            if live || !check {
+                return Ok((p, note));
+            }
+            let (p, moved) = self.verify(p)?;
+            return Ok((p, note + &moved));
         }
         // 刚回答完确认卡片时焦点在 Nimbus 上：先还给目标窗口
         if is_own(&win::foreground()) {
@@ -403,7 +409,10 @@ impl Desk {
             let usable = !(r.how == How::Snapped && (right || zoomed));
             if usable && let Some(id) = r.element {
                 if let Some(node) = self.tree.get(id) && r.how != How::Inside {
-                    let (live, note) = self.ui.live_point(node)?;
+                    let (live, note, fresh) = self.ui.live_point(node)?;
+                    if !fresh && check {
+                        return self.verify(r.point);
+                    }
                     let point = if node.el.rect.contains(r.point) && node.el.rect.w > 240 { r.point } else { live };
                     let tag = if r.how == How::Semantic { format!(" (locked onto '{}')", cut(&node.el.name, 40)) } else { String::new() };
                     return Ok((point, format!("{note}{tag}")));
@@ -418,10 +427,10 @@ impl Desk {
     }
 
     fn focus_note(&self, under: isize, repair: bool) -> String {
+        ms(40);
         if under == 0 {
             return String::new();
         }
-        ms(40);
         let fg = win::foreground();
         if fg.handle == under || fg.handle == 0 {
             return String::new();
@@ -444,7 +453,12 @@ impl Desk {
         let settle = std::mem::take(&mut self.settle_from_press);
         let (p, mut note) = self.aim(c, a, true)?;
         hide_if_covering(p);
-        self.wait_modifiers()?;
+        let mut p = p;
+        if self.wait_modifiers()? {
+            // 等按键松开期间画面可能已经变了：重新定位并复核
+            (p, note) = self.aim(c, a, true)?;
+            hide_if_covering(p);
+        }
         let button = a["button"].as_str().unwrap_or("left").to_string();
         let count = a["count"].as_i64().unwrap_or(1);
         let under = win::root_window_at(p);
@@ -462,6 +476,8 @@ impl Desk {
         }
         if button == "left" {
             note += &self.focus_note(under, false);
+        } else {
+            ms(40);
         }
         self.presses.push(p);
         if self.presses.len() > 24 {
