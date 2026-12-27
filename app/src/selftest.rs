@@ -106,7 +106,7 @@ fn capture_report() -> String {
 /// 翻译官多快能知道“屏幕变了”：移动测试窗口，计时到 DXGI 交出新画面。
 fn detection_report(main: isize) -> String {
     let Some(before) = crate::capture::poll() else {
-        return "\nChange detection   : GDI fallback (the translator polls every 100 ms)".into();
+        return "\nChange detection   : GDI fallback (the stream polls every 100 ms)".into();
     };
     unsafe {
         let _ = SetWindowPos(win::hwnd(main), None, 60, 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
