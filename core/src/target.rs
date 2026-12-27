@@ -240,7 +240,7 @@ mod label_tests {
     use super::*;
 
     #[test]
-    fn translator_label_maps_to_exactly_one_control() {
+    fn next_target_label_maps_to_exactly_one_control() {
         let e = |id, name: &str, role: &str| Element { id, rect: Rect::new(0, id as i32 * 30, 80, 24), name: name.into(), role: role.into(), enabled: true, focused: false };
         let list = [e(1, "Save", "Button"), e(2, "Save as", "Button"), e(3, "Open", "Button"), e(4, "Open", "Button"), e(5, "Title", "Text")];
         assert_eq!(find_label("Save", &list), Some(1));
