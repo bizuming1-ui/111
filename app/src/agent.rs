@@ -283,8 +283,10 @@ impl Agent {
         *self.state.reply.lock().unwrap() = None;
         *self.state.pending.lock().unwrap() = Some(id.clone());
         data["id"] = json!(id);
+        crate::moss::send(crate::moss::Msg::Say(format!("需要你在窗口里确认：{}", data["text"].as_str().unwrap_or(""))));
         self.state.event(kind, data);
         self.state.live.lock().unwrap().paused = true;
+        crate::moss::send(crate::moss::Msg::Pause(true));
         let hud = self.c.string("hud", "mini");
         if hud != "keep" || tools::own_window().is_some_and(|w| w.minimized) {
             tools::set_window_state("mini");
@@ -294,6 +296,7 @@ impl Agent {
             if let Some((rid, approved, text)) = got && rid == id {
                 *self.state.pending.lock().unwrap() = None;
                 self.state.live.lock().unwrap().paused = false;
+                crate::moss::send(crate::moss::Msg::Pause(false));
                 self.state.event("replied", json!({ "id": id, "approved": approved, "text": text }));
                 if hud == "minimize" {
                     tools::set_window_state("minimize");
@@ -800,7 +803,11 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     if let Some(Err(e)) = &realtime {
         state.event("status", json!({ "text": format!("Translator (Omni) is OFF: {e}") }));
     }
-    if let Some(Ok(url)) = realtime {
+    // 语音发起的任务：MOSS 已在实时看屏幕，直接让它做验证（不再另开 Omni 会话）
+    let moss = crate::moss::get().filter(|m| c.flag("perception") && c.flag("vision") && c.string("translator", "auto") != "omni" && m.status().state == "live").map(|m| m.link());
+    if let Some(link) = moss.clone() {
+        agent.link = Some(link);
+    } else if let Some(Ok(url)) = realtime {
         let mut slot = state.omni.lock().unwrap();
         let fps = c.int("omniFps", 2).clamp(1, 8) as u64;
         let key = format!("{url}|{}|{fps}", c.api_key);
@@ -812,7 +819,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     // translate（默认）：翻译官看、执行官做，带验证门；full：另外允许把机械步骤委托给 Omni；observe：只旁路观察
     let mode = agent.c.string("omniMode", "translate");
     let full = agent.link.is_some() && mode != "observe";
-    let delegating = full && mode == "full";
+    let delegating = full && mode == "full" && moss.is_none();
     let mut schema = tools::schema(delegating, agent.c.flag("subagents"), agent.c.flag("batch"));
     if !allowed.is_empty() {
         schema.retain(|t| allowed.iter().any(|a| t["function"]["name"] == a.as_str()));
@@ -837,7 +844,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     }
     // 翻译官：DXGI 一呈现新画面就处理（约 30 Hz 检查，静止时几乎零开销）；GDI 时仍是 10 Hz
     let feeding = Arc::new(AtomicBool::new(true));
-    if let Some(link) = agent.link.clone() {
+    if let Some(link) = agent.link.clone().filter(|_| moss.is_none()) {
         let (feeding, state) = (feeding.clone(), state.clone());
         let mut gate = FrameGate::new(1000 / agent.c.int("omniFps", 2).clamp(1, 8) as u64);
         std::thread::spawn(move || {
@@ -1032,7 +1039,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         let actions: Vec<String> = inline.iter().map(|i| &i.0).chain(&reply.calls).filter(|c| !matches!(name_of(c), "observe" | "zoom" | "recall" | "list_windows" | "load_skill" | "delegate")).map(|c| cut(&format!("{} {}", name_of(c), c["function"]["arguments"].as_str().unwrap_or("")), 200)).collect();
         let actions = actions.join("; ");
         let ask_verify = |link: &Link| {
-            if let Some(f) = vision::grab().ok().and_then(|f| vision::translator_jpeg(&f)) {
+            if link.key != "moss" && let Some(f) = vision::grab().ok().and_then(|f| vision::translator_jpeg(&f)) {
                 link.push(f);
             }
             link.ask(omni::verify_prompt(task, &actions), omni::verify_tools())
