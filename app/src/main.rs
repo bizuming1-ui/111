@@ -10,23 +10,15 @@ fn main() {
 #[cfg(windows)]
 mod agent;
 #[cfg(windows)]
-mod audio;
-#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod config;
-#[cfg(any(windows, test))]
-mod encoder;
 #[cfg(windows)]
 mod input_watch;
 #[cfg(windows)]
 mod model;
 #[cfg(windows)]
-mod moss;
-#[cfg(windows)]
 mod net;
-#[cfg(windows)]
-mod omni;
 #[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
@@ -36,9 +28,9 @@ mod tools;
 #[cfg(windows)]
 mod uia;
 #[cfg(windows)]
-mod video;
-#[cfg(windows)]
 mod vision;
+#[cfg(windows)]
+mod vl;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -91,12 +83,7 @@ fn launch(args: &[String]) -> Result<(), String> {
     let mut change = serde_json::Map::new();
     if has("--unleashed") {
         // 全性能档；不改变确认策略
-        change = serde_json::json!({ "speed": "turbo", "effort": "low", "eager": true, "fastSettle": true, "smartWait": true, "unified": true, "hires": false, "race": 2, "hedgeMs": 2000, "omniMode": "translate", "omniFps": 4, "perception": true }).as_object().unwrap().clone();
-    }
-    if let Some(url) = value("--local-url") {
-        change.insert("baseUrl".into(), url.into());
-        change.insert("model".into(), "qwen4-35b-a3b".into());
-        change.insert("engine".into(), "local".into());
+        change = serde_json::json!({ "speed": "turbo", "eager": true, "fastSettle": true, "smartWait": true, "batch": true, "streamFps": 8, "frameWidth": 1280, "idleSec": 300 }).as_object().unwrap().clone();
     }
     if !change.is_empty() {
         config::save(&serde_json::Value::Object(change))?;
