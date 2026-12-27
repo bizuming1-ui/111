@@ -365,6 +365,9 @@
     form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
     form.elements.race.value = config.race || 1;
     form.elements.fastSettle.checked = config.fastSettle !== false;
+    for (const name of ['talkKey', 'voiceEffort', 'translator', 'mossIdleSec', 'mossDailyCredits']) form.elements[name].value = config[name] ?? '';
+    form.elements.mossVoiceReply.checked = config.mossVoiceReply !== false;
+    if (config.hasMossKey) $('#mossKeyState').textContent = '✓ Saved (leave blank to keep) · hold Space anywhere to talk';
     $('#routeState').textContent = (config.routeCount ? `✓ ${config.routeCount} backup route(s) saved, encrypted · ` : '') + 'Routes are ranked by measured latency and tok/s; failing routes cool down';
     form.elements.hedgeMs.value = config.hedgeMs ?? 800;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
@@ -790,11 +793,14 @@
         extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
         journal: f.journal.checked, explicitCache: f.explicitCache.checked,
         engine: f.engine.value, prewarm: f.prewarm.value, unified: f.unified.checked, interleave: f.interleave.checked, subagents: f.subagents.checked,
+        mossKey: f.mossKey.value, talkKey: f.talkKey.value, voiceEffort: f.voiceEffort.value, translator: f.translator.value,
+        mossIdleSec: Number(f.mossIdleSec.value), mossDailyCredits: Number(f.mossDailyCredits.value), mossVoiceReply: f.mossVoiceReply.checked,
         routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniFps: Number(f.omniFps.value), omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
       f.routes.value = '';
+      f.mossKey.value = '';
       closeSettings();
       await loadConfig();
       toast('Settings saved');
@@ -813,7 +819,26 @@
   // 工具栏的设置入口（悬浮窗模式下侧边栏隐藏）
   $('.title').ondblclick = openSettings;
 
+  // ── MOSS 语音与实时画面状态 ──
+  async function mossTick() {
+    let delay = 2000;
+    try {
+      const m = await api('/api/moss');
+      const bar = $('#moss');
+      bar.hidden = !m.configured;
+      if (m.configured) {
+        const state = m.talking ? '🎙 Listening' : m.state === 'live' ? (m.video ? '● Watching screen' : '● Connected') : m.state === 'connecting' ? 'Connecting…' : 'Idle · 0 credits';
+        const words = m.error || m.said || m.heard;
+        bar.textContent = `${state} · ${(m.todayCredits + m.sessionCredits).toFixed(2)}${m.limit ? '/' + m.limit : ''} credits today${words ? ' · ' + words : ''}`;
+        bar.title = [m.heard, m.said, m.error].filter(Boolean).join('\n');
+        delay = m.state === 'off' ? 700 : 200;
+      }
+    } catch { /* 下次再试 */ }
+    setTimeout(mossTick, delay);
+  }
+
   resize();
+  mossTick();
   loadConfig().then(() => { if (!config.hasKey && config.engine !== 'local') openSettings(); }).catch((e) => toast(e.message));
   loadHistory();
   loadLibrary().catch(() => {});
