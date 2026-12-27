@@ -78,7 +78,14 @@ pub fn change_ratio(a: &[u8], b: &[u8], threshold: u8) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return -1.0;
     }
-    let count = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > threshold)).count();
+    // 屏幕大部分区域逐帧完全相同：按 64 字节整块比较（编译器用 SIMD），只有不同的块才逐像素判断
+    let differs = |(p, q): (&[u8], &[u8])| (0..3).any(|i| p[i].abs_diff(q[i]) > threshold);
+    let mut count = 0;
+    for (x, y) in a.chunks(64).zip(b.chunks(64)) {
+        if x != y {
+            count += x.chunks_exact(4).zip(y.chunks_exact(4)).filter(|&(p, q)| differs((p, q))).count();
+        }
+    }
     count as f64 / (a.len() / 4) as f64
 }
 
@@ -114,6 +121,37 @@ mod resize_tests {
             resize_rows(&src, (sw, sh), (dw, dh), 0, &mut serial);
             assert!(serial == resize(&src, sw, sh, dw, dh), "{dw}x{dh}");
         }
+    }
+
+    #[test]
+    fn block_compare_matches_the_per_pixel_definition() {
+        let a: Vec<u8> = (0..4 * 1000usize).map(|i| (i * 7) as u8).collect();
+        for step in [1, 3, 17, 251, 5000] {
+            let mut b = a.clone();
+            b.iter_mut().step_by(step).for_each(|v| *v = v.wrapping_add(40));
+            let naive = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 24)).count();
+            assert_eq!(change_ratio(&a, &b, 24), naive as f64 / 1000.0, "step {step}");
+        }
+    }
+
+    /// cargo test --release -p nimbus-core bench_ -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_change_ratio() {
+        let a: Vec<u8> = (0..480 * 300 * 4usize).map(|i| i as u8).collect();
+        let mut b = a.clone();
+        b[..4000].fill(0);
+        let naive = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 24)).count();
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            std::hint::black_box(naive(std::hint::black_box(&a), std::hint::black_box(&b)));
+        }
+        let old = t.elapsed() / 2000;
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            std::hint::black_box(change_ratio(std::hint::black_box(&a), std::hint::black_box(&b), 24));
+        }
+        println!("change_ratio 480x300: per-pixel {old:?}, block {:?}", t.elapsed() / 2000);
     }
 
     /// cargo test --release -p nimbus-core bench_ -- --ignored --nocapture
