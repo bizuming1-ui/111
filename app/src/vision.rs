@@ -6,7 +6,7 @@ use nimbus_core::image::{change_ratio, mark_cursor, resize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub fn jpeg(f: &Frame, quality: u8) -> R<String> {
+pub fn jpeg_bytes(f: &Frame, quality: u8) -> R<Vec<u8>> {
     let (Ok(w), Ok(h)) = (u16::try_from(f.w), u16::try_from(f.h)) else {
         return Err(format!("Image {}x{} is too large to encode", f.w, f.h));
     };
@@ -15,7 +15,11 @@ pub fn jpeg(f: &Frame, quality: u8) -> R<String> {
     // 高画质时不做色度抽样：彩色小字与细图标更清楚
     enc.set_sampling_factor(if quality >= 85 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 });
     enc.encode(&f.bgra, w, h, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
-    Ok(B64.encode(out))
+    Ok(out)
+}
+
+pub fn jpeg(f: &Frame, quality: u8) -> R<String> {
+    Ok(B64.encode(jpeg_bytes(f, quality)?))
 }
 
 pub fn scaled(f: &Frame, width: i32) -> Frame {
@@ -48,12 +52,14 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
     Ok(f)
 }
 
-/// 翻译官用的帧：720p 档（官方推荐分辨率），一次编码即可满足 256 KB 上限，上传与推理都更快。
-pub fn translator_jpeg(f: &Frame) -> Option<String> {
-    let width = 1280.min(f.w);
-    let s = marked(scaled(f, width));
-    let data = jpeg(&s, 70).ok()?;
-    if data.len() <= 262_000 { Some(data) } else { realtime_jpeg(&s) }
+/// 推给 MOSS 的实时帧（带光标标记）。
+pub fn stream_jpeg(f: &Frame, width: i32) -> R<Vec<u8>> {
+    jpeg_bytes(&marked(scaled(f, width.min(f.w))), 72)
+}
+
+/// 界面日志里的缩略图。
+pub fn thumbnail(raw: &Frame) -> R<String> {
+    jpeg(&scaled(raw, 560), 60)
 }
 
 fn marked(mut f: Frame) -> Frame {
@@ -80,39 +86,6 @@ fn model_jpeg(f: &Frame) -> R<String> {
             current = std::borrow::Cow::Owned(scaled(&current, current.w * 85 / 100));
         }
     }
-}
-
-/// (模型图, 缩略图)
-pub fn screenshot(raw: &Frame, max_w: i32, max_h: i32) -> R<(String, String)> {
-    let f = marked(raw.clone());
-    let width = (max_w as i64).min(f.w as i64 * max_h as i64 / f.h as i64).min(f.w as i64) as i32;
-    let full = if width >= f.w { f } else { scaled(&f, width) };
-    // 缩略图与大图并行编码
-    std::thread::scope(|s| {
-        let thumb = s.spawn(|| jpeg(&scaled(&full, 560), 62));
-        let model = model_jpeg(&full)?;
-        Ok((model, thumb.join().unwrap_or_else(|_| Err("thumbnail encoding failed".into()))?))
-    })
-}
-
-/// 实时接口单帧：最高 1080p、Base64 ≤ 256KB；同一宽度先降画质。
-pub fn realtime_jpeg(f: &Frame) -> Option<String> {
-    let top = (f.w as i64).min(1920).min(f.w as i64 * 1080 / f.h as i64) as i32;
-    let widths = std::iter::once(top).chain([1600, 1366, 1280, 960].into_iter().filter(|w| *w < top));
-    for w in widths {
-        let s = scaled(f, w);
-        for q in [85, 72, 60, 50, 40] {
-            let data = jpeg(&s, q).ok()?;
-            if data.len() <= 262_000 {
-                return Some(data);
-            }
-        }
-    }
-    None
-}
-
-pub fn realtime_frame() -> Option<String> {
-    realtime_jpeg(&marked(grab().ok()?))
 }
 
 /// 放大图：原始分辨率截取，最多放大 4 倍，外侧刻度为全屏 0-1000 坐标。返回 (图, 区域)。
