@@ -7,6 +7,7 @@ use nimbus_core::sse::{Ev, Sse};
 use nimbus_core::target::{Element, legacy_resolve, resolve};
 use nimbus_core::stream;
 use nimbus_core::text;
+use nimbus_core::translator::{Out, Request, Translator};
 use serde_json::{Value, json};
 
 #[unsafe(no_mangle)]
@@ -99,8 +100,74 @@ fn handle(v: &Value) -> Value {
             }).collect();
             json!({ "lines": lines })
         }
+        // 与 exe 相同的翻译官状态机：虚拟时钟 + 虚拟实时接口
+        "translator" => translator_run(v),
         _ => json!({ "error": "unknown op" }),
     }
+}
+
+/// 输入：fps、duration、changes（画面变化时刻）、asks（提问时刻）、latency（首个结论耗时）。
+fn translator_run(v: &Value) -> Value {
+    let int = |k: &str, d: u64| v[k].as_u64().unwrap_or(d);
+    let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<_>>();
+    let fps = int("fps", 2).clamp(1, 8);
+    let duration = int("duration", 10_000).min(120_000);
+    let latency = int("latency", 700).min(30_000);
+    let (changes, asks) = (list("changes"), list("asks"));
+    let mut t = Translator::new(1000 / fps);
+    let mut server: Vec<(u64, Value)> = Vec::new();
+    let mut log = Vec::new();
+    let mut ids = 0u64;
+    let mut swap_at = None;
+    for now in (0..=duration).step_by(10) {
+        let within = |x: &u64| *x >= now && *x < now + 10;
+        let mut outs = Vec::new();
+        for _ in changes.iter().filter(|x| within(x)) {
+            outs.extend(t.frame(now, "frame".into()));
+        }
+        for _ in asks.iter().filter(|x| within(x)) {
+            ids += 1;
+            log.push(json!({ "t": now, "kind": "ask", "id": ids }));
+            outs.extend(t.request(now, ids, Request::Ask { instructions: "verify".into(), tools: vec![] }));
+        }
+        while let Some(i) = server.iter().position(|e| e.0 <= now) {
+            let (_, event) = server.remove(i);
+            outs.extend(t.server(now, &event));
+        }
+        outs.extend(t.tick(now));
+        if t.can_swap() && swap_at.is_some_and(|at| now >= at) {
+            swap_at = None;
+            log.push(json!({ "t": now, "kind": "swapped" }));
+            outs.extend(t.connected(now));
+        }
+        for out in outs {
+            match out {
+                Out::Send(m) => {
+                    let m: Value = serde_json::from_str(&m).unwrap_or_default();
+                    match m["type"].as_str().unwrap_or("") {
+                        "input_image_buffer.append" => log.push(json!({ "t": now, "kind": "frame" })),
+                        "response.create" => {
+                            server.push((now + latency, json!({ "type": "response.function_call_arguments.done", "call_id": "c", "name": "report_screen", "arguments": "{\"state\":\"ready\",\"outcome\":\"succeeded\"}" })));
+                            server.push((now + latency + 250, json!({ "type": "response.done" })));
+                        }
+                        "response.cancel" => {
+                            server.clear();
+                            server.push((now + 60, json!({ "type": "response.done" })));
+                            log.push(json!({ "t": now, "kind": "cancel" }));
+                        }
+                        _ => {}
+                    }
+                }
+                Out::Reply(id, a) => log.push(json!({ "t": now, "kind": if a.error.is_empty() { "verdict" } else { "dropped" }, "id": id, "latency": a.latency, "error": a.error })),
+                Out::Reconnect => log.push(json!({ "t": now, "kind": "reconnect" })),
+                Out::Standby => {
+                    swap_at = Some(now + 400);
+                    log.push(json!({ "t": now, "kind": "standby" }));
+                }
+            }
+        }
+    }
+    json!({ "log": log, "frames": t.frames_sent })
 }
 
 fn race_run(v: &Value) -> Value {
