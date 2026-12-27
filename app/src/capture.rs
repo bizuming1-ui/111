@@ -229,6 +229,10 @@ fn agrees_with_gdi(dup: &mut Duplicator, screen: Rect) -> R<()> {
             return Ok(());
         }
         pair = Some((ratio, reference));
+        // 静止桌面不会再呈现新帧，只重比同一张缓存没有意义：请各窗口重绘，拿一张新的桌面图像
+        unsafe {
+            let _ = RedrawWindow(None, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
         std::thread::sleep(Duration::from_millis(80));
     }
     let Some((ratio, reference)) = pair else { return Ok(()) };
