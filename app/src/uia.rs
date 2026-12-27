@@ -172,20 +172,20 @@ impl Ui {
     }
 
     /// 点击前读取元素实时位置；优先系统给出的可点击点，并确认落点没有被别的东西盖住。
-    /// 返回 (落点, 提示)。
-    pub fn live_point(&self, node: &Node) -> R<(Point, String)> {
+    /// 返回 (落点, 提示, 是否已确认为实时位置)。读不到实时信息时第三项为 false，调用方必须先做画面复核。
+    pub fn live_point(&self, node: &Node) -> R<(Point, String, bool)> {
         let cached = node.el.rect.center();
-        let Some(source) = &node.source else { return Ok((cached, String::new())) };
+        let Some(source) = &node.source else { return Ok((cached, String::new(), false)) };
         unsafe {
-            let (Ok(r), Ok(name)) = (source.CurrentBoundingRectangle(), source.CurrentName()) else { return Ok((cached, String::new())) };
+            let (Ok(r), Ok(name)) = (source.CurrentBoundingRectangle(), source.CurrentName()) else { return Ok((cached, String::new(), false)) };
             let rect = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
             if rect.w < 2 || rect.h < 2 || clean(name.to_string()) != node.el.name {
-                return Ok((cached, String::new()));
+                return Ok((cached, String::new(), false));
             }
             if !win::screen().contains(rect.center()) {
                 return Err(format!("Element '{}' moved off screen; retry from the new observation", node.el.name));
             }
-            let Some(auto) = &self.auto else { return Ok((rect.center(), String::new())) };
+            let Some(auto) = &self.auto else { return Ok((rect.center(), String::new(), true)) };
             let mut candidates = Vec::new();
             let mut p = POINT::default();
             if source.GetClickablePoint(&mut p).map(|b| b.as_bool()).unwrap_or(false) && rect.contains(Point { x: p.x, y: p.y }) {
@@ -194,18 +194,18 @@ impl Ui {
             candidates.extend(probe_points(rect));
             let walker = auto.RawViewWalker().ok();
             for c in &candidates {
-                let Ok(hit) = auto.ElementFromPoint(POINT { x: c.x, y: c.y }) else { return Ok((candidates[0], String::new())) };
+                let Ok(hit) = auto.ElementFromPoint(POINT { x: c.x, y: c.y }) else { return Ok((candidates[0], String::new(), true)) };
                 // 命中元素或其祖先就是目标 → 没被遮挡
                 let mut current = Some(hit);
                 for _ in 0..8 {
                     let Some(e) = current else { break };
                     if auto.CompareElements(&e, source).map(|b| b.as_bool()).unwrap_or(false) {
-                        return Ok((*c, String::new()));
+                        return Ok((*c, String::new(), true));
                     }
                     current = walker.as_ref().and_then(|w| w.GetParentElement(&e).ok());
                 }
             }
-            Ok((candidates[0], " (note: the element may be covered by something else; verify the result)".into()))
+            Ok((candidates[0], " (note: the element may be covered by something else; verify the result)".into(), true))
         }
     }
 
