@@ -3,75 +3,35 @@ use crate::win::{self, R};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_ENDPOINT: &str = "https://{workspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
-pub const DEFAULT_MODEL: &str = "qwen3.8-flash";
-
 pub fn home() -> PathBuf {
     let base = std::env::var_os("NIMBUS_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into())).join("Nimbus"));
     let _ = std::fs::create_dir_all(&base);
     base
 }
 
-pub fn is_realtime(model: &str) -> bool {
-    model.to_lowercase().contains("realtime")
-}
-
-#[derive(Clone, Default)]
-pub struct RouteCfg {
-    pub base_url: String,
-    pub key: String,
-    pub model: String,
-}
-
 #[derive(Clone, Default)]
 pub struct Config {
     pub values: Map<String, Value>,
+    /// MOSS API Key（唯一模型的唯一凭据）
     pub api_key: String,
     pub extra_keys: Vec<String>,
-    pub routes: Vec<RouteCfg>,
     pub key_source: String,
-    pub moss_key: String,
 }
 
 fn defaults() -> Map<String, Value> {
     json!({
-        "baseUrl": DEFAULT_ENDPOINT, "model": DEFAULT_MODEL, "workspaceId": "", "provider": "bailian",
-        "effort": "max", "approval": "smart", "speed": "fast", "hud": "mini", "vision": true, "maxSteps": 60,
-        "agent": "general", "eager": true, "disabledSkills": [],
-        "race": 2, "hedgeMs": 800, "rescueMs": 15000, "fastSettle": true, "instant": true, "journal": true, "explicitCache": true,
-        "perception": true, "realtimeModel": "qwen3.8-omni-flash-realtime", "hires": true,
-        "omniMode": "translate", "omniGate": "auto", "omniFps": 2, "smartWait": true,
-        "engine": "auto", "prewarm": "auto", "unified": true, "interleave": false,
-        "subagents": true, "duplicateHedge": "adaptive", "precision": "auto",
-        "videoStream": "auto", "videoFrames": 8, "capture": "auto", "batch": true, "userPause": true,
-        "translator": "auto", "talkKey": "space", "mossIdleSec": 8, "mossDailyCredits": 300, "mossVoiceReply": true, "mossLongSide": 1280, "voiceEffort": "low", "mossUrl": ""
+        "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
+        "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
+        "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
+        "streamFps": 4, "frameWidth": 1280, "idleSec": 60, "turnTimeoutSec": 45, "maxNewTokens": 768, "mossUrl": ""
     })
     .as_object()
     .unwrap()
     .clone()
 }
 
-pub fn parse_route(line: &str) -> R<RouteCfg> {
-    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-    if p.len() < 2 || p.len() > 3 || p[1].is_empty() {
-        return Err("Each route is: endpoint | API key | model (optional)".into());
-    }
-    if !safe_url(p[0]) {
-        return Err("Route endpoint must start with https://".into());
-    }
-    let model = p.get(2).copied().unwrap_or("");
-    if !model.is_empty() && !valid(model, "._:/-", 80) {
-        return Err("Route model name is invalid".into());
-    }
-    Ok(RouteCfg { base_url: p[0].into(), key: p[1].into(), model: model.into() })
-}
-
 fn safe_url(u: &str) -> bool {
-    u.starts_with("https://") || ["http://localhost:", "http://localhost/", "http://127.0.0.1:", "http://127.0.0.1/"].iter().any(|p| u.starts_with(p))
-}
-
-fn valid(s: &str, extra: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    ["wss://", "ws://localhost:", "ws://127.0.0.1:"].iter().any(|p| u.starts_with(p))
 }
 
 fn read_saved() -> (Map<String, Value>, bool) {
@@ -83,69 +43,23 @@ fn read_saved() -> (Map<String, Value>, bool) {
     }
 }
 
-/// 旧版 Qwen 配置：沿用 Key 与地域；自定义代理地址丢弃旧 Key。
-fn convert_legacy_qwen(saved: &mut Map<String, Value>) {
-    let old = saved.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
-    if !old.is_empty() {
-        let host = old.strip_prefix("wss://").and_then(|r| r.trim_end_matches('/').strip_suffix("/api-ws/v1/realtime"));
-        match host {
-            Some(h) if h.ends_with(".maas.aliyuncs.com") => {
-                saved.insert("baseUrl".into(), json!(format!("https://{h}/compatible-mode/v1")));
-            }
-            _ => {
-                for k in ["baseUrl", "secret", "extraSecrets", "routeSecrets"] {
-                    saved.remove(k);
-                }
-            }
-        }
-    }
-    saved.remove("model");
-    saved.insert("provider".into(), json!("bailian"));
-}
-
 impl Config {
     pub fn load() -> Self {
         let mut c = Config { values: defaults(), key_source: "none".into(), ..Default::default() };
-        let (mut saved, _) = read_saved();
-        if !saved.is_empty() {
-            if saved.get("provider").and_then(Value::as_str) == Some("qwen") {
-                convert_legacy_qwen(&mut saved);
-            }
-            if saved.get("profile").and_then(Value::as_i64) != Some(2) && saved.get("effort").and_then(Value::as_str) == Some("low") {
-                saved.remove("effort");
-            }
-            c.moss_key = saved.get("mossSecret").and_then(Value::as_str).and_then(|s| win::unprotect_secret(s).ok()).unwrap_or_default();
-            let legacy = saved.get("provider").and_then(Value::as_str) != Some("bailian");
-            for (k, v) in c.values.iter_mut() {
-                if legacy && matches!(k.as_str(), "baseUrl" | "model" | "provider") {
-                    continue;
-                }
-                if let Some(s) = saved.get(k).filter(|s| !s.is_null()) {
-                    *v = s.clone();
-                }
-            }
-            if !legacy {
-                let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
-                c.extra_keys = saved.get("extraSecrets").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
-                c.routes = saved.get("routeSecrets").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).filter_map(|l| parse_route(&l).ok()).collect()).unwrap_or_default();
-                if let Some(k) = saved.get("secret").and_then(secret) {
-                    c.api_key = k;
-                    c.key_source = "saved".into();
-                }
+        let (saved, _) = read_saved();
+        for (k, v) in c.values.iter_mut() {
+            if let Some(s) = saved.get(k).filter(|s| !s.is_null()) {
+                *v = s.clone();
             }
         }
-        if c.model().to_lowercase().starts_with("deepseek") {
-            c.set("model", json!(DEFAULT_MODEL));
+        // 只读 MOSS 字段：旧版保存的其他厂商 Key 绝不发给 MOSS
+        let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
+        if let Some(k) = saved.get("mossSecret").and_then(secret).filter(|k| !k.is_empty()) {
+            (c.api_key, c.key_source) = (k, "saved".into());
         }
-        if c.api_key.is_empty() && let Ok(k) = std::env::var("DASHSCOPE_API_KEY") && !k.is_empty() {
-            c.api_key = k;
-            c.key_source = "env".into();
-        }
-        if c.moss_key.is_empty() && let Ok(k) = std::env::var("MOSS_API_KEY") {
-            c.moss_key = k;
-        }
-        if c.workspace().is_empty() && let Ok(w) = std::env::var("DASHSCOPE_WORKSPACE_ID") {
-            c.set("workspaceId", json!(w));
+        c.extra_keys = saved.get("mossExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
+        if c.api_key.is_empty() && let Ok(k) = std::env::var("MOSS_API_KEY") && !k.is_empty() {
+            (c.api_key, c.key_source) = (k, "env".into());
         }
         c
     }
@@ -162,18 +76,6 @@ impl Config {
     pub fn int(&self, k: &str, d: i64) -> i64 {
         self.values.get(k).and_then(Value::as_i64).unwrap_or(d)
     }
-    pub fn model(&self) -> String {
-        self.string("model", DEFAULT_MODEL)
-    }
-    pub fn base_url(&self) -> String {
-        self.string("baseUrl", DEFAULT_ENDPOINT)
-    }
-    pub fn workspace(&self) -> String {
-        self.string("workspaceId", "")
-    }
-    pub fn effort(&self) -> String {
-        self.string("effort", "max")
-    }
     pub fn speed(&self) -> String {
         self.string("speed", "fast")
     }
@@ -186,49 +88,12 @@ impl Config {
         }
         out
     }
-    pub fn is_qwen4(&self, model: &str) -> bool {
-        let m = model.to_lowercase();
-        ["qwen4", "qwen-4", "qwen_4", "qwen:4"].iter().any(|p| m.contains(p))
-    }
-    pub fn engine_of(&self, url: &str, model: &str) -> String {
-        if url.starts_with("https://") && url[8..].split('/').next().is_some_and(|h| h.ends_with(".aliyuncs.com")) {
-            return "bailian".into();
-        }
-        let choice = self.string("engine", "auto");
-        if choice == "local" || choice == "bailian" {
-            return choice;
-        }
-        if url.starts_with("http://") && safe_url(url) && self.is_qwen4(model) { "local".into() } else { "bailian".into() }
-    }
-    pub fn model_base(&self) -> R<String> {
-        let mut url = self.base_url().trim().trim_end_matches('/').to_string();
-        if url.contains("{workspaceId}") {
-            if self.workspace().is_empty() {
-                return Err("Enter your Workspace ID in Settings (Model Studio console, same region as the API Key)".into());
-            }
-            url = url.replace("{workspaceId}", &self.workspace());
-        }
-        Ok(url.trim_end_matches("/chat/completions").to_string())
-    }
-    pub fn explicit_cache(&self) -> bool {
-        if is_realtime(&self.model()) {
-            return false;
-        }
-        match self.values.get("explicitCache") {
-            Some(Value::Bool(false)) => false,
-            Some(Value::String(s)) if s == "force" => true,
-            _ => self.engine_of(&self.base_url(), "") == "bailian" && self.base_url().contains(".aliyuncs.com/"),
-        }
-    }
-
     pub fn public(&self) -> Value {
         let mut v = self.values.clone();
         v.insert("hasKey".into(), json!(!self.api_key.is_empty()));
         v.insert("keyCount".into(), json!(self.api_keys().len()));
-        v.insert("routeCount".into(), json!(self.routes.len()));
         v.insert("keySource".into(), json!(self.key_source));
-        v.insert("hasMossKey".into(), json!(!self.moss_key.is_empty()));
-        v.insert("profile".into(), json!(2));
+        v.insert("model".into(), json!(nimbus_core::vl::MODEL));
         Value::Object(v)
     }
 }
@@ -239,74 +104,26 @@ pub fn save(incoming: &Value) -> R<()> {
     if broken {
         let _ = std::fs::copy(&path, path.with_extension("json.bak"));
     }
-    match saved.get("provider").and_then(Value::as_str) {
-        Some("qwen") => convert_legacy_qwen(&mut saved),
-        Some("bailian") => {}
-        _ => {
-            for k in ["secret", "extraSecrets", "routeSecrets", "baseUrl", "model"] {
-                saved.remove(k);
-            }
-            saved.insert("provider".into(), json!("bailian"));
-        }
-    }
-    if saved.get("model").and_then(Value::as_str).is_some_and(|m| m.starts_with("deepseek")) {
-        saved.remove("model");
-    }
-    if saved.get("profile").and_then(Value::as_i64) != Some(2) {
-        if saved.get("effort").and_then(Value::as_str) == Some("low") {
-            saved.remove("effort");
-        }
-        saved.insert("profile".into(), json!(2));
-    }
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
-        ("omniMode", &["translate", "full", "observe"]), ("omniGate", &["auto", "always"]), ("engine", &["auto", "bailian", "local"]),
-        ("prewarm", &["auto", "on", "off"]), ("duplicateHedge", &["adaptive", "immediate"]), ("effort", &["none", "low", "high", "max"]),
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]),
-        ("videoStream", &["auto", "off"]), ("capture", &["auto", "gdi"]),
-        ("translator", &["auto", "omni"]), ("talkKey", &["space", "ctrl+space", "off"]), ("voiceEffort", &["keep", "none", "low", "high", "max"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["smartWait", "unified", "interleave", "subagents", "eager", "instant", "journal", "explicitCache", "perception", "hires", "vision", "fastSettle", "batch", "userPause", "mossVoiceReply"] {
+    for k in ["smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
     }
-    if incoming.get("workspaceId").is_some_and(|v| !v.is_null()) {
-        let w = text("workspaceId");
-        if !w.is_empty() && !valid(w, "_-", 80) {
-            return Err("Workspace ID may only contain letters, digits, underscore and hyphen".into());
-        }
-        saved.insert("workspaceId".into(), json!(w));
-    }
-    if valid(text("realtimeModel"), "._-", 80) {
-        saved.insert("realtimeModel".into(), json!(text("realtimeModel")));
-    }
     let number = |k: &str| incoming.get(k).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-    if let Some(r) = number("race").filter(|r| (1..=4).contains(r)) {
-        saved.insert("race".into(), json!(r));
-    }
-    if let Some(h) = number("hedgeMs").filter(|h| [0, 300, 800, 2000].contains(h)) {
-        saved.insert("hedgeMs".into(), json!(h));
-    }
-    if let Some(n) = number("videoFrames").filter(|n| (4..=24).contains(n)) {
-        saved.insert("videoFrames".into(), json!(n));
-    }
-    if let Some(n) = number("omniFps").filter(|n| (1..=8).contains(n)) {
-        saved.insert("omniFps".into(), json!(n));
-    }
-    for (k, range) in [("mossIdleSec", 5..=120), ("mossDailyCredits", 0..=100_000), ("mossLongSide", 640..=1920)] {
+    for (k, range) in [("streamFps", 1..=10), ("frameWidth", 640..=2560), ("idleSec", 0..=3600), ("turnTimeoutSec", 10..=180), ("maxNewTokens", 64..=4096)] {
         if let Some(n) = number(k).filter(|n| range.contains(n)) {
             saved.insert(k.into(), json!(n));
         }
-    }
-    if !text("mossKey").is_empty() {
-        saved.insert("mossSecret".into(), json!(win::protect_secret(text("mossKey"))?));
     }
     let agent = text("agent");
     if !agent.is_empty() && agent.len() <= 64 && agent.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
@@ -315,32 +132,22 @@ pub fn save(incoming: &Value) -> R<()> {
     if let Some(list) = incoming.get("disabledSkills").and_then(Value::as_array) {
         saved.insert("disabledSkills".into(), json!(list));
     }
-    if !text("model").is_empty() {
-        saved.insert("model".into(), json!(text("model")));
-    }
-    let url = text("baseUrl");
-    if !url.is_empty() {
-        if !safe_url(url) {
-            return Err("Endpoint must start with https://".into());
+    if incoming.get("mossUrl").is_some_and(|v| v.is_string()) {
+        let url = text("mossUrl");
+        if !url.is_empty() && !safe_url(url) {
+            return Err("Endpoint must start with wss://".into());
         }
-        let current = saved.get("baseUrl").and_then(Value::as_str).unwrap_or(DEFAULT_ENDPOINT).to_string();
-        if url != current {
-            if text("apiKey").is_empty() {
-                saved.remove("secret");
-            }
-            saved.remove("extraSecrets");
-        }
-        saved.insert("baseUrl".into(), json!(url));
+        saved.insert("mossUrl".into(), json!(url));
     }
     if let Some(n) = number("maxSteps").filter(|&n| n != 0) {
         saved.insert("maxSteps".into(), json!(n.clamp(5, 200)));
     }
     if !text("apiKey").is_empty() {
-        saved.insert("secret".into(), json!(win::protect_secret(text("apiKey"))?));
+        saved.insert("mossSecret".into(), json!(win::protect_secret(text("apiKey"))?));
     }
     let extra = text("extraKeys");
     if extra == "-" {
-        saved.remove("extraSecrets");
+        saved.remove("mossExtra");
     } else if !extra.is_empty() {
         let mut keys: Vec<&str> = Vec::new();
         for k in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|k| !k.is_empty()) {
@@ -349,18 +156,7 @@ pub fn save(incoming: &Value) -> R<()> {
             }
         }
         let protected: R<Vec<String>> = keys.iter().map(|k| win::protect_secret(k)).collect();
-        saved.insert("extraSecrets".into(), json!(protected?));
-    }
-    let routes = text("routes");
-    if routes == "-" {
-        saved.remove("routeSecrets");
-    } else if !routes.is_empty() {
-        let mut out = Vec::new();
-        for line in routes.lines().map(str::trim).filter(|l| !l.is_empty()).take(6) {
-            parse_route(line)?;
-            out.push(win::protect_secret(line)?);
-        }
-        saved.insert("routeSecrets".into(), json!(out));
+        saved.insert("mossExtra".into(), json!(protected?));
     }
     std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())
 }
