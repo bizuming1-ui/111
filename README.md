@@ -1,4 +1,4 @@
-# Nimbus 2.4 · Computer Use（Rust）
+# Nimbus 2.5 · Computer Use（Rust）
 
 说出任务，它看屏幕（实时视频片段 + 原图）、读界面结构、操作鼠标键盘完成工作。由百炼 `qwen3.8-flash` + `qwen3.8-omni-flash-realtime` 驱动。单个 exe。
 
@@ -17,6 +17,20 @@ Workbench（实时画面 / 屏幕标注 / 终端）：
 ```powershell
 & "$env:LOCALAPPDATA\Nimbus\rust\nimbus.exe" workbench            # 加 --terminal 启用终端
 ```
+
+## 2.5 的变化
+
+| 项目 | 做法 |
+|---|---|
+| DXGI 首帧 | 只接受真正呈现过的桌面图像（空白纹理丢弃，静止桌面请求重绘）；与 GDI 对照最多 3 次，阈值仍为 25%；失败时两张图存到 `%LOCALAPPDATA%\Nimbus\dxgi-diag` |
+| DXGI 恢复 | 锁屏 / UAC 等造成的建立失败改为退避重试（2–60 秒），不再永久退回 GDI |
+| 看变化 | DXGI 呈现即处理（约 30 Hz），画面不变时零开销；勾选框级别的小变化也会送给翻译官（阈值 0.2% → 0.006%） |
+| 长思考 | 缓冲上限 6 → 10 帧，越满越稀，2 fps 时可连续覆盖约 11 秒（原约 3 秒） |
+| 内存 | 帧像素共享，复核 / 录像 / 送帧不再各复制一份整屏 |
+| 交接 | 翻译官建议的控件文字能唯一对上时，直接给执行官控件编号 |
+| 可见性 | 翻译官开不起来（如未填 Workspace ID）时在界面上说明原因 |
+
+`--unleashed` 的 `omniFps` 由 2 改为 4（官方推荐 1；想省 Token 可在设置里调低）。
 
 ## 2.4 的变化
 
