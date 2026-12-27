@@ -8,6 +8,7 @@ use crate::vision;
 use crate::win::{self, Frame, R};
 use nimbus_core::image::change_ratio;
 use nimbus_core::policy::Guard;
+use nimbus_core::translator::FrameGate;
 use nimbus_core::stream;
 use nimbus_core::text::{self, cut, protect};
 use serde_json::{Value, json};
@@ -794,7 +795,12 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     model::warm(&agent.c);
     let c = &agent.c;
     let eligible = !config::is_realtime(&c.model()) && !(c.flag("unified") && c.is_qwen4(&c.model())) && c.flag("perception") && c.flag("vision") && !c.api_key.is_empty() && c.engine_of(&c.base_url(), &c.model()) != "local";
-    if eligible && let Ok(url) = c.model_base().and_then(|b| omni::realtime_url(&b, &c.string("realtimeModel", "qwen3.8-omni-flash-realtime"), &c.workspace())) {
+    let realtime = eligible.then(|| c.model_base().and_then(|b| omni::realtime_url(&b, &c.string("realtimeModel", "qwen3.8-omni-flash-realtime"), &c.workspace())));
+    // 翻译官开不起来（最常见：没填 Workspace ID）时明说，不再悄悄只剩执行官
+    if let Some(Err(e)) = &realtime {
+        state.event("status", json!({ "text": format!("Translator (Omni) is OFF: {e}") }));
+    }
+    if let Some(Ok(url)) = realtime {
         let mut slot = state.omni.lock().unwrap();
         let fps = c.int("omniFps", 2).clamp(1, 8) as u64;
         let key = format!("{url}|{}|{fps}", c.api_key);
@@ -829,27 +835,34 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         l.paused = false;
         l.keyframes.clear();
     }
-    // 翻译官：本地以 10 Hz 盯画面变化，变化时按设定帧率把最新画面送进实时会话
+    // 翻译官：DXGI 一呈现新画面就处理（约 30 Hz 检查，静止时几乎零开销）；GDI 时仍是 10 Hz
     let feeding = Arc::new(AtomicBool::new(true));
     if let Some(link) = agent.link.clone() {
         let (feeding, state) = (feeding.clone(), state.clone());
-        let gap = Duration::from_millis(1000 / agent.c.int("omniFps", 2).clamp(1, 8) as u64);
+        let mut gate = FrameGate::new(1000 / agent.c.int("omniFps", 2).clamp(1, 8) as u64);
         std::thread::spawn(move || {
-            let mut sent: Option<Frame> = None;
-            let mut last = Instant::now();
+            let clock = Instant::now();
+            let (mut seen, mut dirty, mut polled) = (None, true, Instant::now());
             while feeding.load(Ordering::Relaxed) && !state.stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
-                if state.live.lock().unwrap().paused || (sent.is_some() && last.elapsed() < gap) {
+                std::thread::sleep(Duration::from_millis(33));
+                let now = clock.elapsed().as_millis() as u64;
+                let generation = crate::capture::poll();
+                match generation {
+                    Some(g) if seen != Some(g) => (seen, dirty) = (Some(g), true),
+                    None if polled.elapsed() >= Duration::from_millis(100) => (dirty, polled) = (true, Instant::now()),
+                    _ => {}
+                }
+                dirty |= gate.heartbeat_due(now);
+                if !dirty || !gate.ready(now) || state.live.lock().unwrap().paused {
                     continue;
                 }
-                let Ok(raw) = vision::recent(Duration::from_millis(90)) else { continue };
-                let small = vision::scaled(&raw, 480);
-                let changed = sent.as_ref().is_none_or(|p| change_ratio(&p.bgra, &small.bgra, 24) > 0.002);
-                if (changed || last.elapsed() > Duration::from_secs(5)) && let Some(f) = vision::translator_jpeg(&raw) {
+                dirty = false;
+                let raw = if generation.is_some() { vision::grab().map(Arc::new) } else { vision::recent(Duration::from_millis(90)) };
+                let Ok(raw) = raw else { continue };
+                if gate.offer(now, &vision::scaled(&raw, 480).bgra)
+                    && let Some(f) = vision::translator_jpeg(&raw)
+                {
                     link.push(f);
-                    last = Instant::now();
-                    // 与上一次“送出”的画面比较，缓慢累积的变化也不会漏掉
-                    sent = Some(small);
                 }
             }
         });
@@ -1084,7 +1097,14 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
                     Some(v) => {
                         omni_misses = 0;
                         omni_typical = omni_typical * 0.6 + v.latency as f64 * 0.4;
-                        let hint = if v.next.is_empty() { String::new() } else { format!("; likely next target: '{}'", v.next) };
+                        // 翻译官只说得出控件文字：在本次控件树里唯一对上时，把编号一并交给执行官，省掉猜坐标
+                        let hint = match v.next.as_str() {
+                            "" => String::new(),
+                            label => match nimbus_core::target::find_label(label, &agent.desk.tree.elements()) {
+                                Some(id) => format!("; likely next target: '{label}' = element [{id}]"),
+                                None => format!("; likely next target: '{label}'"),
+                            },
+                        };
                         observation.text += &format!("\n[Omni live verification] screen={}; last action={}; {}{hint} (advisory; trust the screenshot)", v.state, v.outcome, v.note);
                         state.event("omni", json!({ "role": "verify", "state": v.state, "outcome": v.outcome, "note": v.note, "next": v.next, "latency": v.latency }));
                         boost |= v.outcome == "failed";
