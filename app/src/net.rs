@@ -2,8 +2,6 @@
 use crate::win::{R, wide};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::PCWSTR;
 
@@ -164,16 +162,16 @@ pub fn request(method: &str, url: &str, headers: &str, body: &[u8], timeout_ms: 
     Ok(Response { status, handle: slot, _connect: connect, _session: pool })
 }
 
-/// WebSocket：后台线程收消息，主线程带超时读取。
+/// WebSocket：后台线程收消息，到达即交给 `sink`（不轮询、没有额外等待）。
 pub struct Socket {
     ws: Arc<Handle>,
     _connect: Handle,
     _session: Arc<Handle>,
-    inbox: Receiver<R<(bool, Vec<u8>)>>,
 }
 
 impl Socket {
-    pub fn connect(url: &str, key: &str) -> R<Self> {
+    /// `sink` 返回 false 时停止接收。连接结束时最后交出一个 `Err`。
+    pub fn connect(url: &str, key: &str, sink: impl Fn(R<String>) -> bool + Send + 'static) -> R<Self> {
         let url = parse_url(url)?;
         let slot = Handle::default();
         let headers = format!("Authorization: Bearer {key}\r\n");
@@ -196,7 +194,6 @@ impl Socket {
         }
         slot.close();
         let ws = Arc::new(Handle::new(ws));
-        let (tx, inbox) = channel();
         let reader = ws.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
@@ -209,18 +206,18 @@ impl Socket {
                 let (mut n, mut kind) = (0u32, WINHTTP_WEB_SOCKET_BUFFER_TYPE(0));
                 let code = unsafe { WinHttpWebSocketReceive(h, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n, &mut kind) };
                 if code != 0 || kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
-                    let _ = tx.send(Err(format!("WebSocket closed (code {code})")));
+                    sink(Err(format!("WebSocket closed (code {code})")));
                     break;
                 }
                 message.extend_from_slice(&buf[..n as usize]);
                 if kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE || kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE {
-                    if tx.send(Ok((kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, std::mem::take(&mut message)))).is_err() {
+                    if !sink(Ok(String::from_utf8_lossy(&std::mem::take(&mut message)).into_owned())) {
                         break;
                     }
                 }
             }
         });
-        Ok(Self { ws, _connect: connect, _session: pool, inbox })
+        Ok(Self { ws, _connect: connect, _session: pool })
     }
 
     pub fn send(&self, text: &str) -> R<()> {
@@ -239,19 +236,6 @@ impl Socket {
         }
         let code = unsafe { WinHttpWebSocketSend(h, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, Some(data)) };
         if code == 0 { Ok(()) } else { Err(format!("WebSocket send failed (code {code})")) }
-    }
-
-    /// Ok(None) 表示这段时间内没有消息。返回 (是否二进制, 内容)。
-    pub fn recv_raw(&self, wait: Duration) -> R<Option<(bool, Vec<u8>)>> {
-        match self.inbox.recv_timeout(wait) {
-            Ok(m) => m.map(Some),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(_) => Err("WebSocket closed".into()),
-        }
-    }
-
-    pub fn recv(&self, wait: Duration) -> R<Option<String>> {
-        Ok(self.recv_raw(wait)?.map(|(_, data)| String::from_utf8_lossy(&data).into_owned()))
     }
 }
 
