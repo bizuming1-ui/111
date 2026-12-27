@@ -153,7 +153,7 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
     let mut settings = Map::new();
     // 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    for k in ["speed", "approval", "streamFps", "frameWidth", "idleSec", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause"] {
+    for k in ["speed", "approval", "streamFps", "steadyStream", "frameWidth", "idleSec", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause"] {
         settings.insert(k.into(), c.values.get(k).cloned().unwrap_or(Value::Null));
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
@@ -251,7 +251,7 @@ impl Server {
             ("GET", "/api/vl") => {
                 let s = crate::vl::status();
                 let c = Config::load();
-                Ok((200, json!({ "model": nimbus_core::vl::MODEL, "configured": !c.api_key.is_empty(), "state": s.state, "frames": s.frames, "sessionSecs": s.session_secs, "contextTokens": s.context_tokens, "ttftMs": s.ttft_ms, "error": s.error, "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
+                Ok((200, json!({ "model": nimbus_core::vl::MODEL, "configured": !c.api_key.is_empty(), "state": s.state, "frames": s.frames, "sessionSecs": s.session_secs, "contextTokens": s.context_tokens, "ttftMs": s.ttft_ms, "fps": (s.fps * 10.0).round() / 10.0, "rttMs": s.rtt_ms, "encodeMs": s.encode_ms, "error": s.error, "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
             }
             // 用户开始打字时预热会话
             ("POST", "/api/warm") => {
