@@ -1,4 +1,5 @@
 // 发布版不弹控制台窗口；--console 子命令会附着到父终端输出。
+#![recursion_limit = "256"]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -9,13 +10,19 @@ fn main() {
 #[cfg(windows)]
 mod agent;
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod config;
+#[cfg(any(windows, test))]
+mod encoder;
 #[cfg(windows)]
 mod input_watch;
 #[cfg(windows)]
 mod model;
+#[cfg(windows)]
+mod moss;
 #[cfg(windows)]
 mod net;
 #[cfg(windows)]
