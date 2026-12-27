@@ -164,9 +164,17 @@ fn restore_records(state: &State) {
     }
 }
 
-fn system_prompt(c: &Config, omni: bool, video: bool, extras: &str) -> String {
+fn system_prompt(c: &Config, omni: bool, delegate: bool, video: bool, extras: &str) -> String {
     let s = win::screen();
-    let team = if omni { "\n[Omni co-pilot]\n- A second model (Qwen3.8-Omni-Flash-Realtime) watches the screen as live video. After your actions it reports [Omni live verification] with screen state and whether the last action worked. Use it to decide faster; if it conflicts with the screenshot, trust the screenshot.\n- omni_execute delegates a short, mechanical, low-risk sequence (dismiss a popup, type into a visible field and press enter, click through a simple dialog, wait for loading) to Omni, which is faster than you. Give a precise goal and visible success criteria; then verify the result yourself. Never delegate anything sensitive or ambiguous.\n" } else { "" };
+    let team = if !omni {
+        String::new()
+    } else {
+        let mut team = "\n[Team]\n- You are the executor: you decide and perform every operation.\n- A translator model (Qwen3.8-Omni-Flash-Realtime) watches the screen as live video. After your actions it reports [Omni live verification]: screen state, whether the last action worked, and sometimes a likely next target. Use it to decide faster; if it conflicts with the screenshot, trust the screenshot. A suggested target is only a hint: confirm it is visible before clicking.\n".to_string();
+        if delegate {
+            team += "- omni_execute delegates a short, mechanical, low-risk sequence (dismiss a popup, type into a visible field and press enter, click through a simple dialog, wait for loading) to Omni. Give a precise goal and visible success criteria; then verify the result yourself. Never delegate anything sensitive or ambiguous.\n";
+        }
+        team
+    };
     let watching = if video { "\n- A short video clip (fps states the time between frames) may precede the screenshot: it shows what happened since your previous step (loading, popups, animations, whether your action took effect). The last full screenshot is now; only it defines click coordinates." } else { "" };
     let batching = if c.flag("batch") { "\n- Speed: when the next several actions are predictable from the current screenshot (form filling, keypads, menus with known shortcuts), put them all into ONE act call, ordered. A refused or failed step cancels the rest, so batching is safe." } else { "" };
     let mut hints = String::new();
@@ -788,14 +796,18 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     let eligible = !config::is_realtime(&c.model()) && !(c.flag("unified") && c.is_qwen4(&c.model())) && c.flag("perception") && c.flag("vision") && !c.api_key.is_empty() && c.engine_of(&c.base_url(), &c.model()) != "local";
     if eligible && let Ok(url) = c.model_base().and_then(|b| omni::realtime_url(&b, &c.string("realtimeModel", "qwen3.8-omni-flash-realtime"), &c.workspace())) {
         let mut slot = state.omni.lock().unwrap();
-        let key = format!("{url}|{}", c.api_key);
+        let fps = c.int("omniFps", 2).clamp(1, 8) as u64;
+        let key = format!("{url}|{}|{fps}", c.api_key);
         if slot.as_ref().map(|l| &l.key) != Some(&key) {
-            *slot = Some(Link::new(url, c.api_key.clone()));
+            *slot = Some(Link::new(url, c.api_key.clone(), fps));
         }
         agent.link = slot.clone();
     }
-    let full = agent.link.is_some() && agent.c.string("omniMode", "full") == "full";
-    let mut schema = tools::schema(full, agent.c.flag("subagents"), agent.c.flag("batch"));
+    // translate（默认）：翻译官看、执行官做，带验证门；full：另外允许把机械步骤委托给 Omni；observe：只旁路观察
+    let mode = agent.c.string("omniMode", "translate");
+    let full = agent.link.is_some() && mode != "observe";
+    let delegating = full && mode == "full";
+    let mut schema = tools::schema(delegating, agent.c.flag("subagents"), agent.c.flag("batch"));
     if !allowed.is_empty() {
         schema.retain(|t| allowed.iter().any(|a| t["function"]["name"] == a.as_str()));
     }
@@ -817,25 +829,28 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         l.paused = false;
         l.keyframes.clear();
     }
-    // Omni 副驾：任务期间持续送画面（变化时约 2 fps）
+    // 翻译官：本地以 10 Hz 盯画面变化，变化时按设定帧率把最新画面送进实时会话
     let feeding = Arc::new(AtomicBool::new(true));
     if let Some(link) = agent.link.clone() {
         let (feeding, state) = (feeding.clone(), state.clone());
+        let gap = Duration::from_millis(1000 / agent.c.int("omniFps", 2).clamp(1, 8) as u64);
         std::thread::spawn(move || {
-            let mut previous: Option<Frame> = None;
+            let mut sent: Option<Frame> = None;
             let mut last = Instant::now();
             while feeding.load(Ordering::Relaxed) && !state.stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if state.live.lock().unwrap().paused {
+                std::thread::sleep(Duration::from_millis(100));
+                if state.live.lock().unwrap().paused || (sent.is_some() && last.elapsed() < gap) {
                     continue;
                 }
-                let Some(small) = vision::small_frame() else { continue };
-                let changed = previous.as_ref().is_none_or(|p| change_ratio(&p.bgra, &small.bgra, 24) > 0.002);
-                if (changed || last.elapsed() > Duration::from_secs(5)) && let Some(f) = vision::realtime_frame() {
+                let Ok(raw) = vision::recent(Duration::from_millis(90)) else { continue };
+                let small = vision::scaled(&raw, 480);
+                let changed = sent.as_ref().is_none_or(|p| change_ratio(&p.bgra, &small.bgra, 24) > 0.002);
+                if (changed || last.elapsed() > Duration::from_secs(5)) && let Some(f) = vision::translator_jpeg(&raw) {
                     link.push(f);
                     last = Instant::now();
+                    // 与上一次“送出”的画面比较，缓慢累积的变化也不会漏掉
+                    sent = Some(small);
                 }
-                previous = Some(small);
             }
         });
     }
@@ -853,7 +868,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         let state = state.clone();
         agent.video = Some(Recorder::start(move || state.live.lock().unwrap().paused));
     }
-    let mut chat = vec![Entry::plain(json!({ "role": "system", "content": system_prompt(&agent.c, full, video, &extras) }))];
+    let mut chat = vec![Entry::plain(json!({ "role": "system", "content": system_prompt(&agent.c, full, delegating, video, &extras) }))];
     let observation = agent.observe();
     let log: String = state.messages.lock().unwrap().iter().map(|(r, c)| format!("{}: {c}\n", match r.as_str() { "user" => "User", "assistant" => "You", _ => "Action result" })).collect();
     let mut head = format!("Current time {}\n", win::local_time("full"));
@@ -900,7 +915,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     let mut totals = [0u64; 3];
     let mut omni_misses = 0;
     let mut omni_typical = 1200.0f64;
-    let mut late: Option<Receiver<omni::Answer>> = None;
+    let mut late: Option<(i64, Receiver<omni::Answer>)> = None;
     let mut late_note = String::new();
     let mut between = Instant::now();
     let mut phase = [0u64; 4];
@@ -1004,7 +1019,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         let actions: Vec<String> = inline.iter().map(|i| &i.0).chain(&reply.calls).filter(|c| !matches!(name_of(c), "observe" | "zoom" | "recall" | "list_windows" | "load_skill" | "delegate")).map(|c| cut(&format!("{} {}", name_of(c), c["function"]["arguments"].as_str().unwrap_or("")), 200)).collect();
         let actions = actions.join("; ");
         let ask_verify = |link: &Link| {
-            if let Some(f) = vision::realtime_frame() {
+            if let Some(f) = vision::grab().ok().and_then(|f| vision::translator_jpeg(&f)) {
                 link.push(f);
             }
             link.ask(omni::verify_prompt(task, &actions), omni::verify_tools())
@@ -1015,7 +1030,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         }
         // Observe only：旁路看画面，结论稍后附上，从不阻塞
         if !full && turn.acted && late.is_none() {
-            late = agent.link.as_ref().map(ask_verify);
+            late = agent.link.as_ref().map(|l| (step, ask_verify(l)));
         }
         let observing = Instant::now();
         let mut observation = agent.observe();
@@ -1028,7 +1043,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             _ => -1.0,
         };
         let unchanged = turn.acted && (0.0..0.0005).contains(&ratio) && observation.tree == previous_tree;
-        if let Some(rx) = late.take() {
+        if let Some((asked, rx)) = late.take() {
             match rx.try_recv() {
                 Ok(a) => {
                     if let Some(v) = omni::verdict(&a) {
@@ -1039,11 +1054,11 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
                         state.event("omni", json!({ "role": "verify", "state": v.state, "outcome": v.outcome, "note": v.note, "latency": v.latency, "parallel": true }));
                         if v.outcome == "failed" || matches!(v.state.as_str(), "popup" | "error") {
                             boost |= v.outcome == "failed";
-                            late_note = format!("\n[Omni check of an earlier step] screen={}; action={}; {} (advisory; trust the screenshot)", v.state, v.outcome, v.note);
+                            late_note = format!("\n[Omni check of step {asked}, not the latest action] screen={}; action={}; {} (advisory; trust the screenshot)", v.state, v.outcome, v.note);
                         }
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => late = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Empty) => late = Some((asked, rx)),
                 Err(_) => {}
             }
         }
@@ -1052,7 +1067,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             let evident = ratio >= 0.01 || observation.tree.lines().filter(|l| l.starts_with('[')).count() >= 5;
             // 画面已稳定且控件树可读时，验证与下一次请求并行（不阻塞）
             if agent.c.string("omniGate", "auto") != "always" && settled && !critical && !unchanged && evident && omni_misses == 0 {
-                late = Some(rx);
+                late = Some((step, rx));
             } else {
                 let budget = if agent.c.string("omniGate", "auto") == "always" { 3000 } else { (omni_typical * 1.5).clamp(1200.0, 3000.0) as u64 };
                 let mut verdict = wait_answer(&rx, &state, Duration::from_millis(budget)).as_ref().and_then(omni::verdict);
@@ -1069,14 +1084,15 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
                     Some(v) => {
                         omni_misses = 0;
                         omni_typical = omni_typical * 0.6 + v.latency as f64 * 0.4;
-                        observation.text += &format!("\n[Omni live verification] screen={}; last action={}; {} (advisory; trust the screenshot)", v.state, v.outcome, v.note);
-                        state.event("omni", json!({ "role": "verify", "state": v.state, "outcome": v.outcome, "note": v.note, "latency": v.latency }));
+                        let hint = if v.next.is_empty() { String::new() } else { format!("; likely next target: '{}'", v.next) };
+                        observation.text += &format!("\n[Omni live verification] screen={}; last action={}; {}{hint} (advisory; trust the screenshot)", v.state, v.outcome, v.note);
+                        state.event("omni", json!({ "role": "verify", "state": v.state, "outcome": v.outcome, "note": v.note, "next": v.next, "latency": v.latency }));
                         boost |= v.outcome == "failed";
                     }
                     None => {
                         omni_misses += 1;
                         state.event("omni", json!({ "role": "verify", "state": "unclear", "outcome": "missed", "note": format!("no verdict within {budget} ms"), "latency": budget }));
-                        late = Some(rx);
+                        late = Some((step, rx));
                     }
                 }
             }
