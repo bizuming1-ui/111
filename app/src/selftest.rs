@@ -103,6 +103,24 @@ fn capture_report() -> String {
     }
 }
 
+/// 翻译官多快能知道“屏幕变了”：移动测试窗口，计时到 DXGI 交出新画面。
+fn detection_report(main: isize) -> String {
+    let Some(before) = crate::capture::poll() else {
+        return "\nChange detection   : GDI fallback (the translator polls every 100 ms)".into();
+    };
+    unsafe {
+        let _ = SetWindowPos(win::hwnd(main), None, 60, 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+    let clock = std::time::Instant::now();
+    while clock.elapsed() < Duration::from_millis(1000) {
+        if crate::capture::poll().is_some_and(|g| g != before) {
+            return format!("\nChange detection   : {:.1} ms from a window move to a new DXGI frame", clock.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    "\nChange detection   : no new DXGI frame within 1 s (check the display driver)".into()
+}
+
 pub fn run(trials: usize) -> String {
     open_window();
     for _ in 0..200 {
@@ -181,11 +199,12 @@ pub fn run(trials: usize) -> String {
     let moved = desk.invoke("click", &json!({ "x": nx, "y": ny, "target": NAMES[8] }), &no_tree);
     let followed = clicked_after(8);
     let safe = followed || (moved.is_err() && CLICKED.load(Ordering::SeqCst) == 0);
+    let detection = detection_report(main);
     unsafe {
         let _ = PostMessageW(Some(win::hwnd(main)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     let pct = |n: usize| n * 100 / trials.max(1);
-    let capture = format!("Click latency      : {:.1} ms average (speed=turbo)\n{}", spent.as_secs_f64() * 1000.0 / trials.max(1) as f64, capture_report());
+    let capture = format!("Click latency      : {:.1} ms average (speed=turbo)\n{}", spent.as_secs_f64() * 1000.0 / trials.max(1) as f64, capture_report()) + &detection;
     format!(
         "Screen {}x{}  |  Controls read: {named}/{}\nOriginal algorithm : {old_hits}/{trials} hit ({}%)\nNimbus 2 pipeline  : {new_hits}/{trials} hit ({}%)  (executed without error: {exact})\nMoved-target check : {} ({})\n{capture}\n{}",
         screen.w,
