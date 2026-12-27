@@ -319,7 +319,7 @@ impl Desk {
         let k = (screen.h / 1080).max(1);
         let crop = Rect::new(p.x - 160 * k, p.y - 100 * k, 320 * k, 200 * k).intersect(&screen);
         let raw = win::capture(crop).ok()?;
-        let big = crate::win::Frame { w: 960, h: 960 * raw.h / raw.w, bgra: nimbus_core::image::resize(&raw.bgra, raw.w as usize, raw.h as usize, 960, (960 * raw.h / raw.w) as usize) };
+        let big = crate::win::Frame { w: 960, h: 960 * raw.h / raw.w, bgra: nimbus_core::image::resize(&raw.bgra, raw.w as usize, raw.h as usize, 960, (960 * raw.h / raw.w) as usize).into() };
         let image = vision::jpeg(&big, 92).ok()?;
         let messages = vec![json!({ "role": "user", "content": [
             { "type": "text", "text": format!("This is an enlarged crop of a screen. Locate the click target: \"{target}\". Reply with JSON only: {{\"found\":true,\"x\":<0-1000>,\"y\":<0-1000>}} giving the exact centre of the target inside this crop, or {{\"found\":false}} if it is not visible.") },
