@@ -1,4 +1,6 @@
 //! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core。
+mod live;
+
 use nimbus_core::geom::*;
 use nimbus_core::patch::{self, Gray};
 use nimbus_core::race::virtual_net::{Fate, Recorder, VirtualNet};
@@ -60,6 +62,9 @@ pub unsafe extern "C" fn gate_offer(now_ms: f64, small: *const u8, len: usize) -
 fn handle(v: &Value) -> Value {
     let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
     let screen = Rect::new(0, 0, n("w") as i32, n("h") as i32);
+    if v["op"].as_str().is_some_and(|op| op.starts_with("live_")) {
+        return live::handle(v);
+    }
     match v["op"].as_str().unwrap_or("") {
         // 原版与新版对同一模型坐标的落点
         "click" => {
