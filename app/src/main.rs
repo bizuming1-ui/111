@@ -84,7 +84,7 @@ fn launch(args: &[String]) -> Result<(), String> {
     let mut change = serde_json::Map::new();
     if has("--unleashed") {
         // 全性能档；不改变确认策略
-        change = serde_json::json!({ "speed": "turbo", "effort": "low", "eager": true, "fastSettle": true, "smartWait": true, "unified": true, "hires": false, "race": 2, "hedgeMs": 2000, "omniMode": "translate", "omniFps": 2, "perception": true }).as_object().unwrap().clone();
+        change = serde_json::json!({ "speed": "turbo", "effort": "low", "eager": true, "fastSettle": true, "smartWait": true, "unified": true, "hires": false, "race": 2, "hedgeMs": 2000, "omniMode": "translate", "omniFps": 4, "perception": true }).as_object().unwrap().clone();
     }
     if let Some(url) = value("--local-url") {
         change.insert("baseUrl".into(), url.into());
