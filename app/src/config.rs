@@ -39,7 +39,7 @@ fn defaults() -> Map<String, Value> {
         "agent": "general", "eager": true, "disabledSkills": [],
         "race": 2, "hedgeMs": 800, "rescueMs": 15000, "fastSettle": true, "instant": true, "journal": true, "explicitCache": true,
         "perception": true, "realtimeModel": "qwen3.8-omni-flash-realtime", "hires": true,
-        "omniMode": "full", "omniGate": "auto", "smartWait": true,
+        "omniMode": "translate", "omniGate": "auto", "omniFps": 2, "smartWait": true,
         "engine": "auto", "prewarm": "auto", "unified": true, "interleave": false,
         "subagents": true, "duplicateHedge": "adaptive", "precision": "auto",
         "videoStream": "auto", "videoFrames": 8, "capture": "auto", "batch": true, "userPause": true
@@ -253,7 +253,7 @@ pub fn save(incoming: &Value) -> R<()> {
     }
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
-        ("omniMode", &["full", "observe"]), ("omniGate", &["auto", "always"]), ("engine", &["auto", "bailian", "local"]),
+        ("omniMode", &["translate", "full", "observe"]), ("omniGate", &["auto", "always"]), ("engine", &["auto", "bailian", "local"]),
         ("prewarm", &["auto", "on", "off"]), ("duplicateHedge", &["adaptive", "immediate"]), ("effort", &["none", "low", "high", "max"]),
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
         ("precision", &["auto", "max", "off"]),
@@ -288,6 +288,9 @@ pub fn save(incoming: &Value) -> R<()> {
     }
     if let Some(n) = number("videoFrames").filter(|n| (4..=24).contains(n)) {
         saved.insert("videoFrames".into(), json!(n));
+    }
+    if let Some(n) = number("omniFps").filter(|n| (1..=8).contains(n)) {
+        saved.insert("omniFps".into(), json!(n));
     }
     let agent = text("agent");
     if !agent.is_empty() && agent.len() <= 64 && agent.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
