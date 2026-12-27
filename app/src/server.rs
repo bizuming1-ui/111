@@ -220,7 +220,11 @@ impl Server {
                 Ok((200, d))
             }
             ("GET", "/api/config") => Ok((200, Config::load().public())),
-            ("POST", "/api/config") => config::save(&body).and(ok),
+            ("POST", "/api/config") => {
+                config::save(&body)?;
+                apply_talk_key();
+                ok
+            }
             ("GET", "/api/library") => Ok((200, config::library(&Config::load()))),
             ("POST", "/api/library/install") => {
                 let kind = text("kind");
@@ -276,19 +280,18 @@ impl Server {
                 if task.is_empty() {
                     return fail(400, "Task is empty");
                 }
+                match start_task(state, task, Config::load(), false) {
+                    Ok(()) => ok,
+                    Err((status, e)) => fail(status, &e),
+                }
+            }
+            ("GET", "/api/moss") => {
+                let s = crate::moss::get().map(|m| m.status()).unwrap_or_default();
                 let c = Config::load();
-                if c.api_key.is_empty() && c.engine_of(&c.base_url(), &c.model()) != "local" {
-                    return fail(400, "Enter your DashScope API Key in Settings first");
-                }
-                if let Err(e) = c.model_base() {
-                    return fail(400, &format!("{e} (set it in Settings)"));
-                }
-                if state.running.swap(true, Ordering::SeqCst) {
-                    return fail(409, "A task is already running");
-                }
-                state.stop.store(false, Ordering::SeqCst);
-                let state = state.clone();
-                std::thread::spawn(move || agent::run_task(task, state, c));
+                Ok((200, json!({ "configured": !c.moss_key.is_empty(), "talkKey": c.string("talkKey", "space"), "state": s.state, "talking": s.talking, "video": s.video, "heard": s.heard, "said": s.said, "error": s.error, "sessionCredits": s.session_credits, "todayCredits": s.today_credits, "limit": c.int("mossDailyCredits", 300), "frames": s.frames })))
+            }
+            ("POST", "/api/talk") => {
+                crate::moss::send(crate::moss::Msg::Talk(body["down"] == true));
                 ok
             }
             ("POST", "/api/stop") => {
@@ -360,10 +363,75 @@ pub fn bind(port: u16) -> Result<(TcpListener, u16), String> {
     Ok((l, port))
 }
 
+/// 界面提交与语音指令共用的任务入口（同一套校验与确认策略）。
+fn start_task(state: &Arc<State>, task: String, mut c: Config, voice: bool) -> Result<(), (u16, String)> {
+    if c.api_key.is_empty() && c.engine_of(&c.base_url(), &c.model()) != "local" {
+        return Err((400, "Enter your DashScope API Key in Settings first".into()));
+    }
+    if let Err(e) = c.model_base() {
+        return Err((400, format!("{e} (set it in Settings)")));
+    }
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err((409, "A task is already running".into()));
+    }
+    state.stop.store(false, Ordering::SeqCst);
+    // 语音指令要求快：默认降低思考强度（卡住时代理仍会自动升一档）
+    let effort = c.string("voiceEffort", "low");
+    if voice && effort != "keep" {
+        c.set("effort", json!(effort));
+    }
+    let state = state.clone();
+    std::thread::spawn(move || {
+        // 只有语音任务让 MOSS 盯屏幕；打字任务不产生 MOSS 费用
+        if voice {
+            crate::moss::send(crate::moss::Msg::Task(true));
+        }
+        let from = state.events.lock().unwrap().len();
+        agent::run_task(task, state.clone(), c);
+        let summary = state.events.lock().unwrap().iter().skip(from).rev().find_map(|e| match e["type"].as_str() {
+            Some("done") => e["summary"].as_str().map(String::from),
+            Some("error") => e["text"].as_str().map(String::from),
+            _ => None,
+        });
+        if voice {
+            crate::moss::send(crate::moss::Msg::Task(false));
+            if let Some(s) = summary {
+                crate::moss::send(crate::moss::Msg::Say(s));
+            }
+        }
+    });
+    Ok(())
+}
+
+fn apply_talk_key() {
+    let c = Config::load();
+    // 没配置 MOSS Key 时完全不拦截任何按键
+    let mode = if c.moss_key.is_empty() { nimbus_core::talk::Mode::Off } else { nimbus_core::talk::Mode::parse(&c.string("talkKey", "space")) };
+    crate::input_watch::set_talk_mode(mode);
+}
+
+fn start_voice(state: Arc<State>) {
+    crate::moss::start(Arc::new(move |call| match call {
+        crate::moss::HostCall::Run(task) => match start_task(&state, task, Config::load(), true) {
+            Ok(()) => "Started. The result will be announced when finished.".into(),
+            Err((409, _)) => "Busy: a task is already running. The user can say stop.".into(),
+            Err((_, e)) => format!("Failed: {e}"),
+        },
+        crate::moss::HostCall::Stop => {
+            state.stop.store(true, Ordering::SeqCst);
+            "Stopping".into()
+        }
+    }));
+    crate::input_watch::on_talk(|down| crate::moss::send(crate::moss::Msg::Talk(down)));
+    crate::input_watch::start();
+    apply_talk_key();
+}
+
 /// 运行直到收到关闭请求，或窗口关闭且 75 秒无人轮询。
 pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Option<std::process::Child>) {
     let state = Arc::new(State::new());
     crate::vision::start_live(state.live.clone());
+    start_voice(state.clone());
     let server = Arc::new(Server { state: state.clone(), token, port, voice: Default::default(), last_seen: Mutex::new(Instant::now()) });
     let _ = listener.set_nonblocking(true);
     let mut warmed = Instant::now() - Duration::from_secs(60);
@@ -389,7 +457,9 @@ pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Optio
         }
     }
     state.stop.store(true, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(300));
+    // 先挂断 MOSS，停止计费
+    crate::moss::send(crate::moss::Msg::Shutdown);
+    std::thread::sleep(Duration::from_millis(800));
     if let Some(mut b) = browser && state.quit.load(Ordering::SeqCst) && let Some(own) = tools::own_window() {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(crate::win::hwnd(own.handle)), windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, Default::default(), Default::default());
