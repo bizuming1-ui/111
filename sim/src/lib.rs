@@ -65,6 +65,16 @@ fn handle(v: &Value) -> Value {
                 .collect();
             json!({ "send": outputs(out), "events": events, "calls": calls, "frames": sim.driver.frames })
         }
+        // 直接解析一段模型输出：动作、归一化后的参数、确认原因
+        "parse" => {
+            let approval = v["approval"].as_str().unwrap_or("smart");
+            let calls: Vec<Value> = Actions::default()
+                .feed(&vl::clean(v["text"].as_str().unwrap_or("")))
+                .into_iter()
+                .map(|(name, args)| json!({ "name": name, "early": vl::can_run_early(&name, &args), "confirm": text::risk(&name, &args, approval, ""), "args": args }))
+                .collect();
+            json!({ "calls": calls })
+        }
         "risk" => {
             let reason = text::risk(v["name"].as_str().unwrap_or(""), &v["args"], v["approval"].as_str().unwrap_or("smart"), v["process"].as_str().unwrap_or(""));
             json!({ "reason": reason })
