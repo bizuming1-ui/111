@@ -48,7 +48,7 @@ impl Recorder {
         let (t, r) = (tape.clone(), running.clone());
         std::thread::spawn(move || {
             while r.load(Ordering::Relaxed) {
-                if !paused() && let Ok(raw) = vision::grab() {
+                if !paused() && let Ok(raw) = vision::recent(Duration::from_millis(120)) {
                     t.lock().unwrap().add(&raw);
                 }
                 std::thread::sleep(Duration::from_millis(160));
