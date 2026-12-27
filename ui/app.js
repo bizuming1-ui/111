@@ -177,18 +177,6 @@
       $('#title').textContent = e.text;
     },
     status(e) { endStream(); setStatus(e.text, 'busy'); },
-    omni(e) {
-      const bar = $('#sense');
-      bar.textContent = e.role === 'execute' ? `⚡ Omni executed ${e.actions} action(s) · ${e.note}` : `👁 Omni ${e.latency} ms · ${e.state} · ${e.outcome} · ${e.note}`;
-      bar.title = e.note || '';
-      bar.hidden = false;
-    },
-    perception(e) {
-      const bar = $('#sense');
-      bar.textContent = `👁 Omni ${e.latency} ms · ${e.text}`;
-      bar.title = e.text;
-      bar.hidden = false;
-    },
     thinking(e) {
       if (!thinking) {
         const box = el('details', 'thinking live');
@@ -343,35 +331,12 @@
   let config = {};
   async function loadConfig() {
     config = await api('/api/config');
-    document.querySelectorAll('#effort button').forEach((b) => b.classList.toggle('on', b.dataset.value === config.effort));
+    document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['model', 'baseUrl', 'workspaceId', 'approval', 'speed', 'hud', 'maxSteps']) form.elements[name].value = config[name] ?? '';
-    form.elements.vision.checked = config.vision;
-    form.elements.eager.checked = config.eager !== false;
-    form.elements.instant.checked = config.instant !== false;
-    form.elements.journal.checked = config.journal !== false;
-    form.elements.explicitCache.checked = config.explicitCache !== false;
-    form.elements.perception.checked = config.perception !== false;
-    form.elements.hires.checked = config.hires !== false;
-    form.elements.omniMode.value = config.omniMode || 'translate';
-    form.elements.omniFps.value = String(config.omniFps || 2);
-    form.elements.omniGate.value = config.omniGate || 'auto';
-    form.elements.smartWait.checked = config.smartWait !== false;
-    form.elements.engine.value = config.engine || 'auto';
-    form.elements.prewarm.value = config.prewarm || 'auto';
-    form.elements.unified.checked = config.unified !== false;
-    form.elements.interleave.checked = config.interleave === true;
-    form.elements.subagents.checked = config.subagents !== false;
-    form.elements.realtimeModel.value = config.realtimeModel || 'qwen3.8-omni-flash-realtime';
-    form.elements.race.value = config.race || 1;
-    form.elements.fastSettle.checked = config.fastSettle !== false;
-    for (const name of ['talkKey', 'voiceEffort', 'translator', 'mossIdleSec', 'mossDailyCredits']) form.elements[name].value = config[name] ?? '';
-    form.elements.mossVoiceReply.checked = config.mossVoiceReply !== false;
-    if (config.hasMossKey) $('#mossKeyState').textContent = '✓ Saved (leave blank to keep) · hold Space anywhere to talk';
-    $('#routeState').textContent = (config.routeCount ? `✓ ${config.routeCount} backup route(s) saved, encrypted · ` : '') + 'Routes are ranked by measured latency and tok/s; failing routes cool down';
-    form.elements.hedgeMs.value = config.hedgeMs ?? 800;
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'mossUrl', 'streamFps', 'frameWidth', 'idleSec', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents']) form.elements[name].checked = config[name] !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env MOSS_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -384,74 +349,13 @@
     send.disabled = !running && !input.value.trim();
   }
 
-  // ── 按住说话：录 16 kHz 单声道 PCM，交给本地服务转写 ──
-  const mic = $('#mic');
-  let recording = null;
-  let voiceHeld = false;
-
-  async function startVoice() {
-    if (recording || voiceHeld) return;
-    voiceHeld = true;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-      // 授权弹窗期间已经松手：立即释放麦克风
-      if (!voiceHeld) { stream.getTracks().forEach((t) => t.stop()); return; }
-      const context = new AudioContext({ sampleRate: 16000 });
-      const source = context.createMediaStreamSource(stream);
-      const node = context.createScriptProcessor(4096, 1, 1);
-      const chunks = [];
-      let length = 0;
-      node.onaudioprocess = (e) => {
-        const data = e.inputBuffer.getChannelData(0);
-        if (length < 16000 * 60) { chunks.push(new Float32Array(data)); length += data.length; }
-      };
-      source.connect(node);
-      node.connect(context.destination);
-      recording = { stream, context, node, chunks };
-      mic.classList.add('on');
-    } catch { voiceHeld = false; toast('Microphone unavailable; allow recording permission'); }
-  }
-
-  function toBase64Pcm(chunks) {
-    const total = chunks.reduce((n, c) => n + c.length, 0);
-    const pcm = new Int16Array(Math.min(total, 16000 * 60));
-    let at = 0;
-    for (const chunk of chunks) {
-      for (let i = 0; i < chunk.length && at < pcm.length; i++) pcm[at++] = Math.max(-1, Math.min(1, chunk[i])) * 0x7fff;
-    }
-    const bytes = new Uint8Array(pcm.buffer);
-    let text = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return btoa(text);
-  }
-
-  async function stopVoice() {
-    voiceHeld = false;
-    if (!recording) return;
-    const { stream, context, node, chunks } = recording;
-    recording = null;
-    mic.classList.remove('on');
-    node.disconnect();
-    stream.getTracks().forEach((t) => t.stop());
-    context.close();
-    try {
-      await api('/api/voice', { audio: toBase64Pcm(chunks) });
-      for (let i = 0; i < 100; i++) {
-        await new Promise((done) => setTimeout(done, 200));
-        const job = await api('/api/voice');
-        if (!job.done) continue;
-        if (job.error) return toast(job.error);
-        if (job.text) { input.value = (input.value + ' ' + job.text).trim(); resize(); input.focus(); }
-        else toast('Did not catch that; try again');
-        return;
-      }
-      toast('Transcription timed out');
-    } catch (err) { toast(err.message); }
-  }
-
-  mic.addEventListener('pointerdown', (e) => { e.preventDefault(); mic.setPointerCapture(e.pointerId); startVoice(); });
-  mic.addEventListener('pointerup', stopVoice);
-  mic.addEventListener('pointercancel', stopVoice);
+  // 开始打字就预热会话：回车时模型已经连上、已经在看屏幕
+  let warmedAt = 0;
+  input.addEventListener('input', () => {
+    if (running || !config.hasKey || Date.now() - warmedAt < 20000) return;
+    warmedAt = Date.now();
+    api('/api/warm', {}).catch(() => {});
+  });
 
   input.addEventListener('input', resize);
   input.addEventListener('keydown', (e) => {
@@ -459,9 +363,9 @@
   });
   send.onclick = () => (running ? api('/api/stop', {}).catch((e) => toast(e.message)) : submit());
   document.querySelectorAll('.suggestions button').forEach((b) => { b.onclick = () => submit(b.dataset.task); });
-  document.querySelectorAll('#effort button').forEach((b) => {
+  document.querySelectorAll('#quality button').forEach((b) => {
     b.onclick = async () => {
-      try { await api('/api/config', { effort: b.dataset.value }); await loadConfig(); } catch (err) { toast(err.message); }
+      try { await api('/api/config', { frameWidth: Number(b.dataset.width) }); await loadConfig(); } catch (err) { toast(err.message); }
     };
   });
   document.querySelectorAll('[data-window]').forEach((b) => {
@@ -578,16 +482,14 @@
 
   function describe(e) {
     switch (e.type) {
-      case 'timing': return `Step ${e.step} interval ${e.stepGapMs} ms · act ${e.actMs} · settle ${e.settleMs} · observe ${e.observeMs} · verify ${e.verifyMs}`;
-      case 'observation': return `Observe ${e.ms} ms · ${e.frames} images · tree ${e.treeChars} chars`;
-      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model} · ${e.effort}`;
+      case 'timing': return `Step ${e.step} interval ${e.stepGapMs} ms · act ${e.actMs} · settle ${e.settleMs} · observe ${e.observeMs}`;
+      case 'observation': return `Observe ${e.ms} ms · ${e.frames} stream frames · tree ${e.treeChars} chars`;
+      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model}`;
       case 'tool': return e.label;
-      case 'subagent': return `${e.count} sub-agents in parallel · ${e.ms} ms · ${e.total} tokens${e.failed ? ` · ${e.failed} failed` : ''}`;
+      case 'subagent': return `${e.count} sub-tasks · ${e.ms} ms · ${e.total} tokens${e.failed ? ` · ${e.failed} failed` : ''}`;
       case 'tool_result': return `${e.ok ? 'OK' : 'Failed'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
       case 'thinking': case 'text': return `${e.text} (${e.chunks} chunks)`;
-      case 'perception': return `${e.latency} ms · ${e.text}`;
       case 'confirm': return `${e.title}: ${e.text}`;
-      case 'omni': return e.role === 'execute' ? `Omni executed ${e.actions} action(s): ${e.note}` : `Omni verify ${e.latency} ms · ${e.state} · ${e.outcome} · ${e.note}`;
       case 'replied': return `${e.approved ? 'Allowed' : 'Denied'} ${e.text || ''}`;
       case 'done': return `${e.success ? 'Succeeded' : 'Incomplete'} · ${e.seconds}s · ${e.summary}`;
       case 'screenshot': return 'Screenshot (images are not logged)';
@@ -770,17 +672,6 @@
   };
   $('#agent').onchange = (e) => libraryAction('/api/config', { agent: e.target.value }, 'Applies from the next task');
 
-  const cloud = 'https://{workspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
-  const presets = {
-    flash: { model: 'qwen3.8-flash', baseUrl: cloud, engine: 'auto' },
-    qwen4: { model: 'qwen4-35b-a3b', baseUrl: cloud, engine: 'auto' },
-    local: { model: 'qwen4-35b-a3b', baseUrl: 'http://localhost:8000/v1', engine: 'local' },
-  };
-  document.querySelectorAll('[data-preset]').forEach((b) => {
-    b.onclick = () => {
-      for (const [name, value] of Object.entries(presets[b.dataset.preset])) $('#settings').elements[name].value = value;
-    };
-  });
   $('#openSettings').onclick = openSettings;
   $('#closeSettings').onclick = closeSettings;
   $('#settings').onsubmit = async (ev) => {
@@ -788,19 +679,13 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value, workspaceId: f.workspaceId.value, model: f.model.value, baseUrl: f.baseUrl.value, approval: f.approval.value,
-        speed: f.speed.value, hud: f.hud.value, maxSteps: Number(f.maxSteps.value), vision: f.vision.checked, eager: f.eager.checked,
-        extraKeys: f.extraKeys.value, race: Number(f.race.value), hedgeMs: Number(f.hedgeMs.value), instant: f.instant.checked,
-        journal: f.journal.checked, explicitCache: f.explicitCache.checked,
-        engine: f.engine.value, prewarm: f.prewarm.value, unified: f.unified.checked, interleave: f.interleave.checked, subagents: f.subagents.checked,
-        mossKey: f.mossKey.value, talkKey: f.talkKey.value, voiceEffort: f.voiceEffort.value, translator: f.translator.value,
-        mossIdleSec: Number(f.mossIdleSec.value), mossDailyCredits: Number(f.mossDailyCredits.value), mossVoiceReply: f.mossVoiceReply.checked,
-        routes: f.routes.value, fastSettle: f.fastSettle.checked, perception: f.perception.checked, omniMode: f.omniMode.value, omniFps: Number(f.omniFps.value), omniGate: f.omniGate.value, smartWait: f.smartWait.checked, hires: f.hires.checked, realtimeModel: f.realtimeModel.value,
+        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, mossUrl: f.mossUrl.value, streamFps: Number(f.streamFps.value), frameWidth: Number(f.frameWidth.value),
+        idleSec: Number(f.idleSec.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
+        maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
+        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
-      f.routes.value = '';
-      f.mossKey.value = '';
       closeSettings();
       await loadConfig();
       toast('Settings saved');
@@ -819,27 +704,23 @@
   // 工具栏的设置入口（悬浮窗模式下侧边栏隐藏）
   $('.title').ondblclick = openSettings;
 
-  // ── MOSS 语音与实时画面状态 ──
-  async function mossTick() {
+  // ── MOSS-VL 实时会话状态 ──
+  async function vlTick() {
     let delay = 2000;
     try {
-      const m = await api('/api/moss');
-      const bar = $('#moss');
-      bar.hidden = !m.configured;
-      if (m.configured) {
-        const state = m.talking ? '🎙 Listening' : m.state === 'live' ? (m.video ? '● Watching screen' : '● Connected') : m.state === 'connecting' ? 'Connecting…' : 'Idle · 0 credits';
-        const words = m.error || m.said || m.heard;
-        bar.textContent = `${state} · ${(m.todayCredits + m.sessionCredits).toFixed(2)}${m.limit ? '/' + m.limit : ''} credits today${words ? ' · ' + words : ''}`;
-        bar.title = [m.heard, m.said, m.error].filter(Boolean).join('\n');
-        delay = m.state === 'off' ? 700 : 200;
+      const m = await api('/api/vl');
+      const bar = $('#vl');
+      bar.hidden = m.state === 'off' && !m.error;
+      if (!bar.hidden) {
+        const state = m.state === 'live' ? '● 实时观看桌面' : m.state === 'connecting' ? '连接中…' : '已断开';
+        bar.textContent = `${state} · ${m.capture} · ${m.frames} 帧 · ${m.sessionSecs}s ≈ ¥${(m.sessionSecs / 60 * 0.04).toFixed(3)}${m.ttftMs ? ` · 首字 ${m.ttftMs} ms` : ''}${m.error ? ` · ${m.error}` : ''}`;
+        delay = 700;
       }
-    } catch { /* 下次再试 */ }
-    setTimeout(mossTick, delay);
+    } catch { /* 服务退出中 */ }
+    setTimeout(vlTick, delay);
   }
-
-  resize();
-  mossTick();
-  loadConfig().then(() => { if (!config.hasKey && config.engine !== 'local') openSettings(); }).catch((e) => toast(e.message));
+  vlTick();
+  loadConfig().then(() => { if (!config.hasKey) openSettings(); }).catch((e) => toast(e.message));
   loadHistory();
   loadLibrary().catch(() => {});
   poll();
