@@ -174,7 +174,7 @@ pub struct Socket {
     ws: Arc<Handle>,
     _connect: Handle,
     _session: Arc<Handle>,
-    inbox: Receiver<R<String>>,
+    inbox: Receiver<R<(bool, Vec<u8>)>>,
 }
 
 impl Socket {
@@ -212,10 +212,9 @@ impl Socket {
                 }
                 message.extend_from_slice(&buf[..n as usize]);
                 if kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE || kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE {
-                    if tx.send(Ok(String::from_utf8_lossy(&message).into_owned())).is_err() {
+                    if tx.send(Ok((kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, std::mem::take(&mut message)))).is_err() {
                         break;
                     }
-                    message.clear();
                 }
             }
         });
@@ -231,13 +230,26 @@ impl Socket {
         if code == 0 { Ok(()) } else { Err(format!("WebSocket send failed (code {code})")) }
     }
 
-    /// Ok(None) 表示这段时间内没有消息。
-    pub fn recv(&self, wait: Duration) -> R<Option<String>> {
+    pub fn send_binary(&self, data: &[u8]) -> R<()> {
+        let h = self.ws.get();
+        if h.is_null() {
+            return Err("WebSocket closed".into());
+        }
+        let code = unsafe { WinHttpWebSocketSend(h, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, Some(data)) };
+        if code == 0 { Ok(()) } else { Err(format!("WebSocket send failed (code {code})")) }
+    }
+
+    /// Ok(None) 表示这段时间内没有消息。返回 (是否二进制, 内容)。
+    pub fn recv_raw(&self, wait: Duration) -> R<Option<(bool, Vec<u8>)>> {
         match self.inbox.recv_timeout(wait) {
             Ok(m) => m.map(Some),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(_) => Err("WebSocket closed".into()),
         }
+    }
+
+    pub fn recv(&self, wait: Duration) -> R<Option<String>> {
+        Ok(self.recv_raw(wait)?.map(|(_, data)| String::from_utf8_lossy(&data).into_owned()))
     }
 }
 
