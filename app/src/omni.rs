@@ -168,8 +168,8 @@ pub fn realtime_turn(route: &Route, body: &[u8], slot: &net::Handle, send: &mut 
 // ── 翻译官链路：状态机在 nimbus_core::translator，这里只接网络与线程 ──
 pub use nimbus_core::translator::Answer;
 
-enum Cmd {
-    Frame(String),
+pub(crate) enum Cmd {
+    Frame(#[allow(dead_code)] String),
     Request(Request, Sender<Answer>),
 }
 
@@ -180,6 +180,12 @@ pub struct Link {
 }
 
 impl Link {
+    /// 由别的观察者（MOSS）处理同样的提问接口。
+    pub(crate) fn channel(key: String) -> (Self, Receiver<Cmd>) {
+        let (tx, rx) = channel();
+        (Self { tx, key }, rx)
+    }
+
     /// `fps` 是送给实时模型的最高帧率。
     pub fn new(url: String, api_key: String, fps: u64) -> Self {
         let (tx, rx) = channel();
