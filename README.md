@@ -1,4 +1,4 @@
-# Nimbus 2.1 · Computer Use（Rust）
+# Nimbus 2.4 · Computer Use（Rust）
 
 说出任务，它看屏幕（实时视频片段 + 原图）、读界面结构、操作鼠标键盘完成工作。由百炼 `qwen3.8-flash` + `qwen3.8-omni-flash-realtime` 驱动。单个 exe。
 
@@ -17,6 +17,20 @@ Workbench（实时画面 / 屏幕标注 / 终端）：
 ```powershell
 & "$env:LOCALAPPDATA\Nimbus\rust\nimbus.exe" workbench            # 加 --terminal 启用终端
 ```
+
+## 2.4 的变化
+
+两个模型分工：`qwen3.8-omni-flash-realtime` 是**翻译官**（看实时画面，把变化讲给执行官），`qwen3.8-flash` 是**执行官**（决定并执行每一次操作）。
+
+| 项目 | 做法 |
+|---|---|
+| 翻译官链路 | 事件驱动状态机（`core/src/translator.rs`）：回复生成中画面照常送入；结论参数一到就交出；新提问取消过期回复；提问 8 次或单次超过 3 秒后热切换到新会话 |
+| 帧率 | 本地 10 Hz 盯画面，变化时按 `omniFps`（默认 2，可设 1–8；官方推荐 1）送 720p 帧 |
+| 分工模式 | `omniMode`：`translate`（默认）/ `full`（另允许 `omni_execute` 委托）/ `observe` |
+| 抓图 | 录像、实时画面、翻译官送帧共用同一帧，避免重复整屏复制 |
+| 点击 | 控件改名或读不到实时位置时先做画面复核，不再盲点旧坐标；去掉一处重复等待 |
+
+`--unleashed` 会把 `omniMode` 设为 `translate`、`omniFps` 设为 2、并开启双模型。
 
 ## 2.1 的变化
 
