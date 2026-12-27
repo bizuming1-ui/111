@@ -23,7 +23,7 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "streamFps": 4, "frameWidth": 1280, "idleSec": 60, "turnTimeoutSec": 45, "maxNewTokens": 768, "mossUrl": ""
+        "streamFps": 10, "steadyStream": true, "frameWidth": 1280, "idleSec": 60, "turnTimeoutSec": 45, "maxNewTokens": 768, "mossUrl": ""
     })
     .as_object()
     .unwrap()
@@ -114,7 +114,7 @@ pub fn save(incoming: &Value) -> R<()> {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause"] {
+    for k in ["smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause", "steadyStream"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
