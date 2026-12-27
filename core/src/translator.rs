@@ -8,7 +8,58 @@
 use serde_json::{Value, json};
 
 /// 两次提问之间最多先送这么多帧（提问时还会补上最新一帧）。
-pub const MAX_BUFFERED: usize = 6;
+pub const MAX_BUFFERED: usize = 10;
+
+/// 缓冲区越满，送帧越稀：前 4 帧按设定帧率，之后 3 帧间隔翻倍，最后 3 帧间隔 4 倍。
+/// 执行官思考很久时翻译官仍能持续看到变化（2 fps 时约 11 秒，原来约 3 秒），总量依然有上限。
+pub fn spacing(buffered: usize) -> u64 {
+    match buffered {
+        0..=3 => 1,
+        4..=6 => 2,
+        _ => 4,
+    }
+}
+
+/// “屏幕一变就看”的本地判定：与上一次**送出**的画面比较，缓慢累积的变化也不会漏掉。
+pub struct FrameGate {
+    gap_ms: u64,
+    last: Option<(u64, Vec<u8>)>,
+}
+
+impl FrameGate {
+    /// 480×300 缩略图上约 9 个像素：2560 屏上的勾选框（缩小后约 12–16 像素）能看到。
+    /// 较粗的文本光标有时也会触发，代价有上限（每次提问最多 `MAX_BUFFERED` 帧）。
+    pub const CHANGE: f64 = 0.00006;
+    /// 画面静止时的保活间隔。
+    pub const HEARTBEAT_MS: u64 = 5000;
+
+    pub fn new(gap_ms: u64) -> Self {
+        FrameGate { gap_ms, last: None }
+    }
+    /// 距上次送出是否已满帧间隔。
+    pub fn ready(&self, now: u64) -> bool {
+        self.last.as_ref().is_none_or(|(t, _)| now.saturating_sub(*t) >= self.gap_ms)
+    }
+    pub fn heartbeat_due(&self, now: u64) -> bool {
+        self.last.as_ref().is_some_and(|(t, _)| now.saturating_sub(*t) > Self::HEARTBEAT_MS)
+    }
+    /// 这张缩略图（BGRA）要不要送给翻译官。返回 true 时记为已送出。
+    pub fn offer(&mut self, now: u64, small: &[u8]) -> bool {
+        if !self.ready(now) {
+            return false;
+        }
+        let send = self.heartbeat_due(now)
+            || self.last.as_ref().is_none_or(|(_, previous)| {
+                let ratio = crate::image::change_ratio(previous, small, 24);
+                // 负数 = 尺寸变了（分辨率切换），当然要看
+                !(0.0..=Self::CHANGE).contains(&ratio)
+            });
+        if send {
+            self.last = Some((now, small.to_vec()));
+        }
+        send
+    }
+}
 /// 同一会话提问这么多次后换新会话。
 pub const ROTATE_AFTER: u32 = 8;
 /// 单次回复超过这个耗时也换新会话（毫秒）。
@@ -126,7 +177,7 @@ impl Translator {
         self.latest = Some(jpeg);
         self.latest_sent = false;
         let mut out = Vec::new();
-        if self.buffered < MAX_BUFFERED && self.last_append.is_none_or(|t| now.saturating_sub(t) >= self.min_gap_ms) {
+        if self.buffered < MAX_BUFFERED && self.last_append.is_none_or(|t| now.saturating_sub(t) >= self.min_gap_ms * spacing(self.buffered)) {
             self.append(now, &mut out);
         }
         out
@@ -332,10 +383,41 @@ mod tests {
     fn stream_is_rate_limited_and_bounded() {
         let mut t = Translator::new(500);
         let mut appended = 0;
-        for i in 0..100u64 {
+        for i in 0..300u64 {
             appended += sent(&t.frame(i * 100, "f".into())).iter().filter(|k| *k == "input_image_buffer.append").count();
         }
         assert_eq!(appended, MAX_BUFFERED);
+    }
+
+    #[test]
+    fn translator_keeps_seeing_changes_during_a_long_think() {
+        let mut t = Translator::new(500);
+        let times: Vec<u64> = (0..200u64).map(|i| i * 100).filter(|&now| sent(&t.frame(now, "f".into())).iter().any(|k| k == "input_image_buffer.append")).collect();
+        assert_eq!(times, [0, 500, 1000, 1500, 2500, 3500, 4500, 6500, 8500, 10500]);
+    }
+
+    #[test]
+    fn gate_sends_small_changes_and_resolution_switches() {
+        let mut g = FrameGate::new(250);
+        let still = vec![0u8; 480 * 300 * 4];
+        assert!(g.offer(0, &still), "first frame");
+        assert!(!g.offer(1000, &still), "unchanged");
+        // 一个 6×6 的勾选框（0.025%）
+        let mut ticked = still.clone();
+        for y in 0..6 {
+            ticked[y * 480 * 4..y * 480 * 4 + 24].fill(255);
+        }
+        let mut tiny = still.clone();
+        for y in 0..4 {
+            tiny[y * 480 * 4..y * 480 * 4 + 16].fill(255);
+        }
+        let mut g2 = FrameGate::new(250);
+        g2.offer(0, &still);
+        assert!(g2.offer(300, &tiny), "a 4x4 change on the thumbnail is seen");
+        assert!(!g.offer(100, &ticked), "frame-rate cap");
+        assert!(g.offer(1100, &ticked), "small change is seen");
+        assert!(g.offer(1500, &still[..400 * 4]), "size change");
+        assert!(g.offer(1500 + FrameGate::HEARTBEAT_MS + 1, &still[..400 * 4]), "heartbeat");
     }
 
     #[test]
