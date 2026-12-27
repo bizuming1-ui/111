@@ -7,7 +7,7 @@ use nimbus_core::sse::{Ev, Sse};
 use nimbus_core::target::{Element, legacy_resolve, resolve};
 use nimbus_core::stream;
 use nimbus_core::text;
-use nimbus_core::translator::{Out, Request, Translator};
+use nimbus_core::translator::{FrameGate, Out, Request, Translator};
 use serde_json::{Value, json};
 
 #[unsafe(no_mangle)]
@@ -23,6 +23,38 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
+}
+
+/// 点击前画面复核（与 exe 的 `verify` 同一函数）。两张 BGRA/RGBA 图直接在线性内存里比较。
+/// 返回 `[0]` 同一目标、`[1, dx, dy]` 已移动、`[2]` 内容换了，写入 `out`。
+/// # Safety
+/// `old`、`new` 各指向 `w*h*4` 字节，`out` 指向 3 个 i32。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_pixels(old: *const u8, new: *const u8, w: i32, h: i32, x: i32, y: i32, radius: i32, out: *mut i32) {
+    let len = (w * h * 4) as usize;
+    let (old, new, out) = unsafe { (std::slice::from_raw_parts(old, len), std::slice::from_raw_parts(new, len), std::slice::from_raw_parts_mut(out, 3)) };
+    out.copy_from_slice(&match patch::check_bgra((w, h), old, new, Point { x, y }, radius) {
+        patch::Verdict::Same => [0, 0, 0],
+        patch::Verdict::Moved { dx, dy } => [1, dx, dy],
+        patch::Verdict::Changed => [2, 0, 0],
+    });
+}
+
+static GATE: std::sync::Mutex<Option<FrameGate>> = std::sync::Mutex::new(None);
+
+/// 重建翻译官的送帧判定器。
+#[unsafe(no_mangle)]
+pub extern "C" fn gate_reset(fps: u32) {
+    *GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(FrameGate::new(1000 / fps.clamp(1, 8) as u64));
+}
+
+/// 与 exe 相同的 `FrameGate::offer`：这张缩略图要不要送给翻译官。
+/// # Safety
+/// `small` 指向 `len` 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gate_offer(now_ms: f64, small: *const u8, len: usize) -> i32 {
+    let small = unsafe { std::slice::from_raw_parts(small, len) };
+    GATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| FrameGate::new(500)).offer(now_ms as u64, small) as i32
 }
 
 fn handle(v: &Value) -> Value {
@@ -79,6 +111,11 @@ fn handle(v: &Value) -> Value {
                 Some(c) => json!({ "frames": c.frames, "fps": c.fps }),
                 None => json!({ "frames": null }),
             }
+        }
+        // 翻译官给出的控件文字 → 本次控件树里的编号
+        "label" => {
+            let elements: Vec<Element> = serde_json::from_value(v["elements"].clone()).unwrap_or_default();
+            json!({ "element": nimbus_core::target::find_label(v["label"].as_str().unwrap_or(""), &elements) })
         }
         // 与 exe 相同的调度循环，网络换成虚拟时钟
         "race" => race_run(v),
