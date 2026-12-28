@@ -1,11 +1,12 @@
-# Nimbus 4（Rust · MOSS-Live-1.1）一键安装 / 更新 / 启动 —— PowerShell 7
+# Nimbus 5（Rust · 千问 gui-plus-2026-02-26 · 北京站）一键安装 / 更新 / 启动 —— PowerShell 7
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 开关（环境变量）：
 #   $env:NIMBUS_UNLEASHED='1'   全性能档（不改变确认策略）
 #   $env:NIMBUS_SELFTEST='1'    安装后运行真机点击精度自检
-#   $env:NIMBUS_NOPROBE='1'     跳过安装后的 MOSS 真实连通验证（验证按实际连接时长计费几秒）
+#   $env:NIMBUS_NOPROBE='1'     跳过安装后的 GUI-Plus 真实连通验证（验证消耗约 2 千 Token）
 #   $env:NIMBUS_BUILD='1'       强制本地编译（不下载 GitHub Release）
-#   $env:MOSS_API_KEY='sk-…'               模思 API Key（也可启动后在设置里填，DPAPI 加密保存）
+#   $env:DASHSCOPE_API_KEY='sk-…'           阿里云百炼北京地域 API Key（也可启动后在设置里填，DPAPI 加密保存）
+#   $env:DASHSCOPE_WORKSPACE_ID='llm-…'     可选：业务空间 ID，走北京专属域名
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -86,9 +87,9 @@
         $sha = Get-LatestSha
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
-        if ($probe -and "$probe" -notmatch 'pub mod session;') { throw "Commit $($sha.Substring(0, 7)) is not the 4.1 code yet: overwrite every listed file on GitHub first (core/src/session.rs must exist and core/src/lib.rs must declare 'pub mod session;')" }
+        if ($probe -and "$probe" -notmatch 'pub mod qwen;') { throw "Commit $($sha.Substring(0, 7)) is not the 5.0 code yet: overwrite every listed file on GitHub first (core/src/qwen.rs must exist and core/src/lib.rs must declare 'pub mod qwen;')" }
         $model = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/app/src/model.rs" -Headers $headers).Content } catch { '' }
-        if ($model -and "$model" -notmatch 'session_profile\.json') { throw "Commit $($sha.Substring(0, 7)) is only partly updated: app/src/model.rs is still the old file" }
+        if ($model -and "$model" -notmatch 'x-dashscope-gui-session-id') { throw "Commit $($sha.Substring(0, 7)) is only partly updated: app/src/model.rs is still the old file" }
         $new = Join-Path $temp 'nimbus.exe'
         if ($env:NIMBUS_BUILD -or -not (Get-Prebuilt $sha $new)) { Build-Local $sha $new }
 
@@ -125,9 +126,9 @@
         }
 
         # 用真实 Key 验证会话配置与工具调用：与正式任务走同一条代码路径
-        $saved = try { (Get-Content (Join-Path $env:APPDATA 'Nimbus\config.json') -Raw | ConvertFrom-Json).mossSecret } catch { $null }
-        if (-not $env:NIMBUS_NOPROBE -and ($env:MOSS_API_KEY -or $saved)) {
-            Write-Host '  * Verifying the MOSS session with your key...' -ForegroundColor Cyan
+        $saved = try { (Get-Content (Join-Path $env:APPDATA 'Nimbus\config.json') -Raw | ConvertFrom-Json).dashscopeSecret } catch { $null }
+        if (-not $env:NIMBUS_NOPROBE -and ($env:DASHSCOPE_API_KEY -or $saved)) {
+            Write-Host '  * Verifying GUI-Plus with your key...' -ForegroundColor Cyan
             $report = Join-Path $base 'probe.txt'
             Remove-Item $report -Force -ErrorAction Ignore
             $probe = Start-Process $exe -ArgumentList 'probe' -PassThru
@@ -151,7 +152,7 @@
         $status = if (Test-Path $ready) { "$(Get-Content $ready -Raw)".Trim() } else { 'no response' }
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
         Write-Host "  [OK] Nimbus is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
-        if (-not $env:MOSS_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your MOSS API Key (https://platform.moss.cn), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
+        if (-not $env:DASHSCOPE_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your DashScope Beijing API Key (https://bailian.console.aliyun.com), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
     finally { Remove-Item $temp -Recurse -Force -ErrorAction Ignore }
