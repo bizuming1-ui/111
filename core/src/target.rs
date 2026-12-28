@@ -176,28 +176,6 @@ pub fn resolve(p: Point, target: Option<&str>, elements: &[Element], screen_h: i
     Resolution { point: p, element: None, how: How::Raw }
 }
 
-/// 原版 Find-NimbusSnapElement 的等价实现（仅用于基准对比）。
-pub fn legacy_resolve(p: Point, elements: &[Element], screen_h: i32) -> Point {
-    let reach = (screen_h / 108).max(10) as f64;
-    let mut best: Option<(&Element, f64)> = None;
-    for e in elements.iter().filter(|e| is_action(&e.role) && e.role != "Document") {
-        let c = e.rect.center();
-        let dx = ((p.x - c.x).abs() as f64 - e.rect.w as f64 / 2.0).max(0.0);
-        let dy = ((p.y - c.y).abs() as f64 - e.rect.h as f64 / 2.0).max(0.0);
-        if dx == 0.0 && dy == 0.0 {
-            return p;
-        }
-        if e.rect.w > 240 || e.rect.h > 80 || matches!(e.role.as_str(), "Edit" | "Slider") {
-            continue;
-        }
-        let g = (dx * dx + dy * dy).sqrt();
-        if g <= reach && best.is_none_or(|b| g < b.1) {
-            best = Some((e, g));
-        }
-    }
-    best.map_or(p, |b| b.0.rect.center())
-}
-
 /// 控件中心被遮挡时依次尝试的备用落点。
 pub fn probe_points(rect: Rect) -> Vec<Point> {
     let at = |fx: f64, fy: f64| Point { x: rect.x + (rect.w as f64 * fx) as i32, y: rect.y + (rect.h as f64 * fy) as i32 };
@@ -218,7 +196,6 @@ mod tests {
         // 模型想点 Save，坐标却偏进了 Delete
         let r = resolve(Point { x: 157, y: 112 }, Some("Save button"), &els, 1080);
         assert_eq!(r.element, Some(2));
-        assert_eq!(legacy_resolve(Point { x: 157, y: 112 }, &els, 1080), Point { x: 157, y: 112 });
     }
 
     #[test]
