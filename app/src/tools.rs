@@ -80,6 +80,8 @@ pub struct Desk {
     last_press: Option<(Instant, Point, String)>,
     baseline: Option<Frame>,
     pub settled: bool,
+    /// 连点链：本批上一次点击所在的顶层窗口与按下时刻。非空时后续点击走快速通道。
+    pub chain: Option<(isize, Instant)>,
     stop: Arc<dyn Fn() -> bool + Send + Sync>,
     /// 供精确定位复核使用
     refine_log: Arc<Mutex<Vec<String>>>,
@@ -149,7 +151,7 @@ pub fn send_combo(combo: &str, hold_ms: u64, stop: &dyn Fn() -> bool) -> R<()> {
 
 impl Desk {
     pub fn new(stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, stop, refine_log: Default::default() }
+        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, chain: None, stop, refine_log: Default::default() }
     }
 
     pub fn target_window(&self) -> Option<win::Window> {
@@ -419,7 +421,81 @@ impl Desk {
         format!(" (note: keyboard focus is now on '{}', not the clicked window '{}')", fg.title, want.title)
     }
 
+    /// 连点快速通道：控件吸附 + 窗口检查 + 按下/抬起，两次按下之间为设定的 12–30 ms。
+    /// 返回 `None` 表示条件不满足，走完整的精度流水线（含画面复核）。
+    fn burst_click(&mut self, c: &Config, a: &Value) -> R<Option<String>> {
+        let Some((window, last)) = self.chain else { return Ok(None) };
+        if !c.flag("batch")
+            // 隔得久了就不算连点：重新走完整复核
+            || last.elapsed() > Duration::from_secs(1)
+            || c.string("precision", "auto") == "max"
+            || a["count"].as_i64().unwrap_or(1) != 1
+            || a["view"] == "zoom"
+            || a["sensitive"] == true
+            || a["modifiers"].as_array().is_some_and(|m| !m.is_empty())
+        {
+            return Ok(None);
+        }
+        let screen = win::screen();
+        let button = a["button"].as_str().unwrap_or("left").to_string();
+        let p = if let Some(id) = a["element"].as_u64().filter(|&i| i > 0) {
+            let Some(node) = self.tree.get(id as u32) else { return Ok(None) };
+            let (p, _, live) = self.ui.live_point(node)?;
+            if !live {
+                return Ok(None);
+            }
+            p
+        } else {
+            let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) else { return Ok(None) };
+            if ![x, y].iter().all(|v| (-5.0..=1005.0).contains(v)) {
+                return Ok(None);
+            }
+            let p = norm_to_px(screen, x, y);
+            let r = resolve(p, a["target"].as_str(), &self.tree.elements(), screen.h);
+            if r.element.is_some() && !(r.how == How::Snapped && button != "left") { r.point } else { p }
+        };
+        // 上一次点击弹出或切换了窗口：退回完整流水线，由画面复核决定能不能点
+        if win::root_window_at(p) != window || self.wait_modifiers()? {
+            return Ok(None);
+        }
+        // 目标周围必须仍是模型看到的样子（只比一个小块，与间隔等待重叠）；
+        // 同一处的重复点击除外：那里的变化来自上一下点击本身
+        let repeat = self.last_press.as_ref().is_some_and(|l| (p.x - l.1.x).abs() <= 6 && (p.y - l.1.y).abs() <= 6);
+        if !repeat && let Some(seen) = &self.seen {
+            let now = vision::grab()?;
+            let at = Point { x: p.x - screen.x, y: p.y - screen.y };
+            if (seen.w, seen.h) != (now.w, now.h) || patch::check_bgra((now.w, now.h), &seen.bgra, &now.bgra, at, 0) != Verdict::Same {
+                return Ok(None);
+            }
+        }
+        let p = self.avoid_double_click(p, &button);
+        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
+        sleep(interval.saturating_sub(last.elapsed()));
+        if (self.stop)() {
+            return Err("Stopped by user".into());
+        }
+        let (down, up) = win::button_flags(&button);
+        // 先把光标精确放到位并核实（悬停状态就绪），再按下
+        win::place_cursor(p)?;
+        let at = Instant::now();
+        win::button_at(p, down)?;
+        ms(6);
+        win::button_at(p, up).or_else(|_| win::mouse(up, 0))?;
+        self.last_press = Some((at, p, button));
+        self.last_cursor = Some(p);
+        self.chain = Some((window, at));
+        self.presses.push(p);
+        if self.presses.len() > 24 {
+            self.presses.remove(0);
+        }
+        Ok(Some(format!("Clicked at ({},{}) px (+{} ms)", p.x, p.y, last.elapsed().as_millis())))
+    }
+
     fn click(&mut self, c: &Config, a: &Value) -> R<String> {
+        if let Some(done) = self.burst_click(c, a)? {
+            return Ok(done);
+        }
+        self.chain = None;
         let speed = c.speed();
         self.fresh = None;
         let settle = std::mem::take(&mut self.settle_from_press);
@@ -469,6 +545,7 @@ impl Desk {
             note += &format!(" (pressed at this place {times} times)");
         }
         self.press_check = before.map(|f| (p, f));
+        self.chain = self.last_press.as_ref().map(|l| (under, l.0));
         Ok(format!("Clicked at ({},{}) px{note}", p.x, p.y))
     }
 
@@ -516,26 +593,29 @@ impl Desk {
         let start = Instant::now();
         let baseline = self.baseline.take();
         let mut previous = vision::small_frame();
+        let mut last_change = Instant::now();
         self.settled = false;
         let mut changed = false;
-        ms(quiet.min(min));
+        // 约 12 ms 看一次屏幕（DXGI 没有新帧时几乎零开销）：静止时间连续计量，比固定间隔抽两帧更快也更准
         while start.elapsed() < Duration::from_millis(max) && !(self.stop)() {
+            ms(12);
             let current = vision::small_frame();
             let (Some(p), Some(n)) = (&previous, &current) else {
                 ms(min);
                 return;
             };
-            let still = nimbus_core::image::change_ratio(&p.bgra, &n.bgra, 24) < 0.001;
+            if nimbus_core::image::change_ratio(&p.bgra, &n.bgra, 24) >= 0.001 {
+                last_change = Instant::now();
+            }
             if let Some(b) = &baseline {
                 changed |= nimbus_core::image::change_ratio(&b.bgra, &n.bgra, 24) > 0.01;
             }
             let elapsed = start.elapsed().as_millis() as u64;
-            if still && (elapsed >= min || (changed && elapsed >= min / 2)) {
+            if last_change.elapsed() >= Duration::from_millis(quiet) && (elapsed >= min || (changed && elapsed >= min / 2)) {
                 self.settled = true;
                 return;
             }
             previous = current;
-            ms(quiet);
         }
     }
 
@@ -543,6 +623,16 @@ impl Desk {
         let speed = c.speed();
         let stop = self.stop.clone();
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        // 可能提交或跳转的输入之后，下一次点击必须重新走完整复核
+        let keeps_chain = match name {
+            "click" => true,
+            "type_text" => a["press_enter"] != true && !s("text").contains('\n'),
+            "press_keys" => a["keys"].as_array().is_some_and(|k| k.iter().filter_map(Value::as_str).all(|k| k.chars().count() == 1 || ["tab", "backspace", "delete", "space"].contains(&k))),
+            _ => false,
+        };
+        if !keeps_chain {
+            self.chain = None;
+        }
         match name {
             "observe" => Ok("Re-observed".into()),
             "zoom" => {
@@ -578,6 +668,10 @@ impl Desk {
                     note += &self.focus_note(under, true);
                 } else {
                     self.focus_target();
+                    // 紧跟在连点之后：给输入焦点一点时间
+                    if self.chain.is_some_and(|c| c.1.elapsed() < Duration::from_millis(60)) {
+                        ms(40);
+                    }
                 }
                 if a["clear"] == true {
                     send_combo("ctrl+a", 0, &*stop)?;
@@ -604,7 +698,9 @@ impl Desk {
                         hold = 0;
                     }
                     send_combo(&combo, hold, &*stop)?;
-                    ms(gap);
+                    // 导航键与单个字符按连点间隔发送；其余组合键可能打开窗口，保留原间隔
+                    let plain = combo.chars().count() == 1 || ["tab", "up", "down", "left", "right", "backspace", "delete", "space"].contains(&combo.to_lowercase().as_str());
+                    ms(if plain && c.flag("batch") { nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
                 }
                 Ok("Keys pressed".into())
             }
@@ -628,7 +724,7 @@ impl Desk {
             }
             "drag" => {
                 let end = |prefix: &str| json!({ "element": a[format!("{prefix}_element")], "x": a[format!("{prefix}_x")], "y": a[format!("{prefix}_y")] });
-                let (from, _) = self.aim(c, &end("from"), true)?;
+                let from = if a["from_x"].is_null() && a["from_element"].is_null() { win::cursor() } else { self.aim(c, &end("from"), true)?.0 };
                 let (to, _) = self.aim(c, &end("to"), false)?;
                 hide_if_covering(from);
                 self.wait_modifiers()?;
@@ -742,6 +838,7 @@ impl Desk {
                 let wanted = s("name");
                 crate::config::installed("skill").into_iter().find(|i| i.name == wanted).map(|i| format!("[Skill {}]\n{}", i.title, i.body)).ok_or(format!("No skill named '{wanted}'"))
             }
+            "invalid" => Err(format!("Could not read your tool call: {}", cut(&s("raw"), 300))),
             _ => Err(format!("Unknown tool: {name}")),
         }
     }
