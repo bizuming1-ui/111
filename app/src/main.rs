@@ -30,8 +30,6 @@ mod uia;
 #[cfg(windows)]
 mod vision;
 #[cfg(windows)]
-mod vl;
-#[cfg(windows)]
 mod win;
 #[cfg(windows)]
 mod workbench;
@@ -83,7 +81,7 @@ fn launch(args: &[String]) -> Result<(), String> {
     let mut change = serde_json::Map::new();
     if has("--unleashed") {
         // 全性能档；不改变确认策略
-        change = serde_json::json!({ "speed": "turbo", "eager": true, "fastSettle": true, "smartWait": true, "batch": true, "streamFps": 10, "steadyStream": true, "frameWidth": 1280, "idleSec": 300 }).as_object().unwrap().clone();
+        change = serde_json::json!({ "speed": "turbo", "eager": true, "fastSettle": true, "smartWait": true, "batch": true, "frameWidth": 1280 }).as_object().unwrap().clone();
     }
     if !change.is_empty() {
         config::save(&serde_json::Value::Object(change))?;
