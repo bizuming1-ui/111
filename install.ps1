@@ -86,9 +86,9 @@
         $sha = Get-LatestSha
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
-        if ($probe -and "$probe" -notmatch 'pub mod moss;') { throw "Commit $($sha.Substring(0, 7)) does not contain the MOSS version yet: overwrite every file on GitHub first (core/src/lib.rs must declare 'pub mod moss;')" }
+        if ($probe -and "$probe" -notmatch 'pub mod session;') { throw "Commit $($sha.Substring(0, 7)) is not the 4.1 code yet: overwrite every listed file on GitHub first (core/src/session.rs must exist and core/src/lib.rs must declare 'pub mod session;')" }
         $model = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/app/src/model.rs" -Headers $headers).Content } catch { '' }
-        if ($model -and "$model" -notmatch 'fn configure\(') { throw "Commit $($sha.Substring(0, 7)) does not contain the session fix yet: update core/src/moss.rs and app/src/model.rs on GitHub first" }
+        if ($model -and "$model" -notmatch 'session_profile\.json') { throw "Commit $($sha.Substring(0, 7)) is only partly updated: app/src/model.rs is still the old file" }
         $new = Join-Path $temp 'nimbus.exe'
         if ($env:NIMBUS_BUILD -or -not (Get-Prebuilt $sha $new)) { Build-Local $sha $new }
 
@@ -131,10 +131,15 @@
             $report = Join-Path $base 'probe.txt'
             Remove-Item $report -Force -ErrorAction Ignore
             $probe = Start-Process $exe -ArgumentList 'probe' -PassThru
-            if (-not $probe.WaitForExit(90000)) { $probe.Kill() }
+            # 首次连接可能要逐个定位服务端不接受的工具，之后走缓存
+            if (-not $probe.WaitForExit(150000)) { $probe.Kill() }
             $text = if (Test-Path $report) { "$(Get-Content $report -Raw)".Trim() } else { 'FAIL no probe report' }
             Write-Host "  $text" -ForegroundColor ($text.StartsWith('OK') ? 'Green' : 'Red')
-            if (-not $text.StartsWith('OK')) { Write-Host "  ! Details: $env:APPDATA\Nimbus\session.log (the app will still start)" -ForegroundColor Yellow }
+            $log = Join-Path $env:APPDATA 'Nimbus\session.log'
+            if (-not $text.StartsWith('OK') -and (Test-Path $log)) {
+                Write-Host "  ! Last lines of $log (the app will still start):" -ForegroundColor Yellow
+                Get-Content $log -Tail 30 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+            }
         }
 
         $ready = Join-Path $temp 'ready.txt'
@@ -145,7 +150,7 @@
         for ($i = 0; $i -lt 150 -and -not (Test-Path $ready) -and -not $process.HasExited; $i++) { Start-Sleep -Milliseconds 200 }
         $status = if (Test-Path $ready) { "$(Get-Content $ready -Raw)".Trim() } else { 'no response' }
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
-        Write-Host "  [OK] Nimbus 4 is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
+        Write-Host "  [OK] Nimbus is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
         if (-not $env:MOSS_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your MOSS API Key (https://platform.moss.cn), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
