@@ -1,89 +1,76 @@
-//! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core（协议状态机、动作解析、风险判断、本地指令）。
-use nimbus_core::text;
-use nimbus_core::vl::{self, Actions, Driver, Ev, Out};
+//! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core
+//! （系统提示词、工具表、请求体、SSE 解析、思考策略、风险判断、本地指令、控件吸附、卡死检测）。
+use nimbus_core::geom::{Point, Rect, norm_to_px};
+use nimbus_core::hy::{self, Ev};
+use nimbus_core::policy::Guard;
+use nimbus_core::target::{Element, resolve};
+use nimbus_core::{prompt, text};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
+#[derive(Default)]
 struct Sim {
-    driver: Driver,
-    actions: Actions,
+    stream: hy::Stream,
+    guard: Guard,
 }
 
 static SIM: Mutex<Option<Sim>> = Mutex::new(None);
 
-fn outputs(out: Vec<Out>) -> Vec<Value> {
-    out.into_iter()
-        .map(|o| match o {
-            Out::Text(t) => serde_json::from_str(&t).unwrap_or(Value::Null),
-            Out::Binary(b) => json!({ "binary": b.len() }),
+fn events(list: Vec<Ev>, approval: &str) -> Value {
+    list.into_iter()
+        .map(|e| match e {
+            Ev::Text(t) => json!({ "kind": "text", "text": t }),
+            Ev::Reasoning(t) => json!({ "kind": "reasoning", "text": t }),
+            Ev::Call(name, args) => json!({ "kind": "call", "name": name, "confirm": text::risk(&name, &args, approval, ""), "args": args }),
+            Ev::Usage { total, cached, input, output } => json!({ "kind": "usage", "total": total, "cached": cached, "input": input, "output": output }),
+            Ev::Finish(reason) => json!({ "kind": "finish", "reason": reason }),
+            Ev::Error(message) => json!({ "kind": "error", "message": message }),
         })
         .collect()
 }
 
 fn handle(v: &Value) -> Value {
     let mut guard = SIM.lock().unwrap_or_else(|e| e.into_inner());
-    let sim = guard.get_or_insert_with(|| Sim { driver: Driver::new(768), actions: Actions::default() });
-    let now = v["now"].as_u64().unwrap_or(0);
-    match v["op"].as_str().unwrap_or("") {
+    let sim = guard.get_or_insert_with(Sim::default);
+    let s = |k: &str| v[k].as_str().unwrap_or("");
+    let approval = v["approval"].as_str().unwrap_or("smart");
+    let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+    match s("op") {
         "reset" => {
-            *sim = Sim { driver: Driver::new(768), actions: Actions::default() };
-            json!({ "url": vl::URL, "model": vl::MODEL })
+            *sim = Sim::default();
+            json!({ "url": hy::URL, "model": hy::MODEL })
         }
-        "ask" => {
-            sim.actions = Actions::default();
-            sim.driver.ask(v["prompt"].as_str().unwrap_or("").into());
+        "system" => {
+            let screen = prompt::Screen { w: v["w"].as_i64().unwrap_or(1280) as i32, h: v["h"].as_i64().unwrap_or(720) as i32, batch: true, smart_wait: true };
+            json!({ "text": prompt::system(&screen, s("extras")) })
+        }
+        "request" => {
+            let thinking = hy::think(s("thinking"), v["trouble"].as_bool().unwrap_or(false));
+            let tools = prompt::schema(true);
+            let url = hy::url(s("url"));
+            let options = hy::Options { url: &url, model: s("model"), thinking, max_tokens: 2048, parallel: true, cache_key: s("cacheKey") };
+            json!({ "thinking": thinking, "body": hy::request(&list("messages"), &tools, &options) })
+        }
+        "stream_start" => {
+            sim.stream = hy::Stream::default();
             json!({})
         }
-        "finish" => {
-            sim.driver.finish();
-            json!({})
-        }
-        "tick" => {
-            let due = sim.driver.wants_frame(now, v["changed"].as_bool().unwrap_or(false), v["fps"].as_u64().unwrap_or(4) as u32);
-            let out = if due { sim.driver.frame(now, vec![0; v["bytes"].as_u64().unwrap_or(1) as usize]) } else { vec![] };
-            json!({ "send": outputs(out), "frames": sim.driver.frames })
-        }
-        "server" => {
-            let (out, events) = sim.driver.on_message(&v["message"].to_string());
-            let mut calls = Vec::new();
-            let events: Vec<Value> = events
-                .into_iter()
-                .map(|e| match e {
-                    Ev::Ready => json!({ "kind": "ready" }),
-                    Ev::Delta(d) => {
-                        let d = vl::clean(&d);
-                        for (name, args) in sim.actions.feed(&d) {
-                            calls.push(json!({ "name": name, "args": args, "early": vl::can_run_early(&name, &args) }));
-                        }
-                        json!({ "kind": "delta", "text": d })
-                    }
-                    Ev::End => json!({ "kind": "end" }),
-                    Ev::Silence => json!({ "kind": "silence" }),
-                    Ev::Usage { total, .. } => json!({ "kind": "usage", "total": total }),
-                    Ev::Closed(why) => json!({ "kind": "closed", "why": why }),
-                })
-                .collect();
-            json!({ "send": outputs(out), "events": events, "calls": calls, "frames": sim.driver.frames })
-        }
-        // 直接解析一段模型输出：动作、归一化后的参数、确认原因
-        "parse" => {
-            let approval = v["approval"].as_str().unwrap_or("smart");
-            let calls: Vec<Value> = Actions::default()
-                .feed(&vl::clean(v["text"].as_str().unwrap_or("")))
-                .into_iter()
-                .map(|(name, args)| json!({ "name": name, "early": vl::can_run_early(&name, &args), "confirm": text::risk(&name, &args, approval, ""), "args": args }))
-                .collect();
-            json!({ "calls": calls })
-        }
-        "risk" => {
-            let reason = text::risk(v["name"].as_str().unwrap_or(""), &v["args"], v["approval"].as_str().unwrap_or("smart"), v["process"].as_str().unwrap_or(""));
-            json!({ "reason": reason })
-        }
-        "instant" => match text::instant(v["task"].as_str().unwrap_or("")) {
+        "stream_feed" => json!({ "events": events(sim.stream.feed(s("chunk").as_bytes()), approval) }),
+        "risk" => json!({ "reason": text::risk(s("name"), &v["args"], approval, s("process")) }),
+        "instant" => match text::instant(s("task")) {
             Some((name, args)) => json!({ "name": name, "args": args }),
             None => Value::Null,
         },
-        "compose" => json!({ "prompt": vl::compose(v["messages"].as_array().map_or(&[][..], |m| m), v["tools"].as_array().map_or(&[][..], |t| t), v["fresh"].as_bool().unwrap_or(true)) }),
+        "resolve" => {
+            let (w, h) = (v["w"].as_i64().unwrap_or(1280) as i32, v["h"].as_i64().unwrap_or(720) as i32);
+            let elements: Vec<Element> = serde_json::from_value(v["elements"].clone()).unwrap_or_default();
+            let p: Point = norm_to_px(Rect::new(0, 0, w, h), v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
+            json!({ "raw": p, "result": resolve(p, v["target"].as_str(), &elements, h) })
+        }
+        "guard" => {
+            let found = sim.guard.step(s("tool"), s("args"), s("observation"), v["ratio"].as_f64().unwrap_or(-1.0));
+            json!({ "hint": found.map(|f| Guard::hint(&f)) })
+        }
         _ => json!({ "error": "unknown op" }),
     }
 }
