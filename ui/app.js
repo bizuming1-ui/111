@@ -239,15 +239,12 @@
     },
     usage(e) {
       const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.firstActionMs ? ` · first action ${e.firstActionMs} ms` : ''}` : '';
-      const cache = e.hit != null ? ` · cache ${e.hit}%` : '';
-      const rate = e.tps ? ` · ${e.tps} tok/s` : '';
-      $('#meter').title = e.route ? `Route: ${e.route} (${e.routes} available)` : '';
-      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.thinking ? ' · deep thinking' : ''}`;
+      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · billed ${((e.billedMs || 0) / 1000).toFixed(1)}s${speed}${e.thinking ? ' · careful' : ''}`;
     },
     done(e) {
       endStream();
       $('#sense').hidden = true;
-      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · 0 tokens` : `${e.seconds}s · ${Number(e.tokens).toLocaleString()} tokens`));
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · not billed` : `${e.seconds}s · session closed, billed ${((e.billedMs || 0) / 1000).toFixed(1)}s`));
       loadHistory();
     },
     error(e) { endStream(); append(result('error', e.text)); },
@@ -334,9 +331,9 @@
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
     for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'modelId', 'thinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'grid']) form.elements[name].checked = config[name] !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env MOSS_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -467,7 +464,6 @@
   let logKey = '';
   const stateNames = { idle: 'Idle', running: 'Running', waiting: 'Waiting for you' };
   const show = (v, unit = '') => (v === null || v === undefined || v === '' ? '—' : v + unit);
-  const percent = (part, whole) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : null);
 
   function modelState(log) {
     if (log.state !== 'running') return stateNames[log.state] || log.state;
@@ -486,7 +482,7 @@
       case 'observation': return `Observe ${e.ms} ms · ${e.images} image(s) · tree ${e.treeChars} chars`;
       case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model}`;
       case 'tool': return e.label;
-      case 'subagent': return `${e.count} sub-tasks · ${e.ms} ms · ${e.total} tokens${e.failed ? ` · ${e.failed} failed` : ''}`;
+      case 'subagent': return `${e.count} sub-tasks · ${e.ms} ms ${e.failed ? ` · ${e.failed} failed` : ''}`;
       case 'tool_result': return `${e.ok ? 'OK' : 'Failed'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
       case 'thinking': case 'text': return `${e.text} (${e.chunks} chunks)`;
       case 'confirm': return `${e.title}: ${e.text}`;
@@ -506,8 +502,8 @@
     const metrics = $('#logMetrics');
     metrics.textContent = '';
     for (const [label, value] of [
-      ['Model', log.settings.model], ['Steps', s.steps], ['Speed', show(s.avgTps, ' tok/s')], ['TTFT', show(s.avgTtftMs, ' ms')],
-      ['Cache hit', show(s.hitPercent, '%')], ['Input / Output', `${s.prompt.toLocaleString()} / ${s.completion.toLocaleString()}`],
+      ['Model', 'moss-live-1.1'], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
+      ['Billed', ((s.billedMs || 0) / 1000).toFixed(1) + ' s'],
       ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', s.durationMs + ' ms'], ['Step gap avg / max', `${show(s.avgStepGapMs, ' ms')} / ${show(s.maxStepGapMs, ' ms')}`],
     ]) {
       const tile = el('div');
@@ -518,7 +514,7 @@
     body.textContent = '';
     for (const e of log.steps.slice(-100)) {
       const row = el('tr');
-      for (const v of [e.step, show(e.ttft), show(e.tps), show(percent(e.cached, e.prompt), '%'), e.prompt, e.completion, e.elapsed, e.finish]) row.append(el('td', '', String(v)));
+      for (const v of [e.step, show(e.ttft), show(e.firstActionMs), e.toolCalls, ((e.billedMs || 0) / 1000).toFixed(1), e.elapsed, e.finish]) row.append(el('td', '', String(v)));
       body.append(row);
     }
     const list = $('#logTimeline');
@@ -558,7 +554,7 @@
     const s = log.summary;
     const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     const lines = ['# Nimbus run log', '', `Exported: ${log.generatedAt}  State: ${stateNames[log.state] || log.state}`, '',
-      `Model ${log.settings.model} · steps ${s.steps} · ${show(s.avgTps, ' tok/s')} · TTFT ${show(s.avgTtftMs, ' ms')} · cache ${show(s.hitPercent, '%')} · input ${s.prompt} / output ${s.completion} · actions ${s.tools} (failed ${s.failed})`,
+      `Model moss-live-1.1 · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · billed ${((s.billedMs || 0) / 1000).toFixed(1)} s · actions ${s.tools} (failed ${s.failed})`,
       `Step gap avg ${show(s.avgStepGapMs, ' ms')} · max ${show(s.maxStepGapMs, ' ms')} · total ${s.durationMs} ms`,
       '', '| Time | Gap ms | Since task start ms | Type | Content |', '| --- | ---: | ---: | --- | --- |'];
     for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | +${e.gapMs} | ${e.taskMs} | ${e.type} | ${cell(describe(e))} |`);
@@ -682,7 +678,7 @@
         apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, modelId: f.modelId.value, thinking: f.thinking.value, frameWidth: Number(f.frameWidth.value),
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
-        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked,
+        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, grid: f.grid.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
@@ -713,7 +709,7 @@
       bar.hidden = m.state === 'off' && !m.error;
       if (!bar.hidden) {
         const state = { requesting: '… 请求中', streaming: '● 模型输出中', ready: '✓ 就绪' }[m.state] || '未连接';
-        bar.textContent = `${state} · ${m.model}${m.thinking ? ' · 深度思考' : ''} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · 缓存 ${m.cached} tok · 线路 ${m.route}${m.error ? ` · ${m.error}` : ''}`;
+        bar.textContent = `${state} · ${m.model} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · 已计费 ${((m.billedMs || 0) / 1000).toFixed(1)} s · 线路 ${m.route}${m.error ? ` · ${m.error}` : ''}`;
         delay = 700;
       }
     } catch { /* 服务退出中 */ }
