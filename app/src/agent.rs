@@ -604,7 +604,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     let mut between = Instant::now();
     let mut phase = [0u64; 3];
     let max_steps = agent.c.int("maxSteps", 60).clamp(5, 200);
-    let thinking_mode = agent.c.string("thinking", "auto");
+    let thinking_mode = agent.c.string("deepThinking", "on");
     // 上一步失败、没反应或打转：auto 模式下这一步开启深度思考
     let mut trouble = false;
 
