@@ -56,7 +56,7 @@
         <div class="hero" id="hero">
           <div class="orb"><span></span><span></span><span></span></div>
           <h1>What should I do on your PC?</h1>
-          <p>Qwen3.8-Flash · 看着你的桌面操作鼠标键盘 · 打字下任务</p>
+          <p>MOSS-Live-1.1 · 看着你的桌面操作鼠标键盘 · 打字下任务 · 不开麦克风</p>
           <div class="suggestions">
             <button data-task="Open Notepad and write a four-line poem about autumn; do not save"><b>✍️ Write a poem</b><span>Open Notepad and type</span></button>
             <button data-task="Open Calculator, compute 1284 × 37 and tell me the result"><b>🧮 Calculate</b><span>Use Calculator and read the result</span></button>
@@ -82,15 +82,15 @@
   <div class="overlay" id="sheet" hidden>
     <form class="sheet" id="settings">
       <div class="sheet-head"><h2>Settings</h2><div class="dlg-tools" data-tools></div></div>
-      <label>阿里云百炼 API Key（必须是「华北2 北京」地域的 Key，模型 qwen3.8-flash）
+      <label>模思 MOSS API Key（platform.moss.cn，模型 moss-live-1.1）
         <input type="password" name="apiKey" autocomplete="off" placeholder="sk-…">
         <small id="keyState">Encrypted locally with Windows DPAPI</small>
       </label>
       <label>备用 Key（可选，每行一个；输入 - 清除）
         <textarea name="extraKeys" rows="2" autocomplete="off" spellcheck="false" placeholder="sk-…"></textarea>
       </label>
-      <label>接口地址（留空 = 北京站 dashscope.aliyuncs.com；推荐填业务空间 ID llm-…，走专属域名）
-        <input name="apiUrl" spellcheck="false" autocomplete="off" placeholder="llm-xxxxxxxx">
+      <label>接口地址（留空 = 自动在 api.moss.cn / api.mosi.cn 中选最快的国内站点）
+        <input name="apiUrl" spellcheck="false" autocomplete="off" placeholder="api.moss.cn">
       </label>
       <label>网络线路
         <select name="route">
@@ -100,12 +100,12 @@
         </select>
       </label>
       <div class="row">
-        <label>模型 ID（留空 = qwen3.8-flash）<input name="modelId" spellcheck="false" autocomplete="off" placeholder="qwen3.8-flash"></label>
-        <label>深度思考
+        <label>模型 ID（固定）<input name="modelId" readonly placeholder="moss-live-1.1"></label>
+        <label>仔细模式（MOSS-Live 无思考强度参数，用提示语实现）
           <select name="thinking">
-            <option value="auto">自动：卡住或失败时开启（推荐）</option>
-            <option value="on">每一步都开启（更慢更稳）</option>
-            <option value="off">关闭（最快）</option>
+            <option value="auto">自动：卡住或失败时提醒仔细分析（推荐）</option>
+            <option value="on">每一步都提醒</option>
+            <option value="off">不提醒（最快）</option>
           </select>
         </label>
       </div>
@@ -116,6 +116,7 @@
       <div class="row">
         <label>单步最长等待秒数<input type="number" name="turnTimeoutSec" min="10" max="180" value="45"></label>
       </div>
+      <label class="switch">截图加 0-1000 坐标刻度（点得更准）<input type="checkbox" name="grid" checked><i></i></label>
       <label class="switch">一次回复允许多个动作（连续快速点击）<input type="checkbox" name="batch" checked><i></i></label>
       <label class="switch">Smart wait: end waits early when the screen settles<input type="checkbox" name="smartWait" checked><i></i></label>
       <label class="switch">Fast settle: continue as soon as the screen has changed and gone still<input type="checkbox" name="fastSettle" checked><i></i></label>
@@ -187,7 +188,7 @@
       <div class="sheet-head"><h2 id="logTitle">Run log</h2><span class="chip" id="logState">Idle</span><div class="dlg-tools" data-tools></div></div>
       <div class="metrics" id="logMetrics"></div>
       <div class="log-scroll">
-        <table class="log-steps"><thead><tr><th>Step</th><th>TTFT ms</th><th>tok/s</th><th>Cache</th><th>Input</th><th>Output</th><th>Model ms</th><th>Finish</th></tr></thead><tbody id="logSteps"></tbody></table>
+        <table class="log-steps"><thead><tr><th>Step</th><th>TTFT ms</th><th>First action ms</th><th>Calls</th><th>Billed s</th><th>Model ms</th><th>Finish</th></tr></thead><tbody id="logSteps"></tbody></table>
         <ol class="log-timeline" id="logTimeline"></ol>
       </div>
       <div class="actions">
