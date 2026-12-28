@@ -4,7 +4,7 @@ use crate::uia::{Tree, Ui};
 use crate::vision;
 use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use nimbus_core::geom::{Point, Rect, norm_to_px, zoom_to_px};
+use nimbus_core::geom::{Point, Rect, Separation, norm_to_px, separate_click, zoom_to_px};
 use nimbus_core::patch::{self, Verdict};
 use nimbus_core::target::{How, resolve};
 use nimbus_core::text::{self, cut};
@@ -76,6 +76,8 @@ pub struct Desk {
     /// 这个时刻之后用户亲手操作过就视为接管；u64::MAX 表示关闭
     pub since: u64,
     presses: Vec<Point>,
+    /// 上一次按下（时刻, 位置, 键）：用来避免两次单击被系统认成双击
+    last_press: Option<(Instant, Point, String)>,
     baseline: Option<Frame>,
     pub settled: bool,
     stop: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -147,7 +149,7 @@ pub fn send_combo(combo: &str, hold_ms: u64, stop: &dyn Fn() -> bool) -> R<()> {
 
 impl Desk {
     pub fn new(stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], baseline: None, settled: false, stop, refine_log: Default::default() }
+        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, stop, refine_log: Default::default() }
     }
 
     pub fn target_window(&self) -> Option<win::Window> {
@@ -224,7 +226,27 @@ impl Desk {
         Ok(start.elapsed() > Duration::from_millis(100))
     }
 
+    /// 同一位置紧接着再点会变成双击。控件够大就错开几像素（仍在控件内，不耽误时间），否则等过双击时限。
+    fn avoid_double_click(&self, p: Point, button: &str) -> Point {
+        let Some((at, q, b)) = &self.last_press else { return p };
+        let limit = Duration::from_millis(win::double_click_ms() + 30);
+        if b != button || at.elapsed() >= limit {
+            return p;
+        }
+        let elements = self.tree.elements();
+        let control = elements.iter().filter(|e| e.rect.contains(p)).min_by_key(|e| e.rect.area()).map(|e| e.rect);
+        match separate_click(p, *q, win::double_click_box(), control) {
+            Separation::Clear => p,
+            Separation::Shift(moved) if win::root_window_at(moved) == win::root_window_at(p) => moved,
+            _ => {
+                sleep(limit.saturating_sub(at.elapsed()));
+                p
+            }
+        }
+    }
+
     fn press(&mut self, p: Point, button: &str, count: i64, speed: &str) -> R<()> {
+        let p = self.avoid_double_click(p, button);
         self.move_to(p, speed, false)?;
         // 让悬停状态与命中测试就绪
         ms(if speed == "turbo" { 12 } else { 24 });
@@ -232,11 +254,7 @@ impl Desk {
         if now != p {
             win::place_cursor(p)?;
         }
-        let (down, up) = match button {
-            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        };
+        let (down, up) = win::button_flags(button);
         let (hold, gap) = match speed {
             "turbo" => (12, 30),
             "fast" => (18, 45),
@@ -248,9 +266,11 @@ impl Desk {
             if i > 0 {
                 ms(gap);
             }
-            win::mouse(down, 0)?;
+            self.last_press = Some((Instant::now(), p, button.to_string()));
+            win::button_at(p, down)?;
             ms(hold);
-            win::mouse(up, 0)?;
+            // 即使带坐标的抬起失败，也要让按键松开
+            win::button_at(p, up).or_else(|_| win::mouse(up, 0))?;
         }
         // 抬键后的等待由调用方负责（左键的焦点检查本身就要等 40 ms，不再叠加）
         Ok(())
@@ -301,6 +321,15 @@ impl Desk {
                 Ok((Point { x: p.x + dx, y: p.y + dy }, format!(" (target had moved by {dx},{dy} px; followed it)")))
             }
             Verdict::Changed => {
+                // 同一批里连点同一处：画面变化来自上一次点击本身；只要目标与那次按下前一致就照点
+                if let Some((q, before)) = &self.press_check
+                    && (p.x - q.x).abs() <= 6
+                    && (p.y - q.y).abs() <= 6
+                    && (before.w, before.h) == (now.w, now.h)
+                    && patch::check_bgra((now.w, now.h), &before.bgra, &now.bgra, at, 0) == Verdict::Same
+                {
+                    return Ok((p, String::new()));
+                }
                 // 目标区域本身一直在动（视频、游戏）时，再截一张也一样，照原样点
                 ms(120);
                 let later = vision::grab()?;
@@ -405,6 +434,9 @@ impl Desk {
         let button = a["button"].as_str().unwrap_or("left").to_string();
         let count = a["count"].as_i64().unwrap_or(1);
         let under = win::root_window_at(p);
+        if win::blocks_input(under) {
+            return Err(format!("Not clicked: '{}' runs as administrator and Windows discards input from a normal process. Ask the user to start Nimbus as administrator", win::describe(win::hwnd(under)).title));
+        }
         // 复核帧还新鲜就直接用；元素编号点击、等过修饰键等情况照旧重新抓
         let before = match self.fresh.take() {
             Some((at, f)) if at.elapsed() < Duration::from_millis(60) => Some(f),
@@ -603,12 +635,16 @@ impl Desk {
                 with_modifiers(&a["modifiers"], || {
                     self.move_to(from, &speed, false)?;
                     ms(24);
-                    win::mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
+                    let (down, up) = win::button_flags("left");
+                    win::button_at(from, down)?;
                     ms(120);
                     // 无论成败都要松开按键
                     let moved = self.move_to(to, "deliberate", true);
                     ms(120);
-                    let released = win::mouse(MOUSEEVENTF_LEFTUP, 0);
+                    let released = match &moved {
+                        Ok(()) => win::button_at(to, up).or_else(|_| win::mouse(up, 0)),
+                        Err(_) => win::mouse(up, 0),
+                    };
                     moved.and(released)
                 })?;
                 Ok("Dragged".into())
