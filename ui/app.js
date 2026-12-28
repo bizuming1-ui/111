@@ -330,7 +330,7 @@
     config = await api('/api/config');
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'modelId', 'thinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'modelId', 'deepThinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
     for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'grid']) form.elements[name].checked = config[name] !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
       : config.keySource === 'env' ? '✓ From env MOSS_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
@@ -675,7 +675,7 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, modelId: f.modelId.value, thinking: f.thinking.value, frameWidth: Number(f.frameWidth.value),
+        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, modelId: f.modelId.value, deepThinking: f.deepThinking.value, frameWidth: Number(f.frameWidth.value),
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
         fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, grid: f.grid.checked,
