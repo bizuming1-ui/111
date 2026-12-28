@@ -1,5 +1,5 @@
 //! WinHTTP：HTTPS 请求与 SSE 流式读取。证书、TLS 全交给 Windows，连接走 HTTP/2 连接池。
-//! 两条线路：系统代理，或绕过代理直连；访问阿里云北京站时实测两条线路，走最快的。
+//! 两条线路：系统代理，或绕过代理直连；访问 DeepSeek 官方接口时实测两条线路，走最快的。
 use crate::win::{R, wide};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,7 +40,7 @@ impl Drop for Handle {
 
 fn new_session(direct: bool, http2: bool) -> Arc<Handle> {
     unsafe {
-        let agent = wide("Nimbus/5.0");
+        let agent = wide("Nimbus/5.1");
         let open = |access| WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
         let mut s = open(if direct { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY });
         if s.is_null() {
@@ -93,7 +93,7 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
     if mode == "direct" || mode == "system" {
         DIRECT.store(mode == "direct", Ordering::Relaxed);
     }
-    if probes.len() <= 1 && (mode != "auto" || !probes.first().is_some_and(|u| nimbus_core::qwen::is_dashscope(u))) {
+    if probes.len() <= 1 && (mode != "auto" || !probes.first().is_some_and(|u| nimbus_core::deepseek::is_official(u))) {
         if mode == "auto" {
             // 自建网关等其他地址一律跟随系统代理
             DIRECT.store(false, Ordering::Relaxed);
@@ -126,7 +126,7 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
             if d && system.is_some_and(|x| x.0 != status) {
                 continue;
             }
-            if best.is_none_or(|b| nimbus_core::qwen::prefer_direct(Some(b.2), Some(ms))) {
+            if best.is_none_or(|b| nimbus_core::deepseek::prefer_direct(Some(b.2), Some(ms))) {
                 best = Some((i, d, ms));
             }
         }
