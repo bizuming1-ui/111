@@ -23,7 +23,7 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "thinking": "auto", "grid": true, "apiUrl": "", "modelId": "", "route": "auto"
+        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "deepThinking": "on", "grid": true, "apiUrl": "", "modelId": "", "route": "auto"
     })
     .as_object()
     .unwrap()
@@ -120,7 +120,7 @@ pub fn save(incoming: &Value) -> R<()> {
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "off"]), ("route", &["auto", "direct", "system"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("deepThinking", &["auto", "on", "off"]), ("route", &["auto", "direct", "system"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
