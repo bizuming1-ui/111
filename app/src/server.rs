@@ -153,12 +153,12 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
     let mut settings = Map::new();
     // 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    for k in ["speed", "approval", "streamFps", "steadyStream", "frameWidth", "idleSec", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause"] {
+    for k in ["speed", "approval", "thinking", "modelId", "frameWidth", "imageQuality", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause"] {
         settings.insert(k.into(), c.values.get(k).cloned().unwrap_or(Value::Null));
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
     json!({
-        "app": "Nimbus", "format": 1, "model": nimbus_core::vl::MODEL, "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
+        "app": "Nimbus", "format": 1, "model": c.string("modelId", nimbus_core::hy::MODEL), "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
         "summary": { "tasks": tasks, "steps": steps.len(), "prompt": prompt, "cached": cached, "completion": completion, "tools": tools_n, "failed": failed, "errors": errors,
             "hitPercent": (prompt > 0).then(|| (1000.0 * cached as f64 / prompt as f64).round() / 10.0), "avgTps": avg(&tps), "avgTtftMs": avg(&ttft), "durationMs": last - first,
             "avgStepGapMs": avg(&gaps), "maxStepGapMs": gaps.iter().max() },
@@ -199,7 +199,7 @@ impl Server {
             ("GET", "/api/live") => {
                 let mut l = state.live.lock().unwrap();
                 l.viewed = Some(Instant::now());
-                let mut d = json!({ "seq": 0, "streaming": l.active && !l.paused, "frames": l.sent });
+                let mut d = json!({ "seq": 0, "streaming": l.active });
                 if let Some(at) = l.at.filter(|_| !l.thumb.is_empty()) {
                     d["seq"] = json!(l.seq);
                     d["change"] = json!(l.change);
@@ -248,14 +248,14 @@ impl Server {
                     Err((status, e)) => fail(status, &e),
                 }
             }
-            ("GET", "/api/vl") => {
-                let s = crate::vl::status();
+            ("GET", "/api/model") => {
+                let s = crate::model::status();
                 let c = Config::load();
-                Ok((200, json!({ "model": nimbus_core::vl::MODEL, "configured": !c.api_key.is_empty(), "state": s.state, "frames": s.frames, "sessionSecs": s.session_secs, "contextTokens": s.context_tokens, "ttftMs": s.ttft_ms, "fps": (s.fps * 10.0).round() / 10.0, "rttMs": s.rtt_ms, "encodeMs": s.encode_ms, "error": s.error, "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
+                Ok((200, json!({ "model": c.string("modelId", nimbus_core::hy::MODEL), "configured": !c.api_key.is_empty(), "state": s.state, "requests": s.requests, "ttftMs": s.ttft_ms, "elapsedMs": s.elapsed_ms, "uploadKb": s.upload_kb, "tokens": s.tokens, "cached": s.cached, "thinking": s.thinking, "error": s.error, "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
             }
-            // 用户开始打字时预热会话
+            // 用户开始打字时预热连接
             ("POST", "/api/warm") => {
-                crate::vl::warm(&Config::load());
+                crate::model::preconnect(&Config::load());
                 ok
             }
             ("POST", "/api/stop") => {
@@ -331,7 +331,7 @@ fn start_task(state: &Arc<State>, task: String, c: Config) -> Result<(), (u16, S
     // 本地能直接执行的单步指令不需要模型
     let instant = c.flag("instant") && nimbus_core::text::instant(&task).is_some();
     if c.api_key.is_empty() && !instant {
-        return Err((400, "Enter your MOSS API Key in Settings first".into()));
+        return Err((400, "Enter your Hunyuan API Key in Settings first".into()));
     }
     if state.running.swap(true, Ordering::SeqCst) {
         return Err((409, "A task is already running".into()));
@@ -363,9 +363,7 @@ pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Optio
         }
     }
     state.stop.store(true, Ordering::SeqCst);
-    // 先挂断 MOSS，停止计费
-    crate::vl::shutdown();
-    std::thread::sleep(Duration::from_millis(800));
+    std::thread::sleep(Duration::from_millis(200));
     if let Some(mut b) = browser && state.quit.load(Ordering::SeqCst) && let Some(own) = tools::own_window() {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(crate::win::hwnd(own.handle)), windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, Default::default(), Default::default());
