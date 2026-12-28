@@ -136,6 +136,16 @@ fn main() {
             // 窗口子系统下控制台不可见，同时写入文件
             let _ = std::fs::write(data_dir().join("selftest.txt"), &report);
         }
+        Some("probe") => {
+            let (ok, report) = match model::probe(&config::Config::load()) {
+                Ok(report) => (true, report),
+                Err(e) => (false, format!("FAIL {e}")),
+            };
+            println!("{report}");
+            let _ = std::fs::write(data_dir().join("probe.txt"), &report);
+            model::flush();
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         Some("workbench") => {
             if let Err(e) = workbench::run(&args[1..]) {
                 win::message_box(&format!("Nimbus Workbench failed: {e}"));
