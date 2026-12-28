@@ -1,6 +1,7 @@
 //! 系统提示词：exe 与浏览器模拟器发给模型的内容逐字一致。
 //! 文本 `<tool_call>` 格式 + 1000×1000 归一化坐标：不带 `tools` 参数，DeepSeek 无需回传思考内容，上下文更短。
 //! 在 `computer_use` 上加了 Nimbus 的字段，其余本地能力作为并列函数。内容固定不变，利于服务端缓存。
+use crate::space::Space;
 use serde_json::{Value, json};
 
 pub struct Screen {
@@ -12,6 +13,8 @@ pub struct Screen {
     pub interval_ms: u64,
     /// 引导模式：只在屏幕上标注，不操作
     pub guide: bool,
+    /// 模型使用的坐标空间
+    pub space: Space,
 }
 
 /// 除 `computer_use` 外的本地函数：(名称, 说明, 参数, 必填)
@@ -41,13 +44,14 @@ fn function(name: &str, description: &str, params: &str, required: &str) -> Valu
     json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } })
 }
 
-fn computer_use(batch: bool) -> Value {
+fn computer_use(s_: &Screen) -> Value {
+    let (batch, pixel) = (s_.batch, s_.space == Space::Pixel);
     let s = |d: &str| json!({ "type": "string", "description": d });
     let a = |d: &str| json!({ "type": "array", "description": d });
     let n = |d: &str| json!({ "type": "number", "description": d });
     let mut properties = serde_json::Map::new();
     properties.insert("action".into(), json!({ "type": "string", "enum": ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move", "left_click_drag", "type", "key", "scroll", "hscroll", "wait", "answer", "interact", "terminate"] }));
-    properties.insert("coordinate".into(), a("[x,y] in 0-1000; for left_click_drag the start point"));
+    properties.insert("coordinate".into(), a(if pixel { "[x,y] integer pixels of the original screenshot; for left_click_drag the start point" } else { "[x,y] in 0-1000; for left_click_drag the start point" }));
     properties.insert("coordinate2".into(), a("[x,y] drag end point"));
     if batch {
         properties.insert("coordinates".into(), a("left_click only: [[x,y],...] several visible points clicked in this order at high speed"));
@@ -64,12 +68,14 @@ fn computer_use(batch: bool) -> Value {
     properties.insert("modifiers".into(), a("keys held during a click, e.g. [\"ctrl\"]"));
     properties.insert("view".into(), s("\"zoom\" = coordinate is inside the last zoomed image"));
     properties.insert("sensitive".into(), json!({ "type": "boolean", "description": "true if this sends, pays, orders, deletes, submits or is irreversible" }));
-    json!({ "type": "function", "function": { "name": "computer_use", "description": "Use a mouse and keyboard to interact with a computer.\n* The screen's resolution is 1000x1000.\n* Click the center of buttons, links and icons.", "parameters": { "type": "object", "properties": properties, "required": ["action"] } } })
+    let resolution = if pixel { format!("{}x{} (all coordinates are pixels of this original image)", s_.w, s_.h) } else { "1000x1000".into() };
+    let description = format!("Use a mouse and keyboard to interact with a computer.\n* The screen's resolution is {resolution}.\n* Click the center of buttons, links and icons.");
+    json!({ "type": "function", "function": { "name": "computer_use", "description": description, "parameters": { "type": "object", "properties": properties, "required": ["action"] } } })
 }
 
 /// `allowed` 为空表示全部可用。
 pub fn system(s: &Screen, allowed: &[String], extras: &str) -> String {
-    let mut tools = computer_use(s.batch).to_string();
+    let mut tools = computer_use(s).to_string();
     let guide = if s.guide {
         "\n\n# Guide mode (mark only)\nNever click, type, press keys, scroll or open anything. Show the user what to do with annotate (marks on the real screen), then finish with action=answer and a short explanation."
     } else {
@@ -80,12 +86,18 @@ pub fn system(s: &Screen, allowed: &[String], extras: &str) -> String {
             continue;
         }
         tools.push('\n');
-        tools += &function(name, description, params, required).to_string();
+        let description = if s.space == Space::Pixel { description.replace("0-1000", "pixels") } else { description.to_string() };
+        tools += &function(name, &description, params, required).to_string();
     }
     let batching = if s.batch {
         format!("\n- Speed matters: when the next actions are certain and their targets are ALREADY visible in this screenshot (keypads, calculator, form fields, toolbar, checklist, shortcuts), output ALL of them now — several <tool_call> blocks, or one left_click with \"coordinates\". The client runs them {} ms apart. Stop the list before anything that opens a page, menu or dialog you have not seen yet.", s.interval_ms)
     } else {
         "\n- One action per reply.".into()
+    };
+    let coordinates = if s.space == Space::Pixel {
+        format!("\n- Coordinates are absolute pixels of the original {w}x{h} screenshot: x 0-{}, y 0-{}, origin top-left. Never use 0-1000 normalized values, and do not rescale to any other image size.", s.w - 1, s.h - 1, w = s.w, h = s.h)
+    } else {
+        String::new()
     };
     let wait = if s.smart_wait { "\n- After something that loads (submit, open a page), add a wait of 3 seconds; it returns early once the screen settles." } else { "" };
     format!(
@@ -108,7 +120,7 @@ Action: <one short imperative in the user's language>
 Output nothing else.
 
 # Rules
-- Open apps and URLs with open_app; prefer keyboard shortcuts over menus. Never type a javascript: URL.{batching}{wait}
+- Open apps and URLs with open_app; prefer keyboard shortcuts over menus. Never type a javascript: URL.{batching}{wait}{coordinates}
 - Forms: click the first field, then type, key tab, type — in one reply. Do not press enter in between unless that is meant to submit.
 - A red crosshair in the screenshot marks where your last click landed: if it missed the target, correct the coordinate or use zoom.
 - Give \"target\" for a single click so the app can lock onto the real control; omit it inside fast click lists.
@@ -135,11 +147,14 @@ mod tests {
 
     #[test]
     fn prompt_lists_tools_and_respects_restrictions() {
-        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false };
+        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm };
         let all = system(&s, &[], "");
         assert!(all.contains("computer_use") && all.contains("run_powershell") && !all.contains("\"delegate\""));
         assert!(all.contains("18 ms apart") && all.contains("annotate") && !all.contains("Guide mode"));
         assert!(system(&Screen { guide: true, ..s }, &[], "").contains("Guide mode"));
+        assert!(all.contains("1000x1000") && !all.contains("absolute pixels"));
+        let px = system(&Screen { space: Space::Pixel, w: 2560, h: 1440, ..s }, &[], "");
+        assert!(px.contains("2560x1440 (all coordinates are pixels") && px.contains("x 0-2559, y 0-1439") && !px.contains("in 0-1000"));
         let limited = system(&s, &["open_app".into()], "[Role]");
         assert!(limited.contains("\"open_app\"") && !limited.contains("run_powershell") && limited.ends_with("[Role]"));
     }
