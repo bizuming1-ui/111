@@ -50,13 +50,13 @@
       </section>
 
       <div class="sense" id="sense" hidden></div>
-      <div class="sense" id="vl" hidden></div>
+      <div class="sense" id="modelBar" hidden></div>
 
       <div class="timeline" id="timeline">
         <div class="hero" id="hero">
           <div class="orb"><span></span><span></span><span></span></div>
           <h1>What should I do on your PC?</h1>
-          <p>MOSS-VL-Realtime-1.0 · 实时看着你的桌面 · 打字下任务，不需要语音</p>
+          <p>混元 Hy4.1 flash · 看着你的桌面操作鼠标键盘 · 打字下任务</p>
           <div class="suggestions">
             <button data-task="Open Notepad and write a four-line poem about autumn; do not save"><b>✍️ Write a poem</b><span>Open Notepad and type</span></button>
             <button data-task="Open Calculator, compute 1284 × 37 and tell me the result"><b>🧮 Calculate</b><span>Use Calculator and read the result</span></button>
@@ -82,28 +82,37 @@
   <div class="overlay" id="sheet" hidden>
     <form class="sheet" id="settings">
       <div class="sheet-head"><h2>Settings</h2><div class="dlg-tools" data-tools></div></div>
-      <label>MOSS API Key（唯一模型 moss-vl-realtime-1.0）
+      <label>混元 API Key（腾讯云 TokenHub，模型 hy4-flash = Hy4.1 flash）
         <input type="password" name="apiKey" autocomplete="off" placeholder="sk-…">
         <small id="keyState">Encrypted locally with Windows DPAPI</small>
       </label>
       <label>备用 Key（可选，每行一个；输入 - 清除）
         <textarea name="extraKeys" rows="2" autocomplete="off" spellcheck="false" placeholder="sk-…"></textarea>
       </label>
-      <label>接口地址（留空 = 官方 wss://api.moss.cn）
-        <input name="mossUrl" spellcheck="false" autocomplete="off" placeholder="wss://api.moss.cn/v1/realtime?model=moss-vl-realtime-1.0">
+      <label>接口地址（留空 = 广州 tokenhub.tencentmaas.com；国际站或自部署填完整地址）
+        <input name="apiUrl" spellcheck="false" autocomplete="off" placeholder="https://tokenhub.tencentmaas.com/v1">
       </label>
       <div class="row">
-        <label>实时画面帧率（帧/秒）<input type="number" name="streamFps" min="1" max="10" value="10"></label>
-        <label>帧宽度（像素）<input type="number" name="frameWidth" min="640" max="2560" value="1280"></label>
+        <label>模型 ID（留空 = hy4-flash）<input name="modelId" spellcheck="false" autocomplete="off" placeholder="hy4-flash"></label>
+        <label>深度思考
+          <select name="thinking">
+            <option value="auto">自动：卡住或失败时开启（推荐）</option>
+            <option value="on">每一步都开启（更慢更稳）</option>
+            <option value="off">关闭（最快）</option>
+          </select>
+        </label>
       </div>
       <div class="row">
-        <label>闲置挂断秒数（0 = 常驻观察，持续计费）<input type="number" name="idleSec" min="0" max="3600" value="60"></label>
+        <label>截图宽度（像素）<input type="number" name="frameWidth" min="640" max="2560" value="1280"></label>
+        <label>截图画质<input type="number" name="imageQuality" min="50" max="95" value="80"></label>
+      </div>
+      <div class="row">
         <label>单步最长等待秒数<input type="number" name="turnTimeoutSec" min="10" max="180" value="45"></label>
       </div>
-      <label class="switch">恒速推流：画面没变也按上面的帧率送帧（复用同一张图，不耗 CPU，占上行带宽）<input type="checkbox" name="steadyStream" checked><i></i></label>
+      <label class="switch">一次回复允许多个动作（连续快速点击）<input type="checkbox" name="batch" checked><i></i></label>
       <label class="switch">Smart wait: end waits early when the screen settles<input type="checkbox" name="smartWait" checked><i></i></label>
       <label class="switch">Fast settle: continue as soon as the screen has changed and gone still<input type="checkbox" name="fastSettle" checked><i></i></label>
-      <label class="switch">Text sub-tasks（同一会话内依次处理）<input type="checkbox" name="subagents" checked><i></i></label>
+      <label class="switch">Text sub-tasks（并行处理）<input type="checkbox" name="subagents" checked><i></i></label>
       <label>Approval policy
         <select name="approval">
           <option value="strict">Strict: approve every action</option>
