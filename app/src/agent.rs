@@ -4,7 +4,7 @@ use crate::model::{self, Sink};
 use crate::tools::{self, Desk};
 use crate::vision;
 use crate::win::{self, R};
-use nimbus_core::hy;
+use nimbus_core::qwen;
 use nimbus_core::image::change_ratio;
 use nimbus_core::prompt;
 use nimbus_core::policy::Guard;
@@ -599,13 +599,13 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     let thinking_mode = agent.c.string("thinking", "auto");
     // 上一步失败、没反应或打转：auto 模式下这一步开启深度思考
     let mut trouble = false;
-    let cache_key = state.session.lock().unwrap().clone();
 
     for step in 1..=max_steps {
         if state.stopped() || done {
             break;
         }
-        let think = hy::think(&thinking_mode, std::mem::take(&mut trouble));
+        let effort = qwen::think(&thinking_mode, std::mem::take(&mut trouble));
+        let think = effort.is_some();
         state.event("status", json!({ "text": format!("Step {step} · {}", if think { "deep thinking" } else { "acting" }) }));
         limit_context(&mut chat);
         let messages: Vec<Value> = chat.iter().map(|e| e.message.clone()).collect();
@@ -617,23 +617,19 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         let agent_config = agent.c.clone();
         let reply = {
             let mut sink = Stream { agent, turn: &mut turn };
-            model::turn(&agent_config, &messages, &schema, think, &cache_key, &mut sink)?
+            model::turn(&agent_config, &messages, &schema, effort, &mut sink)?
         };
         between = Instant::now();
         phase = [0; 3];
         let u = reply.usage;
         *tokens = (*tokens).max(u[0]);
         state.event("usage", json!({
-            "total": *tokens, "step": step, "seconds": watch.elapsed().as_secs(), "ttft": reply.ttft, "hit": (u[2] > 0).then(|| u[1] * 100 / u[2]), "thinking": think,
+            "total": *tokens, "step": step, "seconds": watch.elapsed().as_secs(), "ttft": reply.ttft, "firstActionMs": reply.first_action, "hit": (u[2] > 0).then(|| u[1] * 100 / u[2]), "thinking": think,
             "prompt": u[2], "cached": u[1], "completion": u[3], "elapsed": reply.elapsed, "finish": reply.finish, "toolCalls": reply.calls.len(), "model": reply.route
         }));
         let mut assistant = json!({ "role": "assistant", "content": reply.content });
         if !reply.calls.is_empty() {
             assistant["tool_calls"] = json!(reply.calls);
-        }
-        if !reply.reasoning.is_empty() {
-            // 思考模式下多轮工具调用要求原样回传
-            assistant["reasoning_content"] = json!(reply.reasoning);
         }
         if !reply.content.is_empty() {
             record(&state, "assistant", &reply.content);
