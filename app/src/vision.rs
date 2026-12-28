@@ -55,8 +55,13 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
 /// 发给模型的当前画面（带光标标记）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
 pub fn model_view(raw: &Frame, width: i32, quality: u8) -> R<(String, String)> {
     let small = scaled(raw, width.min(raw.w));
-    let thumb = jpeg(&scaled(&small, 560), 60)?;
-    Ok((jpeg(&marked(small), quality)?, thumb))
+    // 缩略图与上传图并行编码，早几毫秒发出请求
+    std::thread::scope(|s| {
+        let preview = small.clone();
+        let thumb = s.spawn(move || jpeg(&scaled(&preview, 560), 60));
+        let image = jpeg(&marked(small), quality)?;
+        Ok((image, thumb.join().map_err(|_| "thumbnail thread failed")??))
+    })
 }
 
 fn marked(mut f: Frame) -> Frame {
