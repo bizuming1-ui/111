@@ -1,4 +1,5 @@
 //! 工具定义与执行。点击流水线：语义锁定 → 实时位置/遮挡 → 放大复核 → 画面复核与跟随 → 像素校验 → 反应检测。
+use nimbus_core::policy::Stagnant;
 use crate::config::Config;
 use crate::uia::{Tree, Ui};
 use crate::vision;
@@ -53,6 +54,8 @@ pub fn label(desk: &Desk, name: &str, a: &Value) -> String {
         "wait_for" => format!("Wait for '{}'", s("text")),
         "load_skill" => format!("Load skill {}", s("name")),
         "recall" => "Recall memory".into(),
+        "remember" => format!("Remember: {}", cut(s("text"), 60)),
+        "annotate" => format!("Mark {} shape(s) on screen", a["shapes"].as_array().map_or(0, Vec::len)),
         _ => name.into(),
     }
 }
@@ -85,6 +88,8 @@ pub struct Desk {
     stop: Arc<dyn Fn() -> bool + Send + Sync>,
     /// 供精确定位复核使用
     refine_log: Arc<Mutex<Vec<String>>>,
+    /// 点了没反应的位置
+    stagnant: Stagnant,
 }
 
 pub fn is_own(w: &win::Window) -> bool {
@@ -151,7 +156,7 @@ pub fn send_combo(combo: &str, hold_ms: u64, stop: &dyn Fn() -> bool) -> R<()> {
 
 impl Desk {
     pub fn new(stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, chain: None, stop, refine_log: Default::default() }
+        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, chain: None, stop, refine_log: Default::default(), stagnant: Default::default() }
     }
 
     pub fn target_window(&self) -> Option<win::Window> {
@@ -344,6 +349,31 @@ impl Desk {
     }
 
     /// 由工具参数得到最终落点。返回 (点, 提示)。
+    /// 点击目标的可见名称：模型给的、控件编号指向的、以及坐标落点处最小的控件（供安全审查）。
+    pub fn target_label(&self, a: &Value) -> String {
+        if let Some(n) = a["element"].as_u64().filter(|&i| i > 0).and_then(|i| self.tree.get(i as u32)) {
+            return n.el.name.clone();
+        }
+        let said = a["target"].as_str().unwrap_or("");
+        let under = match (a["x"].as_f64(), a["y"].as_f64()) {
+            (Some(x), Some(y)) if a["view"] != "zoom" => {
+                let p = norm_to_px(win::screen(), x, y);
+                self.tree.elements().into_iter().filter(|e| e.rect.contains(p) && !e.name.is_empty()).min_by_key(|e| e.rect.w as i64 * e.rect.h as i64).map(|e| e.name)
+            }
+            _ => None,
+        };
+        // 任何一个名称看起来不可逆都要确认
+        match under {
+            Some(u) if nimbus_core::safety::irreversible_label(&u) => u,
+            _ => said.into(),
+        }
+    }
+
+    /// 最近一次点击位置（截图上画红十字）
+    pub fn last_click(&self) -> Option<Point> {
+        self.presses.last().copied()
+    }
+
     fn aim(&mut self, c: &Config, a: &Value, check: bool) -> R<(Point, String)> {
         let screen = win::screen();
         if let Some(id) = a["element"].as_u64().filter(|&i| i > 0) {
@@ -469,7 +499,7 @@ impl Desk {
             }
         }
         let p = self.avoid_double_click(p, &button);
-        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
+        let interval = Duration::from_millis(nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)));
         sleep(interval.saturating_sub(last.elapsed()));
         if (self.stop)() {
             return Err("Stopped by user".into());
@@ -509,6 +539,9 @@ impl Desk {
         }
         let button = a["button"].as_str().unwrap_or("left").to_string();
         let count = a["count"].as_i64().unwrap_or(1);
+        if count == 1 && button == "left" && self.stagnant.intercept(p.x, p.y) {
+            return Err("Not clicked: the last click at this exact spot had no visible reaction. Zoom in, aim at the real control or use the keyboard; repeating it once more will be allowed".into());
+        }
         let under = win::root_window_at(p);
         if win::blocks_input(under) {
             return Err(format!("Not clicked: '{}' runs as administrator and Windows discards input from a normal process. Ask the user to start Nimbus as administrator", win::describe(win::hwnd(under)).title));
@@ -557,8 +590,10 @@ impl Desk {
         let responded = |now: &Frame| (now.w, now.h) != (before.w, before.h) || patch::reacted_bgra((now.w, now.h), &before.bgra, &now.bgra, at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01;
         // 本步截图里已经看到反应就不用再抓；没看到时照旧抓最新画面确认（慢程序可能刚刚才响应）
         if self.seen.as_ref().is_some_and(|f| f.w == before.w && f.h == before.h && responded(f)) || responded(&vision::grab().ok()?) {
+            self.stagnant.clear();
             return None;
         }
+        self.stagnant.dead(p.x, p.y);
         let (nx, ny) = nimbus_core::geom::px_to_norm(screen, p);
         if self.zoom_image.is_none() && let Ok((image, region)) = vision::zoom(nx - 50.0, ny - 50.0, nx + 50.0, ny + 50.0) {
             self.zoom_region = Some(region);
@@ -679,6 +714,13 @@ impl Desk {
                 }
                 note += &self.send_text(&s("text"), &speed)?;
                 if a["press_enter"] == true {
+                    // 浏览器地址栏会把联想后缀选中补上：回车前按一次 Delete 去掉（没有联想时无副作用）
+                    let t = s("text");
+                    let process = win::process_name(win::foreground().pid).to_lowercase();
+                    if (process.starts_with("msedge") || process.starts_with("chrome")) && !t.contains(char::is_whitespace) && t.contains('.') {
+                        ms(120);
+                        send_combo("delete", 0, &*stop)?;
+                    }
                     ms(if speed == "turbo" { 30 } else { 80 });
                     send_combo("enter", 0, &*stop)?;
                 }
@@ -700,7 +742,7 @@ impl Desk {
                     send_combo(&combo, hold, &*stop)?;
                     // 导航键与单个字符按连点间隔发送；其余组合键可能打开窗口，保留原间隔
                     let plain = combo.chars().count() == 1 || ["tab", "up", "down", "left", "right", "backspace", "delete", "space"].contains(&combo.to_lowercase().as_str());
-                    ms(if plain && c.flag("batch") { nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
+                    ms(if plain && c.flag("batch") { nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
                 }
                 Ok("Keys pressed".into())
             }
