@@ -144,7 +144,7 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
     let mut settings = Map::new();
     // 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    for k in ["grid", "speed", "approval", "thinking", "historyImages", "treeChars", "clickIntervalMs", "hiRes", "maxTokens", "frameWidth", "imageQuality", "turnTimeoutSec", "guide", "marker", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause", "route"] {
+    for k in ["grid", "speed", "approval", "thinking", "historyImages", "treeChars", "clickIntervalMs", "hiRes", "maxTokens", "frameWidth", "imageQuality", "turnTimeoutSec", "guide", "marker", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause", "route", "coordSpace", "originalFrame", "localOcr"] {
         settings.insert(k.into(), c.values.get(k).cloned().unwrap_or(Value::Null));
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
