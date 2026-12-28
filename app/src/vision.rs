@@ -2,7 +2,7 @@
 use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use nimbus_core::geom::{Point, Rect, px_to_norm};
-use nimbus_core::image::{change_ratio, mark_cursor, resize};
+use nimbus_core::image::{align14, change_ratio, mark_crosshair, mark_cursor, resize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,14 +52,23 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
     Ok(f)
 }
 
-/// 发给模型的当前画面（带光标标记）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
-pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool) -> R<(String, String)> {
-    let small = scaled(raw, width.min(raw.w));
+/// 发给模型的当前画面（带光标标记与上次点击的红十字）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
+/// 宽高对齐到 14 的倍数（视觉编码器的分块大小），避免服务端二次缩放；坐标是归一化的，不受影响。
+pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Option<Point>) -> R<(String, String)> {
+    let w = align14(width.min(raw.w)).min(raw.w);
+    let h = align14((raw.h as i64 * w as i64 / raw.w.max(1) as i64) as i32).min(raw.h);
+    let small = if (w, h) == (raw.w, raw.h) { raw.clone() } else { Frame { w, h, bgra: resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize).into() } };
     // 缩略图与上传图并行编码，早几毫秒发出请求
     std::thread::scope(|s| {
         let preview = small.clone();
         let thumb = s.spawn(move || jpeg(&scaled(&preview, 560), 60));
         let mut shown = marked(small);
+        if let Some(p) = click {
+            let s = win::screen();
+            let (x, y) = ((p.x - s.x) as i64 * shown.w as i64 / s.w.max(1) as i64, (p.y - s.y) as i64 * shown.h as i64 / s.h.max(1) as i64);
+            let (w, h) = (shown.w, shown.h);
+            mark_crosshair(Arc::make_mut(&mut shown.bgra).as_mut_slice(), w, h, x as i32, y as i32);
+        }
         if grid {
             ruler(&mut shown);
         }
