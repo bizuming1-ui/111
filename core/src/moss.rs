@@ -112,16 +112,155 @@ pub fn tools(schema: &[Value], batch: bool) -> Vec<Value> {
     out
 }
 
-/// 会话配置。连续发送即可，服务端按顺序处理。
-pub fn setup(instructions: &str, tools: &[Value]) -> Vec<Value> {
-    vec![
+/// 媒体设置（与会话配置分开确认）。
+pub fn media() -> [Value; 2] {
+    [
         // 语音我们不播放：用最低码率，少占下行带宽
         json!({ "action": "media.configure", "output_audio": { "format": "opus", "bitrate": 6000 }, "playback": "client" }),
         json!({ "action": "media.output.configure", "delivery_lead_ms": 10000 }),
-        json!({ "action": "session.update", "session": { "instructions": cut(instructions, INSTRUCTION_LIMIT), "tools": tools, "idle_timeout_s": 0,
-            // 无工具的旁路会话（复核、子任务）要给完整文字回答
-            "persona": { "name": "Nimbus", "prompt": if tools.is_empty() { "Answer the request directly and completely. No small talk." } else { "You are Nimbus, a silent computer-use agent. Act through tool calls; keep any spoken words to a few syllables." } } } }),
     ]
+}
+
+/// 会话指令的逐级长度上限
+const LIMITS: [usize; 3] = [INSTRUCTION_LIMIT, TEXT_LIMIT, 3900];
+/// 工具表的最高简化级别：0 原样，1 精简参数结构，2 不带参数结构
+const TOOL_LEVELS: u8 = 2;
+
+/// 服务端接受过的配置形状。同一进程的后续会话直接沿用，不再重复试探。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub limit: usize,
+    pub persona: bool,
+    pub tools: u8,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Profile { limit: LIMITS[0], persona: true, tools: 0 }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rejected {
+    /// `instructions` 或 `tools`
+    pub field: &'static str,
+    pub reason: String,
+}
+
+fn persona(tools: bool) -> Value {
+    // 无工具的旁路会话（复核、子任务）要给完整文字回答
+    let prompt = if tools { "You are Nimbus, a silent computer-use agent. Act through tool calls; keep any spoken words to a few syllables." } else { "Answer the request directly and completely. No small talk." };
+    json!({ "name": "Nimbus", "prompt": prompt })
+}
+
+/// 去掉 JSON Schema 里的 `enum`、`description`、空 `required`，把它们写进工具说明，模型仍看得到。
+fn simplify(tools: &[Value], level: u8) -> Vec<Value> {
+    if level == 0 {
+        return tools.to_vec();
+    }
+    tools
+        .iter()
+        .map(|t| {
+            let mut hints = Vec::new();
+            let mut properties = serde_json::Map::new();
+            let required: Vec<&str> = t["parameters"]["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            for (name, p) in t["parameters"]["properties"].as_object().into_iter().flatten() {
+                let kind = p["type"].as_str().unwrap_or("string");
+                let mut hint = format!("{name}: {kind}");
+                if required.contains(&name.as_str()) {
+                    hint += " (required)";
+                }
+                if let Some(values) = p["enum"].as_array().or_else(|| p["items"]["enum"].as_array()) {
+                    hint += &format!(" one of {}", values.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("|"));
+                }
+                if let Some(d) = p["description"].as_str() {
+                    hint += &format!(" - {d}");
+                }
+                hints.push(hint);
+                let mut plain = json!({ "type": kind });
+                if kind == "array" {
+                    plain["items"] = json!({ "type": p["items"]["type"].as_str().unwrap_or("string") });
+                }
+                properties.insert(name.clone(), plain);
+            }
+            let mut description = t["description"].as_str().unwrap_or("").to_string();
+            if !hints.is_empty() {
+                description += &format!("\nArguments: {}", hints.join("; "));
+            }
+            let mut out = json!({ "type": "function", "name": t["name"], "description": description });
+            if level == 1 {
+                let mut parameters = json!({ "type": "object", "properties": properties });
+                if !required.is_empty() {
+                    parameters["required"] = json!(required);
+                }
+                out["parameters"] = parameters;
+            }
+            out
+        })
+        .collect()
+}
+
+/// 会话配置协商。先一次发完整配置（与旧版一样只多一次往返）；被拒时按字段拆开，
+/// 定位出错的那一项并逐级降级。只发 `persona`、`instructions`、`tools`：
+/// 空闲待机默认就是关闭的，不再发送 `idle_timeout_s`。
+///
+/// `apply` 发送一条 `session.update` 的 `session` 对象并等回执：`Ok(None)` 为接受，`Ok(Some(原因))` 为拒绝。
+/// `profile` 传入起点，成功时改为实际被接受的形状。返回值是降级说明（空 = 原样接受）。
+pub fn configure<E>(instructions: &str, tools: &[Value], profile: &mut Profile, mut apply: impl FnMut(Value) -> Result<Option<String>, E>) -> Result<Result<Vec<String>, Rejected>, E> {
+    let text = |limit: usize| cut(instructions, limit);
+    let mut full = json!({ "instructions": text(profile.limit) });
+    if profile.persona {
+        full["persona"] = persona(!tools.is_empty());
+    }
+    if !tools.is_empty() {
+        full["tools"] = json!(simplify(tools, profile.tools));
+    }
+    let Some(first) = apply(full)? else { return Ok(Ok(Vec::new())) };
+    let mut notes = vec![format!("combined settings rejected: {first}")];
+
+    // 指令：必需。太长就缩短（安全规则在开头部分，缩短后仍保留）
+    let mut reason = first.clone();
+    let mut accepted = false;
+    for limit in LIMITS.into_iter().filter(|&l| l <= profile.limit) {
+        match apply(json!({ "instructions": text(limit) }))? {
+            None => {
+                if limit < LIMITS[0] {
+                    notes.push(format!("instructions limited to {limit} characters"));
+                }
+                (profile.limit, accepted) = (limit, true);
+                break;
+            }
+            Some(e) => reason = e,
+        }
+    }
+    if !accepted {
+        return Ok(Err(Rejected { field: "instructions", reason }));
+    }
+
+    // 人设：可选。被拒就用服务端默认人设
+    if profile.persona
+        && let Some(e) = apply(json!({ "persona": persona(!tools.is_empty()) }))?
+    {
+        profile.persona = false;
+        notes.push(format!("persona skipped: {e}"));
+    }
+
+    // 工具：必需。逐级简化
+    if !tools.is_empty() {
+        let mut level = profile.tools;
+        loop {
+            match apply(json!({ "tools": simplify(tools, level) }))? {
+                None => break,
+                Some(e) if level >= TOOL_LEVELS => return Ok(Err(Rejected { field: "tools", reason: e })),
+                Some(e) => {
+                    level += 1;
+                    notes.push(format!("tool schema level {level} after: {e}"));
+                }
+            }
+        }
+        profile.tools = level;
+    }
+    Ok(Ok(notes))
 }
 
 pub fn message(id: &str, role: &str, content: Value) -> Value {
@@ -619,10 +758,6 @@ mod tests {
         let mut p = Parser::default();
         assert_eq!(p.parse(&ev("error", json!({ "error": { "code": "invalid_item", "message": "no" } }))), vec![Ev::Error { code: "invalid_item".into(), message: "no".into() }]);
         assert_eq!(p.parse(&ev("session.updated", json!({ "error": "" }))), vec![Ev::Configured(None)]);
-        let s = setup(&"长".repeat(20000), &tools(&crate::prompt::schema(true), true));
-        assert!(s[2]["session"]["instructions"].as_str().unwrap().chars().count() <= INSTRUCTION_LIMIT);
-        assert!(s[2]["session"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "act"));
-        assert!(s[2]["session"]["tools"].as_array().unwrap().len() <= 128);
         assert_eq!((careful("auto", true), careful("auto", false), careful("off", true), careful("on", false)), (true, false, false, true));
     }
 
@@ -630,5 +765,70 @@ mod tests {
     fn point_formats_become_x_and_y() {
         assert_eq!(normalize(json!({ "x": [500, 300] })), json!({ "x": 500.0, "y": 300.0 }));
         assert_eq!(normalize(json!({ "bbox_2d": [100, 200, 300, 400], "target": "OK" })), json!({ "target": "OK", "x": 200.0, "y": 300.0 }));
+    }
+
+    fn all_tools() -> Vec<Value> {
+        tools(&crate::prompt::schema(true), true)
+    }
+
+    /// 按 `bad` 判定拒绝的假服务端；返回（结果, 配置形状, 发过的更新）。
+    fn negotiate(instructions: &str, bad: impl Fn(&Value) -> bool) -> (Result<Vec<String>, Rejected>, Profile, Vec<Value>) {
+        let (mut profile, mut sent) = (Profile::default(), Vec::new());
+        let out = configure::<()>(instructions, &all_tools(), &mut profile, |s| {
+            let no = bad(&s);
+            sent.push(s);
+            Ok(no.then(|| "invalid session configuration".to_string()))
+        })
+        .unwrap();
+        (out, profile, sent)
+    }
+
+    #[test]
+    fn accepted_settings_take_one_round_trip_with_only_public_fields() {
+        let (out, profile, sent) = negotiate(&"长".repeat(20000), |_| false);
+        assert_eq!((out, profile, sent.len()), (Ok(vec![]), Profile::default(), 1));
+        let keys: Vec<&String> = sent[0].as_object().unwrap().keys().collect();
+        assert!(keys.iter().all(|k| ["persona", "instructions", "tools"].contains(&k.as_str())), "{keys:?}");
+        assert!(sent[0]["instructions"].as_str().unwrap().chars().count() <= INSTRUCTION_LIMIT);
+        let list = sent[0]["tools"].as_array().unwrap();
+        assert!(list.len() <= 32 && list.iter().any(|t| t["name"] == "act"));
+    }
+
+    #[test]
+    fn rejected_field_is_located_and_downgraded() {
+        // 指令太长
+        let (out, p, _) = negotiate(&"长".repeat(20000), |s| s["instructions"].as_str().is_some_and(|i| i.chars().count() > 8000));
+        assert!(out.is_ok() && p.limit == TEXT_LIMIT && p.tools == 0);
+        // 不接受自定义人设
+        let (out, p, _) = negotiate("x", |s| s.get("persona").is_some());
+        assert!(out.is_ok() && !p.persona && p.tools == 0);
+        // 不接受 enum：降到精简结构，可选值写进说明
+        let (out, p, sent) = negotiate("x", |s| s["tools"].to_string().contains("\"enum\""));
+        assert!(out.is_ok() && p.tools == 1);
+        assert!(sent.last().unwrap()["tools"].to_string().contains("one of left|right|middle"));
+        // 不接受任何参数结构：名称与数量不变
+        let (out, p, sent) = negotiate("x", |s| s["tools"].as_array().is_some_and(|t| t.iter().any(|t| t.get("parameters").is_some())));
+        assert!(out.is_ok() && p.tools == 2);
+        assert_eq!(sent.last().unwrap()["tools"].as_array().unwrap().len(), all_tools().len());
+        // 记住的形状下一次直接通过
+        let mut remembered = p;
+        let mut count = 0;
+        configure::<()>("x", &all_tools(), &mut remembered, |_| {
+            count += 1;
+            Ok(None)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn hopeless_rejection_names_the_field() {
+        let (out, _, _) = negotiate("x", |s| s.get("tools").is_some());
+        assert_eq!(out.unwrap_err().field, "tools");
+        let (out, _, _) = negotiate("x", |s| s.get("instructions").is_some());
+        assert_eq!(out.unwrap_err().field, "instructions");
+        // 传输错误原样上抛
+        assert_eq!(configure("x", &[], &mut Profile::default(), |_| Err("down")), Err("down"));
     }
 }
