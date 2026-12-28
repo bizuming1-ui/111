@@ -1,7 +1,7 @@
 //! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core
-//! （系统提示词、工具表、请求体、SSE 解析、思考策略、风险判断、本地指令、控件吸附、卡死检测）。
+//! （MOSS 协议、系统提示词、工具表、历史同步、事件解析、回合结束判定、风险判断、本地指令、控件吸附、卡死检测）。
 use nimbus_core::geom::{Point, Rect, norm_to_px};
-use nimbus_core::qwen::{self, Ev};
+use nimbus_core::moss::{self, Ev, History, Parser, Round};
 use nimbus_core::policy::Guard;
 use nimbus_core::target::{Element, resolve};
 use nimbus_core::{prompt, text};
@@ -10,23 +10,43 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct Sim {
-    stream: qwen::Stream,
+    history: History,
+    parser: Parser,
+    round: Round,
     guard: Guard,
 }
 
 static SIM: Mutex<Option<Sim>> = Mutex::new(None);
 
-fn events(list: Vec<Ev>, approval: &str) -> Value {
-    list.into_iter()
-        .map(|e| match e {
-            Ev::Text(t) => json!({ "kind": "text", "text": t }),
-            Ev::Reasoning(t) => json!({ "kind": "reasoning", "text": t }),
-            Ev::Call(name, args) => json!({ "kind": "call", "name": name, "confirm": text::risk(&name, &args, approval, ""), "args": args }),
-            Ev::Usage { total, cached, input, output } => json!({ "kind": "usage", "total": total, "cached": cached, "input": input, "output": output }),
-            Ev::Finish(reason) => json!({ "kind": "finish", "reason": reason }),
-            Ev::Error(message) => json!({ "kind": "error", "message": message }),
-        })
-        .collect()
+impl Sim {
+    /// 一条服务端消息 → 需要回发的回执、要执行的动作、文字、状态。
+    fn receive(&mut self, raw: &str, approval: &str) -> Value {
+        let (mut send, mut calls, mut text_out, mut notes) = (Vec::new(), Vec::new(), String::new(), Vec::new());
+        for ev in self.parser.parse(raw) {
+            if let Some(ack) = self.parser.ack(&ev) {
+                send.push(ack);
+            }
+            self.round.feed(&ev);
+            match ev {
+                Ev::Attached(_) => notes.push(json!({ "kind": "attached" })),
+                Ev::Configured(e) => notes.push(json!({ "kind": "configured", "error": e })),
+                Ev::Written(id) => notes.push(json!({ "kind": "written", "callId": id })),
+                Ev::Text(t) => text_out += &t,
+                Ev::Call { call_id, name, arguments } => {
+                    self.history.issued(&call_id);
+                    for c in moss::local_calls(&call_id, &name, &arguments) {
+                        let n = c["function"]["name"].as_str().unwrap_or("").to_string();
+                        let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("")).unwrap_or_default();
+                        calls.push(json!({ "id": c["id"], "name": n, "args": args, "raw": c["function"]["arguments"], "confirm": text::risk(&n, &args, approval, "") }));
+                    }
+                }
+                Ev::Closed(usage) => notes.push(json!({ "kind": "closed", "usage": usage })),
+                Ev::Error { code, message } => notes.push(json!({ "kind": "error", "code": code, "message": message })),
+                _ => {}
+            }
+        }
+        json!({ "send": send, "calls": calls, "text": text_out, "notes": notes })
+    }
 }
 
 fn handle(v: &Value) -> Value {
@@ -38,24 +58,34 @@ fn handle(v: &Value) -> Value {
     match s("op") {
         "reset" => {
             *sim = Sim::default();
-            json!({ "url": qwen::URL, "model": qwen::MODEL })
+            json!({ "url": moss::url(""), "model": moss::MODEL })
         }
         "system" => {
             let screen = prompt::Screen { w: v["w"].as_i64().unwrap_or(1280) as i32, h: v["h"].as_i64().unwrap_or(720) as i32, batch: true, smart_wait: true };
             json!({ "text": prompt::system(&screen, s("extras")) })
         }
-        "request" => {
-            let effort = qwen::think(s("thinking"), v["trouble"].as_bool().unwrap_or(false));
-            let tools = prompt::schema(true);
-            let url = qwen::url(s("url"));
-            let options = qwen::Options { url: &url, model: s("model"), effort, max_tokens: 2048, parallel: true };
-            json!({ "thinking": effort.is_some(), "url": url, "body": qwen::request(&list("messages"), &tools, &options) })
+        "open" => json!({ "send": [moss::attach()] }),
+        "setup" => json!({ "send": moss::setup(s("system"), &moss::tools(&prompt::schema(false), true)) }),
+        "sync" => {
+            let batch = sim.history.sync(&list("messages"), moss::careful(s("thinking"), v["trouble"].as_bool().unwrap_or(false)));
+            json!({ "send": batch.events, "callIds": batch.call_ids })
         }
-        "stream_start" => {
-            sim.stream = qwen::Stream::default();
-            json!({})
+        "respond" => {
+            let ids: Vec<String> = list("callIds").iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            let event_id = s("eventId");
+            sim.round = Round::new(event_id);
+            let event = if ids.is_empty() { moss::respond("Act now on the latest task and screenshot by calling tools. Call task_done only when the result is visible.", event_id) } else { moss::respond_calls(&ids, event_id) };
+            json!({ "send": [event] })
         }
-        "stream_feed" => json!({ "events": events(sim.stream.feed(s("chunk").as_bytes()), approval) }),
+        "receive" => sim.receive(s("message"), approval),
+        "finished" => {
+            let done = sim.round.finished(v["quietMs"].as_u64().unwrap_or(0));
+            if done {
+                sim.history.replied();
+            }
+            json!({ "done": done })
+        }
+        "close" => json!({ "send": [moss::close()] }),
         "risk" => json!({ "reason": text::risk(s("name"), &v["args"], approval, s("process")) }),
         "instant" => match text::instant(s("task")) {
             Some((name, args)) => json!({ "name": name, "args": args }),
