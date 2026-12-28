@@ -2,6 +2,7 @@
 //! 请求体、SSE 流、`<tool_call>` 增量解析、动作映射、多轮消息。
 //! 纯逻辑、无系统调用——Windows 程序与浏览器模拟器（WASM）编译的是同一份代码。
 //! 接口文档：https://api-docs.deepseek.com/ （思考模式默认开启，这里默认显式关闭以获得最短首字时间）
+use crate::dsml::{self, Parsed};
 use serde_json::{Map, Value, json};
 
 /// API 模型名；服务端当前版本见 `MODEL_VERSION`
@@ -220,6 +221,8 @@ pub struct Decoder {
     /// 接口若以原生 `tool_calls` 返回：按序号拼接 (名称, 参数)
     native: Vec<(String, String)>,
     emitted: usize,
+    /// 以 DSML 标记给出的原始调用（工具名, 参数）
+    dsml: Vec<(String, Value)>,
 }
 
 impl Decoder {
@@ -245,7 +248,7 @@ impl Decoder {
             self.content.push_str(t);
             out.push(Ev::Text(t.into()));
             for raw in self.scan.feed(t) {
-                self.emit_raw(&raw, &mut out);
+                self.emit_raw(raw, &mut out);
             }
         }
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -262,10 +265,16 @@ impl Decoder {
         out
     }
 
-    fn emit_raw(&mut self, raw: &str, out: &mut Vec<Ev>) {
-        let calls = match serde_json::from_str::<Value>(raw).ok().and_then(named) {
-            Some((name, args)) => map_call(&name, args),
-            None => vec![("invalid".into(), json!({ "raw": raw }))],
+    fn emit_raw(&mut self, raw: Raw, out: &mut Vec<Ev>) {
+        let calls = match raw {
+            Raw::Json(raw) => match serde_json::from_str::<Value>(&raw).ok().and_then(named) {
+                Some((name, args)) => map_call(&name, args),
+                None => vec![("invalid".into(), json!({ "raw": raw }))],
+            },
+            Raw::Dsml(name, args) => {
+                self.dsml.push((name.clone(), args.clone()));
+                map_call(&name, args)
+            }
         };
         for (n, a) in calls {
             self.emitted += 1;
@@ -280,7 +289,11 @@ impl Decoder {
         if let Some(raw) = self.scan.unclosed()
             && serde_json::from_str::<Value>(&raw).is_ok()
         {
-            self.emit_raw(&raw, &mut out);
+            self.emit_raw(Raw::Json(raw), &mut out);
+        }
+        // DSML 同理：正常停止但缺 `</invoke>` 时，参数全部闭合才执行
+        if let Some((name, args)) = self.scan.unclosed_dsml(self.finish != "length") {
+            self.emit_raw(Raw::Dsml(name, args), &mut out);
         }
         for (name, args) in std::mem::take(&mut self.native) {
             let v = serde_json::from_str::<Value>(if args.trim().is_empty() { "{}" } else { &args }).unwrap_or(Value::Null);
@@ -291,6 +304,7 @@ impl Decoder {
         }
         if self.emitted == 0
             && !self.content.contains("<tool_call>")
+            && !dsml::contains(&self.content)
             && let (Some(a), Some(b)) = (self.content.find('{'), self.content.rfind('}'))
             && a < b
             && let Some((name, args)) = serde_json::from_str::<Value>(&self.content[a..=b]).ok().and_then(named)
@@ -301,6 +315,24 @@ impl Decoder {
         }
         out
     }
+
+    /// 模型用了 DSML 时，改写成提示词约定的 `<tool_call>` 文本：
+    /// 写进历史后模型下一步看到的是规范格式，界面与日志里也不会出现原生标记。
+    pub fn transcript(&self) -> Option<String> {
+        if self.dsml.is_empty() {
+            return None;
+        }
+        let mut out = self.content[..dsml::visible_len(&self.content)].trim_end().to_string();
+        for (name, args) in &self.dsml {
+            out += &format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args }));
+        }
+        Some(out.trim_start().to_string())
+    }
+}
+
+enum Raw {
+    Json(String),
+    Dsml(String, Value),
 }
 
 /// `<tool_call>` 块里逐个闭合的 JSON 对象：花括号一配平就交出，不等结束标签。
@@ -329,13 +361,47 @@ impl Scanner {
         Some(raw)
     }
 
-    fn feed(&mut self, delta: &str) -> Vec<String> {
+    fn unclosed_dsml(&mut self, stopped_normally: bool) -> Option<(String, Value)> {
+        if !stopped_normally || self.depth != 0 {
+            return None;
+        }
+        match dsml::invoke(&self.buf[self.pos..], true) {
+            Parsed::Ready((name, args, _)) => {
+                self.pos = self.buf.len();
+                Some((name, Value::Object(args)))
+            }
+            _ => None,
+        }
+    }
+
+    fn feed(&mut self, delta: &str) -> Vec<Raw> {
         self.buf.push_str(delta);
         let mut out = Vec::new();
         let bytes = self.buf.as_bytes();
         let mut i = self.pos;
         while i < bytes.len() {
             let b = bytes[i];
+            // DSML 标记只在 JSON 对象之外识别（要输入的文字里含同样字符不受影响）
+            if b == b'<' && self.depth == 0 {
+                match dsml::tag(&self.buf[i..]) {
+                    Parsed::Partial => break,
+                    Parsed::Ready(t) if !t.close && t.name == "invoke" => match dsml::invoke(&self.buf[i..], false) {
+                        Parsed::Ready((name, args, end)) => {
+                            out.push(Raw::Dsml(name, Value::Object(args)));
+                            self.inside = false;
+                            i += end;
+                            continue;
+                        }
+                        Parsed::Partial => break,
+                        Parsed::No => {}
+                    },
+                    Parsed::Ready(t) => {
+                        i += t.end;
+                        continue;
+                    }
+                    Parsed::No => {}
+                }
+            }
             if !self.inside {
                 if bytes[i..].starts_with(OPEN) {
                     self.inside = true;
@@ -363,7 +429,7 @@ impl Scanner {
             } else if b == b'}' && self.depth > 0 {
                 self.depth -= 1;
                 if self.depth == 0 {
-                    out.push(self.buf[self.start..=i].to_string());
+                    out.push(Raw::Json(self.buf[self.start..=i].to_string()));
                 }
             } else if b == b'<' && self.depth == 0 {
                 if bytes[i..].starts_with(CLOSE) {
@@ -397,6 +463,13 @@ fn named(v: Value) -> Option<(String, Value)> {
 // ── 动作映射 ──
 
 fn point(v: &Value) -> Option<(f64, f64)> {
+    // DSML 里偶尔把数组标成字符串（`string="true"`）
+    if let Value::String(s) = v {
+        return match serde_json::from_str::<Value>(s.trim()) {
+            Ok(parsed @ Value::Array(_)) => point(&parsed),
+            _ => None,
+        };
+    }
     let n = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
     let a = v.as_array()?;
     Some((n(a.first()?)?, n(a.get(1)?)?))
@@ -443,6 +516,13 @@ fn key_name(k: &str) -> String {
 /// `computer_use` / 本地函数调用 → 本地工具（名称, 参数）。
 pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
     let one = |n: &str, a: Value| vec![(n.to_string(), normalize(a))];
+    // 偶尔直接把动作名当函数名调用
+    const ACTIONS: [&str; 10] = ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move", "left_click_drag", "hscroll", "terminate", "interact"];
+    if ACTIONS.contains(&name) {
+        let mut args = if args.is_object() { args } else { json!({}) };
+        args["action"] = json!(name);
+        return map_call("computer_use", args);
+    }
     if name != "computer_use" {
         return one(name, args);
     }
@@ -614,7 +694,7 @@ pub struct Step {
 
 /// 回复里的 `Action:` 那一句
 pub fn action_line(output: &str) -> String {
-    let head = output.split("<tool_call>").next().unwrap_or("").trim();
+    let head = output[..dsml::visible_len(output)].trim();
     let head = head.strip_prefix("Action:").unwrap_or(head).trim();
     head.lines().next().unwrap_or("").chars().take(100).collect()
 }
@@ -689,6 +769,44 @@ pub fn trim_elements(tree: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用户 Windows 日志里的原样输出
+    fn log_reply(p: &str) -> String {
+        format!("<{p}DSML{p} calls>\n<{p}DSML{p} invoke name=\"computer_use\">\n<{p}DSML{p} parameter name=\"action\" string=\"true\">terminate</{p}DSML{p} parameter>\n<{p}DSML{p} parameter name=\"status\" string=\"true\">success</{p}DSML{p} parameter>\n<{p}DSML{p} parameter name=\"text\" string=\"true\">ok</{p}DSML{p} parameter>\n</{p}DSML{p} invoke>\n</{p}DSML{p} calls>")
+    }
+
+    #[test]
+    fn dsml_reply_from_the_user_log_is_executed() {
+        for p in ["｜｜", "｜"] {
+            let chars: Vec<String> = log_reply(p).chars().map(String::from).collect();
+            let calls = stream(&chars.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(calls, vec![("task_done".to_string(), json!({ "summary": "ok", "success": true }))]);
+        }
+    }
+
+    #[test]
+    fn dsml_batches_run_on_each_closing_tag_and_are_rewritten() {
+        let one = |x: i32| format!("<｜DSML｜ invoke name=\"computer_use\">\n<｜DSML｜ parameter name=\"action\" string=\"true\">left_click</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"coordinate\" string=\"false\">[{x}, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n");
+        let mut d = Decoder::default();
+        let chunk = |t: &str| json!({ "choices": [{ "delta": { "content": t } }] });
+        let out = d.chunk(&chunk(&format!("Action: 点\n<｜DSML｜ tool_calls>\n{}", one(1))));
+        assert!(out.contains(&Ev::Call("click".into(), json!({ "x": 1, "y": 2 }))), "{out:?}");
+        d.chunk(&chunk(&format!("{}</｜DSML｜ tool_calls>", one(3))));
+        assert!(d.finish().is_empty());
+        let t = d.transcript().unwrap();
+        assert!(t.starts_with("Action: 点\n<tool_call>") && !t.contains("DSML") && t.matches("</tool_call>").count() == 2, "{t}");
+        assert_eq!(action_line(&t), "点");
+    }
+
+    #[test]
+    fn truncated_dsml_is_not_executed_and_typed_markup_stays_text() {
+        let mut d = Decoder::default();
+        d.chunk(&json!({ "choices": [{ "delta": { "content": "<｜DSML｜ invoke name=\"run_powershell\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">del " }, "finish_reason": "length" }] }));
+        assert!(d.finish().is_empty());
+        let calls = stream(&["<tool_call>{\"name\":\"computer_use\",\"arguments\":{\"action\":\"type\",\"text\":\"<｜DSML｜ invoke name=\\\"x\\\">\"}}</tool_call>"]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "type_text");
+    }
 
     fn stream(pieces: &[&str]) -> Vec<(String, Value)> {
         let mut d = Decoder::default();
