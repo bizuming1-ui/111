@@ -110,8 +110,9 @@ pub fn set_window_state(mode: &str) {
         "zoom" => win::show(own.handle, if win::is_zoomed(own.handle) { SW_RESTORE } else { SW_MAXIMIZE }),
         "mini" => {
             win::show(own.handle, SW_RESTORE);
-            let w = (area.w * 24 / 100).max(420);
-            let h = (area.h * 52 / 100).max(480);
+            // 面板越小，挡住目标、干扰模型看图的机会越少
+            let w = (area.w * 19 / 100).clamp(420, 520);
+            let h = (area.h * 44 / 100).clamp(480, 640);
             win::place_window(own.handle, true, Rect::new(area.right() - w - 12, area.bottom() - h - 12, w, h), SWP_NOACTIVATE);
         }
         "restore" => {
@@ -441,7 +442,7 @@ impl Desk {
                     _ => {}
                 }
             }
-            if (r.element.is_none() || precision == "max") && !target.is_empty() && !zoomed && let Some(q) = self.refine(c, p, target) {
+            if nimbus_core::policy::should_refine(&precision, r.element.is_some(), self.stagnant.any()) && !target.is_empty() && !zoomed && let Some(q) = self.refine(c, p, target) {
                 return if check { self.verify(q) } else { Ok((q, String::new())) };
             }
         }
@@ -905,7 +906,7 @@ impl Desk {
                 let wanted = s("name");
                 crate::config::installed("skill").into_iter().find(|i| i.name == wanted).map(|i| format!("[Skill {}]\n{}", i.title, i.body)).ok_or(format!("No skill named '{wanted}'"))
             }
-            "invalid" => Err(format!("Could not read your tool call: {}", cut(&s("raw"), 300))),
+            "invalid" => Err(format!("Could not read your tool call: {}. Correct format: {}", cut(&s("raw"), 300), nimbus_core::lenient::EXAMPLE)),
             _ => Err(format!("Unknown tool: {name}")),
         }
     }
