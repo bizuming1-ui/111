@@ -32,8 +32,8 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 static WARMING: AtomicBool = AtomicBool::new(false);
 /// 正在后台挂断的会话数；退出前要等它清零
 static CLOSING: AtomicU64 = AtomicU64::new(0);
-/// 服务端接受过的会话配置形状
-static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
+/// 服务端接受过的会话配置形状（对应的工具表指纹, 形状）。同时存盘，下次启动一次通过。
+static PROFILE: Mutex<Option<(u64, Profile)>> = Mutex::new(None);
 
 pub fn status() -> Status {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -61,6 +61,8 @@ struct Conn {
     socket: Arc<Socket>,
     events: Receiver<Ev>,
     alive: Arc<AtomicBool>,
+    /// 本会话是否从回复文字里提取动作
+    text_tools: Arc<AtomicBool>,
 }
 
 impl Conn {
@@ -91,10 +93,13 @@ impl Conn {
         let (tx, events) = channel();
         let alive = Arc::new(AtomicBool::new(true));
         let (reader, flag) = (socket.clone(), alive.clone());
+        let text_tools = Arc::new(AtomicBool::new(false));
+        let typed = text_tools.clone();
         std::thread::spawn(move || {
             let mut parser = Parser::default();
             let mut buf = vec![0u8; 65536];
             while let Some(text) = reader.receive(&mut buf) {
+                parser.text_tools = typed.load(Ordering::SeqCst);
                 for ev in parser.parse(&text) {
                     if let Some(ack) = parser.ack(&ev) {
                         let _ = reader.send(&ack.to_string());
@@ -106,7 +111,7 @@ impl Conn {
             }
             flag.store(false, Ordering::SeqCst);
         });
-        Conn { socket, events, alive }
+        Conn { socket, events, alive, text_tools }
     }
 
     fn send(&self, v: &Value) -> R<()> {
@@ -388,12 +393,43 @@ impl Drop for Live {
     }
 }
 
-/// 建会话后的配置：逐条发送并等回执；被拒时由 `moss::configure` 定位字段、降级重试。
+fn fingerprint(tools: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    tools.iter().for_each(|t| t.to_string().hash(&mut h));
+    h.finish()
+}
+
+fn profile_path() -> std::path::PathBuf {
+    crate::config::home().join("session_profile.json")
+}
+
+/// 上次被接受的形状；工具表或版本变了就从完整配置重新开始。
+fn remembered(key: u64) -> Profile {
+    let mut cached = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    if cached.is_none() {
+        *cached = std::fs::read_to_string(profile_path()).ok().and_then(|t| {
+            let v: Value = serde_json::from_str(&t).ok()?;
+            Some((v["key"].as_u64()?, serde_json::from_value(v["profile"].clone()).ok()?))
+        });
+    }
+    match &*cached {
+        Some((k, p)) if *k == key => p.clone(),
+        // 旁路会话（无工具）沿用指令与人设的形状
+        Some((_, p)) => Profile { tools: Default::default(), ..p.clone() },
+        None => Profile::default(),
+    }
+}
+
+/// 建会话后的配置：逐条发送并等回执；被拒时由 `moss::configure` 定位、改名或降级重试。
 fn configure(conn: &Conn, system: &str, tools: &[Value]) -> R<()> {
     for event in moss::media() {
         conn.send(&event)?;
     }
-    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
+    let key = fingerprint(tools);
+    let mut profile = remembered(key);
+    let before = profile.clone();
     let outcome = moss::configure(system, tools, &mut profile, |session| {
         conn.send(&json!({ "action": "session.update", "session": session }))?;
         // 按接口文档：等配置确认后再继续
@@ -416,10 +452,17 @@ fn configure(conn: &Conn, system: &str, tools: &[Value]) -> R<()> {
     })?;
     match outcome {
         Ok(notes) => {
+            conn.text_tools.store(profile.text_tools() && !tools.is_empty(), Ordering::SeqCst);
             if !notes.is_empty() {
-                note_session(&notes.join("\n"));
+                note_session(&format!("{}\naccepted: {}", notes.join("\n"), profile.summary(tools)));
             }
-            *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(profile);
+            // 只有带工具的主会话决定要记住的形状
+            if !tools.is_empty() {
+                if profile != before {
+                    let _ = std::fs::write(profile_path(), json!({ "key": key, "profile": profile }).to_string());
+                }
+                *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, profile));
+            }
             Ok(())
         }
         Err(r) => {
@@ -463,14 +506,13 @@ pub fn probe(c: &Config) -> R<String> {
     let mut sink = Quiet(&halted);
     let tools = nimbus_core::prompt::schema(c.flag("subagents"));
     let reply = Live::default().turn(c, &messages, &tools, false, &mut sink)?;
-    let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
+    let registered = moss::tools(&tools, c.flag("batch"));
+    let profile = remembered(fingerprint(&registered));
     let called: Vec<&str> = reply.calls.iter().filter_map(|x| x["function"]["name"].as_str()).collect();
     if !called.contains(&"task_done") {
         return Err(format!("session settings accepted, but the model did not call the tool (said: {})", reply.content.trim()));
     }
-    let plain = profile == Profile::default();
-    let shape = if plain { "full settings".to_string() } else { format!("downgraded: instructions<={}, persona={}, tool level {}", profile.limit, profile.persona, profile.tools) };
-    Ok(format!("OK MOSS session accepted ({shape}); tool call works; first response {} ms", reply.ttft))
+    Ok(format!("OK MOSS session accepted ({}); tool call works; first response {} ms", profile.summary(&registered), reply.ttft))
 }
 
 /// 单次无工具提问（子任务、点击定位复核、看图回答是否）：独立短会话，答完立即挂断。
