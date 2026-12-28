@@ -24,7 +24,8 @@ fn defaults() -> Map<String, Value> {
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
         "frameWidth": 1280, "imageQuality": 75, "turnTimeoutSec": 45, "maxTokens": 1024, "thinking": "auto", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
-        "historyImages": 2, "treeChars": 2500, "clickIntervalMs": 18, "hiRes": false
+        "historyImages": 2, "treeChars": 2500, "clickIntervalMs": 18, "hiRes": false,
+        "coordSpace": "pixel", "originalFrame": true, "localOcr": true
     })
     .as_object()
     .unwrap()
@@ -86,6 +87,9 @@ impl Config {
     pub fn int(&self, k: &str, d: i64) -> i64 {
         self.values.get(k).and_then(Value::as_i64).unwrap_or(d)
     }
+    pub fn space(&self) -> nimbus_core::space::Space {
+        nimbus_core::space::Space::parse(&self.string("coordSpace", "pixel"))
+    }
     pub fn speed(&self) -> String {
         self.string("speed", "fast")
     }
@@ -117,14 +121,14 @@ pub fn save(incoming: &Value) -> R<()> {
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "max", "off"]), ("route", &["auto", "direct", "system"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "max", "off"]), ("route", &["auto", "direct", "system"]), ("coordSpace", &["pixel", "norm"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["grid", "smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause", "hiRes", "guide", "marker"] {
+    for k in ["grid", "smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause", "hiRes", "guide", "marker", "originalFrame", "localOcr"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
