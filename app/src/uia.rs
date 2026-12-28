@@ -89,7 +89,7 @@ impl Ui {
                 for (index, i) in keep.iter().enumerate() {
                     let mut node = found[*i].clone();
                     node.el.id = index as u32 + 1;
-                    let (nx, ny) = nimbus_core::geom::px_to_norm(screen, node.el.rect.center());
+                    let (nx, ny) = win::space().from_screen(screen, node.el.rect.center());
                     let mut line = format!("[{}] {} \"{}\" @({},{})", node.el.id, node.el.role, nimbus_core::text::cut(&node.el.name, 80), nx.round(), ny.round());
                     if !node.value.is_empty() && !node.password {
                         line += &format!(" value=\"{}\"", nimbus_core::text::cut(&node.value, 120));
