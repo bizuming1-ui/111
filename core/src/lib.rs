@@ -7,5 +7,6 @@ pub mod policy;
 pub mod target;
 pub mod text;
 pub mod ws;
-pub mod qwen;
+pub mod deepseek;
+pub mod safety;
 pub mod prompt;
