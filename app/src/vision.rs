@@ -1,7 +1,8 @@
 //! 截图编码、放大标尺、实时画面线程。
 use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use nimbus_core::geom::{Point, Rect, px_to_norm};
+use nimbus_core::geom::{Point, Rect};
+use nimbus_core::space::{Space, ZOOM_LEFT, ZOOM_TOP, zoom_scale};
 use nimbus_core::image::{align14, change_ratio, mark_crosshair, mark_cursor, resize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,9 +55,14 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
 
 /// 发给模型的当前画面（带光标标记与上次点击的红十字）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
 /// 宽高对齐到 14 的倍数（视觉编码器的分块大小），避免服务端二次缩放；坐标是归一化的，不受影响。
-pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Option<Point>) -> R<(String, String)> {
-    let w = align14(width.min(raw.w)).min(raw.w);
-    let h = align14((raw.h as i64 * w as i64 / raw.w.max(1) as i64) as i32).min(raw.h);
+pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Option<Point>, original: bool) -> R<(String, String)> {
+    // 原图模式且无需缩小：一个像素都不改，模型坐标与图片像素一一对应
+    let (w, h) = if original && width >= raw.w {
+        (raw.w, raw.h)
+    } else {
+        let w = align14(width.min(raw.w)).min(raw.w);
+        (w, align14((raw.h as i64 * w as i64 / raw.w.max(1) as i64) as i32).min(raw.h))
+    };
     let small = if (w, h) == (raw.w, raw.h) { raw.clone() } else { Frame { w, h, bgra: resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize).into() } };
     // 缩略图与上传图并行编码，早几毫秒发出请求
     std::thread::scope(|s| {
@@ -77,15 +83,20 @@ pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Optio
     })
 }
 
-/// 顶边与左边的 0-1000 坐标刻度，帮助模型给出准确坐标。
+/// 顶边与左边的坐标刻度（原图像素或 0-1000），帮助模型给出准确坐标。
 fn ruler(f: &mut Frame) {
+    let screen = win::screen();
+    let (xmax, ymax) = match win::space() {
+        Space::Pixel => (screen.w, screen.h),
+        Space::Norm => (1000, 1000),
+    };
     let (mut labels, mut lines) = (Vec::new(), Vec::new());
     for i in 1..10 {
         let (x, y) = (f.w * i / 10, f.h * i / 10);
         lines.push((x, 0, x, 6));
         lines.push((0, y, 6, y));
-        labels.push((x - 12, 7, (i * 100).to_string()));
-        labels.push((8, y - 8, (i * 100).to_string()));
+        labels.push((x - 12, 7, (xmax * i / 10).to_string()));
+        labels.push((8, y - 8, (ymax * i / 10).to_string()));
     }
     win::draw_labels(f, &labels, &lines);
 }
@@ -116,20 +127,21 @@ fn model_jpeg(f: &Frame) -> R<String> {
     }
 }
 
-/// 放大图：原始分辨率截取，最多放大 4 倍，外侧刻度为全屏 0-1000 坐标。返回 (图, 区域)。
+/// 放大图：原始分辨率截取，最多放大 4 倍，外侧刻度为全屏模型坐标（原图像素或 0-1000）。返回 (图, 区域)。
 pub fn zoom(x1: f64, y1: f64, x2: f64, y2: f64) -> R<(String, Rect)> {
     let screen = win::screen();
-    let a = nimbus_core::geom::norm_to_px(screen, x1.min(x2), y1.min(y2));
-    let z = nimbus_core::geom::norm_to_px(screen, x1.max(x2), y1.max(y2));
+    let space = win::space();
+    let a = space.to_screen(screen, x1.min(x2), y1.min(y2));
+    let z = space.to_screen(screen, x1.max(x2), y1.max(y2));
     let region = Rect::new(a.x, a.y, z.x - a.x + 1, z.y - a.y + 1);
     if region.w < 8 || region.h < 8 {
         return Err("Zoom region too small".into());
     }
     let raw = win::capture(region)?;
-    let scale = 4f64.min(2048.0 / region.w as f64).min(1536.0 / region.h as f64);
+    let scale = zoom_scale(region);
     let (w, h) = ((region.w as f64 * scale) as i32, (region.h as f64 * scale) as i32);
     let img = resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize);
-    let (left, top) = (46, 24);
+    let (left, top) = (ZOOM_LEFT, ZOOM_TOP);
     let (cw, ch) = (w + left, h + top);
     let mut pixels = vec![0u8; (cw * ch * 4) as usize];
     for y in 0..h {
@@ -143,11 +155,11 @@ pub fn zoom(x1: f64, y1: f64, x2: f64, y2: f64) -> R<(String, Rect)> {
     for i in 0..=parts {
         let px = region.x + (region.w - 1) * i / parts;
         let x = left + (w - 1) * i / parts;
-        labels.push(((x - 14).min(canvas.w - 36), 2, format!("{:.0}", px_to_norm(screen, Point { x: px, y: 0 }).0)));
+        labels.push(((x - 14).min(canvas.w - 36), 2, format!("{:.0}", space.from_screen(screen, Point { x: px, y: 0 }).0)));
         lines.push((x, top - 7, x, top));
         let py = region.y + (region.h - 1) * i / parts;
         let y = top + (h - 1) * i / parts;
-        labels.push((2, (y - 8).min(canvas.h - 16), format!("{:.0}", px_to_norm(screen, Point { x: 0, y: py }).1)));
+        labels.push((2, (y - 8).min(canvas.h - 16), format!("{:.0}", space.from_screen(screen, Point { x: 0, y: py }).1)));
         lines.push((left - 7, y, left, y));
     }
     win::draw_labels(&mut canvas, &labels, &lines);
