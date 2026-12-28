@@ -1,4 +1,4 @@
-//! WinHTTP：HTTP/2 流式请求与 WebSocket。系统代理、证书、TLS 全交给 Windows。
+//! WinHTTP：HTTP/2 流式请求。系统代理、证书、TLS 全交给 Windows。
 use crate::win::{R, wide};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,7 +83,7 @@ pub fn parse_url(url: &str) -> R<Url> {
     Ok(Url { secure, host: host.into(), port, path: path.into() })
 }
 
-fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, websocket: bool, body: &[u8], slot: &Handle) -> R<(Handle, Arc<Handle>)> {
+fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, body: &[u8], slot: &Handle) -> R<(Handle, Arc<Handle>)> {
     unsafe {
         let host = wide(&url.host);
         let pool = session();
@@ -98,9 +98,6 @@ fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, websocket: bool
         }
         slot.0.store(request as usize, Ordering::SeqCst);
         let _ = WinHttpSetTimeouts(request, 10_000, 10_000, timeout_ms, timeout_ms);
-        if websocket {
-            WinHttpSetOption(Some(request), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None).map_err(|e| format!("WebSocket unsupported: {e}"))?;
-        }
         let h: Vec<u16> = headers.encode_utf16().collect();
         if !h.is_empty() {
             let _ = WinHttpAddRequestHeaders(request, &h, WINHTTP_ADDREQ_FLAG_ADD);
@@ -153,94 +150,11 @@ impl Response {
 /// `slot` 在请求发出前就拿到句柄，其他线程可随时取消。
 pub fn request(method: &str, url: &str, headers: &str, body: &[u8], timeout_ms: i32, slot: Arc<Handle>) -> R<Response> {
     let url = parse_url(url)?;
-    let (connect, pool) = open(method, &url, headers, timeout_ms, false, body, &slot)?;
+    let (connect, pool) = open(method, &url, headers, timeout_ms, body, &slot)?;
     let mut status = 0u32;
     let mut len = 4u32;
     unsafe {
         WinHttpQueryHeaders(slot.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut()).map_err(|e| e.to_string())?;
     }
     Ok(Response { status, handle: slot, _connect: connect, _session: pool })
-}
-
-/// WebSocket：后台线程收消息，到达即交给 `sink`（不轮询、没有额外等待）。
-pub struct Socket {
-    ws: Arc<Handle>,
-    _connect: Handle,
-    _session: Arc<Handle>,
-}
-
-impl Socket {
-    /// `sink` 返回 false 时停止接收。连接结束时最后交出一个 `Err`。
-    pub fn connect(url: &str, key: &str, sink: impl Fn(R<String>) -> bool + Send + 'static) -> R<Self> {
-        let url = parse_url(url)?;
-        let slot = Handle::default();
-        let headers = format!("Authorization: Bearer {key}\r\n");
-        let (connect, pool) = open("GET", &url, &headers, 60_000, true, &[], &slot)?;
-        // 先看握手状态码：鉴权失败时要让用户看懂原因
-        let mut status = 0u32;
-        let mut len = 4u32;
-        unsafe {
-            let _ = WinHttpQueryHeaders(slot.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut());
-        }
-        match status {
-            101 => {}
-            401 | 403 => return Err(format!("API Key rejected (HTTP {status})")),
-            429 => return Err("Rate limited, or another realtime session is already open (HTTP 429)".into()),
-            _ => return Err(format!("HTTP {status} WebSocket upgrade refused")),
-        }
-        let ws = unsafe { WinHttpWebSocketCompleteUpgrade(slot.get(), None) };
-        if ws.is_null() {
-            return Err(err("WebSocket upgrade failed"));
-        }
-        slot.close();
-        let ws = Arc::new(Handle::new(ws));
-        let reader = ws.clone();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 65536];
-            let mut message = Vec::new();
-            loop {
-                let h = reader.get();
-                if h.is_null() {
-                    break;
-                }
-                let (mut n, mut kind) = (0u32, WINHTTP_WEB_SOCKET_BUFFER_TYPE(0));
-                let code = unsafe { WinHttpWebSocketReceive(h, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n, &mut kind) };
-                if code != 0 || kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
-                    sink(Err(format!("WebSocket closed (code {code})")));
-                    break;
-                }
-                message.extend_from_slice(&buf[..n as usize]);
-                if kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE || kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE {
-                    if !sink(Ok(String::from_utf8_lossy(&std::mem::take(&mut message)).into_owned())) {
-                        break;
-                    }
-                }
-            }
-        });
-        Ok(Self { ws, _connect: connect, _session: pool })
-    }
-
-    pub fn send(&self, text: &str) -> R<()> {
-        let h = self.ws.get();
-        if h.is_null() {
-            return Err("WebSocket closed".into());
-        }
-        let code = unsafe { WinHttpWebSocketSend(h, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, Some(text.as_bytes())) };
-        if code == 0 { Ok(()) } else { Err(format!("WebSocket send failed (code {code})")) }
-    }
-
-    pub fn send_binary(&self, data: &[u8]) -> R<()> {
-        let h = self.ws.get();
-        if h.is_null() {
-            return Err("WebSocket closed".into());
-        }
-        let code = unsafe { WinHttpWebSocketSend(h, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, Some(data)) };
-        if code == 0 { Ok(()) } else { Err(format!("WebSocket send failed (code {code})")) }
-    }
-}
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        self.ws.close();
-    }
 }
