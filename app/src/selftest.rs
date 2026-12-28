@@ -224,27 +224,39 @@ pub fn run(trials: usize) -> String {
     )
 }
 
-/// 到北京站的实测：两条线路的建连与热连接往返；配置了 Key 时再测 5 次真实首字时间（只发一句文字，不发屏幕）。
+/// 到模思国内站点的实测：两个域名 × 两条线路的热连接往返；配置了 Key 时再实测建会话、首字时间和看图能力。
 fn network_report() -> String {
     let c = Config::load();
-    let custom = c.string("apiUrl", "");
-    let custom = if custom.is_empty() { std::env::var("DASHSCOPE_WORKSPACE_ID").unwrap_or_default() } else { custom };
     let key = c.api_keys().into_iter().next();
     let auth = key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    let status = crate::net::warm(&nimbus_core::qwen::models_url(&custom), &auth, &c.string("route", "auto"));
-    let mut out = format!("\nNetwork            : {} via {}", status.map_or("unreachable".into(), |s| format!("HTTP {s}")), crate::net::route());
+    let probes: Vec<String> = crate::model::endpoints(&c).iter().map(|u| nimbus_core::moss::probe_url(u)).collect();
+    crate::net::choose(&probes, &auth, &c.string("route", "auto"));
+    let mut out = format!("\nNetwork            : {}", crate::net::route());
     if key.is_none() {
-        return out + "\nModel TTFT         : skipped (no API Key yet; set DASHSCOPE_API_KEY or save it in Settings, then run selftest again)";
+        return out + "\nMOSS session       : skipped (no API Key yet; set MOSS_API_KEY or save it in Settings, then run selftest again)";
     }
-    let mut times = Vec::new();
-    for _ in 0..5 {
-        let ask = vec![json!({ "role": "user", "content": "Reply with OK" })];
-        match crate::model::complete(&c, ask, 8, &|| false, Duration::from_secs(15)) {
-            Ok(_) => times.push(crate::model::status().ttft_ms),
-            Err(e) => return out + &format!("\nModel TTFT         : FAIL {e}"),
+    // 看图能力实测：把随机数字画进图片，让模型读出来
+    let number = format!("{}", 100_000 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 900_000);
+    let mut frame = crate::win::Frame { w: 160, h: 40, bgra: vec![0u8; 160 * 40 * 4].into() };
+    crate::win::draw_labels(&mut frame, &[(40, 12, number.clone())], &[]);
+    let big = crate::win::Frame { w: 640, h: 160, bgra: nimbus_core::image::resize(&frame.bgra, 160, 40, 640, 160).into() };
+    let image = match crate::vision::jpeg(&big, 92) {
+        Ok(i) => i,
+        Err(e) => return out + &format!("\nVision             : FAIL {e}"),
+    };
+    let ask = vec![json!({ "role": "user", "content": [
+        { "type": "text", "text": "Read the number in the image. Answer with the digits only." },
+        { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
+    ] })];
+    let clock = std::time::Instant::now();
+    match crate::model::complete(&c, ask, &|| false, Duration::from_secs(20)) {
+        Ok(answer) => {
+            let seen: String = answer.chars().filter(char::is_ascii_digit).collect();
+            let verdict = if seen.contains(&number) { "PASS".to_string() } else { format!("FAIL (expected {number}, model said '{}')", nimbus_core::text::cut(answer.trim(), 80)) };
+            out += &format!("\nVision             : {verdict}\nFull round trip    : {} ms (connect + session + answer)\nModel TTFT         : {} ms", clock.elapsed().as_millis(), crate::model::status().ttft_ms);
         }
+        Err(e) => out += &format!("\nVision             : FAIL {e}"),
     }
-    times.sort();
-    out += &format!("\nModel TTFT         : median {} ms (min {}, max {}; 5 text-only requests)", times[2], times[0], times[4]);
+    crate::model::flush();
     out
 }
