@@ -53,15 +53,32 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
 }
 
 /// 发给模型的当前画面（带光标标记）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
-pub fn model_view(raw: &Frame, width: i32, quality: u8) -> R<(String, String)> {
+pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool) -> R<(String, String)> {
     let small = scaled(raw, width.min(raw.w));
     // 缩略图与上传图并行编码，早几毫秒发出请求
     std::thread::scope(|s| {
         let preview = small.clone();
         let thumb = s.spawn(move || jpeg(&scaled(&preview, 560), 60));
-        let image = jpeg(&marked(small), quality)?;
+        let mut shown = marked(small);
+        if grid {
+            ruler(&mut shown);
+        }
+        let image = jpeg(&shown, quality)?;
         Ok((image, thumb.join().map_err(|_| "thumbnail thread failed")??))
     })
+}
+
+/// 顶边与左边的 0-1000 坐标刻度，帮助模型给出准确坐标。
+fn ruler(f: &mut Frame) {
+    let (mut labels, mut lines) = (Vec::new(), Vec::new());
+    for i in 1..10 {
+        let (x, y) = (f.w * i / 10, f.h * i / 10);
+        lines.push((x, 0, x, 6));
+        lines.push((0, y, 6, y));
+        labels.push((x - 12, 7, (i * 100).to_string()));
+        labels.push((8, y - 8, (i * 100).to_string()));
+    }
+    win::draw_labels(f, &labels, &lines);
 }
 
 fn marked(mut f: Frame) -> Frame {
