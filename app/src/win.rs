@@ -58,6 +58,18 @@ pub fn keep_awake(on: bool) {
 }
 
 /// 主屏（与原版一致）。
+static NORM_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 当前模型坐标空间（任务开始时按设置切换；默认原图像素 W×H）。
+pub fn space() -> nimbus_core::space::Space {
+    use nimbus_core::space::Space;
+    if NORM_SPACE.load(std::sync::atomic::Ordering::Relaxed) { Space::Norm } else { Space::Pixel }
+}
+
+pub fn set_space(s: nimbus_core::space::Space) {
+    NORM_SPACE.store(s == nimbus_core::space::Space::Norm, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn screen() -> Rect {
     unsafe { Rect::new(0, 0, GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1)) }
 }
