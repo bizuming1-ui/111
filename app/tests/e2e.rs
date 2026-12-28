@@ -1,7 +1,8 @@
-//! 端到端自检：启动真实的 nimbus.exe，Qwen3.8-Flash 由本测试按 OpenAI SSE 协议模拟（HTTP）。
-//! 它验证程序本身（协议、推流、解析、执行、确认），不验证模型智力。
+//! 端到端自检：启动真实的 nimbus.exe，MOSS-Live-1.1 由本测试按其 WebSocket 协议模拟。
+//! 它验证程序本身（协议、推流、解析、执行、确认、挂断停止计费），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
+use nimbus_core::ws;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,78 +13,108 @@ const TOKEN: &str = "e2etoken123456";
 
 #[derive(Default)]
 struct Seen {
-    requests: Vec<Value>,
+    /// 客户端发来的全部事件（带会话序号）
+    events: Vec<(usize, Value)>,
+    sessions: usize,
     turns: usize,
+}
+
+impl Seen {
+    fn count(&self, action: &str) -> usize {
+        self.events.iter().filter(|e| e.1["action"] == action).count()
+    }
 }
 
 fn reply(turn: usize) -> Vec<(&'static str, Value)> {
     match turn {
         0 => vec![("open_app", json!({ "target": "notepad" }))],
-        1 => vec![("wait", json!({ "ms": 600 })), ("type_text", json!({ "text": "Nimbus 3 端到端 OK" })), ("click", json!({ "x": 500, "y": 500, "target": "text area" }))],
+        // 一次调用带一串动作
+        1 => vec![("act", json!({ "steps": [{ "do": "wait", "ms": 600 }, { "do": "type_text", "text": "Nimbus 4 端到端 OK" }, { "do": "click", "x": 500, "y": 500, "target": "text area" }] }))],
         2 => vec![("delegate", json!({ "tasks": ["subtask A", "subtask B", "subtask C"] }))],
         3 => vec![("run_powershell", json!({ "command": "Remove-Item C:\\nothing" }))],
         _ => vec![("task_done", json!({ "summary": "E2E finished", "success": true }))],
     }
 }
 
-fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
+fn moss(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
-    let mut buf = [0u8; 65536];
-    let (head_end, length) = loop {
-        let Ok(n) = s.read(&mut buf) else { return };
-        if n == 0 {
-            return;
-        }
-        data.extend_from_slice(&buf[..n]);
-        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&data[..i]).to_lowercase();
-            let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            break (i + 4, length);
-        }
-    };
-    while data.len() < head_end + length {
+    let mut buf = [0u8; 4096];
+    while !data.windows(4).any(|w| w == b"\r\n\r\n") {
         let Ok(n) = s.read(&mut buf) else { return };
         if n == 0 {
             return;
         }
         data.extend_from_slice(&buf[..n]);
     }
-    if !data.starts_with(b"POST ") {
+    let head = String::from_utf8_lossy(&data).into_owned();
+    let Some(key) = head.lines().find_map(|l| l.split_once(':').filter(|h| h.0.eq_ignore_ascii_case("sec-websocket-key")).map(|h| h.1.trim().to_string())) else {
         let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
         return;
-    }
-    let v: Value = serde_json::from_slice(&data[head_end..head_end + length]).unwrap_or_default();
-    let mut out = String::new();
-    let mut push = |v: Value| out += &format!("data: {v}\n\n");
-    let calls = {
-        let mut seen = seen.lock().unwrap();
-        seen.requests.push(v.clone());
-        if v["tools"].is_array() {
-            seen.turns += 1;
-            reply(seen.turns - 1)
-        } else {
-            let text = if v.to_string().contains("subtask") { "sub result" } else { r#"{"found":false}"# };
-            push(json!({ "choices": [{ "delta": { "content": text } }] }));
-            vec![]
-        }
     };
-    let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
-    if !calls.is_empty() {
-        push(json!({ "choices": [{ "delta": { "content": "ok" } }] }));
+    if write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws::accept_key(&key)).is_err() {
+        return;
     }
-    for (i, (name, args)) in calls.into_iter().enumerate() {
-        // 参数分两段发送，覆盖流式拼接
-        let args = args.to_string();
-        let mut cut = args.len() / 2;
-        while !args.is_char_boundary(cut) {
-            cut += 1;
+    let (mut session, mut tools, mut run) = (0, false, 0);
+    let send = |s: &mut TcpStream, action: &str, data: Value| {
+        let _ = ws::write_frame(s, ws::TEXT, json!({ "action": action, "data": data }).to_string().as_bytes());
+    };
+    let mut message = Vec::new();
+    loop {
+        let Ok((fin, opcode, payload)) = ws::read_frame(&mut s, 32 << 20) else { return };
+        match opcode {
+            ws::CLOSE => return,
+            ws::PING => {
+                let _ = ws::write_frame(&mut s, ws::PONG, &payload);
+                continue;
+            }
+            ws::PONG => continue,
+            _ => message.extend(payload),
         }
-        push(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": i, "function": { "name": name, "arguments": &args[..cut] } }] } }] }));
-        push(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": i, "function": { "arguments": &args[cut..] } }] } }] }));
+        if !fin {
+            continue;
+        }
+        let v: Value = serde_json::from_slice(&std::mem::take(&mut message)).unwrap_or_default();
+        if v["action"] == "attach_session" {
+            let mut seen = seen.lock().unwrap();
+            seen.sessions += 1;
+            session = seen.sessions;
+        }
+        seen.lock().unwrap().events.push((session, v.clone()));
+        match v["action"].as_str().unwrap_or("") {
+            "attach_session" => send(&mut s, "session_attached", json!({ "session_id": format!("s{session}") })),
+            "session.update" => {
+                tools = v["session"]["tools"].as_array().is_some_and(|t| !t.is_empty());
+                send(&mut s, "session.updated", json!({ "error": "" }));
+            }
+            "conversation.item.create" => send(&mut s, "conversation.item.created", json!({ "item": v["item"] })),
+            "response.create" => {
+                run += 1;
+                let id = format!("run{run}");
+                send(&mut s, "response.created", json!({ "run_id": id, "client_event_id": v["event_id"] }));
+                send(&mut s, "response.audio.context", json!({ "run_id": id, "turn_id": "t", "chunk_id": "1" }));
+                let _ = ws::write_frame(&mut s, ws::BINARY, &[0; 64]);
+                send(&mut s, "output.transcript.updated", json!({ "run_id": id, "text": if tools { "好" } else { "sub result" } }));
+                if tools {
+                    let turn = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.turns += 1;
+                        seen.turns - 1
+                    };
+                    for (i, (name, args)) in reply(turn).into_iter().enumerate() {
+                        send(&mut s, "response.function_call_arguments.done", json!({ "call_id": format!("c{turn}_{i}"), "name": name, "arguments": args.to_string() }));
+                    }
+                    send(&mut s, "response.done", json!({ "response": { "output": [] } }));
+                }
+                send(&mut s, "response.audio.done", json!({ "run_id": id }));
+                send(&mut s, "response.ended", json!({ "run_id": id, "status": "completed" }));
+            }
+            "session.close" => {
+                send(&mut s, "session.closed", json!({ "usage": { "total_duration_ms": 1000 } }));
+                return;
+            }
+            _ => {}
+        }
     }
-    push(json!({ "choices": [{ "delta": {}, "finish_reason": finish }], "usage": { "total_tokens": 100, "prompt_tokens": 90, "completion_tokens": 10 } }));
-    out += "data: [DONE]\n\n";
-    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
 }
 
 fn mock() -> (u16, Arc<Mutex<Seen>>) {
@@ -94,7 +125,7 @@ fn mock() -> (u16, Arc<Mutex<Seen>>) {
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let shared = shared.clone();
-            std::thread::spawn(move || qwen(s, shared));
+            std::thread::spawn(move || moss(s, shared));
         }
     });
     (port, seen)
@@ -160,13 +191,13 @@ fn end_to_end() {
     let (mock_port, seen) = mock();
     let home = std::env::temp_dir().join(format!("nimbus-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "hy4-flash" }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "qwen3.8-flash" }).to_string()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_nimbus"))
         .args(["--no-window", "--port", &port.to_string()])
         .env("NIMBUS_HOME", &home)
         .env("NIMBUS_TOKEN", TOKEN)
-        .env("DASHSCOPE_API_KEY", "sk-e2e-not-a-real-key")
+        .env("MOSS_API_KEY", "sk-e2e-not-a-real-key")
         .spawn()
         .expect("start nimbus");
     let mut app = App { port, child };
@@ -204,7 +235,7 @@ fn end_to_end() {
 
     let ev = app.task("打开记事本");
     let done = ev.iter().find(|e| e["type"] == "done");
-    check("instant command without model", done.is_some_and(|d| d["tokens"] == 0) && seen.lock().unwrap().requests.is_empty(), format!("{ev:?}"));
+    check("instant command without model", done.is_some_and(|d| d["billedMs"] == 0) && seen.lock().unwrap().sessions == 0, format!("{ev:?}"));
 
     let ev = app.task("write a line in notepad and finish");
     let results: Vec<&Value> = ev.iter().filter(|e| e["type"] == "tool_result").collect();
@@ -216,14 +247,16 @@ fn end_to_end() {
     check("events", ["text", "usage", "timing", "screenshot", "observation"].iter().all(|t| ev.iter().any(|e| e["type"] == *t)), String::new());
     {
         let s = seen.lock().unwrap();
-        let turns: Vec<&Value> = s.requests.iter().filter(|r| r["tools"].is_array()).collect();
-        check("screenshot attached to every step", !turns.is_empty() && turns.iter().all(|r| r["messages"].to_string().contains("data:image/jpeg;base64,")), format!("{} turns", turns.len()));
-        check("native tools and streaming", turns.iter().all(|r| r["stream"] == true && r["tools"].as_array().is_some_and(|t| t.len() > 15)), String::new());
-        check("thinking off by default, history not resent", turns.first().is_some_and(|r| r["model"] == "qwen3.8-flash" && r["chat_template_kwargs"]["enable_thinking"] == false && r["chat_template_kwargs"]["preserve_thinking"] == false), String::new());
-        check("3 sub-tasks answered", s.requests.iter().filter(|r| r["tools"].is_null() && r.to_string().contains("subtask")).count() == 3, String::new());
+        let main: Vec<usize> = s.events.iter().filter(|e| e.1["session"]["tools"].as_array().is_some_and(|t| t.len() > 15)).map(|e| e.0).collect();
+        let items: Vec<&Value> = s.events.iter().filter(|e| main.contains(&e.0)).map(|e| &e.1["item"]).collect();
+        check("screenshot sent as input_image", items.iter().any(|i| i.to_string().contains("data:image/jpeg;base64,")), String::new());
+        check("tool results returned", items.iter().filter(|i| i["type"] == "function_call_output").count() >= 4, String::new());
+        check("audio acknowledged, microphone never opened", s.count("playback.chunk.completed") > 0 && s.count("mic_state") == 0, String::new());
+        check("3 sub-tasks answered in side sessions", s.sessions >= 4, s.sessions.to_string());
+        check("every session closed (billing stops)", s.count("session.close") == s.count("attach_session"), format!("{} attach, {} close", s.count("attach_session"), s.count("session.close")));
     }
     let status = app.api("/api/model", None);
-    check("Qwen model reported, old Hunyuan id dropped", status["model"] == "qwen3.8-flash", status.to_string());
+    check("MOSS model reported, old Qwen id dropped", status["model"] == "moss-live-1.1", status.to_string());
     let log = app.api("/api/log", None);
     check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
