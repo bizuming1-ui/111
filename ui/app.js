@@ -96,8 +96,9 @@
   function setRunning(value) {
     if (value !== running) livePref = livePref === true ? true : null;
     running = value;
-    send.classList.toggle('stop', value);
-    send.title = value ? 'Stop' : 'Send';
+    send.classList.toggle('stop', value && !input.value.trim());
+    send.title = value ? 'Stop (with text: add to the running task)' : 'Send';
+    input.placeholder = value ? '任务执行中：输入补充要求，Enter 立即纠偏' : 'Describe a task…  Enter to send · Shift+Enter for new line';
     send.disabled = !value && !input.value.trim();
     // 历史记录在 running 变为 false 前才写盘，这里再刷新一次避免漏掉刚完成的任务
     if (!value) { endStream(); setStatus('Ready'); loadHistory(); }
@@ -169,6 +170,12 @@
   liveFull.onclick = (ev) => { if (ev.target.closest('.dlg-tools')) return; liveFull.hidden = true; liveSeq = 0; };
 
   const handlers = {
+    steer(e) {
+      endStream();
+      const row = el('div', 'user');
+      row.append(el('div', '', `↪ ${e.text}`));
+      append(row);
+    },
     user(e) {
       endStream();
       const row = el('div', 'user');
@@ -239,12 +246,12 @@
     },
     usage(e) {
       const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.firstActionMs ? ` · first action ${e.firstActionMs} ms` : ''}` : '';
-      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens${speed}${e.thinking ? ' · thinking' : ''}`;
+      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens${speed}${e.thinking ? ` · thinking ${e.thinking}` : ''}`;
     },
     done(e) {
       endStream();
       $('#sense').hidden = true;
-      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · no tokens used` : `${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens (≤ ¥${e.costYuan || 0})`));
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · no tokens used` : `${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens (≤ $${e.costUsd || 0})`));
       loadHistory();
     },
     error(e) { endStream(); append(result('error', e.text)); },
@@ -292,9 +299,21 @@
     pollAgain = false;
   }
 
+  // 执行中追加要求：冻结待发动作，下一步按新要求重新规划
+  async function steer(text) {
+    try {
+      pinned = true;
+      await api('/api/steer', { text });
+      input.value = '';
+      resize();
+      poll();
+    } catch (err) { toast(err.message); }
+  }
+
   async function submit(text) {
     const task = (text ?? input.value).trim();
-    if (!task || running) return;
+    if (!task) return;
+    if (running) return steer(task);
     try {
       pinned = true;
       await api('/api/task', { task });
@@ -330,11 +349,11 @@
     config = await api('/api/config');
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'workspaceId', 'thinking', 'clickIntervalMs', 'historyImages', 'treeChars', 'maxTokens', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch']) form.elements[name].checked = config[name] !== false;
-    for (const name of ['grid', 'hiRes']) form.elements[name].checked = config[name] === true;
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'thinking', 'clickIntervalMs', 'historyImages', 'treeChars', 'maxTokens', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'marker']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['grid', 'hiRes', 'guide']) form.elements[name].checked = config[name] === true;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env DEEPSEEK_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -345,7 +364,46 @@
     input.style.height = 'auto';
     input.style.height = Math.min(130, input.scrollHeight) + 'px';
     send.disabled = !running && !input.value.trim();
+    send.classList.toggle('stop', running && !input.value.trim());
   }
+
+  // ── 语音（Edge / Chrome 内置语音识别）：说任务即执行；执行中说话即纠偏，说“停”立即停止 ──
+  const mic = $('#mic');
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let voice = null;
+  let listening = false;
+  if (!Recognition) mic.hidden = true;
+  mic.onclick = () => {
+    if (listening) { listening = false; voice.stop(); return; }
+    voice = new Recognition();
+    voice.lang = navigator.language || 'zh-CN';
+    voice.continuous = true;
+    voice.interimResults = true;
+    voice.onresult = (ev) => {
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const said = ev.results[i][0].transcript.trim();
+        const stopWord = /^(停|停下|停止|别动|取消任务|stop)[。.!！]*$/i.test(said);
+        // 停止口令不等整句定稿
+        if (stopWord && running) { api('/api/stop', {}).catch(() => {}); continue; }
+        if (!ev.results[i].isFinal) { interim += said; continue; }
+        if (said && !stopWord) submit(said.replace(/[。.]$/, ''));
+      }
+      if (interim) {
+        input.value = interim;
+        resize();
+        if (!running && config.hasKey && Date.now() - warmedAt > 20000) { warmedAt = Date.now(); api('/api/warm', {}).catch(() => {}); }
+      }
+    };
+    voice.onerror = (ev) => { if (ev.error !== 'no-speech') { toast(`语音：${ev.error}`); listening = false; } };
+    voice.onend = () => {
+      if (listening) { try { voice.start(); return; } catch { listening = false; } }
+      mic.classList.remove('on');
+    };
+    listening = true;
+    mic.classList.add('on');
+    voice.start();
+  };
 
   // 开始打字就预热会话：回车时模型已经连上、已经在看屏幕
   let warmedAt = 0;
@@ -359,7 +417,7 @@
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
   });
-  send.onclick = () => (running ? api('/api/stop', {}).catch((e) => toast(e.message)) : submit());
+  send.onclick = () => (running && !input.value.trim() ? api('/api/stop', {}).catch((e) => toast(e.message)) : submit());
   document.querySelectorAll('.suggestions button').forEach((b) => { b.onclick = () => submit(b.dataset.task); });
   document.querySelectorAll('#quality button').forEach((b) => {
     b.onclick = async () => {
@@ -503,8 +561,8 @@
     const metrics = $('#logMetrics');
     metrics.textContent = '';
     for (const [label, value] of [
-      ['Model', 'gui-plus-2026-02-26'], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
-      ['Tokens in / out', `${s.inputTokens || 0} / ${s.outputTokens || 0}`], ['Cost ≤', `¥${s.costYuan || 0}`],
+      ['Model', 'DeepSeek-V4.1-Flash-1214'], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
+      ['Tokens in / out', `${s.inputTokens || 0} / ${s.outputTokens || 0}`], ['Cost ≤', `$${s.costUsd || 0}`],
       ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', s.durationMs + ' ms'], ['Step gap avg / max', `${show(s.avgStepGapMs, ' ms')} / ${show(s.maxStepGapMs, ' ms')}`],
     ]) {
       const tile = el('div');
@@ -555,7 +613,7 @@
     const s = log.summary;
     const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     const lines = ['# Nimbus run log', '', `Exported: ${log.generatedAt}  State: ${stateNames[log.state] || log.state}`, '',
-      `Model gui-plus-2026-02-26 · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · tokens ${s.inputTokens || 0}/${s.outputTokens || 0} · actions ${s.tools} (failed ${s.failed})`,
+      `Model DeepSeek-V4.1-Flash-1214 · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · tokens ${s.inputTokens || 0}/${s.outputTokens || 0} · actions ${s.tools} (failed ${s.failed})`,
       `Step gap avg ${show(s.avgStepGapMs, ' ms')} · max ${show(s.maxStepGapMs, ' ms')} · total ${s.durationMs} ms`,
       '', '| Time | Gap ms | Since task start ms | Type | Content |', '| --- | ---: | ---: | --- | --- |'];
     for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | +${e.gapMs} | ${e.taskMs} | ${e.type} | ${cell(describe(e))} |`);
@@ -676,10 +734,10 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, workspaceId: f.workspaceId.value, thinking: f.thinking.value, clickIntervalMs: Number(f.clickIntervalMs.value), historyImages: Number(f.historyImages.value), treeChars: Number(f.treeChars.value), maxTokens: Number(f.maxTokens.value), hiRes: f.hiRes.checked, frameWidth: Number(f.frameWidth.value),
+        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, thinking: f.thinking.value, clickIntervalMs: Number(f.clickIntervalMs.value), historyImages: Number(f.historyImages.value), treeChars: Number(f.treeChars.value), maxTokens: Number(f.maxTokens.value), hiRes: f.hiRes.checked, frameWidth: Number(f.frameWidth.value),
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
-        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, grid: f.grid.checked,
+        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, grid: f.grid.checked, guide: f.guide.checked, marker: f.marker.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
