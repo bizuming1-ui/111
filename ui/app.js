@@ -158,7 +158,7 @@
           (full ? liveFull.querySelector('img') : $('#liveImage')).src = src;
         }
         $('#liveInfo').textContent = !data.seq ? 'Connecting…'
-          : `${data.streaming ? '● Live task' : '○ Local preview'} · ${data.frames} frames sent · ${data.change ?? 0}% change · ${liveTimes.length} fps`;
+          : `${data.streaming ? '● Live task' : '○ Local preview'} · ${data.change ?? 0}% change · ${liveTimes.length} fps`;
       } catch { /* 下次再试 */ }
       liveBusy = false;
     }
@@ -242,7 +242,7 @@
       const cache = e.hit != null ? ` · cache ${e.hit}%` : '';
       const rate = e.tps ? ` · ${e.tps} tok/s` : '';
       $('#meter').title = e.route ? `Route: ${e.route} (${e.routes} available)` : '';
-      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.frames ? ` · ${e.frames} frames` : ''}`;
+      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.total.toLocaleString()} tokens${speed}${rate}${cache}${e.thinking ? ' · deep thinking' : ''}`;
     },
     done(e) {
       endStream();
@@ -333,10 +333,10 @@
     config = await api('/api/config');
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'mossUrl', 'streamFps', 'frameWidth', 'idleSec', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'steadyStream']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'modelId', 'thinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch']) form.elements[name].checked = config[name] !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env MOSS_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env HUNYUAN_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -483,7 +483,7 @@
   function describe(e) {
     switch (e.type) {
       case 'timing': return `Step ${e.step} interval ${e.stepGapMs} ms · act ${e.actMs} · settle ${e.settleMs} · observe ${e.observeMs}`;
-      case 'observation': return `Observe ${e.ms} ms · ${e.frames} stream frames · tree ${e.treeChars} chars`;
+      case 'observation': return `Observe ${e.ms} ms · ${e.images} image(s) · tree ${e.treeChars} chars`;
       case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model}`;
       case 'tool': return e.label;
       case 'subagent': return `${e.count} sub-tasks · ${e.ms} ms · ${e.total} tokens${e.failed ? ` · ${e.failed} failed` : ''}`;
@@ -679,10 +679,10 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, mossUrl: f.mossUrl.value, streamFps: Number(f.streamFps.value), frameWidth: Number(f.frameWidth.value),
-        idleSec: Number(f.idleSec.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
+        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, modelId: f.modelId.value, thinking: f.thinking.value, frameWidth: Number(f.frameWidth.value),
+        imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
-        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, steadyStream: f.steadyStream.checked,
+        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
@@ -704,22 +704,22 @@
   // 工具栏的设置入口（悬浮窗模式下侧边栏隐藏）
   $('.title').ondblclick = openSettings;
 
-  // ── MOSS-VL 实时会话状态 ──
-  async function vlTick() {
+  // ── 混元请求状态 ──
+  async function modelTick() {
     let delay = 2000;
     try {
-      const m = await api('/api/vl');
-      const bar = $('#vl');
+      const m = await api('/api/model');
+      const bar = $('#modelBar');
       bar.hidden = m.state === 'off' && !m.error;
       if (!bar.hidden) {
-        const state = m.state === 'live' ? '● 实时观看桌面' : m.state === 'connecting' ? '连接中…' : '已断开';
-        bar.textContent = `${state} · ${m.capture} · ${m.fps} fps · 往返 ${m.rttMs} ms · 抓屏编码 ${m.encodeMs} ms · ${m.frames} 帧 · ${m.sessionSecs}s ≈ ¥${(m.sessionSecs / 60 * 0.04).toFixed(3)}${m.ttftMs ? ` · 首字 ${m.ttftMs} ms` : ''}${m.error ? ` · ${m.error}` : ''}`;
+        const state = { requesting: '… 请求中', streaming: '● 模型输出中', ready: '✓ 就绪' }[m.state] || '未连接';
+        bar.textContent = `${state} · ${m.model}${m.thinking ? ' · 深度思考' : ''} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · 缓存 ${m.cached} tok${m.error ? ` · ${m.error}` : ''}`;
         delay = 700;
       }
     } catch { /* 服务退出中 */ }
-    setTimeout(vlTick, delay);
+    setTimeout(modelTick, delay);
   }
-  vlTick();
+  modelTick();
   loadConfig().then(() => { if (!config.hasKey) openSettings(); }).catch((e) => toast(e.message));
   loadHistory();
   loadLibrary().catch(() => {});
