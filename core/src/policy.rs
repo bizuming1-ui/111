@@ -108,6 +108,11 @@ impl Stagnant {
         }
     }
 
+    /// 最近是否出现过点了没反应
+    pub fn any(&self) -> bool {
+        !self.spots.is_empty()
+    }
+
     /// 画面发生了变化：旧结论作废
     pub fn clear(&mut self) {
         self.spots.clear();
@@ -122,6 +127,50 @@ impl Stagnant {
             }
             None => false,
         }
+    }
+}
+
+/// 是否要为这次点击额外请求一次模型“放大二次指认”（约 1–3 秒，且有把正确落点改偏的风险）。
+/// `max` 档按原行为每次复核；`auto` 档只在控件认不出、且刚出现过点击无反应时复核。
+pub fn should_refine(precision: &str, resolved: bool, recent_dead_click: bool) -> bool {
+    match precision {
+        "max" => true,
+        "off" => false,
+        _ => !resolved && recent_dead_click,
+    }
+}
+
+/// 设置版本
+pub const CONFIG_VERSION: i64 = 2;
+
+/// 一次性升级旧设置：像素坐标（服务端缩图后与模型看到的图对不上）改回 0-1000；
+/// `deliberate`（每次点击 0.2–0.9 秒移动 + 至少 0.5 秒等待）改为 `fast`。
+/// 升级后在设置里手动改回会被保留。
+pub fn migrate_config(saved: &mut serde_json::Map<String, serde_json::Value>) {
+    if saved.get("configVersion").and_then(serde_json::Value::as_i64).unwrap_or(1) >= CONFIG_VERSION {
+        return;
+    }
+    saved.remove("coordSpace");
+    if saved.get("speed").and_then(serde_json::Value::as_str) == Some("deliberate") {
+        saved.remove("speed");
+    }
+    saved.insert("configVersion".into(), CONFIG_VERSION.into());
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn migrates_once_and_keeps_later_choices() {
+        let mut m = json!({ "coordSpace": "pixel", "speed": "deliberate", "approval": "auto" }).as_object().unwrap().clone();
+        migrate_config(&mut m);
+        assert_eq!(serde_json::Value::Object(m.clone()), json!({ "approval": "auto", "configVersion": 2 }));
+        m.insert("speed".into(), json!("deliberate"));
+        migrate_config(&mut m);
+        assert_eq!(m["speed"], "deliberate");
+        assert!(!should_refine("auto", false, false) && should_refine("auto", false, true) && should_refine("max", true, false));
     }
 }
 
