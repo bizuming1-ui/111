@@ -126,7 +126,8 @@ pub fn request(messages: &[Value], o: Options) -> Value {
             body["thinking"] = json!({ "type": "enabled" });
             body["reasoning_effort"] = json!(effort);
             // 思考内容计入 max_tokens，预留足够空间避免动作被截断
-            body["max_tokens"] = json!(o.max_tokens.max(if o.think == Think::Max { 32768 } else { 8192 }));
+            // 这只是上限，不影响首字时间；太小会在超级深度思考中途截断，这一步就没有动作可执行
+            body["max_tokens"] = json!(o.max_tokens.max(if o.think == Think::Max { 65536 } else { 16384 }));
         }
     }
     body
@@ -562,6 +563,32 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
         args["action"] = json!(name);
         return map_call("computer_use", args);
     }
+    // 本地函数名配了 `computer_use` 写法的参数（`scroll`+`pixels`、`wait`+`time`、`click`+`coordinates`）：
+    // 原样下发会滚反方向、忽略时长或找不到坐标，按动作重新映射
+    if let Value::Object(m) = &args {
+        let has = |k: &str| m.contains_key(k);
+        let action = match name {
+            "scroll" if !has("direction") => Some("scroll"),
+            "wait" if !has("ms") => Some("wait"),
+            "drag" if !has("to_x") && !has("to_element") => Some("left_click_drag"),
+            "click" if has("coordinates") => Some(match m.get("button").and_then(Value::as_str) {
+                Some("right") => "right_click",
+                Some("middle") => "middle_click",
+                _ => match m.get("count").and_then(Value::as_i64) {
+                    Some(2) => "double_click",
+                    Some(3) => "triple_click",
+                    _ => "left_click",
+                },
+            }),
+            "answer" | "screenshot" | "take_screenshot" | "scroll_up" | "scroll_down" => Some(name),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let mut args = args.clone();
+            args["action"] = json!(action);
+            return map_call("computer_use", args);
+        }
+    }
     if name != "computer_use" {
         return one(name, args);
     }
@@ -596,6 +623,14 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
         m
     };
     let coordinate = lenient::coordinate(&a);
+    // 数字偶尔写成字符串（"pixels":"-5"、"time":"3"）：不解析就会按默认值执行，方向或时长都会错
+    let number = |keys: &[&str]| keys.iter().find_map(|k| a.get(*k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))).filter(|n: &f64| n.is_finite());
+    // 要输入的文字：兼容 content / value 写法，数字照原样输入
+    let typed = ["text", "content", "value"].iter().find_map(|k| match a.get(*k) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    });
     match action.as_str() {
         "left_click" | "click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
             // `coordinates` 误写成单个点 `[x,y]` 时按一个点处理
@@ -625,7 +660,7 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
         }
         "mouse_move" | "hover" => {
             let mut m = at(coordinate);
-            m.insert("ms".into(), json!(get("time").as_f64().map_or(120, |s| (s * 1000.0) as u64)));
+            m.insert("ms".into(), json!(number(&["time"]).map_or(120, |s| (s * 1000.0) as u64)));
             one("hover", Value::Object(m))
         }
         "left_click_drag" | "drag" => {
@@ -651,8 +686,12 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
             one("drag", Value::Object(m))
         }
         "type" => {
+            // 根本没给文字又不是清空：如实报错，而不是什么都没输入却回报 "Typed"
+            if typed.is_none() && !truthy(&get("clear")) && !truthy(&get("enter")) {
+                return vec![("invalid".into(), json!({ "raw": "computer_use type without \"text\"" }))];
+            }
             let mut m = at(coordinate);
-            m.insert("text".into(), json!(text("text")));
+            m.insert("text".into(), json!(typed.clone().unwrap_or_default()));
             if truthy(&get("clear")) {
                 m.insert("clear".into(), json!(true));
             }
@@ -662,7 +701,9 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
             one("type_text", Value::Object(m))
         }
         "key" | "hotkey" | "press" => {
-            let keys: Vec<String> = match get("keys") {
+            // 兼容单数 `key` 写法
+            let given = ["keys", "key", "key_combination"].iter().map(|k| get(k)).find(|v| !v.is_null()).unwrap_or(Value::Null);
+            let keys: Vec<String> = match given {
                 Value::Array(l) => l.iter().filter_map(Value::as_str).map(key_name).collect(),
                 Value::String(s) => vec![s.split('+').map(key_name).collect::<Vec<_>>().join("+")],
                 _ => text("text").split('+').filter(|s| !s.is_empty()).map(key_name).collect(),
@@ -674,14 +715,25 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
             extras(&mut m);
             one("press_keys", Value::Object(m))
         }
-        "scroll" | "hscroll" => {
-            let pixels = get("pixels").as_f64().unwrap_or(-5.0);
-            let direction = match (action.as_str(), pixels >= 0.0) {
-                ("scroll", true) => "up",
-                ("scroll", false) => "down",
-                (_, true) => "right",
-                (_, false) => "left",
+        "scroll" | "hscroll" | "scroll_up" | "scroll_down" => {
+            let said = match action.as_str() {
+                "scroll_up" => "up".to_string(),
+                "scroll_down" => "down".to_string(),
+                _ => text("direction").trim().to_ascii_lowercase(),
             };
+            let said = ["up", "down", "left", "right"].into_iter().find(|d| *d == said);
+            // 模型直接给了 `direction` 时以它为准（旧版忽略它，"up" 会滚成 "down"）
+            // `amount` 只表示格数大小；正负号只来自 `pixels` 或 `direction`
+            let pixels = number(&["pixels"]).unwrap_or_else(|| {
+                let size = number(&["amount"]).map_or(5.0, f64::abs);
+                if matches!(said, Some("up" | "right")) { size } else { -size }
+            });
+            let direction = said.unwrap_or(match (action.as_str(), pixels >= 0.0) {
+                ("hscroll", true) => "right",
+                ("hscroll", false) => "left",
+                (_, true) => "up",
+                (_, false) => "down",
+            });
             // 小数值按滚轮格数；大数值按像素（约 100 px 一格）
             let size = pixels.abs();
             let notches = if size <= 30.0 { size } else { size / 100.0 };
@@ -690,11 +742,13 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
             m.insert("amount".into(), json!((notches.round() as u64).clamp(1, 30)));
             one("scroll", Value::Object(m))
         }
-        "wait" => one("wait", json!({ "ms": get("time").as_f64().map_or(1000, |s| (s * 1000.0).clamp(100.0, 10_000.0) as u64) })),
+        "wait" => one("wait", json!({ "ms": number(&["time", "seconds", "duration"]).map_or(1000, |s| (s * 1000.0).clamp(100.0, 10_000.0) as u64) })),
         "screenshot" | "take_screenshot" => one("observe", json!({})),
         "answer" => one("task_done", json!({ "summary": text("text"), "success": true })),
         "terminate" => {
-            let success = !text("status").eq_ignore_ascii_case("failure");
+            // "fail" / "failed" / "error" 同样是失败，绝不能报成功
+            let status = text("status").trim().to_ascii_lowercase();
+            let success = !(status.starts_with("fail") || status == "error");
             one("task_done", json!({ "summary": text("text"), "success": success }))
         }
         "interact" | "call_user" => one("ask_user", json!({ "question": text("text") })),
@@ -716,6 +770,23 @@ pub fn normalize(mut args: Value) -> Value {
                 }
             }
             "sensitive" => *v = json!(truthy(v)),
+            // 字符串坐标会让“按钮名像删除/发送就确认”的检查读不到落点
+            "x" | "y" | "from_x" | "from_y" | "to_x" | "to_y" => {
+                if let Some(n) = word.as_deref().and_then(|s| s.parse::<f64>().ok()).filter(|n| n.is_finite()) {
+                    *v = num(n);
+                }
+            }
+            // 写成单个字符串的组合键：危险键检查只看数组，修饰键非数组会被静默丢弃
+            "keys" => {
+                if let Some(s) = v.as_str() {
+                    *v = json!([s]);
+                }
+            }
+            "modifiers" => {
+                if let Some(s) = v.as_str() {
+                    *v = json!(s.split('+').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>());
+                }
+            }
             "press_enter" | "clear" | "success" => match word.as_deref() {
                 Some("true" | "yes" | "1") => *v = json!(true),
                 Some("false" | "no" | "0") => *v = json!(false),
@@ -912,6 +983,37 @@ mod tests {
     }
 
     #[test]
+    fn scroll_wait_key_and_text_variants_keep_their_meaning() {
+        let one = |n: &str, v: Value| map_call(n, v).remove(0);
+        let cu = |v: Value| one("computer_use", v);
+        assert_eq!(cu(json!({ "action": "scroll", "direction": "up" })).1["direction"], "up");
+        assert_eq!(cu(json!({ "action": "scroll", "amount": 5 })).1, json!({ "direction": "down", "amount": 5 }));
+        assert_eq!(one("click", json!({ "x": "5", "y": "6", "modifiers": "ctrl" })).1, json!({ "x": 5, "y": 6, "modifiers": ["ctrl"] }));
+        assert_eq!(one("press_keys", json!({ "keys": "alt+f4" })).1["keys"], json!(["alt+f4"]));
+        assert_eq!(cu(json!({ "action": "scroll", "pixels": "-3" })).1, json!({ "direction": "down", "amount": 3 }));
+        assert_eq!(cu(json!({ "action": "scroll_up" })).1["direction"], "up");
+        assert_eq!(one("scroll", json!({ "pixels": -4 })).1, json!({ "direction": "down", "amount": 4 }));
+        assert_eq!(one("scroll", json!({ "direction": "up", "amount": 2 })).1, json!({ "direction": "up", "amount": 2 }));
+        assert_eq!(one("wait", json!({ "time": "3" })).1["ms"], 3000);
+        assert_eq!(cu(json!({ "action": "key", "key": "Return" })).1["keys"], json!(["enter"]));
+        assert_eq!(cu(json!({ "action": "type", "text": 1284 })).1["text"], "1284");
+        assert_eq!(cu(json!({ "action": "type" })).0, "invalid");
+        assert_eq!(cu(json!({ "action": "terminate", "status": "failed" })).1["success"], false);
+        let clicks = map_call("click", json!({ "coordinates": [[1, 2], [3, 4]] }));
+        assert_eq!(clicks.len(), 2);
+        assert_eq!(clicks[1].1, json!({ "x": 3, "y": 4 }));
+        assert_eq!(one("drag", json!({ "coordinate": [1, 2], "coordinate2": [3, 4] })).1["to_x"], 3);
+    }
+
+    #[test]
+    fn thinking_requests_leave_room_for_the_action() {
+        let max = request(&[], Options { think: Think::Max, max_tokens: 1024 });
+        assert_eq!((max["reasoning_effort"].as_str(), max["max_tokens"].as_i64()), (Some("max"), Some(65536)));
+        let off = request(&[], Options { think: Think::Off, max_tokens: 1024 });
+        assert_eq!((off["thinking"]["type"].as_str(), off["max_tokens"].as_i64()), (Some("disabled"), Some(1024)));
+    }
+
+    #[test]
     fn bare_json_and_native_tool_calls() {
         assert_eq!(stream(&["{\"name\":\"open_app\",\"arguments\":{\"target\":\"calc\"}}"])[0].0, "open_app");
         let mut d = Decoder::default();
@@ -951,7 +1053,7 @@ mod tests {
         let r = request(&[], Options { think: Think::Off, max_tokens: 1024 });
         assert_eq!((r["model"].as_str(), r["thinking"]["type"].as_str(), r["max_tokens"].as_i64()), (Some("deepseek-flash"), Some("disabled"), Some(1024)));
         let r = request(&[], Options { think: Think::Max, max_tokens: 1024 });
-        assert_eq!((r["thinking"]["type"].as_str(), r["reasoning_effort"].as_str(), r["max_tokens"].as_i64()), (Some("enabled"), Some("max"), Some(32768)));
+        assert_eq!((r["thinking"]["type"].as_str(), r["reasoning_effort"].as_str(), r["max_tokens"].as_i64()), (Some("enabled"), Some("max"), Some(65536)));
         assert!(r.get("temperature").is_none());
         assert_eq!((careful("auto", 0), careful("auto", 1), careful("auto", 3), careful("off", 3), careful("max", 0)), (Think::Off, Think::High, Think::Max, Think::Off, Think::Max));
         assert_eq!((click_interval(1), click_interval(20), click_interval(99)), (12, 20, 30));
