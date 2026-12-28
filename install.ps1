@@ -1,11 +1,10 @@
-# Nimbus 3（Rust · Qwen3.8-Flash · 百炼北京站）一键安装 / 更新 / 启动 —— PowerShell 7
+# Nimbus 4（Rust · MOSS-Live-1.1）一键安装 / 更新 / 启动 —— PowerShell 7
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 开关（环境变量）：
 #   $env:NIMBUS_UNLEASHED='1'   全性能档（不改变确认策略）
 #   $env:NIMBUS_SELFTEST='1'    安装后运行真机点击精度自检
 #   $env:NIMBUS_BUILD='1'       强制本地编译（不下载 GitHub Release）
-#   $env:DASHSCOPE_API_KEY='sk-…'          百炼「华北2 北京」API Key（也可启动后在设置里填，DPAPI 加密保存）
-#   $env:DASHSCOPE_WORKSPACE_ID='llm-…'    业务空间 ID：走北京专属域名（官方推荐，时延更低）
+#   $env:MOSS_API_KEY='sk-…'               模思 API Key（也可启动后在设置里填，DPAPI 加密保存）
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -86,7 +85,7 @@
         $sha = Get-LatestSha
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
-        if ($probe -and "$probe" -notmatch 'pub mod qwen;') { throw "Commit $($sha.Substring(0, 7)) does not contain the Qwen version yet: overwrite every file on GitHub first (core/src/lib.rs must declare 'pub mod qwen;')" }
+        if ($probe -and "$probe" -notmatch 'pub mod moss;') { throw "Commit $($sha.Substring(0, 7)) does not contain the MOSS version yet: overwrite every file on GitHub first (core/src/lib.rs must declare 'pub mod moss;')" }
         $new = Join-Path $temp 'nimbus.exe'
         if ($env:NIMBUS_BUILD -or -not (Get-Prebuilt $sha $new)) { Build-Local $sha $new }
 
@@ -130,8 +129,8 @@
         for ($i = 0; $i -lt 150 -and -not (Test-Path $ready) -and -not $process.HasExited; $i++) { Start-Sleep -Milliseconds 200 }
         $status = if (Test-Path $ready) { "$(Get-Content $ready -Raw)".Trim() } else { 'no response' }
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
-        Write-Host "  [OK] Nimbus 3 is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
-        if (-not $env:DASHSCOPE_API_KEY) { Write-Host '  * Open Settings and save your Model Studio (Beijing) API Key: https://bailian.console.aliyun.com/cn-beijing/?tab=model#/api-key' -ForegroundColor Cyan }
+        Write-Host "  [OK] Nimbus 4 is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
+        if (-not $env:MOSS_API_KEY) { Write-Host '  * Open Settings and save your MOSS API Key: https://platform.moss.cn' -ForegroundColor Cyan }
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
     finally { Remove-Item $temp -Recurse -Force -ErrorAction Ignore }
