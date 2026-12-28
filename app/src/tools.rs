@@ -5,7 +5,9 @@ use crate::uia::{Tree, Ui};
 use crate::vision;
 use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use nimbus_core::geom::{Point, Rect, Separation, norm_to_px, separate_click, zoom_to_px};
+use nimbus_core::geom::{Point, Rect, Separation, separate_click};
+use nimbus_core::align::{self, Align};
+use nimbus_core::space::Space;
 use nimbus_core::patch::{self, Verdict};
 use nimbus_core::target::{How, resolve};
 use nimbus_core::text::{self, cut};
@@ -292,7 +294,7 @@ impl Desk {
         let big = crate::win::Frame { w: 960, h: 960 * raw.h / raw.w, bgra: nimbus_core::image::resize(&raw.bgra, raw.w as usize, raw.h as usize, 960, (960 * raw.h / raw.w) as usize).into() };
         let image = vision::jpeg(&big, 92).ok()?;
         let messages = vec![json!({ "role": "user", "content": [
-            { "type": "text", "text": format!("This is an enlarged crop of a screen. Locate the click target: \"{target}\". Reply with JSON only: {{\"found\":true,\"x\":<0-1000>,\"y\":<0-1000>}} giving the exact centre of the target inside this crop, or {{\"found\":false}} if it is not visible.") },
+            { "type": "text", "text": format!("This is an enlarged crop of a screen. Locate the click target: \"{target}\". This image is {}x{} pixels. Reply with JSON only: {{\"found\":true,\"x\":<pixel x>,\"y\":<pixel y>}} giving the exact centre of the target inside this crop, or {{\"found\":false}} if it is not visible.", big.w, big.h) },
             { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
         ] })];
         let stop = self.stop.clone();
@@ -301,7 +303,9 @@ impl Desk {
         if v["found"] != true {
             return None;
         }
-        let q = zoom_to_px(crop, v["x"].as_f64()?, v["y"].as_f64()?);
+        // 放大裁剪图内的像素 → 屏幕像素
+        let local = |v: f64, len: i32, full: i32, origin: i32| origin + ((v * full as f64 / len.max(1) as f64).floor() as i32).clamp(0, (full - 1).max(0));
+        let q = Point { x: local(v["x"].as_f64()?, big.w, crop.w, crop.x), y: local(v["y"].as_f64()?, big.h, crop.h, crop.y) };
         self.refine_log.lock().unwrap().push(format!("refined ({},{}) -> ({},{})", p.x, p.y, q.x, q.y));
         Some(q)
     }
@@ -357,7 +361,7 @@ impl Desk {
         let said = a["target"].as_str().unwrap_or("");
         let under = match (a["x"].as_f64(), a["y"].as_f64()) {
             (Some(x), Some(y)) if a["view"] != "zoom" => {
-                let p = norm_to_px(win::screen(), x, y);
+                let p = win::space().to_screen(win::screen(), x, y);
                 self.tree.elements().into_iter().filter(|e| e.rect.contains(p) && !e.name.is_empty()).min_by_key(|e| e.rect.w as i64 * e.rect.h as i64).map(|e| e.name)
             }
             _ => None,
@@ -392,11 +396,13 @@ impl Desk {
         }
         let number = |k: &str| a[k].as_f64().or_else(|| a[k].as_str()?.parse().ok());
         let (Some(x), Some(y)) = (number("x"), number("y")) else { return Err("element or x,y required".into()) };
-        if ![x, y].iter().all(|v| v.is_finite() && (-5.0..=1005.0).contains(v)) {
-            return Err(format!("Coordinates ({x}, {y}) are outside 0-1000; give normalized 0-1000 values, not pixels"));
-        }
+        let space = win::space();
         let zoomed = a["view"] == "zoom";
-        let p = if zoomed { zoom_to_px(self.zoom_region.ok_or("No zoomed image yet; call zoom first")?, x, y) } else { norm_to_px(screen, x, y) };
+        // 放大图里的像素坐标可能大于屏幕尺寸，范围检查只针对全屏坐标
+        if !(zoomed && space == Space::Pixel) && !space.in_range(screen, x, y) {
+            return Err(space.range_error(screen, x, y));
+        }
+        let p = if zoomed { space.zoom_point(screen, self.zoom_region.ok_or("No zoomed image yet; call zoom first")?, x, y) } else { space.to_screen(screen, x, y) };
         let precision = c.string("precision", "auto");
         let target = a["target"].as_str().unwrap_or("");
         let right = a["button"].as_str().unwrap_or("left") != "left";
@@ -422,6 +428,18 @@ impl Desk {
                     return Ok((point, format!("{note}{tag}")));
                 }
                 return if check { self.verify(r.point) } else { Ok((r.point, String::new())) };
+            }
+            // 控件树对不上时先用本地 OCR 按标签校准（不联网）；确认或纠正成功就省掉一次模型二次指认
+            if r.element.is_none() && precision == "auto" && !target.is_empty() && !zoomed && !right && c.flag("localOcr") {
+                let around = Rect::new(p.x - screen.w / 8, p.y - screen.h / 8, screen.w / 4, screen.h / 4).intersect(&screen);
+                match crate::ocr::read(around).map(|lines| align::align(p, target, &lines, screen)) {
+                    Some(Align::Confirmed) => return if check { self.verify(p) } else { Ok((p, String::new())) },
+                    Some(Align::Corrected(q)) => {
+                        self.refine_log.lock().unwrap().push(format!("OCR '{}' ({},{}) -> ({},{})", cut(target, 40), p.x, p.y, q.x, q.y));
+                        return if check { self.verify(q) } else { Ok((q, String::new())) };
+                    }
+                    _ => {}
+                }
             }
             if (r.element.is_none() || precision == "max") && !target.is_empty() && !zoomed && let Some(q) = self.refine(c, p, target) {
                 return if check { self.verify(q) } else { Ok((q, String::new())) };
@@ -477,10 +495,10 @@ impl Desk {
             p
         } else {
             let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) else { return Ok(None) };
-            if ![x, y].iter().all(|v| (-5.0..=1005.0).contains(v)) {
+            if !win::space().in_range(screen, x, y) {
                 return Ok(None);
             }
-            let p = norm_to_px(screen, x, y);
+            let p = win::space().to_screen(screen, x, y);
             let r = resolve(p, a["target"].as_str(), &self.tree.elements(), screen.h);
             if r.element.is_some() && !(r.how == How::Snapped && button != "left") { r.point } else { p }
         };
@@ -594,8 +612,14 @@ impl Desk {
             return None;
         }
         self.stagnant.dead(p.x, p.y);
-        let (nx, ny) = nimbus_core::geom::px_to_norm(screen, p);
-        if self.zoom_image.is_none() && let Ok((image, region)) = vision::zoom(nx - 50.0, ny - 50.0, nx + 50.0, ny + 50.0) {
+        let space = win::space();
+        let (nx, ny) = space.from_screen(screen, p);
+        // 点击处周围约 1/10 屏幕
+        let (rx, ry) = match space {
+            Space::Pixel => (screen.w as f64 / 20.0, screen.h as f64 / 20.0),
+            Space::Norm => (50.0, 50.0),
+        };
+        if self.zoom_image.is_none() && let Ok((image, region)) = vision::zoom(nx - rx, ny - ry, nx + rx, ny + ry) {
             self.zoom_region = Some(region);
             self.zoom_image = Some(("Enlarged area around the last click (no visible reaction there); click inside it with view=zoom".into(), image));
         }
@@ -671,7 +695,8 @@ impl Desk {
         match name {
             "observe" => Ok("Re-observed".into()),
             "zoom" => {
-                let n = |k: &str| a[k].as_f64().filter(|v| (-5.0..=1005.0).contains(v)).ok_or(format!("{k} must be a 0-1000 coordinate"));
+                let screen = win::screen();
+                let n = |k: &str| a[k].as_f64().filter(|&v| if k.starts_with('x') { win::space().in_range(screen, v, 0.0) } else { win::space().in_range(screen, 0.0, v) }).ok_or(format!("{k} must be a screen coordinate"));
                 let (image, region) = vision::zoom(n("x1")?, n("y1")?, n("x2")?, n("y2")?)?;
                 self.zoom_region = Some(region);
                 self.zoom_image = Some((format!("Zoom region ({},{})-({},{}); ruler = full-screen coordinates, or click with view=zoom", a["x1"], a["y1"], a["x2"], a["y2"]), image));
