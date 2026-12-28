@@ -30,18 +30,30 @@ pub fn init() {
     full_speed();
 }
 
-/// Windows 11 会对没有可见窗口的后台进程降频（EcoQoS），并忽略它的 1 ms 计时精度，
+/// Windows 会对没有可见窗口的后台进程降频（EcoQoS），Windows 11 还会忽略它的 1 ms 计时精度，
 /// 让 2 ms、7 ms 的等待变成约 16 ms。任务运行时本程序正是这种进程，所以明确退出节流。
+/// Windows 10 不认识 IGNORE_TIMER_RESOLUTION 位，会让整个调用失败，因此失败后只关降频再试一次。
 fn full_speed() {
     use windows::Win32::System::Threading::*;
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    // 旧系统不支持时忽略
+    for mask in [PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED] {
+        let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: mask, StateMask: 0 };
+        // 旧系统不支持时忽略
+        let done = unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const _, size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) };
+        if done.is_ok() {
+            break;
+        }
+    }
+    // 与前台应用抢占时优先调度本程序的短促任务（点击节拍、流解析）
     unsafe {
-        let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const _, size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+/// 任务执行期间阻止睡眠与熄屏（类似 macOS 的电源断言）。
+pub fn keep_awake(on: bool) {
+    use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    unsafe {
+        SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
     }
 }
 
