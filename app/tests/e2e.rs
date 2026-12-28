@@ -1,4 +1,4 @@
-//! 端到端自检：启动真实的 nimbus.exe，Hy4.1 flash 由本测试按 OpenAI SSE 协议模拟（HTTP）。
+//! 端到端自检：启动真实的 nimbus.exe，Qwen3.8-Flash 由本测试按 OpenAI SSE 协议模拟（HTTP）。
 //! 它验证程序本身（协议、推流、解析、执行、确认），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
@@ -26,7 +26,7 @@ fn reply(turn: usize) -> Vec<(&'static str, Value)> {
     }
 }
 
-fn hunyuan(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
+fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
     let mut buf = [0u8; 65536];
     let (head_end, length) = loop {
@@ -94,7 +94,7 @@ fn mock() -> (u16, Arc<Mutex<Seen>>) {
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let shared = shared.clone();
-            std::thread::spawn(move || hunyuan(s, shared));
+            std::thread::spawn(move || qwen(s, shared));
         }
     });
     (port, seen)
@@ -160,13 +160,13 @@ fn end_to_end() {
     let (mock_port, seen) = mock();
     let home = std::env::temp_dir().join(format!("nimbus-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "hy4-flash" }).to_string()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_nimbus"))
         .args(["--no-window", "--port", &port.to_string()])
         .env("NIMBUS_HOME", &home)
         .env("NIMBUS_TOKEN", TOKEN)
-        .env("HUNYUAN_API_KEY", "sk-e2e-not-a-real-key")
+        .env("DASHSCOPE_API_KEY", "sk-e2e-not-a-real-key")
         .spawn()
         .expect("start nimbus");
     let mut app = App { port, child };
@@ -219,10 +219,11 @@ fn end_to_end() {
         let turns: Vec<&Value> = s.requests.iter().filter(|r| r["tools"].is_array()).collect();
         check("screenshot attached to every step", !turns.is_empty() && turns.iter().all(|r| r["messages"].to_string().contains("data:image/jpeg;base64,")), format!("{} turns", turns.len()));
         check("native tools and streaming", turns.iter().all(|r| r["stream"] == true && r["tools"].as_array().is_some_and(|t| t.len() > 15)), String::new());
+        check("thinking off by default, history not resent", turns.first().is_some_and(|r| r["model"] == "qwen3.8-flash" && r["chat_template_kwargs"]["enable_thinking"] == false && r["chat_template_kwargs"]["preserve_thinking"] == false), String::new());
         check("3 sub-tasks answered", s.requests.iter().filter(|r| r["tools"].is_null() && r.to_string().contains("subtask")).count() == 3, String::new());
     }
     let status = app.api("/api/model", None);
-    check("Hunyuan model reported", status["model"] == "hy4-flash", status.to_string());
+    check("Qwen model reported, old Hunyuan id dropped", status["model"] == "qwen3.8-flash", status.to_string());
     let log = app.api("/api/log", None);
     check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
