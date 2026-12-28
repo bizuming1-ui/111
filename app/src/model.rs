@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::net::{self, Handle};
 use crate::win::R;
+use nimbus_core::space::{self, Space};
 use nimbus_core::deepseek::{self, Decoder, Ev, MAX_CALLS, Options, Sse, Think, Usage};
 pub use nimbus_core::deepseek::{Reply, Sink};
 use serde_json::{Value, json};
@@ -250,6 +251,10 @@ impl Live {
         };
         reply.usage = decoder.usage;
         let result = result.and_then(|()| if reply.finish == "interrupted" { Ok(()) } else { dispatch(decoder.finish(), reply, sink) });
+        // DSML 回复改写为约定格式后再进历史与日志
+        if let Some(t) = decoder.transcript() {
+            reply.content = t;
+        }
         reply.elapsed = clock.elapsed().as_millis() as u64;
         reply.route = deepseek::MODEL.into();
         if reply.finish.is_empty() {
@@ -270,8 +275,9 @@ impl Sink for Quiet<'_> {
 
 /// `nimbus probe`：用正式任务同一条路径验证 Key、模型与动作解析（不截屏、不执行动作）。
 pub fn probe(c: &Config) -> R<String> {
+    crate::win::set_space(c.space());
     let screen = crate::win::screen();
-    let system = nimbus_core::prompt::system(&nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: false }, &[], "");
+    let system = nimbus_core::prompt::system(&nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: false, space: c.space() }, &[], "");
     let messages = [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": "Connection check, no screen action: call computer_use with action=terminate, status=success and text=ok now." })];
     let clock = Instant::now();
     let halted = || clock.elapsed() > Duration::from_secs(60);
@@ -279,7 +285,74 @@ pub fn probe(c: &Config) -> R<String> {
     if !reply.calls.iter().any(|x| x["function"]["name"] == "task_done") {
         return Err(format!("the model answered but no terminate action was parsed (said: {})", nimbus_core::text::cut(reply.content.trim(), 200)));
     }
-    Ok(format!("OK {} ({}) works; first token {} ms, first action {} ms, tokens {}+{}, route {}", deepseek::MODEL, deepseek::MODEL_VERSION, reply.ttft, reply.first_action, reply.usage.input, reply.usage.output, net::route()))
+    let summary = format!("OK {} ({}) works; first token {} ms, first action {} ms, tokens {}+{}, route {}", deepseek::MODEL, deepseek::MODEL_VERSION, reply.ttft, reply.first_action, reply.usage.input, reply.usage.output, net::route());
+    Ok(format!("{summary}\n  {}", calibrate(c)))
+}
+
+/// 用真实模型校准坐标系：发一张 W×H 测试图让它点红色方块，量像素误差。
+/// 当前坐标空间不达标而另一种达标时自动切换并写入设置。
+fn calibrate(c: &Config) -> String {
+    let screen = crate::win::screen();
+    let limit = space::calibration_limit(screen);
+    let first = c.space();
+    let other = if first == Space::Pixel { Space::Norm } else { Space::Pixel };
+    let name = |s: Space| if s == Space::Pixel { "original pixels WxH" } else { "0-1000" };
+    let mut notes = Vec::new();
+    for s in [first, other] {
+        match click_error(c, s) {
+            Ok(error) if error <= limit => {
+                if s != first {
+                    let saved = crate::config::save(&json!({ "coordSpace": if s == Space::Pixel { "pixel" } else { "norm" } }));
+                    if let Err(e) = saved {
+                        return format!("coordinates: WARNING could not save the calibrated mode: {e}");
+                    }
+                    return format!("coordinates: WARNING {} failed ({}), switched to {} (error {error:.0} px on {}x{})", name(first), notes.join(""), name(s), screen.w, screen.h);
+                }
+                return format!("coordinates: calibrated, {} on {}x{}, error {error:.0} px", name(s), screen.w, screen.h);
+            }
+            Ok(error) => notes.push(format!("{} off by {error:.0} px; ", name(s))),
+            Err(e) => notes.push(format!("{}: {e}; ", name(s))),
+        }
+    }
+    crate::win::set_space(first);
+    format!("coordinates: WARNING calibration did not pass ({}); setting kept", notes.join("").trim_end_matches("; "))
+}
+
+/// 返回模型点击位置与真实目标的像素距离。
+fn click_error(c: &Config, s: Space) -> R<f64> {
+    let screen = crate::win::screen();
+    crate::win::set_space(s);
+    let (w, h) = (screen.w, screen.h);
+    let target = space::calibration_target(screen);
+    let half = (h / 40).max(12);
+    let mut bgra = vec![236u8; (w * h * 4) as usize];
+    // 红色目标与一个蓝色干扰块
+    for (cx, cy, color) in [(target.x - screen.x, target.y - screen.y, [30u8, 30, 220, 255]), (w / 4, h * 7 / 10, [200u8, 90, 20, 255])] {
+        for y in (cy - half).max(0)..(cy + half).min(h) {
+            for x in (cx - half).max(0)..(cx + half).min(w) {
+                let i = ((y * w + x) * 4) as usize;
+                bgra[i..i + 4].copy_from_slice(&color);
+            }
+        }
+    }
+    let frame = crate::win::Frame { w, h, bgra: bgra.into() };
+    let frame = if w > 2560 { crate::vision::scaled(&frame, 2560) } else { frame };
+    let image = crate::vision::jpeg(&frame, 80)?;
+    let system = nimbus_core::prompt::system(&nimbus_core::prompt::Screen { w, h, batch: false, smart_wait: false, subagents: false, interval_ms: 18, guide: false, space: s }, &[], "");
+    let size = if s == Space::Pixel { format!(" (original screen {w}x{h} px; give coordinates in these pixels)") } else { String::new() };
+    let messages = [
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": [
+            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}"), "detail": "original" } },
+            { "type": "text", "text": format!("Screenshot{size}. Calibration check: left_click the exact centre of the red square. One action only.") }
+        ] }),
+    ];
+    let clock = Instant::now();
+    let halted = || clock.elapsed() > Duration::from_secs(30);
+    let reply = Live.turn(c, &messages, Think::Off, &mut Quiet(&halted))?;
+    let args = reply.calls.iter().find(|x| x["function"]["name"] == "click").and_then(|x| x["function"]["arguments"].as_str()).and_then(|a| serde_json::from_str::<Value>(a).ok()).ok_or("no click in the answer")?;
+    let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) else { return Err("no coordinate in the answer".into()) };
+    Ok(space::calibration_error(s, screen, x, y))
 }
 
 /// 单次提问（子任务、点击定位复核、看图回答是否）。
