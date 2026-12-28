@@ -113,6 +113,8 @@ fn launch(args: &[String]) -> Result<(), String> {
     // 启动即预热连接并选好线路（没有 Key 时不做任何事）
     model::preconnect(&config::Config::load());
     server::serve(listener, port, token, browser);
+    // 退出前把挂断发完，停止计费
+    model::flush();
     Ok(())
 }
 
