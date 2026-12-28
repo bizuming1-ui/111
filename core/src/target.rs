@@ -150,7 +150,10 @@ pub fn resolve(p: Point, target: Option<&str>, elements: &[Element], screen_h: i
         if let Some((e, _)) = best {
             // 模型坐标已经落在另一个同样匹配的控件里时，以坐标为准
             let inside_other = elements.iter().filter(usable).any(|o| o.id != e.id && o.rect.contains(p) && name_score(t, &o.name) >= name_score(t, &e.name));
-            if !inside_other {
+            // 只是“名字里包含”的模糊匹配（如目标“关闭”对上旁边的“关闭标签页”），
+            // 不能把落在另一个控件里的点抢走：那样就是点错位置
+            let stolen = !e.rect.contains(p) && name_score(t, &e.name) < 0.9 && elements.iter().filter(usable).any(|o| o.id != e.id && o.rect.contains(p));
+            if !inside_other && !stolen {
                 let point = if e.rect.contains(p) { e.rect.inset_point(p, 3) } else { aim_in(e.rect, p) };
                 let how = if e.rect.contains(p) && point == p { How::Inside } else { How::Semantic };
                 return Resolution { point, element: Some(e.id), how };
@@ -203,6 +206,15 @@ mod tests {
         let els = [el(1, "OK", 100, 100, 40, 20)];
         let r = resolve(Point { x: 100, y: 119 }, None, &els, 1080);
         assert!(els[0].rect.inset_point(r.point, 3) == r.point);
+    }
+
+    #[test]
+    fn a_fuzzy_name_never_steals_a_click_from_the_control_under_it() {
+        let els = [el(1, "Close tab", 100, 100, 60, 24), el(2, "Menu", 164, 100, 60, 24)];
+        let r = resolve(Point { x: 190, y: 112 }, Some("Close"), &els, 1080);
+        assert_eq!((r.element, r.point), (Some(2), Point { x: 190, y: 112 }));
+        // 点在空白处时模糊匹配仍然吸附过去（原有能力保留）
+        assert_eq!(resolve(Point { x: 100, y: 140 }, Some("Close"), &els, 1080).element, Some(1));
     }
 
     #[test]
