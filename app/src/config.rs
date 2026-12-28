@@ -12,7 +12,7 @@ pub fn home() -> PathBuf {
 #[derive(Clone, Default)]
 pub struct Config {
     pub values: Map<String, Value>,
-    /// 混元（TokenHub）API Key
+    /// 阿里云百炼（北京）API Key
     pub api_key: String,
     pub extra_keys: Vec<String>,
     pub key_source: String,
@@ -23,7 +23,7 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "thinking": "auto", "apiUrl": "", "modelId": ""
+        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "thinking": "auto", "apiUrl": "", "modelId": "", "route": "auto"
     })
     .as_object()
     .unwrap()
@@ -31,7 +31,18 @@ fn defaults() -> Map<String, Value> {
 }
 
 fn safe_url(u: &str) -> bool {
-    ["https://", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
+    nimbus_core::qwen::is_workspace_id(u) || ["https://", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
+}
+
+/// 升级迁移：旧版为腾讯混元保存的接口地址与模型名一律失效，否则新 Key 会发到腾讯。
+fn drop_foreign_endpoint(values: &mut Map<String, Value>) {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_lowercase();
+    if ["tencent", "hunyuan"].iter().any(|w| text(values.get("apiUrl")).contains(w)) {
+        values.insert("apiUrl".into(), json!(""));
+    }
+    if ["hy", "hunyuan"].iter().any(|p| text(values.get("modelId")).starts_with(p)) {
+        values.insert("modelId".into(), json!(""));
+    }
 }
 
 fn read_saved() -> (Map<String, Value>, bool) {
@@ -52,13 +63,14 @@ impl Config {
                 *v = s.clone();
             }
         }
-        // 只读混元字段：旧版保存的 MOSS 等其他厂商 Key 绝不发给腾讯
+        drop_foreign_endpoint(&mut c.values);
+        // 只读千问字段：旧版保存的混元等其他厂商 Key 绝不发给阿里云
         let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
-        if let Some(k) = saved.get("hySecret").and_then(secret).filter(|k| !k.is_empty()) {
+        if let Some(k) = saved.get("qwenSecret").and_then(secret).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "saved".into());
         }
-        c.extra_keys = saved.get("hyExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
-        if c.api_key.is_empty() && let Some(k) = ["HUNYUAN_API_KEY", "TOKENHUB_API_KEY"].iter().find_map(|n| std::env::var(n).ok().filter(|k| !k.is_empty())) {
+        c.extra_keys = saved.get("qwenExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
+        if c.api_key.is_empty() && let Some(k) = ["DASHSCOPE_API_KEY", "QWEN_API_KEY"].iter().find_map(|n| std::env::var(n).ok().filter(|k| !k.is_empty())) {
             (c.api_key, c.key_source) = (k, "env".into());
         }
         c
@@ -93,7 +105,7 @@ impl Config {
         v.insert("hasKey".into(), json!(!self.api_key.is_empty()));
         v.insert("keyCount".into(), json!(self.api_keys().len()));
         v.insert("keySource".into(), json!(self.key_source));
-        v.insert("model".into(), json!(self.string("modelId", nimbus_core::hy::MODEL)));
+        v.insert("model".into(), json!(self.string("modelId", nimbus_core::qwen::MODEL)));
         Value::Object(v)
     }
 }
@@ -107,7 +119,7 @@ pub fn save(incoming: &Value) -> R<()> {
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "off"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "off"]), ("route", &["auto", "direct", "system"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
@@ -135,7 +147,7 @@ pub fn save(incoming: &Value) -> R<()> {
     if incoming.get("apiUrl").is_some_and(|v| v.is_string()) {
         let url = text("apiUrl");
         if !url.is_empty() && !safe_url(url) {
-            return Err("Endpoint must start with https:// (http:// only for localhost)".into());
+            return Err("Endpoint must be a workspace ID (llm-…) or start with https:// (http:// only for localhost)".into());
         }
         saved.insert("apiUrl".into(), json!(url));
     }
@@ -150,11 +162,11 @@ pub fn save(incoming: &Value) -> R<()> {
         saved.insert("maxSteps".into(), json!(n.clamp(5, 200)));
     }
     if !text("apiKey").is_empty() {
-        saved.insert("hySecret".into(), json!(win::protect_secret(text("apiKey"))?));
+        saved.insert("qwenSecret".into(), json!(win::protect_secret(text("apiKey"))?));
     }
     let extra = text("extraKeys");
     if extra == "-" {
-        saved.remove("hyExtra");
+        saved.remove("qwenExtra");
     } else if !extra.is_empty() {
         let mut keys: Vec<&str> = Vec::new();
         for k in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|k| !k.is_empty()) {
@@ -163,7 +175,7 @@ pub fn save(incoming: &Value) -> R<()> {
             }
         }
         let protected: R<Vec<String>> = keys.iter().map(|k| win::protect_secret(k)).collect();
-        saved.insert("hyExtra".into(), json!(protected?));
+        saved.insert("qwenExtra".into(), json!(protected?));
     }
     std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())
 }
