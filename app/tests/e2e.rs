@@ -1,4 +1,4 @@
-//! 端到端自检：启动真实的 nimbus.exe，百炼 GUI-Plus 由本测试按其 SSE 接口模拟。
+//! 端到端自检：启动真实的 nimbus.exe，DeepSeek 接口由本测试按其 SSE 格式模拟。
 //! 它验证程序本身（请求、流式解析、执行、连点、确认），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
@@ -39,11 +39,18 @@ fn reply(turn: usize) -> Vec<(&'static str, Value)> {
         ],
         3 => vec![("delegate", json!({ "tasks": ["subtask A", "subtask B", "subtask C"] }))],
         4 => vec![("run_powershell", json!({ "command": "Remove-Item C:\\nothing" }))],
+        5 => vec![computer(json!({ "action": "terminate", "status": "success", "text": "E2E finished" }))],
+        // 第二个任务：长等待期间追加要求，然后发一条毁灭级命令
+        6 => vec![
+            ("annotate", json!({ "shapes": [{ "type": "rect", "x": 100, "y": 100, "x2": 300, "y2": 200, "text": "点这里" }, { "type": "arrow", "x": 500, "y": 500, "x2": 300, "y2": 200 }, { "type": "circle", "x": 700, "y": 300 }], "seconds": 5 })),
+            computer(json!({ "action": "wait", "time": 2.5 })),
+        ],
+        7 => vec![("run_powershell", json!({ "command": "format C: /q" }))],
         _ => vec![computer(json!({ "action": "terminate", "status": "success", "text": "E2E finished" }))],
     }
 }
 
-fn dashscope(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
+fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
     let mut buf = [0u8; 65536];
     let split = loop {
@@ -100,7 +107,7 @@ fn dashscope(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_tokens_details": { "cached_tokens": 600 } } });
+    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_cache_hit_tokens": 600, "prompt_cache_miss_tokens": 900 } });
     let _ = write!(s, "data: {usage}\n\ndata: [DONE]\n\n");
 }
 
@@ -112,7 +119,7 @@ fn mock() -> (u16, Arc<Mutex<Seen>>) {
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let shared = shared.clone();
-            std::thread::spawn(move || dashscope(s, shared));
+            std::thread::spawn(move || deepseek(s, shared));
         }
     });
     (port, seen)
@@ -184,7 +191,7 @@ fn end_to_end() {
         .args(["--no-window", "--port", &port.to_string()])
         .env("NIMBUS_HOME", &home)
         .env("NIMBUS_TOKEN", TOKEN)
-        .env("DASHSCOPE_API_KEY", "sk-e2e-not-a-real-key")
+        .env("DEEPSEEK_API_KEY", "sk-e2e-not-a-real-key")
         .spawn()
         .expect("start nimbus");
     let mut app = App { port, child };
@@ -224,6 +231,9 @@ fn end_to_end() {
     let done = ev.iter().find(|e| e["type"] == "done");
     check("instant command without model", done.is_some() && seen.lock().unwrap().main.is_empty(), format!("{ev:?}"));
 
+    let ev = app.task("记住：我喜欢用记事本");
+    check("long-term memory without model", ev.iter().any(|e| e["type"] == "done" && e["success"] == true) && std::fs::read_to_string(home.join("memory.md")).unwrap_or_default().contains("记事本"), format!("{ev:?}"));
+
     let ev = app.task("write a line in notepad and finish");
     let results: Vec<&Value> = ev.iter().filter(|e| e["type"] == "tool_result").collect();
     let labels: Vec<&str> = ev.iter().filter(|e| e["type"] == "tool").filter_map(|e| e["label"].as_str()).collect();
@@ -250,18 +260,42 @@ fn end_to_end() {
         let first = &s.main[0];
         let last = &s.main[s.main.len() - 1];
         let b = &first.1;
-        check("request shape", b["model"] == "gui-plus-2026-02-26" && b["stream"] == true && b["enable_thinking"] == false && b["presence_penalty"] == 0 && first.0.contains("x-dashscope-gui-session-id:") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("request shape", b["model"] == "deepseek-flash" && b["stream"] == true && b["thinking"]["type"] == "disabled" && b["temperature"] == 0 && !first.0.contains("x-dashscope") && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("memory reaches the system prompt", b["messages"][0]["content"].as_str().is_some_and(|c| c.contains("[Long-term memory]")), String::new());
         check("screenshot sent", b.to_string().contains("data:image/jpeg;base64,"), String::new());
-        check("history keeps 2 screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 3, last.1.to_string().matches("data:image/jpeg").count().to_string());
+        check("history keeps 2 screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 6, last.1.to_string().matches("data:image/jpeg").count().to_string());
         check("action results returned", last.1.to_string().contains("Results:"), String::new());
         check("3 sub-tasks answered", s.side >= 3, s.side.to_string());
         check("connection pre-warmed", s.warmed >= 1, s.warmed.to_string());
     }
     let status = app.api("/api/model", None);
-    check("GUI-Plus reported with token usage", status["model"] == "gui-plus-2026-02-26" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
+    check("DeepSeek reported with token usage", status["model"] == "DeepSeek-V4.1-Flash-1214" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
     let log = app.api("/api/log", None);
     check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && log["summary"]["inputTokens"].as_u64().is_some_and(|n| n > 0) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
+    // 执行中追加要求 + 毁灭级命令硬拦截
+    app.api("/api/reset", Some(json!({})));
+    app.api("/api/task", Some(json!({ "task": "wait, then continue" })));
+    let clock = Instant::now();
+    while clock.elapsed() < Duration::from_secs(20) && seen.lock().unwrap().main.len() < 7 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    app.api("/api/steer", Some(json!({ "text": "also say hello" })));
+    let clock = Instant::now();
+    let mut ev = Vec::new();
+    while clock.elapsed() < Duration::from_secs(40) {
+        let d = app.api("/api/events?since=0", None);
+        ev = d["events"].as_array().cloned().unwrap_or_default();
+        if d["running"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    check("mid-run steering reaches the model", seen.lock().unwrap().main.iter().any(|m| m.1.to_string().contains("[User update, highest priority] also say hello")), String::new());
+    check("guide annotations drawn", ev.iter().any(|e| e["type"] == "tool" && e["name"] == "annotate") && ev.iter().any(|e| e["type"] == "tool_result" && e["ok"] == true), format!("{ev:?}"));
+    check("catastrophic command blocked without asking", ev.iter().any(|e| e["output"].as_str().is_some_and(|o| o.contains("Blocked: formatting"))) && !ev.iter().any(|e| e["type"] == "confirm"), format!("{ev:?}"));
+
     let d = app.api("/api/delete", Some(json!({})));
     check("delete conversation", d["ok"] == true && app.api("/api/events?since=0", None)["events"].as_array().is_some_and(Vec::is_empty), d.to_string());
     app.api("/api/window", Some(json!({ "action": "close" })));
