@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
@@ -193,6 +194,64 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32, dx: i32, dy: i32) -> INPUT {
 
 pub fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> R<()> {
     send(&[mouse_input(flags, data, 0, 0)])
+}
+
+/// 移动与按键放进同一次 `SendInput`：系统保证中间插不进别的鼠标事件，按下/抬起一定落在 `p`。
+pub fn button_at(p: Point, flags: MOUSE_EVENT_FLAGS) -> R<()> {
+    let v = virtual_screen();
+    let to = mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, px_to_absolute(p.x, v.x, v.w), px_to_absolute(p.y, v.y, v.h));
+    send(&[to, mouse_input(flags, 0, 0, 0)])
+}
+
+/// 逻辑按键 → (按下, 抬起)。系统设置了“左右键互换”时，注入的是实体键，需要反过来。
+pub fn button_flags(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    match button {
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        b if (b == "right") != swapped => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    }
+}
+
+/// 系统把两次单击认成双击的范围（像素）。
+pub fn double_click_box() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_CXDOUBLECLK).max(4), GetSystemMetrics(SM_CYDOUBLECLK).max(4)) }
+}
+
+fn elevated(process: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut info = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        let read = GetTokenInformation(token, TokenElevation, Some(std::ptr::from_mut(&mut info).cast()), size_of::<TOKEN_ELEVATION>() as u32, &mut size);
+        let _ = CloseHandle(token);
+        read.ok()?;
+        Some(info.TokenIsElevated != 0)
+    }
+}
+
+/// 目标以管理员身份运行而本程序不是：Windows 会静默丢弃输入（`SendInput` 仍返回成功）。
+pub fn blocks_input(h: isize) -> bool {
+    if h == 0 || elevated(unsafe { GetCurrentProcess() }) != Some(false) {
+        return false;
+    }
+    let pid = describe(hwnd(h)).pid;
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut token = HANDLE::default();
+        // 普通进程打不开高权限进程的令牌
+        let denied = match OpenProcessToken(process, TOKEN_QUERY, &mut token) {
+            Ok(()) => {
+                let _ = CloseHandle(token);
+                false
+            }
+            Err(e) => e.code() == E_ACCESSDENIED,
+        };
+        let high = denied || elevated(process) == Some(true);
+        let _ = CloseHandle(process);
+        high
+    }
 }
 
 pub fn move_absolute(p: Point) -> R<()> {
