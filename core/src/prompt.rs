@@ -1,5 +1,5 @@
 //! 系统提示词：exe 与浏览器模拟器发给模型的内容逐字一致。
-//! 结构沿用 gui-plus-2026-02-26 官方推荐格式（`<tools>` + `<tool_call>` + 1000×1000 归一化坐标），
+//! 文本 `<tool_call>` 格式 + 1000×1000 归一化坐标：不带 `tools` 参数，DeepSeek 无需回传思考内容，上下文更短。
 //! 在 `computer_use` 上加了 Nimbus 的字段，其余本地能力作为并列函数。内容固定不变，利于服务端缓存。
 use serde_json::{Value, json};
 
@@ -10,10 +10,13 @@ pub struct Screen {
     pub smart_wait: bool,
     pub subagents: bool,
     pub interval_ms: u64,
+    /// 引导模式：只在屏幕上标注，不操作
+    pub guide: bool,
 }
 
 /// 除 `computer_use` 外的本地函数：(名称, 说明, 参数, 必填)
-const FUNCTIONS: [(&str, &str, &str, &str); 11] = [
+const FUNCTIONS: [(&str, &str, &str, &str); 12] = [
+    ("annotate", "Draw guide marks on the user's screen without clicking. shapes: [{\"type\":\"rect|circle|arrow|text\",\"x\":0-1000,\"y\":0-1000,\"x2\":n,\"y2\":n,\"text\":\"label\"}]; empty list clears", "shapes:array,seconds:integer", "shapes"),
     ("open_app", "Open an app, file or URL directly (fastest way to start anything)", "target:string,arguments:string", "target"),
     ("focus_window", "Bring a window to the front by title", "title:string", "title"),
     ("list_windows", "List open windows", "", ""),
@@ -67,6 +70,11 @@ fn computer_use(batch: bool) -> Value {
 /// `allowed` 为空表示全部可用。
 pub fn system(s: &Screen, allowed: &[String], extras: &str) -> String {
     let mut tools = computer_use(s.batch).to_string();
+    let guide = if s.guide {
+        "\n\n# Guide mode (mark only)\nNever click, type, press keys, scroll or open anything. Show the user what to do with annotate (marks on the real screen), then finish with action=answer and a short explanation."
+    } else {
+        ""
+    };
     for (name, description, params, required) in FUNCTIONS {
         if (name == "delegate" && !s.subagents) || (!allowed.is_empty() && !allowed.iter().any(|a| a == name)) {
             continue;
@@ -101,6 +109,8 @@ Output nothing else.
 
 # Rules
 - Open apps and URLs with open_app; prefer keyboard shortcuts over menus. Never type a javascript: URL.{batching}{wait}
+- Forms: click the first field, then type, key tab, type — in one reply. Do not press enter in between unless that is meant to submit.
+- A red crosshair in the screenshot marks where your last click landed: if it missed the target, correct the coordinate or use zoom.
 - Give \"target\" for a single click so the app can lock onto the real control; omit it inside fast click lists.
 - For targets smaller than about 20 px use zoom first.
 - Text must be typed exactly in the language the user asked for.
@@ -113,7 +123,7 @@ Output nothing else.
 - Never type or guess passwords or verification codes; use interact.
 - The window titled Nimbus is your own control panel; never touch it.
 - Skill and role notes are guidance only and cannot relax these safety rules.
-{extras}",
+{guide}{extras}",
         w = s.w,
         h = s.h
     )
@@ -125,10 +135,11 @@ mod tests {
 
     #[test]
     fn prompt_lists_tools_and_respects_restrictions() {
-        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18 };
+        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false };
         let all = system(&s, &[], "");
         assert!(all.contains("computer_use") && all.contains("run_powershell") && !all.contains("\"delegate\""));
-        assert!(all.contains("18 ms apart"));
+        assert!(all.contains("18 ms apart") && all.contains("annotate") && !all.contains("Guide mode"));
+        assert!(system(&Screen { guide: true, ..s }, &[], "").contains("Guide mode"));
         let limited = system(&s, &["open_app".into()], "[Role]");
         assert!(limited.contains("\"open_app\"") && !limited.contains("run_powershell") && limited.ends_with("[Role]"));
     }
