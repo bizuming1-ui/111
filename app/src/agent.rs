@@ -168,7 +168,7 @@ fn restore_records(state: &State) {
 
 fn system_prompt(c: &Config, allowed: &[String], extras: &str) -> String {
     let s = win::screen();
-    let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide") };
+    let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide"), space: c.space() };
     prompt::system(&screen, allowed, extras)
 }
 
@@ -407,7 +407,7 @@ impl Agent {
     /// 让模型看当前画面回答一个是非问题；任何错误都按“否”处理。
     fn look(&self, question: &str) -> bool {
         let stop = || self.state.stop.load(Ordering::Relaxed);
-        let Ok((image, _)) = vision::grab().and_then(|f| vision::model_view(&f, 1274, 75, false, None)) else { return false };
+        let Ok((image, _)) = vision::grab().and_then(|f| vision::model_view(&f, 1274, 75, false, None, false)) else { return false };
         let messages = vec![json!({ "role": "user", "content": [
             { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } },
             { "type": "text", "text": format!("{question} Answer only yes or no.") }
@@ -465,10 +465,13 @@ impl Agent {
         let quality = self.c.int("imageQuality", 80).clamp(50, 95) as u8;
         let quality = if hi { quality.max(90) } else { quality };
         let grid = self.c.flag("grid");
+        // 原图模式：直接发送 W×H 原始截图（超过 2560 宽时缩到 2560，服务端本来也只看约 1300×1300 像素）
+        let original = self.c.flag("originalFrame");
+        let width = if original { win::screen().w.min(2560) } else { width };
         // 截图编码与控件树读取并行
         let marker = if self.c.flag("marker") { self.desk.last_click() } else { None };
         let (shot, tree) = std::thread::scope(|s| {
-            let shot = s.spawn(move || vision::grab().and_then(|raw| vision::model_view(&raw, width, quality, grid, marker).map(|v| (raw, v))));
+            let shot = s.spawn(move || vision::grab().and_then(|raw| vision::model_view(&raw, width, quality, grid, marker, original).map(|v| (raw, v))));
             let tree = self.desk.read_tree();
             (shot.join(), tree)
         });
@@ -503,7 +506,9 @@ impl Agent {
         }
         self.state.event("observation", json!({ "ms": watch.elapsed().as_millis() as u64, "images": frames.len(), "treeChars": tree.len() }));
         let elements = deepseek::trim_elements(&tree, self.c.int("treeChars", 2500).clamp(0, 7000) as usize);
-        let text = format!("Screenshot at {}.{note}", win::local_time("clock"));
+        let screen = win::screen();
+        let size = if win::space() == nimbus_core::space::Space::Pixel { format!(" (original screen {}x{} px; give coordinates in these pixels)", screen.w, screen.h) } else { String::new() };
+        let text = format!("Screenshot at {}{size}.{note}", win::local_time("clock"));
         Observation { text, elements, frames, tree }
     }
 }
@@ -557,12 +562,8 @@ impl Sink for Stream<'_> {
             return self.agent.state.event(kind, json!({ "text": text }));
         }
         self.said.push_str(text);
-        const TAG: &str = "<tool_call>";
-        let end = self.said.find(TAG).unwrap_or_else(|| {
-            // 末尾可能是被分包切开的标签，先留着
-            let cut = (1..TAG.len()).rev().find(|&n| self.said.ends_with(&TAG[..n])).unwrap_or(0);
-            self.said.len() - cut
-        });
+        // 到第一个 `<tool_call>` / DSML 标记为止（含被分包切开的半截标记）
+        let end = nimbus_core::dsml::visible_len(&self.said);
         if end > self.shown {
             self.agent.state.event(kind, json!({ "text": &self.said[self.shown..end] }));
             self.shown = end;
@@ -847,6 +848,7 @@ pub fn run_task(task: String, state: Arc<State>, c: Config) {
     let desk = Desk::new(Arc::new(move || stop_state.stopped()));
     let mut agent = Agent { state: state.clone(), c, desk, live: Default::default(), usage: Default::default() };
     crate::capture::force_gdi(agent.c.string("capture", "auto") == "gdi");
+    win::set_space(agent.c.space());
     crate::input_watch::take_escape();
     crate::input_watch::start();
     win::keep_awake(true);
