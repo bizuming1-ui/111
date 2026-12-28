@@ -9,3 +9,4 @@ pub mod text;
 pub mod ws;
 pub mod moss;
 pub mod prompt;
+pub mod session;
