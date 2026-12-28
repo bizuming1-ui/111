@@ -5,10 +5,13 @@
 //! 动作走原生工具调用，参数一写完就执行。模型只能输出“语音 + 文本”，语音收到即确认、直接丢弃。
 //! 接口文档：https://platform.moss.cn/docs/reference/moss-live
 
+pub use crate::session::{Entry, Profile, Rejected, Toolset, configure};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 pub const MODEL: &str = "moss-live-1.1";
+/// 被服务端拒绝的工具名加此前缀重新注册，收到调用时去掉
+pub const PREFIX: &str = "pc_";
 /// 国内站点。第一个是现行文档的域名，第二个是同一平台的另一个域名，线路择优时一起实测。
 pub const HOSTS: [&str; 2] = ["api.moss.cn", "api.mosi.cn"];
 /// 一次回复最多执行的动作数（防止模型复读）
@@ -121,148 +124,6 @@ pub fn media() -> [Value; 2] {
     ]
 }
 
-/// 会话指令的逐级长度上限
-const LIMITS: [usize; 3] = [INSTRUCTION_LIMIT, TEXT_LIMIT, 3900];
-/// 工具表的最高简化级别：0 原样，1 精简参数结构，2 不带参数结构
-const TOOL_LEVELS: u8 = 2;
-
-/// 服务端接受过的配置形状。同一进程的后续会话直接沿用，不再重复试探。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Profile {
-    pub limit: usize,
-    pub persona: bool,
-    pub tools: u8,
-}
-
-impl Default for Profile {
-    fn default() -> Self {
-        Profile { limit: LIMITS[0], persona: true, tools: 0 }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Rejected {
-    /// `instructions` 或 `tools`
-    pub field: &'static str,
-    pub reason: String,
-}
-
-fn persona(tools: bool) -> Value {
-    // 无工具的旁路会话（复核、子任务）要给完整文字回答
-    let prompt = if tools { "You are Nimbus, a silent computer-use agent. Act through tool calls; keep any spoken words to a few syllables." } else { "Answer the request directly and completely. No small talk." };
-    json!({ "name": "Nimbus", "prompt": prompt })
-}
-
-/// 去掉 JSON Schema 里的 `enum`、`description`、空 `required`，把它们写进工具说明，模型仍看得到。
-fn simplify(tools: &[Value], level: u8) -> Vec<Value> {
-    if level == 0 {
-        return tools.to_vec();
-    }
-    tools
-        .iter()
-        .map(|t| {
-            let mut hints = Vec::new();
-            let mut properties = serde_json::Map::new();
-            let required: Vec<&str> = t["parameters"]["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            for (name, p) in t["parameters"]["properties"].as_object().into_iter().flatten() {
-                let kind = p["type"].as_str().unwrap_or("string");
-                let mut hint = format!("{name}: {kind}");
-                if required.contains(&name.as_str()) {
-                    hint += " (required)";
-                }
-                if let Some(values) = p["enum"].as_array().or_else(|| p["items"]["enum"].as_array()) {
-                    hint += &format!(" one of {}", values.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("|"));
-                }
-                if let Some(d) = p["description"].as_str() {
-                    hint += &format!(" - {d}");
-                }
-                hints.push(hint);
-                let mut plain = json!({ "type": kind });
-                if kind == "array" {
-                    plain["items"] = json!({ "type": p["items"]["type"].as_str().unwrap_or("string") });
-                }
-                properties.insert(name.clone(), plain);
-            }
-            let mut description = t["description"].as_str().unwrap_or("").to_string();
-            if !hints.is_empty() {
-                description += &format!("\nArguments: {}", hints.join("; "));
-            }
-            let mut out = json!({ "type": "function", "name": t["name"], "description": description });
-            if level == 1 {
-                let mut parameters = json!({ "type": "object", "properties": properties });
-                if !required.is_empty() {
-                    parameters["required"] = json!(required);
-                }
-                out["parameters"] = parameters;
-            }
-            out
-        })
-        .collect()
-}
-
-/// 会话配置协商。先一次发完整配置（与旧版一样只多一次往返）；被拒时按字段拆开，
-/// 定位出错的那一项并逐级降级。只发 `persona`、`instructions`、`tools`：
-/// 空闲待机默认就是关闭的，不再发送 `idle_timeout_s`。
-///
-/// `apply` 发送一条 `session.update` 的 `session` 对象并等回执：`Ok(None)` 为接受，`Ok(Some(原因))` 为拒绝。
-/// `profile` 传入起点，成功时改为实际被接受的形状。返回值是降级说明（空 = 原样接受）。
-pub fn configure<E>(instructions: &str, tools: &[Value], profile: &mut Profile, mut apply: impl FnMut(Value) -> Result<Option<String>, E>) -> Result<Result<Vec<String>, Rejected>, E> {
-    let text = |limit: usize| cut(instructions, limit);
-    let mut full = json!({ "instructions": text(profile.limit) });
-    if profile.persona {
-        full["persona"] = persona(!tools.is_empty());
-    }
-    if !tools.is_empty() {
-        full["tools"] = json!(simplify(tools, profile.tools));
-    }
-    let Some(first) = apply(full)? else { return Ok(Ok(Vec::new())) };
-    let mut notes = vec![format!("combined settings rejected: {first}")];
-
-    // 指令：必需。太长就缩短（安全规则在开头部分，缩短后仍保留）
-    let mut reason = first.clone();
-    let mut accepted = false;
-    for limit in LIMITS.into_iter().filter(|&l| l <= profile.limit) {
-        match apply(json!({ "instructions": text(limit) }))? {
-            None => {
-                if limit < LIMITS[0] {
-                    notes.push(format!("instructions limited to {limit} characters"));
-                }
-                (profile.limit, accepted) = (limit, true);
-                break;
-            }
-            Some(e) => reason = e,
-        }
-    }
-    if !accepted {
-        return Ok(Err(Rejected { field: "instructions", reason }));
-    }
-
-    // 人设：可选。被拒就用服务端默认人设
-    if profile.persona
-        && let Some(e) = apply(json!({ "persona": persona(!tools.is_empty()) }))?
-    {
-        profile.persona = false;
-        notes.push(format!("persona skipped: {e}"));
-    }
-
-    // 工具：必需。逐级简化
-    if !tools.is_empty() {
-        let mut level = profile.tools;
-        loop {
-            match apply(json!({ "tools": simplify(tools, level) }))? {
-                None => break,
-                Some(e) if level >= TOOL_LEVELS => return Ok(Err(Rejected { field: "tools", reason: e })),
-                Some(e) => {
-                    level += 1;
-                    notes.push(format!("tool schema level {level} after: {e}"));
-                }
-            }
-        }
-        profile.tools = level;
-    }
-    Ok(Ok(notes))
-}
-
 pub fn message(id: &str, role: &str, content: Value) -> Value {
     json!({ "action": "conversation.item.create", "item": { "type": "message", "id": id, "role": role, "content": content } })
 }
@@ -280,7 +141,7 @@ pub fn respond(instructions: &str, event_id: &str) -> Value {
     json!({ "action": "response.create", "event_id": event_id, "response": { "instructions": cut(instructions, 3900), "interrupt": true } })
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         None => s.into(),
         Some(_) => {
@@ -348,7 +209,7 @@ pub struct History {
 impl History {
     /// 记录服务端下发的调用 ID
     pub fn issued(&mut self, call_id: &str) {
-        if !self.pending.iter().any(|c| c == call_id) {
+        if !call_id.starts_with(TYPED) && !self.pending.iter().any(|c| c == call_id) {
             self.pending.push(call_id.into());
         }
     }
@@ -380,7 +241,7 @@ impl History {
                     let mut content = parts(&m["content"]);
                     if careful && i + 1 == messages.len() {
                         let text = content[0]["text"].as_str().unwrap_or("");
-                        content[0]["text"] = json!(format!("{}\n(The previous step failed or had no effect. Think carefully about why, check the screenshot, and use a different, more precise method.)", cut(text, TEXT_LIMIT - 200)));
+                        content[0]["text"] = json!(format!("{}\n(Think carefully before acting: check on the screenshot that the previous action had its intended effect. If it did not, find out why and use a different, more precise method. Identify the exact target before you click.)", cut(text, TEXT_LIMIT - 200)));
                     }
                     out.events.push(message(&format!("m{i}"), "user", content));
                 }
@@ -452,6 +313,10 @@ pub enum Ev {
 
 #[derive(Default)]
 pub struct Parser {
+    /// 文本动作模式：从回复文字里提取 JSON 动作
+    pub text_tools: bool,
+    actions: HashMap<String, Actions>,
+    typed: u64,
     turns: HashMap<String, String>,
     text: HashMap<String, String>,
     calls: HashSet<String>,
@@ -484,7 +349,18 @@ impl Parser {
                 let old = self.text.entry(s("run_id")).or_default();
                 let delta = new.strip_prefix(old.as_str()).map(String::from).unwrap_or_else(|| new.clone());
                 *old = new;
-                if delta.is_empty() { vec![] } else { vec![Ev::Text(delta)] }
+                if delta.is_empty() {
+                    return vec![];
+                }
+                let mut out = Vec::new();
+                if self.text_tools {
+                    for (name, args) in self.actions.entry(s("run_id")).or_default().feed(&delta) {
+                        self.typed += 1;
+                        out.push(Ev::Call { call_id: format!("{TYPED}{}", self.typed), name, arguments: args.to_string() });
+                    }
+                }
+                out.insert(0, Ev::Text(delta));
+                out
             }
             "response.audio.context" => vec![Ev::Audio { run_id: s("run_id"), turn_id: s("turn_id"), chunk_id: s("chunk_id") }],
             "response.audio.done" => vec![Ev::AudioDone { run_id: s("run_id") }],
@@ -508,7 +384,7 @@ impl Parser {
 
     fn call(&mut self, d: &Value) -> Option<Ev> {
         let call_id = d["call_id"].as_str().filter(|c| !c.is_empty())?.to_string();
-        let name = d["name"].as_str().filter(|n| !n.is_empty())?.to_string();
+        let name = unalias(d["name"].as_str().filter(|n| !n.is_empty())?).to_string();
         let arguments = d["arguments"].as_str().map_or_else(|| d["arguments"].to_string(), String::from);
         self.calls.insert(call_id.clone()).then_some(Ev::Call { call_id, name, arguments })
     }
@@ -562,6 +438,13 @@ impl Round {
     }
 }
 
+/// 文本动作模式里本地编的调用号（服务端不认识）
+const TYPED: &str = "txt-";
+
+fn unalias(name: &str) -> &str {
+    name.strip_prefix(PREFIX).unwrap_or(name)
+}
+
 /// `act` 批量展开成单个动作；其余原样归一化。
 pub fn expand(name: &str, args: Value) -> Vec<(String, Value)> {
     if name == "act" {
@@ -577,7 +460,7 @@ fn named(v: Value) -> Option<(String, Value)> {
         Some(Value::String(n)) => (n, Value::Object(m)),
         _ => (m.get("name")?.as_str()?.to_string(), m.get("arguments")?.clone()),
     };
-    Some((name, normalize(args)))
+    Some((unalias(&name).to_string(), normalize(args)))
 }
 
 /// 正文里逐个闭合的 JSON 动作对象。
@@ -767,68 +650,31 @@ mod tests {
         assert_eq!(normalize(json!({ "bbox_2d": [100, 200, 300, 400], "target": "OK" })), json!({ "target": "OK", "x": 200.0, "y": 300.0 }));
     }
 
-    fn all_tools() -> Vec<Value> {
-        tools(&crate::prompt::schema(true), true)
-    }
-
-    /// 按 `bad` 判定拒绝的假服务端；返回（结果, 配置形状, 发过的更新）。
-    fn negotiate(instructions: &str, bad: impl Fn(&Value) -> bool) -> (Result<Vec<String>, Rejected>, Profile, Vec<Value>) {
-        let (mut profile, mut sent) = (Profile::default(), Vec::new());
-        let out = configure::<()>(instructions, &all_tools(), &mut profile, |s| {
-            let no = bad(&s);
-            sent.push(s);
-            Ok(no.then(|| "invalid session configuration".to_string()))
-        })
-        .unwrap();
-        (out, profile, sent)
+    #[test]
+    fn renamed_tools_map_back() {
+        let mut p = Parser::default();
+        let call = ev("response.function_call_arguments.done", json!({ "call_id": "c1", "name": "pc_wait", "arguments": "{\"ms\":5}" }));
+        assert_eq!(p.parse(&call), vec![Ev::Call { call_id: "c1".into(), name: "wait".into(), arguments: "{\"ms\":5}".into() }]);
+        let batch = local_calls("c2", "act", "{\"steps\":[{\"do\":\"pc_click\",\"element\":2}]}");
+        assert_eq!(batch[0]["function"]["name"], "click");
     }
 
     #[test]
-    fn accepted_settings_take_one_round_trip_with_only_public_fields() {
-        let (out, profile, sent) = negotiate(&"长".repeat(20000), |_| false);
-        assert_eq!((out, profile, sent.len()), (Ok(vec![]), Profile::default(), 1));
-        let keys: Vec<&String> = sent[0].as_object().unwrap().keys().collect();
-        assert!(keys.iter().all(|k| ["persona", "instructions", "tools"].contains(&k.as_str())), "{keys:?}");
-        assert!(sent[0]["instructions"].as_str().unwrap().chars().count() <= INSTRUCTION_LIMIT);
-        let list = sent[0]["tools"].as_array().unwrap();
-        assert!(list.len() <= 32 && list.iter().any(|t| t["name"] == "act"));
+    fn text_actions_become_calls() {
+        let mut p = Parser::default();
+        p.text_tools = true;
+        let part = |t: &str| ev("output.transcript.updated", json!({ "run_id": "a", "text": t }));
+        let first = p.parse(&part("{\"do\":\"click\",\"x\":5"));
+        assert!(!first.iter().any(|e| matches!(e, Ev::Call { .. })));
+        let second = p.parse(&part("{\"do\":\"click\",\"x\":5,\"y\":6,\"target\":\"OK\"}"));
+        let Some(Ev::Call { call_id, name, .. }) = second.iter().find(|e| matches!(e, Ev::Call { .. })) else { panic!("{second:?}") };
+        assert_eq!((call_id.as_str(), name.as_str()), ("txt-1", "click"));
+        // 文本动作没有服务端调用号：结果按普通消息回传
+        let mut h = History::default();
+        h.issued(call_id);
+        let chat = [json!({ "role": "tool", "tool_call_id": call_id, "content": "Clicked" })];
+        let next = h.sync(&chat, false);
+        assert!(next.call_ids.is_empty() && next.events[0]["item"]["role"] == "user");
     }
 
-    #[test]
-    fn rejected_field_is_located_and_downgraded() {
-        // 指令太长
-        let (out, p, _) = negotiate(&"长".repeat(20000), |s| s["instructions"].as_str().is_some_and(|i| i.chars().count() > 8000));
-        assert!(out.is_ok() && p.limit == TEXT_LIMIT && p.tools == 0);
-        // 不接受自定义人设
-        let (out, p, _) = negotiate("x", |s| s.get("persona").is_some());
-        assert!(out.is_ok() && !p.persona && p.tools == 0);
-        // 不接受 enum：降到精简结构，可选值写进说明
-        let (out, p, sent) = negotiate("x", |s| s["tools"].to_string().contains("\"enum\""));
-        assert!(out.is_ok() && p.tools == 1);
-        assert!(sent.last().unwrap()["tools"].to_string().contains("one of left|right|middle"));
-        // 不接受任何参数结构：名称与数量不变
-        let (out, p, sent) = negotiate("x", |s| s["tools"].as_array().is_some_and(|t| t.iter().any(|t| t.get("parameters").is_some())));
-        assert!(out.is_ok() && p.tools == 2);
-        assert_eq!(sent.last().unwrap()["tools"].as_array().unwrap().len(), all_tools().len());
-        // 记住的形状下一次直接通过
-        let mut remembered = p;
-        let mut count = 0;
-        configure::<()>("x", &all_tools(), &mut remembered, |_| {
-            count += 1;
-            Ok(None)
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn hopeless_rejection_names_the_field() {
-        let (out, _, _) = negotiate("x", |s| s.get("tools").is_some());
-        assert_eq!(out.unwrap_err().field, "tools");
-        let (out, _, _) = negotiate("x", |s| s.get("instructions").is_some());
-        assert_eq!(out.unwrap_err().field, "instructions");
-        // 传输错误原样上抛
-        assert_eq!(configure("x", &[], &mut Profile::default(), |_| Err("down")), Err("down"));
-    }
 }
