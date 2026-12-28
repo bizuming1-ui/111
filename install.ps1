@@ -1,16 +1,17 @@
-# Nimbus 5.1（Rust · DeepSeek-V4.1-Flash-1214 官方 API）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
+# Nimbus 5.2（Rust · DeepSeek-V4.1-Flash-1214 官方 API）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 没有 Key 时脚本会提示粘贴一次（DPAPI 加密保存在本机，之后不再问）。
 # 开关（环境变量）：
 #   $env:DEEPSEEK_API_KEY='sk-…'   DeepSeek API Key（https://platform.deepseek.com/api_keys）
 #   $env:NIMBUS_UNLEASHED='1'      全性能档（不改变确认策略）
 #   $env:NIMBUS_SELFTEST='1'       安装后运行真机点击精度自检
-#   $env:NIMBUS_NOPROBE='1'        跳过安装后的 DeepSeek 真实连通验证（验证消耗约 3 千 Token）
+#   $env:NIMBUS_NOPROBE='1'        跳过安装后的 DeepSeek 真实连通验证（连通 + 坐标校准，消耗约 8 千 Token）
 #   $env:NIMBUS_BUILD='1'          强制本地编译（不下载 GitHub Release）
 
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
+    $script:probeFailed = $false
     $repo = 'bizuming1-ui/111'
     if ($PSVersionTable.PSVersion.Major -lt 7) { Write-Host 'Run this in PowerShell 7 (winget install Microsoft.PowerShell)' -ForegroundColor Yellow; return }
     if (-not $IsWindows) { Write-Host 'Nimbus supports Windows 10/11 only' -ForegroundColor Yellow; return }
@@ -100,7 +101,10 @@
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
         if ($probe -and "$probe" -notmatch 'pub mod deepseek;') { throw "Commit $($sha.Substring(0, 7)) is not the DeepSeek version yet: overwrite every listed file on GitHub first (core/src/deepseek.rs, core/src/safety.rs and core/src/lib.rs)" }
-        foreach ($check in @(@('app/src/model.rs', 'DeepSeek'), @('app/src/main.rs', 'mod overlay;'), @('app/src/server.rs', '/api/steer'), @('app/src/overlay.rs', 'WDA_EXCLUDEFROMCAPTURE'), @('ui/app.js', '/api/steer'))) {
+        foreach ($check in @(@('app/src/model.rs', 'DeepSeek'), @('app/src/main.rs', 'mod overlay;'), @('app/src/server.rs', '/api/steer'), @('app/src/overlay.rs', 'WDA_EXCLUDEFROMCAPTURE'), @('ui/app.js', 'originalFrame'), @('core/src/dsml.rs', 'visible_len'), @('core/src/space.rs', 'calibration_target'), @('core/src/align.rs', 'pub fn align'),
+            @('core/src/lib.rs', 'pub mod space;'), @('core/src/deepseek.rs', 'transcript'), @('core/src/prompt.rs', 'Space'), @('app/src/ocr.rs', 'OcrEngine'), @('app/src/win.rs', 'set_space'),
+            @('app/src/tools.rs', 'localOcr'), @('app/src/vision.rs', 'zoom_scale'), @('app/src/config.rs', 'coordSpace'), @('app/src/agent.rs', 'visible_len'), @('app/src/model.rs', 'calibrate'),
+            @('app/Cargo.toml', 'Media_Ocr'), @('Cargo.toml', '5.2.0'))) {
             $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
             if ($body -eq 'missing' -or $body -notmatch [regex]::Escape($check[1])) { throw "Commit $($sha.Substring(0, 7)) is only partly updated: $($check[0]) is missing or still the old file" }
         }
@@ -156,9 +160,11 @@
             $report = Join-Path $base 'probe.txt'
             Remove-Item $report -Force -ErrorAction Ignore
             $probe = Start-Process $exe -ArgumentList 'probe' -PassThru
-            if (-not $probe.WaitForExit(90000)) { $probe.Kill() }
+            if (-not $probe.WaitForExit(150000)) { $probe.Kill() }
             $text = if (Test-Path $report) { "$(Get-Content $report -Raw)".Trim() } else { 'FAIL no probe report' }
-            Write-Host "  $text" -ForegroundColor ($text.StartsWith('OK') ? 'Green' : 'Red')
+            $color = if (-not $text.StartsWith('OK')) { 'Red' } elseif ($text.Contains('WARNING')) { 'Yellow' } else { 'Green' }
+            Write-Host "  $text" -ForegroundColor $color
+            $script:probeFailed = -not $text.StartsWith('OK')
         }
 
         $ready = Join-Path $temp 'ready.txt'
@@ -170,6 +176,7 @@
         $status = if (Test-Path $ready) { "$(Get-Content $ready -Raw)".Trim() } else { 'no response' }
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
         Write-Host "  [OK] Nimbus is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
+        if ($script:probeFailed) { Write-Host '  ! The app started but the model check FAILED: see the red line above (key, balance or network) before giving it tasks' -ForegroundColor Yellow }
         if (-not $env:DEEPSEEK_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your DeepSeek API Key (https://platform.deepseek.com/api_keys), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
