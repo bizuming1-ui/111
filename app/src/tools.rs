@@ -19,59 +19,6 @@ fn ms(n: u64) {
     sleep(Duration::from_millis(n));
 }
 
-fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } })
-}
-
-pub fn schema(subagents: bool, batch: bool) -> Vec<Value> {
-    let int = json!({ "type": "integer" });
-    let s = json!({ "type": "string" });
-    let b = json!({ "type": "boolean" });
-    let sensitive = json!({ "type": "boolean", "description": "true if this sends a message, pays, deletes, submits a form or is irreversible" });
-    let xy = json!({ "type": "number", "description": "Normalized 0-1000 coordinate; one decimal allowed" });
-    let mods = json!({ "type": "array", "items": { "type": "string", "enum": ["ctrl", "shift", "alt", "win"] }, "description": "Modifier keys held during the action, e.g. ctrl multi-select, shift range" });
-    let target = json!({ "type": "string", "description": "Visible label or short description of exactly what you are clicking, e.g. 'Save' or 'red close icon'. Used to lock onto the real control" });
-    let view = json!({ "type": "string", "enum": ["screen", "zoom"], "description": "zoom = x,y are 0-1000 inside the last zoomed image (most precise for tiny targets)" });
-    let mut t = vec![
-        function("observe", "Take a new screenshot and read the accessibility tree", json!({}), &[]),
-        function("zoom", "Zoom a screen region at native resolution; the yellow ruler shows full-screen coordinates. Use before clicking tiny or unreadable targets", json!({ "x1": xy, "y1": xy, "x2": xy, "y2": xy }), &["x1", "y1", "x2", "y2"]),
-        function("click", "Click. Prefer element numbers; use x,y only when no suitable element exists. Always give target.", json!({
-            "element": { "type": "integer", "description": "Element number from the accessibility tree" }, "x": xy, "y": xy, "target": target, "view": view,
-            "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 = double click, 3 = triple click (select line)" }, "modifiers": mods, "sensitive": sensitive
-        }), &["target"]),
-        function("hover", "Hover to open menus, tooltips or hover-only buttons", json!({ "element": int, "x": xy, "y": xy, "target": target, "view": view, "ms": { "type": "integer", "description": "Hover ms, default 600, max 5000" } }), &[]),
-        function("type_text", "Type text (any language, multi-line). If element is given it is clicked first.", json!({ "text": s, "element": int, "x": xy, "y": xy, "target": target, "view": view, "clear": { "type": "boolean", "description": "Select all and clear first" }, "press_enter": b, "sensitive": sensitive }), &["text"]),
-        function("press_keys", "Press keys, e.g. enter, ctrl+s, alt+tab, win, win+r. Multiple combos run in order.", json!({ "keys": { "type": "array", "items": s }, "sensitive": sensitive, "hold_ms": { "type": "integer", "description": "Hold ms, max 5000, usually omitted" } }), &["keys"]),
-        function("scroll", "Scroll at a position", json!({ "x": xy, "y": xy, "element": int, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel notches, default 5" }, "modifiers": mods }), &["direction"]),
-        function("drag", "Drag with left button from start to end (element number or coordinates for each)", json!({ "from_element": int, "to_element": int, "from_x": xy, "from_y": xy, "to_x": xy, "to_y": xy, "modifiers": mods, "sensitive": sensitive }), &[]),
-        function("open_app", "Launch an app, URL or file directly (much faster than Start menu). e.g. notepad, calc, mspaint, explorer, msedge, https://…, ms-settings:", json!({ "target": s, "arguments": s }), &["target"]),
-        function("list_windows", "List open windows", json!({}), &[]),
-        function("focus_window", "Focus the window whose title contains the text (or process name matches)", json!({ "title": s }), &["title"]),
-        function("run_powershell", "Run a PowerShell 7 command and return its output; for files and system info without GUI.", json!({ "command": s }), &["command"]),
-        function("wait", "Wait for the UI", json!({ "ms": { "type": "integer", "description": "Milliseconds, max 10000" } }), &["ms"]),
-        function("watch", "Watch the screen for a while (video, animation, progress, installs); returns key frames in order and how much changed", json!({ "seconds": { "type": "integer", "description": "Seconds, 1-15" } }), &["seconds"]),
-        function("wait_for", "Wait until an element containing the text appears (use instead of blind waiting)", json!({ "text": s, "timeout_ms": { "type": "integer", "description": "Max wait ms, default 5000, max 15000" } }), &["text"]),
-        function("load_skill", "Load the full guide of a skill listed in the system prompt", json!({ "name": s }), &["name"]),
-        function("recall", "Retrieve archived observations (history keeps only [Memory #M] digests): id for the full tree, or query to search text", json!({ "id": int, "query": s }), &[]),
-        function("ask_user", "Ask the user when key information is missing (recipient, password, verification code)", json!({ "question": s }), &["question"]),
-        function("task_done", "Call when the task is done or impossible; give a short English summary", json!({ "summary": s, "success": b }), &["summary", "success"]),
-    ];
-    if batch {
-        let mut step = serde_json::Map::new();
-        for f in t.iter().filter(|f| nimbus_core::vl::STEP_TOOLS.iter().any(|n| f["function"]["name"] == *n)) {
-            if let Some(p) = f["function"]["parameters"]["properties"].as_object() {
-                step.extend(p.clone());
-            }
-        }
-        step.insert("do".into(), json!({ "type": "string", "enum": nimbus_core::vl::STEP_TOOLS }));
-        t.insert(0, function("act", "Preferred for 2 or more actions: do them in one call, in order. Each step runs the moment you finish writing it. Every step is {\"do\": <action>, ...that action's own parameters}. Stop the list before anything that depends on seeing the result.", json!({ "steps": { "type": "array", "items": { "type": "object", "properties": step, "required": ["do"] } } }), &["steps"]));
-    }
-    if subagents {
-        t.push(function("delegate", "Run 2-4 independent text-only subtasks (drafting, translating, summarizing, analyzing text you provide) on parallel sub-agents and get all results at once. They cannot see the screen or act. Do not use it for a single short answer.", json!({ "tasks": { "type": "array", "items": s, "description": "1-4 self-contained subtasks" }, "context": { "type": "string", "description": "Text all subtasks need, e.g. copied source material" } }), &["tasks"]));
-    }
-    t
-}
-
 pub fn label(desk: &Desk, name: &str, a: &Value) -> String {
     let s = |k: &str| a[k].as_str().unwrap_or("");
     let target = if let Some(id) = a["element"].as_u64().filter(|&i| i > 0) {
@@ -566,11 +513,7 @@ impl Desk {
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match name {
             "observe" => Ok("Re-observed".into()),
-            "act" => Err(format!("act needs a \"steps\" array; each step is {{\"do\": one of {}}}", nimbus_core::vl::STEP_TOOLS.join(", "))),
             "zoom" => {
-                if !c.flag("vision") {
-                    return Err("Screenshots are disabled; cannot zoom".into());
-                }
                 let n = |k: &str| a[k].as_f64().filter(|v| (-5.0..=1005.0).contains(v)).ok_or(format!("{k} must be a 0-1000 coordinate"));
                 let (image, region) = vision::zoom(n("x1")?, n("y1")?, n("x2")?, n("y2")?)?;
                 self.zoom_region = Some(region);
