@@ -227,3 +227,20 @@ mod resize_tests {
         }
     }
 }
+
+/// DeepSeek 服务端把超过约 1300×1300 总像素的图片等比缩小；返回缩小后的宽（按 14 px 向下对齐）。
+pub fn server_width(w: i32, h: i32) -> i32 {
+    let (w, h) = (w.max(1) as f64, h.max(1) as f64);
+    let scale = (1300.0 * 1300.0 / (w * h)).sqrt().min(1.0);
+    (((w * scale) as i32) / 14 * 14).max(14)
+}
+
+#[cfg(test)]
+mod server_tests {
+    #[test]
+    fn upload_width_matches_the_server_budget() {
+        assert_eq!(super::server_width(2560, 1600), 1638);
+        assert_eq!(super::server_width(1920, 1080), 1722);
+        assert_eq!(super::server_width(1280, 720), 1274);
+    }
+}
