@@ -12,7 +12,7 @@ pub fn home() -> PathBuf {
 #[derive(Clone, Default)]
 pub struct Config {
     pub values: Map<String, Value>,
-    /// MOSS API Key（唯一模型的唯一凭据）
+    /// 混元（TokenHub）API Key
     pub api_key: String,
     pub extra_keys: Vec<String>,
     pub key_source: String,
@@ -23,7 +23,7 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "streamFps": 10, "steadyStream": true, "frameWidth": 1280, "idleSec": 60, "turnTimeoutSec": 45, "maxNewTokens": 768, "mossUrl": ""
+        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "thinking": "auto", "apiUrl": "", "modelId": ""
     })
     .as_object()
     .unwrap()
@@ -31,7 +31,7 @@ fn defaults() -> Map<String, Value> {
 }
 
 fn safe_url(u: &str) -> bool {
-    ["wss://", "ws://localhost:", "ws://127.0.0.1:"].iter().any(|p| u.starts_with(p))
+    ["https://", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
 }
 
 fn read_saved() -> (Map<String, Value>, bool) {
@@ -52,13 +52,13 @@ impl Config {
                 *v = s.clone();
             }
         }
-        // 只读 MOSS 字段：旧版保存的其他厂商 Key 绝不发给 MOSS
+        // 只读混元字段：旧版保存的 MOSS 等其他厂商 Key 绝不发给腾讯
         let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
-        if let Some(k) = saved.get("mossSecret").and_then(secret).filter(|k| !k.is_empty()) {
+        if let Some(k) = saved.get("hySecret").and_then(secret).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "saved".into());
         }
-        c.extra_keys = saved.get("mossExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
-        if c.api_key.is_empty() && let Ok(k) = std::env::var("MOSS_API_KEY") && !k.is_empty() {
+        c.extra_keys = saved.get("hyExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
+        if c.api_key.is_empty() && let Some(k) = ["HUNYUAN_API_KEY", "TOKENHUB_API_KEY"].iter().find_map(|n| std::env::var(n).ok().filter(|k| !k.is_empty())) {
             (c.api_key, c.key_source) = (k, "env".into());
         }
         c
@@ -93,7 +93,7 @@ impl Config {
         v.insert("hasKey".into(), json!(!self.api_key.is_empty()));
         v.insert("keyCount".into(), json!(self.api_keys().len()));
         v.insert("keySource".into(), json!(self.key_source));
-        v.insert("model".into(), json!(nimbus_core::vl::MODEL));
+        v.insert("model".into(), json!(self.string("modelId", nimbus_core::hy::MODEL)));
         Value::Object(v)
     }
 }
@@ -107,20 +107,20 @@ pub fn save(incoming: &Value) -> R<()> {
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "off"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause", "steadyStream"] {
+    for k in ["smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
     }
     let number = |k: &str| incoming.get(k).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-    for (k, range) in [("streamFps", 1..=10), ("frameWidth", 640..=2560), ("idleSec", 0..=3600), ("turnTimeoutSec", 10..=180), ("maxNewTokens", 64..=4096)] {
+    for (k, range) in [("frameWidth", 640..=2560), ("imageQuality", 50..=95), ("turnTimeoutSec", 10..=180), ("maxTokens", 256..=16384)] {
         if let Some(n) = number(k).filter(|n| range.contains(n)) {
             saved.insert(k.into(), json!(n));
         }
@@ -132,22 +132,29 @@ pub fn save(incoming: &Value) -> R<()> {
     if let Some(list) = incoming.get("disabledSkills").and_then(Value::as_array) {
         saved.insert("disabledSkills".into(), json!(list));
     }
-    if incoming.get("mossUrl").is_some_and(|v| v.is_string()) {
-        let url = text("mossUrl");
+    if incoming.get("apiUrl").is_some_and(|v| v.is_string()) {
+        let url = text("apiUrl");
         if !url.is_empty() && !safe_url(url) {
-            return Err("Endpoint must start with wss://".into());
+            return Err("Endpoint must start with https:// (http:// only for localhost)".into());
         }
-        saved.insert("mossUrl".into(), json!(url));
+        saved.insert("apiUrl".into(), json!(url));
+    }
+    if incoming.get("modelId").is_some_and(|v| v.is_string()) {
+        let id = text("modelId");
+        if id.len() > 128 || id.chars().any(char::is_whitespace) {
+            return Err("Invalid model ID".into());
+        }
+        saved.insert("modelId".into(), json!(id));
     }
     if let Some(n) = number("maxSteps").filter(|&n| n != 0) {
         saved.insert("maxSteps".into(), json!(n.clamp(5, 200)));
     }
     if !text("apiKey").is_empty() {
-        saved.insert("mossSecret".into(), json!(win::protect_secret(text("apiKey"))?));
+        saved.insert("hySecret".into(), json!(win::protect_secret(text("apiKey"))?));
     }
     let extra = text("extraKeys");
     if extra == "-" {
-        saved.remove("mossExtra");
+        saved.remove("hyExtra");
     } else if !extra.is_empty() {
         let mut keys: Vec<&str> = Vec::new();
         for k in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|k| !k.is_empty()) {
@@ -156,7 +163,7 @@ pub fn save(incoming: &Value) -> R<()> {
             }
         }
         let protected: R<Vec<String>> = keys.iter().map(|k| win::protect_secret(k)).collect();
-        saved.insert("mossExtra".into(), json!(protected?));
+        saved.insert("hyExtra".into(), json!(protected?));
     }
     std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())
 }
