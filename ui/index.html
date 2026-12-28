@@ -56,7 +56,7 @@
         <div class="hero" id="hero">
           <div class="orb"><span></span><span></span><span></span></div>
           <h1>What should I do on your PC?</h1>
-          <p>MOSS-Live-1.1 · 看着你的桌面操作鼠标键盘 · 打字下任务 · 不开麦克风</p>
+          <p>千问 GUI-Plus · 看着你的桌面操作鼠标键盘 · 打字下任务</p>
           <div class="suggestions">
             <button data-task="Open Notepad and write a four-line poem about autumn; do not save"><b>✍️ Write a poem</b><span>Open Notepad and type</span></button>
             <button data-task="Open Calculator, compute 1284 × 37 and tell me the result"><b>🧮 Calculate</b><span>Use Calculator and read the result</span></button>
@@ -82,15 +82,18 @@
   <div class="overlay" id="sheet" hidden>
     <form class="sheet" id="settings">
       <div class="sheet-head"><h2>Settings</h2><div class="dlg-tools" data-tools></div></div>
-      <label>模思 MOSS API Key（platform.moss.cn，模型 moss-live-1.1）
+      <label>阿里云百炼 API Key（华北2·北京，模型 gui-plus-2026-02-26）
         <input type="password" name="apiKey" autocomplete="off" placeholder="sk-…">
         <small id="keyState">Encrypted locally with Windows DPAPI</small>
       </label>
       <label>备用 Key（可选，每行一个；输入 - 清除）
         <textarea name="extraKeys" rows="2" autocomplete="off" spellcheck="false" placeholder="sk-…"></textarea>
       </label>
-      <label>接口地址（留空 = 自动在 api.moss.cn / api.mosi.cn 中选最快的国内站点）
-        <input name="apiUrl" spellcheck="false" autocomplete="off" placeholder="api.moss.cn">
+      <label>业务空间 ID（可选，推荐：启用北京专属域名，更快更稳）
+        <input name="workspaceId" spellcheck="false" autocomplete="off" placeholder="llm-xxxxxxxx / ws-xxxxxxxx">
+      </label>
+      <label>接口地址（留空 = 北京站）
+        <input name="apiUrl" spellcheck="false" autocomplete="off" placeholder="dashscope.aliyuncs.com">
       </label>
       <label>网络线路
         <select name="route">
@@ -99,24 +102,30 @@
           <option value="system">跟随系统代理</option>
         </select>
       </label>
+      <label>深度思考（enable_thinking）
+        <select name="thinking">
+          <option value="auto">仅在失败、没反应或打转时开启（默认，首字最快）</option>
+          <option value="on">每一步都开启：更稳，但首字和整步明显变慢、输出 Token 更多</option>
+          <option value="off">关闭</option>
+        </select>
+      </label>
       <div class="row">
-        <label>模型 ID（固定）<input name="modelId" readonly placeholder="moss-live-1.1"></label>
-        <label>深度思考（MOSS-Live 无思考强度参数，用强制复核指令实现）
-          <select name="deepThinking">
-            <option value="on">始终开启：每一步先核对上一步效果、认准目标再动手（默认）</option>
-            <option value="auto">仅在卡住或失败时开启</option>
-            <option value="off">关闭</option>
-          </select>
-        </label>
+        <label>连点间隔 ms（12–30）<input type="number" name="clickIntervalMs" min="12" max="30" value="18"></label>
+        <label>带截图的历史步数<input type="number" name="historyImages" min="1" max="5" value="2"></label>
       </div>
       <div class="row">
+        <label>控件列表最多字符（0 = 不发送）<input type="number" name="treeChars" min="0" max="7000" value="2500"></label>
+        <label>单步最大输出 Token<input type="number" name="maxTokens" min="256" max="16384" value="1024"></label>
+      </div>
+      <label class="switch">高分辨率图像（看小字更准，Token 和延迟增加）<input type="checkbox" name="hiRes"><i></i></label>
+      <div class="row">
         <label>截图宽度（像素）<input type="number" name="frameWidth" min="640" max="2560" value="1280"></label>
-        <label>截图画质<input type="number" name="imageQuality" min="50" max="95" value="80"></label>
+        <label>截图画质<input type="number" name="imageQuality" min="50" max="95" value="75"></label>
       </div>
       <div class="row">
         <label>单步最长等待秒数<input type="number" name="turnTimeoutSec" min="10" max="180" value="45"></label>
       </div>
-      <label class="switch">截图加 0-1000 坐标刻度（点得更准）<input type="checkbox" name="grid" checked><i></i></label>
+      <label class="switch">截图加 0-1000 坐标刻度（点得更准）<input type="checkbox" name="grid"><i></i></label>
       <label class="switch">一次回复允许多个动作（连续快速点击）<input type="checkbox" name="batch" checked><i></i></label>
       <label class="switch">Smart wait: end waits early when the screen settles<input type="checkbox" name="smartWait" checked><i></i></label>
       <label class="switch">Fast settle: continue as soon as the screen has changed and gone still<input type="checkbox" name="fastSettle" checked><i></i></label>
@@ -188,7 +197,7 @@
       <div class="sheet-head"><h2 id="logTitle">Run log</h2><span class="chip" id="logState">Idle</span><div class="dlg-tools" data-tools></div></div>
       <div class="metrics" id="logMetrics"></div>
       <div class="log-scroll">
-        <table class="log-steps"><thead><tr><th>Step</th><th>TTFT ms</th><th>First action ms</th><th>Calls</th><th>Billed s</th><th>Model ms</th><th>Finish</th></tr></thead><tbody id="logSteps"></tbody></table>
+        <table class="log-steps"><thead><tr><th>Step</th><th>TTFT ms</th><th>First action ms</th><th>Calls</th><th>Tokens in / out</th><th>Model ms</th><th>Finish</th></tr></thead><tbody id="logSteps"></tbody></table>
         <ol class="log-timeline" id="logTimeline"></ol>
       </div>
       <div class="actions">
