@@ -90,6 +90,58 @@ impl Guard {
     }
 }
 
+/// 停滞落点（移植自 AirCue 的 ProgressGuard）：点了没有任何反应的位置，原样再点会先拦一次。
+#[derive(Default)]
+pub struct Stagnant {
+    spots: Vec<(i32, i32, bool)>,
+}
+
+impl Stagnant {
+    const NEAR: i32 = 8;
+
+    /// 记录一次“点击后画面毫无变化”
+    pub fn dead(&mut self, x: i32, y: i32) {
+        self.spots.retain(|s| (s.0 - x).abs() > Self::NEAR || (s.1 - y).abs() > Self::NEAR);
+        self.spots.push((x, y, false));
+        if self.spots.len() > 6 {
+            self.spots.remove(0);
+        }
+    }
+
+    /// 画面发生了变化：旧结论作废
+    pub fn clear(&mut self) {
+        self.spots.clear();
+    }
+
+    /// 每个停滞点只拦一次：模型看到提示后仍坚持再点就放行，不会把它锁死。
+    pub fn intercept(&mut self, x: i32, y: i32) -> bool {
+        match self.spots.iter_mut().find(|s| (s.0 - x).abs() <= Self::NEAR && (s.1 - y).abs() <= Self::NEAR && !s.2) {
+            Some(s) => {
+                s.2 = true;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod stagnant_tests {
+    use super::*;
+
+    #[test]
+    fn dead_spot_is_intercepted_once() {
+        let mut s = Stagnant::default();
+        s.dead(100, 100);
+        assert!(!s.intercept(200, 100));
+        assert!(s.intercept(103, 97));
+        assert!(!s.intercept(100, 100));
+        s.dead(5, 5);
+        s.clear();
+        assert!(!s.intercept(5, 5));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
