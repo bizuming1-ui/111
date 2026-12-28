@@ -182,7 +182,20 @@ pub fn instant(task: &str) -> Option<(&'static str, Value)> {
         }
         return None;
     }
+    // 听写直达：必须带引号或冒号，避免把“输入框在哪”之类的话当成内容
+    if let Some(c) = re(r#"(?is)^(?:请)?(?:帮我)?\s*(?:输入|键入|打字|type)\s*(?:[:：]\s*(.+)|[“"「](.+)[”"」])$"#).captures(task.trim()) {
+        let content = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+        return Some(("type_text", json!({ "text": content })));
+    }
+    if let Some(c) = re(r"(?is)^(?:请)?(?:帮我)?\s*(?:记住|记一下|remember)\s*[:：,，]\s*(.+)$").captures(text) {
+        return Some(("remember", json!({ "text": c[1].trim() })));
+    }
     let bare = re(r"^(?:请)?(?:帮我)?\s*").replace(text, "").to_lowercase();
+    // “再滚一下”沿用 AirCue 的续滚口令
+    if let Some(c) = re(r"^(?:再|继续)?(?:向|往)?(下|上)(?:滚动|滚|翻)(?:一下|一点|一页|页)?$|^scroll (down|up)(?: a bit| more)?$").captures(&bare) {
+        let down = c.get(1).is_some_and(|m| m.as_str() == "下") || c.get(2).is_some_and(|m| m.as_str() == "down");
+        return Some(("scroll", json!({ "direction": if down { "down" } else { "up" }, "amount": 5 })));
+    }
     if let Some((_, combo)) = combos.iter().find(|c| c.0 == bare) {
         let mut a = json!({ "keys": [combo] });
         if matches!(*combo, "alt+f4" | "ctrl+w") {
@@ -265,6 +278,23 @@ pub fn digest(tree: &str, previous: &str, id: usize) -> String {
         }
     }
     format!("{}\n(screenshot and full tree archived; call recall id={id} for details)", cut(&text, 900))
+}
+
+#[cfg(test)]
+mod instant_extra_tests {
+    use super::*;
+
+    #[test]
+    fn scroll_dictation_and_memory_run_locally() {
+        assert_eq!(instant("再往下滚一下").unwrap().1["direction"], "down");
+        assert_eq!(instant("scroll up").unwrap().1["direction"], "up");
+        assert_eq!(instant("输入：你好，世界。").unwrap(), ("type_text", json!({ "text": "你好，世界。" })));
+        assert_eq!(instant("type \"Hello.\"").unwrap().1["text"], "Hello.");
+        assert_eq!(instant("记住：我常用的浏览器是 Edge").unwrap().0, "remember");
+        assert!(instant("输入框在哪里").is_none());
+        assert!(instant("记住密码那个框帮我勾上").is_none());
+        assert!(instant("往下滚动到评论区然后点赞").is_none());
+    }
 }
 
 #[cfg(test)]
