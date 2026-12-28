@@ -50,6 +50,15 @@ fn reply(turn: usize) -> Vec<(&'static str, Value)> {
     }
 }
 
+fn dsml(name: &str, args: &Value) -> String {
+    let mut out = format!("\n<｜｜DSML｜｜ invoke name=\"{name}\">");
+    for (k, v) in args.as_object().into_iter().flatten() {
+        let (string, value) = v.as_str().map_or(("false", v.to_string()), |s| ("true", s.to_string()));
+        out += &format!("\n<｜｜DSML｜｜ parameter name=\"{k}\" string=\"{string}\">{value}</｜｜DSML｜｜ parameter>");
+    }
+    out + "\n</｜｜DSML｜｜ invoke>"
+}
+
 fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
     let mut buf = [0u8; 65536];
@@ -91,8 +100,9 @@ fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let text = match turn {
         Some(turn) => {
             let mut text = String::from("Action: 执行下一步");
+            // 第 3 轮按 DeepSeek 原生 DSML 标记回复（用户日志里的格式）
             for (name, args) in reply(turn) {
-                text += &format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args }));
+                text += &if turn == 2 { dsml(name, &args) } else { format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args })) };
             }
             text
         }
@@ -185,7 +195,7 @@ fn end_to_end() {
     let (mock_port, seen) = mock();
     let home = std::env::temp_dir().join(format!("nimbus-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "precision": "auto" }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "precision": "auto", "coordSpace": "norm" }).to_string()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_nimbus"))
         .args(["--no-window", "--port", &port.to_string()])
@@ -254,7 +264,7 @@ fn end_to_end() {
     check("first action before the reply ends", usage.is_some_and(|u| u["firstActionMs"].as_u64() < u["elapsed"].as_u64()), format!("{usage:?}"));
     check("dangerous command confirmed and denied", ev.iter().any(|e| e["type"] == "confirm") && results.iter().any(|r| r["output"].as_str().is_some_and(|o| o.contains("denied"))), format!("{results:?}"));
     check("events", ["text", "usage", "timing", "screenshot", "observation"].iter().all(|t| ev.iter().any(|e| e["type"] == *t)), String::new());
-    check("tool_call markup hidden in log", ev.iter().filter(|e| e["type"] == "text").all(|e| !e["text"].as_str().unwrap_or("").contains("<tool")), String::new());
+    check("tool_call markup hidden in log", ev.iter().filter(|e| e["type"] == "text").all(|e| !e["text"].as_str().unwrap_or("").contains("<tool") && !e["text"].as_str().unwrap_or("").contains("DSML")), String::new());
     {
         let s = seen.lock().unwrap();
         let first = &s.main[0];
@@ -265,6 +275,7 @@ fn end_to_end() {
         check("screenshot sent", b.to_string().contains("data:image/jpeg;base64,"), String::new());
         check("history keeps 2 screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 6, last.1.to_string().matches("data:image/jpeg").count().to_string());
         check("action results returned", last.1.to_string().contains("Results:"), String::new());
+        check("DSML turn executed and rewritten", s.main.iter().any(|(_, b)| b.to_string().contains("left_click_drag")) && !last.1.to_string().contains("DSML"), String::new());
         check("3 sub-tasks answered", s.side >= 3, s.side.to_string());
         check("connection pre-warmed", s.warmed >= 1, s.warmed.to_string());
     }
