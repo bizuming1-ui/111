@@ -208,7 +208,7 @@ fn args_of(call: &Value) -> R<Value> {
     if raw.is_empty() { Ok(json!({})) } else { serde_json::from_str(raw).map_err(|e| format!("Invalid arguments: {e}")) }
 }
 
-const PASSIVE: &[&str] = &["observe", "zoom", "wait", "wait_for", "watch", "load_skill", "list_windows", "run_powershell", "recall", "delegate", "annotate", "remember"];
+const PASSIVE: &[&str] = &["observe", "zoom", "wait", "wait_for", "watch", "load_skill", "list_windows", "run_powershell", "recall", "delegate", "annotate", "remember", "invalid"];
 
 impl Agent {
     fn process(&self) -> String {
@@ -299,7 +299,7 @@ impl Agent {
             let keys: Vec<String> = keys.iter().filter_map(|k| k.as_str().map(String::from)).collect();
             a["keys"] = json!(text::join_combos(&keys));
         }
-        if !turn.allowed.is_empty() && !turn.allowed.iter().any(|t| t == name) {
+        if name != "invalid" && !turn.allowed.is_empty() && !turn.allowed.iter().any(|t| t == name) {
             return Err(format!("The current agent may not use tool {name}"));
         }
         if name == "task_done" {
@@ -468,6 +468,13 @@ impl Agent {
         // 原图模式：直接发送 W×H 原始截图（超过 2560 宽时缩到 2560，服务端本来也只看约 1300×1300 像素）
         let original = self.c.flag("originalFrame");
         let width = if original { win::screen().w.min(2560) } else { width };
+        // 0-1000 坐标与图片尺寸无关：超过服务端缩图上限的像素只会白白拖慢编码和上传
+        let (original, width) = if win::space() == nimbus_core::space::Space::Norm {
+            let screen = win::screen();
+            (false, width.min(nimbus_core::image::server_width(screen.w, screen.h)))
+        } else {
+            (original, width)
+        };
         // 截图编码与控件树读取并行
         let marker = if self.c.flag("marker") { self.desk.last_click() } else { None };
         let (shot, tree) = std::thread::scope(|s| {
@@ -706,7 +713,8 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         }
         if let Some(last) = steps.last_mut() {
             last.output = if reply.content.trim().is_empty() {
-                reply.calls.iter().map(|c| format!("<tool_call>\n{{\"name\":\"{}\",\"arguments\":{}}}\n</tool_call>", name_of(c), c["function"]["arguments"].as_str().unwrap_or("{}"))).collect::<Vec<_>>().join("\n")
+                // 本地动作名（click 等）要换回模型自己的写法，否则下一步会照着历史写错
+                reply.calls.iter().filter(|c| name_of(c) != "invalid").map(|c| format!("<tool_call>\n{}\n</tool_call>", nimbus_core::lenient::canonical(name_of(c), &args_of(c).unwrap_or_default()))).collect::<Vec<_>>().join("\n")
             } else {
                 reply.content.clone()
             };
@@ -729,7 +737,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             if matches!(reply.finish.as_str(), "stop" | "length" | "tool_calls") && nudged < 2 {
                 nudged += 1;
                 trouble = true;
-                let next = same_screen(&steps, "(system) No <tool_call> found. Output the next tool call now. If the task is visibly complete use action=terminate.".into());
+                let next = same_screen(&steps, format!("(system) No <tool_call> found. Output the next tool call now, exactly like this: {} If the task is visibly complete use action=terminate.", nimbus_core::lenient::EXAMPLE));
                 steps.push(next);
                 continue;
             }
