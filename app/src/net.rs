@@ -1,7 +1,9 @@
-//! WinHTTP：HTTP/2 流式请求。系统代理、证书、TLS 全交给 Windows。
+//! WinHTTP：HTTP/2 流式请求。证书、TLS 全交给 Windows。
+//! 两条线路：系统代理，或绕过代理直连；访问百炼时实测两条，走快的那条。
 use crate::win::{R, wide};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::PCWSTR;
 
@@ -36,12 +38,13 @@ impl Drop for Handle {
     }
 }
 
-fn new_session() -> Arc<Handle> {
+fn new_session(direct: bool) -> Arc<Handle> {
     unsafe {
-        let agent = wide("Nimbus/2.0");
-        let mut s = WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        let agent = wide("Nimbus/3.1");
+        let open = |access| WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
+        let mut s = open(if direct { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY });
         if s.is_null() {
-            s = WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+            s = open(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY);
         }
         let option = |name: u32, value: u32| {
             // 旧版 Windows 不认识的选项直接忽略
@@ -52,14 +55,71 @@ fn new_session() -> Arc<Handle> {
         option(WINHTTP_OPTION_HTTP2_KEEPALIVE, 15_000);
         // IPv6 不通的网络上立即并行尝试 IPv4
         option(WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1);
+        // 重建连接时少等往返
+        option(WINHTTP_OPTION_TCP_FAST_OPEN, 1);
+        option(WINHTTP_OPTION_TLS_FALSE_START, 1);
         Arc::new(Handle::new(s))
     }
 }
 
-static SESSION: Mutex<Option<Arc<Handle>>> = Mutex::new(None);
+/// [系统代理, 直连]：各自保留连接池，切换线路不丢另一条的热连接。
+static SESSIONS: [Mutex<Option<Arc<Handle>>>; 2] = [Mutex::new(None), Mutex::new(None)];
+static DIRECT: AtomicBool = AtomicBool::new(false);
+static PROBE: Mutex<(Option<Instant>, String)> = Mutex::new((None, String::new()));
 
-fn session() -> Arc<Handle> {
-    SESSION.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(new_session).clone()
+fn session(direct: bool) -> Arc<Handle> {
+    SESSIONS[direct as usize].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| new_session(direct)).clone()
+}
+
+/// 当前线路与最近一次实测（状态栏、自检显示）。
+pub fn route() -> String {
+    let name = if DIRECT.load(Ordering::Relaxed) { "direct" } else { "system" };
+    let probe = PROBE.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+    if probe.is_empty() { name.into() } else { format!("{name} ({probe})") }
+}
+
+/// 发一个 GET 并读完，返回 (状态码, 耗时)。
+fn timed_get(direct: bool, url: &str, headers: &str) -> Option<(u32, u64)> {
+    let start = Instant::now();
+    let r = request_on(direct, "GET", url, headers, &[], 4_000, Default::default()).ok()?;
+    r.body(1 << 16).ok()?;
+    Some((r.status, start.elapsed().as_millis() as u64))
+}
+
+/// 预热连接；`mode` 为 `auto` 时（仅百炼）每 10 分钟实测两条线路并选快的。不发送屏幕、不产生费用。
+/// 返回 HTTP 状态码；`None` = 连不上。
+pub fn warm(url: &str, headers: &str, mode: &str) -> Option<u32> {
+    if mode == "direct" || mode == "system" {
+        let direct = mode == "direct";
+        DIRECT.store(direct, Ordering::Relaxed);
+        return timed_get(direct, url, headers).map(|r| r.0);
+    }
+    if !nimbus_core::qwen::is_bailian(url) {
+        // 自部署等其他接口一律跟随系统代理
+        DIRECT.store(false, Ordering::Relaxed);
+        return timed_get(false, url, headers).map(|r| r.0);
+    }
+    if PROBE.lock().unwrap_or_else(|e| e.into_inner()).0.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+        return timed_get(DIRECT.load(Ordering::Relaxed), url, headers).map(|r| r.0);
+    }
+    // 第一次请求含建连，第二次才是步与步之间实际会用到的热连接往返
+    let measure = |direct: bool| {
+        let (status, cold) = timed_get(direct, url, headers)?;
+        let warm = timed_get(direct, url, headers).map_or(cold, |r| r.1);
+        (status < 500).then_some((status, cold, warm))
+    };
+    let (system, direct) = std::thread::scope(|s| {
+        let other = s.spawn(|| measure(true));
+        (measure(false), other.join().ok().flatten())
+    });
+    // 直连拿到的状态码须与代理一致，避免把网关拦截页当成“更快”
+    let direct = direct.filter(|d| system.is_none_or(|s| s.0 == d.0));
+    let chosen = nimbus_core::qwen::prefer_direct(system.map(|r| r.2), direct.map(|r| r.2));
+    DIRECT.store(chosen, Ordering::Relaxed);
+    let show = |r: Option<(u32, u64, u64)>| r.map_or("unreachable".into(), |r| format!("connect {} ms, warm {} ms", r.1, r.2));
+    let reachable = system.is_some() || direct.is_some();
+    *PROBE.lock().unwrap_or_else(|e| e.into_inner()) = (reachable.then(Instant::now), format!("system: {}; direct: {}", show(system), show(direct)));
+    if chosen { direct } else { system }.map(|r| r.0)
 }
 
 pub struct Url {
@@ -83,10 +143,10 @@ pub fn parse_url(url: &str) -> R<Url> {
     Ok(Url { secure, host: host.into(), port, path: path.into() })
 }
 
-fn open(method: &str, url: &Url, headers: &str, timeout_ms: i32, body: &[u8], slot: &Handle) -> R<(Handle, Arc<Handle>)> {
+fn open(direct: bool, method: &str, url: &Url, headers: &str, timeout_ms: i32, body: &[u8], slot: &Handle) -> R<(Handle, Arc<Handle>)> {
     unsafe {
         let host = wide(&url.host);
-        let pool = session();
+        let pool = session(direct);
         let connect = Handle::new(WinHttpConnect(pool.get(), PCWSTR(host.as_ptr()), url.port, 0));
         if connect.get().is_null() {
             return Err(err("Connect failed"));
@@ -149,8 +209,20 @@ impl Response {
 
 /// `slot` 在请求发出前就拿到句柄，其他线程可随时取消。
 pub fn request(method: &str, url: &str, headers: &str, body: &[u8], timeout_ms: i32, slot: Arc<Handle>) -> R<Response> {
+    let direct = DIRECT.load(Ordering::Relaxed);
+    let cancel = slot.clone();
+    let result = request_on(direct, method, url, headers, body, timeout_ms, slot);
+    // 直连突然不通（换了网络）：退回系统代理，下次预热重新实测；主动取消的不算
+    if direct && result.is_err() && !cancel.get().is_null() {
+        DIRECT.store(false, Ordering::Relaxed);
+        PROBE.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
+    }
+    result
+}
+
+fn request_on(direct: bool, method: &str, url: &str, headers: &str, body: &[u8], timeout_ms: i32, slot: Arc<Handle>) -> R<Response> {
     let url = parse_url(url)?;
-    let (connect, pool) = open(method, &url, headers, timeout_ms, body, &slot)?;
+    let (connect, pool) = open(direct, method, &url, headers, timeout_ms, body, &slot)?;
     let mut status = 0u32;
     let mut len = 4u32;
     unsafe {
