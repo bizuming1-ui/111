@@ -239,12 +239,12 @@
     },
     usage(e) {
       const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.firstActionMs ? ` · first action ${e.firstActionMs} ms` : ''}` : '';
-      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · billed ${((e.billedMs || 0) / 1000).toFixed(1)}s${speed}${e.thinking ? ' · careful' : ''}`;
+      $('#meter').textContent = `Step ${e.step} · ${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens${speed}${e.thinking ? ' · thinking' : ''}`;
     },
     done(e) {
       endStream();
       $('#sense').hidden = true;
-      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · not billed` : `${e.seconds}s · session closed, billed ${((e.billedMs || 0) / 1000).toFixed(1)}s`));
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · no tokens used` : `${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens (≤ ¥${e.costYuan || 0})`));
       loadHistory();
     },
     error(e) { endStream(); append(result('error', e.text)); },
@@ -330,10 +330,11 @@
     config = await api('/api/config');
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'modelId', 'deepThinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'grid']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'workspaceId', 'thinking', 'clickIntervalMs', 'historyImages', 'treeChars', 'maxTokens', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['grid', 'hiRes']) form.elements[name].checked = config[name] === true;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env MOSS_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -480,7 +481,7 @@
     switch (e.type) {
       case 'timing': return `Step ${e.step} interval ${e.stepGapMs} ms · act ${e.actMs} · settle ${e.settleMs} · observe ${e.observeMs}`;
       case 'observation': return `Observe ${e.ms} ms · ${e.images} image(s) · tree ${e.treeChars} chars`;
-      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.connectMs >= 0 ? ` · session ${e.connectMs} ms${e.reused ? ' (pre-warmed)' : ''}` : ''} · ${e.model}`;
+      case 'usage': return `Step ${e.step} model reply ${e.elapsed} ms · first token ${e.ttft} ms${e.inputTokens != null ? ` · ${e.inputTokens}+${e.outputTokens} tokens (cached ${e.cachedTokens})` : ''} · ${e.model}`;
       case 'tool': return e.label;
       case 'subagent': return `${e.count} sub-tasks · ${e.ms} ms ${e.failed ? ` · ${e.failed} failed` : ''}`;
       case 'tool_result': return `${e.ok ? 'OK' : 'Failed'}${e.ms != null ? ` · ${e.ms} ms` : ''}${e.output ? ' · ' + e.output : ''}`;
@@ -502,8 +503,8 @@
     const metrics = $('#logMetrics');
     metrics.textContent = '';
     for (const [label, value] of [
-      ['Model', 'moss-live-1.1'], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
-      ['Billed', ((s.billedMs || 0) / 1000).toFixed(1) + ' s'],
+      ['Model', 'gui-plus-2026-02-26'], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
+      ['Tokens in / out', `${s.inputTokens || 0} / ${s.outputTokens || 0}`], ['Cost ≤', `¥${s.costYuan || 0}`],
       ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', s.durationMs + ' ms'], ['Step gap avg / max', `${show(s.avgStepGapMs, ' ms')} / ${show(s.maxStepGapMs, ' ms')}`],
     ]) {
       const tile = el('div');
@@ -514,7 +515,7 @@
     body.textContent = '';
     for (const e of log.steps.slice(-100)) {
       const row = el('tr');
-      for (const v of [e.step, show(e.ttft), show(e.firstActionMs), e.toolCalls, ((e.billedMs || 0) / 1000).toFixed(1), e.elapsed, e.finish]) row.append(el('td', '', String(v)));
+      for (const v of [e.step, show(e.ttft), show(e.firstActionMs), e.toolCalls, `${e.inputTokens || 0} / ${e.outputTokens || 0}`, e.elapsed, e.finish]) row.append(el('td', '', String(v)));
       body.append(row);
     }
     const list = $('#logTimeline');
@@ -554,7 +555,7 @@
     const s = log.summary;
     const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     const lines = ['# Nimbus run log', '', `Exported: ${log.generatedAt}  State: ${stateNames[log.state] || log.state}`, '',
-      `Model moss-live-1.1 · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · billed ${((s.billedMs || 0) / 1000).toFixed(1)} s · actions ${s.tools} (failed ${s.failed})`,
+      `Model gui-plus-2026-02-26 · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · tokens ${s.inputTokens || 0}/${s.outputTokens || 0} · actions ${s.tools} (failed ${s.failed})`,
       `Step gap avg ${show(s.avgStepGapMs, ' ms')} · max ${show(s.maxStepGapMs, ' ms')} · total ${s.durationMs} ms`,
       '', '| Time | Gap ms | Since task start ms | Type | Content |', '| --- | ---: | ---: | --- | --- |'];
     for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | +${e.gapMs} | ${e.taskMs} | ${e.type} | ${cell(describe(e))} |`);
@@ -675,7 +676,7 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, modelId: f.modelId.value, deepThinking: f.deepThinking.value, frameWidth: Number(f.frameWidth.value),
+        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, workspaceId: f.workspaceId.value, thinking: f.thinking.value, clickIntervalMs: Number(f.clickIntervalMs.value), historyImages: Number(f.historyImages.value), treeChars: Number(f.treeChars.value), maxTokens: Number(f.maxTokens.value), hiRes: f.hiRes.checked, frameWidth: Number(f.frameWidth.value),
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
         fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, grid: f.grid.checked,
@@ -709,7 +710,7 @@
       bar.hidden = m.state === 'off' && !m.error;
       if (!bar.hidden) {
         const state = { requesting: '… 请求中', streaming: '● 模型输出中', ready: '✓ 就绪' }[m.state] || '未连接';
-        bar.textContent = `${state} · ${m.model} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · 已计费 ${((m.billedMs || 0) / 1000).toFixed(1)} s · 线路 ${m.route}${m.error ? ` · ${m.error}` : ''}`;
+        bar.textContent = `${state} · ${m.model} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · Token ${m.inputTokens || 0}+${m.outputTokens || 0} · 线路 ${m.route}${m.error ? ` · ${m.error}` : ''}`;
         delay = 700;
       }
     } catch { /* 服务退出中 */ }
