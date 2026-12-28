@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "e2etoken123456";
+const RESERVED: [&str; 3] = ["wait", "recall", "delegate"];
 
 #[derive(Default)]
 struct Seen {
@@ -82,9 +83,17 @@ fn moss(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
         seen.lock().unwrap().events.push((session, v.clone()));
         match v["action"].as_str().unwrap_or("") {
             "attach_session" => send(&mut s, "session_attached", json!({ "session_id": format!("s{session}") })),
+            // 模拟实机日志里的拒绝：个别工具名不被接受，整条更新失败
             "session.update" => {
-                tools = v["session"]["tools"].as_array().is_some_and(|t| !t.is_empty());
-                send(&mut s, "session.updated", json!({ "error": "" }));
+                let names: Vec<&str> = v["session"]["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect();
+                if names.iter().any(|n| RESERVED.contains(n)) {
+                    send(&mut s, "session.updated", json!({ "error": "invalid session configuration" }));
+                } else {
+                    if v["session"]["tools"].is_array() {
+                        tools = !names.is_empty();
+                    }
+                    send(&mut s, "session.updated", json!({ "error": "" }));
+                }
             }
             "conversation.item.create" => send(&mut s, "conversation.item.created", json!({ "item": v["item"] })),
             "response.create" => {
@@ -101,6 +110,7 @@ fn moss(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
                         seen.turns - 1
                     };
                     for (i, (name, args)) in reply(turn).into_iter().enumerate() {
+                        let name = if RESERVED.contains(&name) { format!("pc_{name}") } else { name.to_string() };
                         send(&mut s, "response.function_call_arguments.done", json!({ "call_id": format!("c{turn}_{i}"), "name": name, "arguments": args.to_string() }));
                     }
                     send(&mut s, "response.done", json!({ "response": { "output": [] } }));
@@ -243,6 +253,7 @@ fn end_to_end() {
     check("model flow finishes", ev.iter().any(|e| e["type"] == "done" && e["success"] == true && e["summary"] == "E2E finished"), format!("{ev:?}"));
     check("open, type, click succeed", results.iter().filter(|r| r["ok"] == true).count() >= 3, format!("{results:?}"));
     check("several tool calls become separate actions", labels.iter().any(|l| l.starts_with("Type")) && labels.iter().any(|l| l.starts_with("Click")), format!("{labels:?}"));
+    check("rejected tool names renamed", seen.lock().unwrap().events.iter().any(|e| e.1["session"]["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "pc_delegate"))), String::new());
     check("dangerous command confirmed and denied", ev.iter().any(|e| e["type"] == "confirm") && results.iter().any(|r| r["output"].as_str().is_some_and(|o| o.contains("denied"))), format!("{results:?}"));
     check("events", ["text", "usage", "timing", "screenshot", "observation"].iter().all(|t| ev.iter().any(|e| e["type"] == *t)), String::new());
     {
