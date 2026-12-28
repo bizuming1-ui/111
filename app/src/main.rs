@@ -113,8 +113,6 @@ fn launch(args: &[String]) -> Result<(), String> {
     // 启动即预热连接并选好线路（没有 Key 时不做任何事）
     model::preconnect(&config::Config::load());
     server::serve(listener, port, token, browser);
-    // 退出前把挂断发完，停止计费
-    model::flush();
     Ok(())
 }
 
@@ -143,7 +141,6 @@ fn main() {
             };
             println!("{report}");
             let _ = std::fs::write(data_dir().join("probe.txt"), &report);
-            model::flush();
             std::process::exit(if ok { 0 } else { 1 });
         }
         Some("workbench") => {
