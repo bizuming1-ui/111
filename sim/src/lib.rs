@@ -1,7 +1,7 @@
 //! 浏览器模拟器的 WASM 导出层：直接调用与 exe 相同的 nimbus-core
 //! （系统提示词、工具表、请求体、SSE 解析、思考策略、风险判断、本地指令、控件吸附、卡死检测）。
 use nimbus_core::geom::{Point, Rect, norm_to_px};
-use nimbus_core::hy::{self, Ev};
+use nimbus_core::qwen::{self, Ev};
 use nimbus_core::policy::Guard;
 use nimbus_core::target::{Element, resolve};
 use nimbus_core::{prompt, text};
@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct Sim {
-    stream: hy::Stream,
+    stream: qwen::Stream,
     guard: Guard,
 }
 
@@ -38,21 +38,21 @@ fn handle(v: &Value) -> Value {
     match s("op") {
         "reset" => {
             *sim = Sim::default();
-            json!({ "url": hy::URL, "model": hy::MODEL })
+            json!({ "url": qwen::URL, "model": qwen::MODEL })
         }
         "system" => {
             let screen = prompt::Screen { w: v["w"].as_i64().unwrap_or(1280) as i32, h: v["h"].as_i64().unwrap_or(720) as i32, batch: true, smart_wait: true };
             json!({ "text": prompt::system(&screen, s("extras")) })
         }
         "request" => {
-            let thinking = hy::think(s("thinking"), v["trouble"].as_bool().unwrap_or(false));
+            let effort = qwen::think(s("thinking"), v["trouble"].as_bool().unwrap_or(false));
             let tools = prompt::schema(true);
-            let url = hy::url(s("url"));
-            let options = hy::Options { url: &url, model: s("model"), thinking, max_tokens: 2048, parallel: true, cache_key: s("cacheKey") };
-            json!({ "thinking": thinking, "body": hy::request(&list("messages"), &tools, &options) })
+            let url = qwen::url(s("url"));
+            let options = qwen::Options { url: &url, model: s("model"), effort, max_tokens: 2048, parallel: true };
+            json!({ "thinking": effort.is_some(), "url": url, "body": qwen::request(&list("messages"), &tools, &options) })
         }
         "stream_start" => {
-            sim.stream = hy::Stream::default();
+            sim.stream = qwen::Stream::default();
             json!({})
         }
         "stream_feed" => json!({ "events": events(sim.stream.feed(s("chunk").as_bytes()), approval) }),
