@@ -74,6 +74,8 @@ pub struct Desk {
     pub target: isize,
     pub last_cursor: Option<Point>,
     pub press_check: Option<(Point, Frame)>,
+    /// 连点批次最后一下的（位置, 按下前画面）；`press_check` 仍是第一下，供点击前复核使用
+    batch_last: Option<(Point, Frame)>,
     /// 复核刚抓到的整屏：紧接着的点击直接拿它当“点击前画面”，不必再抓一次。
     fresh: Option<(Instant, Frame)>,
     /// 本次点击需要用点击前画面做稳定判定基线。
@@ -159,7 +161,7 @@ pub fn send_combo(combo: &str, hold_ms: u64, stop: &dyn Fn() -> bool) -> R<()> {
 
 impl Desk {
     pub fn new(stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, chain: None, stop, refine_log: Default::default(), stagnant: Default::default() }
+        Desk { ui: Ui::new(), tree: Tree::default(), seen: None, zoom_region: None, zoom_image: None, watch_frames: vec![], target: 0, last_cursor: None, press_check: None, batch_last: None, fresh: None, settle_from_press: false, since: crate::now_ms(), presses: vec![], last_press: None, baseline: None, settled: false, chain: None, stop, refine_log: Default::default(), stagnant: Default::default() }
     }
 
     pub fn target_window(&self) -> Option<win::Window> {
@@ -424,7 +426,10 @@ impl Desk {
                     if !fresh && check {
                         return self.verify(r.point);
                     }
-                    let point = if node.el.rect.contains(r.point) && node.el.rect.w > 240 { r.point } else { live };
+                    // 宽控件保留模型指的位置，但要跟着控件的实时位移走：列表滚动后缓存坐标已经不是它了
+                    let moved = |now: Rect| Some(Point { x: r.point.x + now.x - node.el.rect.x, y: r.point.y + now.y - node.el.rect.y }).filter(|&q| now.contains(q));
+                    let wide = node.el.rect.contains(r.point) && node.el.rect.w > 240;
+                    let point = if wide { self.ui.live_rect(node).and_then(moved).unwrap_or(live) } else { live };
                     let tag = if r.how == How::Semantic { format!(" (locked onto '{}')", cut(&node.el.name, 40)) } else { String::new() };
                     return Ok((point, format!("{note}{tag}")));
                 }
@@ -510,12 +515,14 @@ impl Desk {
         // 目标周围必须仍是模型看到的样子（只比一个小块，与间隔等待重叠）；
         // 同一处的重复点击除外：那里的变化来自上一下点击本身
         let repeat = self.last_press.as_ref().is_some_and(|l| (p.x - l.1.x).abs() <= 6 && (p.y - l.1.y).abs() <= 6);
+        let mut before = None;
         if !repeat && let Some(seen) = &self.seen {
             let now = vision::grab()?;
             let at = Point { x: p.x - screen.x, y: p.y - screen.y };
             if (seen.w, seen.h) != (now.w, now.h) || patch::check_bgra((now.w, now.h), &seen.bgra, &now.bgra, at, 0) != Verdict::Same {
                 return Ok(None);
             }
+            before = Some(now);
         }
         let p = self.avoid_double_click(p, &button);
         let interval = Duration::from_millis(nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)));
@@ -533,6 +540,11 @@ impl Desk {
         self.last_press = Some((at, p, button));
         self.last_cursor = Some(p);
         self.chain = Some((window, at));
+        // “点了有没有反应”跟着本批最后一次点击看。旧版一直盯着第一下：按键盘/计算器时第一个键的
+        // 高亮消失后被误判为没反应，下一步被强制深度思考、下一次点击还会被拒绝
+        if let Some(frame) = before {
+            self.batch_last = Some((p, frame));
+        }
         self.presses.push(p);
         if self.presses.len() > 24 {
             self.presses.remove(0);
@@ -597,16 +609,23 @@ impl Desk {
             note += &format!(" (pressed at this place {times} times)");
         }
         self.press_check = before.map(|f| (p, f));
+        self.batch_last = None;
         self.chain = self.last_press.as_ref().map(|l| (under, l.0));
         Ok(format!("Clicked at ({},{}) px{note}", p.x, p.y))
     }
 
     /// 观察时判断上一次点击有没有反应；没有就附上该处放大图。
     pub fn reaction(&mut self) -> Option<String> {
-        let (p, before) = self.press_check.take()?;
+        let last = self.batch_last.take();
+        let first = self.press_check.take()?;
+        // 连点批次：局部看最后一下，整屏再与第一下之前比较
+        let batch = last.is_some().then(|| first.1.clone());
+        let (p, before) = last.unwrap_or(first);
         let screen = win::screen();
         let at = Point { x: p.x - screen.x, y: p.y - screen.y };
-        let responded = |now: &Frame| (now.w, now.h) != (before.w, before.h) || patch::reacted_bgra((now.w, now.h), &before.bgra, &now.bgra, at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01;
+        let responded = |now: &Frame| (now.w, now.h) != (before.w, before.h) || patch::reacted_bgra((now.w, now.h), &before.bgra, &now.bgra, at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01
+            // 连点批次：任何位置有变化（如计算器显示屏，远离按键且不到 1%）都说明点击生效了
+            || batch.as_ref().is_some_and(|b| nimbus_core::image::change_ratio(&b.bgra, &now.bgra, 24) > 0.0005);
         // 本步截图里已经看到反应就不用再抓；没看到时照旧抓最新画面确认（慢程序可能刚刚才响应）
         if self.seen.as_ref().is_some_and(|f| f.w == before.w && f.h == before.h && responded(f)) || responded(&vision::grab().ok()?) {
             self.stagnant.clear();
