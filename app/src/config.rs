@@ -12,7 +12,7 @@ pub fn home() -> PathBuf {
 #[derive(Clone, Default)]
 pub struct Config {
     pub values: Map<String, Value>,
-    /// 阿里云百炼（北京）API Key
+    /// MOSS（模思）API Key
     pub api_key: String,
     pub extra_keys: Vec<String>,
     pub key_source: String,
@@ -23,7 +23,7 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "thinking": "auto", "apiUrl": "", "modelId": "", "route": "auto"
+        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 2048, "thinking": "auto", "grid": true, "apiUrl": "", "modelId": "", "route": "auto"
     })
     .as_object()
     .unwrap()
@@ -31,16 +31,17 @@ fn defaults() -> Map<String, Value> {
 }
 
 fn safe_url(u: &str) -> bool {
-    nimbus_core::qwen::is_workspace_id(u) || ["https://", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
+    ["https://", "wss://", "api.moss.cn", "api.mosi.cn", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
 }
 
-/// 升级迁移：旧版为腾讯混元保存的接口地址与模型名一律失效，否则新 Key 会发到腾讯。
+/// 升级迁移：旧版为其他厂商（阿里云、腾讯）保存的接口地址与模型名一律失效，否则新 Key 会发错地方。
 fn drop_foreign_endpoint(values: &mut Map<String, Value>) {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_lowercase();
-    if ["tencent", "hunyuan"].iter().any(|w| text(values.get("apiUrl")).contains(w)) {
+    let url = text(values.get("apiUrl"));
+    if ["aliyun", "dashscope", "tencent", "hunyuan"].iter().any(|w| url.contains(w)) || url.starts_with("llm-") || url.starts_with("ws-") {
         values.insert("apiUrl".into(), json!(""));
     }
-    if ["hy", "hunyuan"].iter().any(|p| text(values.get("modelId")).starts_with(p)) {
+    if ["hy", "hunyuan", "qwen"].iter().any(|p| text(values.get("modelId")).starts_with(p)) {
         values.insert("modelId".into(), json!(""));
     }
 }
@@ -64,13 +65,13 @@ impl Config {
             }
         }
         drop_foreign_endpoint(&mut c.values);
-        // 只读千问字段：旧版保存的混元等其他厂商 Key 绝不发给阿里云
+        // 只读 MOSS 字段：旧版保存的千问、混元 Key 绝不发给模思
         let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
-        if let Some(k) = saved.get("qwenSecret").and_then(secret).filter(|k| !k.is_empty()) {
+        if let Some(k) = saved.get("mossSecret").and_then(secret).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "saved".into());
         }
-        c.extra_keys = saved.get("qwenExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
-        if c.api_key.is_empty() && let Some(k) = ["DASHSCOPE_API_KEY", "QWEN_API_KEY"].iter().find_map(|n| std::env::var(n).ok().filter(|k| !k.is_empty())) {
+        c.extra_keys = saved.get("mossExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
+        if c.api_key.is_empty() && let Some(k) = ["MOSS_API_KEY"].iter().find_map(|n| std::env::var(n).ok().filter(|k| !k.is_empty())) {
             (c.api_key, c.key_source) = (k, "env".into());
         }
         c
@@ -105,7 +106,7 @@ impl Config {
         v.insert("hasKey".into(), json!(!self.api_key.is_empty()));
         v.insert("keyCount".into(), json!(self.api_keys().len()));
         v.insert("keySource".into(), json!(self.key_source));
-        v.insert("model".into(), json!(self.string("modelId", nimbus_core::qwen::MODEL)));
+        v.insert("model".into(), json!(self.string("modelId", nimbus_core::moss::MODEL)));
         Value::Object(v)
     }
 }
@@ -126,7 +127,7 @@ pub fn save(incoming: &Value) -> R<()> {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause"] {
+    for k in ["grid", "smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
@@ -147,7 +148,7 @@ pub fn save(incoming: &Value) -> R<()> {
     if incoming.get("apiUrl").is_some_and(|v| v.is_string()) {
         let url = text("apiUrl");
         if !url.is_empty() && !safe_url(url) {
-            return Err("Endpoint must be a workspace ID (llm-…) or start with https:// (http:// only for localhost)".into());
+            return Err("Endpoint must be api.moss.cn, or start with https:// or wss:// (http:// only for localhost)".into());
         }
         saved.insert("apiUrl".into(), json!(url));
     }
@@ -162,11 +163,11 @@ pub fn save(incoming: &Value) -> R<()> {
         saved.insert("maxSteps".into(), json!(n.clamp(5, 200)));
     }
     if !text("apiKey").is_empty() {
-        saved.insert("qwenSecret".into(), json!(win::protect_secret(text("apiKey"))?));
+        saved.insert("mossSecret".into(), json!(win::protect_secret(text("apiKey"))?));
     }
     let extra = text("extraKeys");
     if extra == "-" {
-        saved.remove("qwenExtra");
+        saved.remove("mossExtra");
     } else if !extra.is_empty() {
         let mut keys: Vec<&str> = Vec::new();
         for k in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|k| !k.is_empty()) {
@@ -175,7 +176,7 @@ pub fn save(incoming: &Value) -> R<()> {
             }
         }
         let protected: R<Vec<String>> = keys.iter().map(|k| win::protect_secret(k)).collect();
-        saved.insert("qwenExtra".into(), json!(protected?));
+        saved.insert("mossExtra".into(), json!(protected?));
     }
     std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())
 }
