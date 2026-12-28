@@ -1,8 +1,7 @@
-//! 端到端自检：启动真实的 nimbus.exe，MOSS-Live-1.1 由本测试按其 WebSocket 协议模拟。
-//! 它验证程序本身（协议、推流、解析、执行、确认、挂断停止计费），不验证模型智力。
+//! 端到端自检：启动真实的 nimbus.exe，百炼 GUI-Plus 由本测试按其 SSE 接口模拟。
+//! 它验证程序本身（请求、流式解析、执行、连点、确认），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
-use nimbus_core::ws;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,121 +9,99 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "e2etoken123456";
-const RESERVED: [&str; 3] = ["wait", "recall", "delegate"];
 
 #[derive(Default)]
 struct Seen {
-    /// 客户端发来的全部事件（带会话序号）
-    events: Vec<(usize, Value)>,
-    sessions: usize,
-    turns: usize,
+    /// 主循环与旁路请求的 (请求头, 请求体)
+    main: Vec<(String, Value)>,
+    side: usize,
+    warmed: usize,
 }
 
-impl Seen {
-    fn count(&self, action: &str) -> usize {
-        self.events.iter().filter(|e| e.1["action"] == action).count()
-    }
+fn computer(args: Value) -> (&'static str, Value) {
+    ("computer_use", args)
 }
 
 fn reply(turn: usize) -> Vec<(&'static str, Value)> {
     match turn {
         0 => vec![("open_app", json!({ "target": "notepad" }))],
-        // 一次调用带一串动作
-        1 => vec![("act", json!({ "steps": [{ "do": "wait", "ms": 600 }, { "do": "type_text", "text": "Nimbus 4 端到端 OK" }, { "do": "click", "x": 500, "y": 500, "target": "text area" }] }))],
-        2 => vec![("delegate", json!({ "tasks": ["subtask A", "subtask B", "subtask C"] }))],
-        3 => vec![("run_powershell", json!({ "command": "Remove-Item C:\\nothing" }))],
-        _ => vec![("task_done", json!({ "summary": "E2E finished", "success": true }))],
+        // 一张截图下发一串动作：边收边执行
+        1 => vec![
+            computer(json!({ "action": "type", "text": "Nimbus 5 端到端 OK" })),
+            computer(json!({ "action": "left_click", "coordinate": [400, 400], "target": "text area" })),
+            computer(json!({ "action": "left_click", "coordinates": [[410, 400], [420, 400], [430, 400], [440, 400], [450, 400]] })),
+        ],
+        2 => vec![
+            computer(json!({ "action": "wait", "time": 0.6 })),
+            computer(json!({ "action": "left_click_drag", "coordinate": [400, 450], "coordinate2": [600, 450] })),
+            computer(json!({ "action": "scroll", "coordinate": [500, 500], "pixels": -3 })),
+            computer(json!({ "action": "key", "keys": ["ctrl", "a"] })),
+        ],
+        3 => vec![("delegate", json!({ "tasks": ["subtask A", "subtask B", "subtask C"] }))],
+        4 => vec![("run_powershell", json!({ "command": "Remove-Item C:\\nothing" }))],
+        _ => vec![computer(json!({ "action": "terminate", "status": "success", "text": "E2E finished" }))],
     }
 }
 
-fn moss(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
+fn dashscope(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut buf = [0u8; 65536];
+    let split = loop {
+        let Ok(n) = s.read(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..split]).into_owned();
+    let length: usize = head.lines().find_map(|l| l.split_once(':').filter(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.trim().parse().ok())).unwrap_or(0);
+    while data.len() < split + 4 + length {
         let Ok(n) = s.read(&mut buf) else { return };
         if n == 0 {
             return;
         }
         data.extend_from_slice(&buf[..n]);
     }
-    let head = String::from_utf8_lossy(&data).into_owned();
-    let Some(key) = head.lines().find_map(|l| l.split_once(':').filter(|h| h.0.eq_ignore_ascii_case("sec-websocket-key")).map(|h| h.1.trim().to_string())) else {
+    if head.starts_with("GET ") {
+        seen.lock().unwrap().warmed += 1;
         let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
         return;
-    };
-    if write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws::accept_key(&key)).is_err() {
-        return;
     }
-    let (mut session, mut tools, mut run) = (0, false, 0);
-    let send = |s: &mut TcpStream, action: &str, data: Value| {
-        let _ = ws::write_frame(s, ws::TEXT, json!({ "action": action, "data": data }).to_string().as_bytes());
+    let body: Value = serde_json::from_slice(&data[split + 4..]).unwrap_or_default();
+    let turn = {
+        let mut seen = seen.lock().unwrap();
+        if body["messages"][0]["content"].as_str().is_some_and(|c| c.contains("computer_use")) {
+            seen.main.push((head, body));
+            Some(seen.main.len() - 1)
+        } else {
+            seen.side += 1;
+            None
+        }
     };
-    let mut message = Vec::new();
-    loop {
-        let Ok((fin, opcode, payload)) = ws::read_frame(&mut s, 32 << 20) else { return };
-        match opcode {
-            ws::CLOSE => return,
-            ws::PING => {
-                let _ = ws::write_frame(&mut s, ws::PONG, &payload);
-                continue;
+    let text = match turn {
+        Some(turn) => {
+            let mut text = String::from("Action: 执行下一步");
+            for (name, args) in reply(turn) {
+                text += &format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args }));
             }
-            ws::PONG => continue,
-            _ => message.extend(payload),
+            text
         }
-        if !fin {
-            continue;
+        None => "sub result".into(),
+    };
+    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+    let chars: Vec<char> = text.chars().collect();
+    for piece in chars.chunks(12) {
+        let chunk = json!({ "choices": [{ "delta": { "content": piece.iter().collect::<String>() } }] });
+        if write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_err() {
+            return;
         }
-        let v: Value = serde_json::from_slice(&std::mem::take(&mut message)).unwrap_or_default();
-        if v["action"] == "attach_session" {
-            let mut seen = seen.lock().unwrap();
-            seen.sessions += 1;
-            session = seen.sessions;
-        }
-        seen.lock().unwrap().events.push((session, v.clone()));
-        match v["action"].as_str().unwrap_or("") {
-            "attach_session" => send(&mut s, "session_attached", json!({ "session_id": format!("s{session}") })),
-            // 模拟实机日志里的拒绝：个别工具名不被接受，整条更新失败
-            "session.update" => {
-                let names: Vec<&str> = v["session"]["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect();
-                if names.iter().any(|n| RESERVED.contains(n)) {
-                    send(&mut s, "session.updated", json!({ "error": "invalid session configuration" }));
-                } else {
-                    if v["session"]["tools"].is_array() {
-                        tools = !names.is_empty();
-                    }
-                    send(&mut s, "session.updated", json!({ "error": "" }));
-                }
-            }
-            "conversation.item.create" => send(&mut s, "conversation.item.created", json!({ "item": v["item"] })),
-            "response.create" => {
-                run += 1;
-                let id = format!("run{run}");
-                send(&mut s, "response.created", json!({ "run_id": id, "client_event_id": v["event_id"] }));
-                send(&mut s, "response.audio.context", json!({ "run_id": id, "turn_id": "t", "chunk_id": "1" }));
-                let _ = ws::write_frame(&mut s, ws::BINARY, &[0; 64]);
-                send(&mut s, "output.transcript.updated", json!({ "run_id": id, "text": if tools { "好" } else { "sub result" } }));
-                if tools {
-                    let turn = {
-                        let mut seen = seen.lock().unwrap();
-                        seen.turns += 1;
-                        seen.turns - 1
-                    };
-                    for (i, (name, args)) in reply(turn).into_iter().enumerate() {
-                        let name = if RESERVED.contains(&name) { format!("pc_{name}") } else { name.to_string() };
-                        send(&mut s, "response.function_call_arguments.done", json!({ "call_id": format!("c{turn}_{i}"), "name": name, "arguments": args.to_string() }));
-                    }
-                    send(&mut s, "response.done", json!({ "response": { "output": [] } }));
-                }
-                send(&mut s, "response.audio.done", json!({ "run_id": id }));
-                send(&mut s, "response.ended", json!({ "run_id": id, "status": "completed" }));
-            }
-            "session.close" => {
-                send(&mut s, "session.closed", json!({ "usage": { "total_duration_ms": 1000 } }));
-                return;
-            }
-            _ => {}
-        }
+        std::thread::sleep(Duration::from_millis(4));
     }
+    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_tokens_details": { "cached_tokens": 600 } } });
+    let _ = write!(s, "data: {usage}\n\ndata: [DONE]\n\n");
 }
 
 fn mock() -> (u16, Arc<Mutex<Seen>>) {
@@ -135,7 +112,7 @@ fn mock() -> (u16, Arc<Mutex<Seen>>) {
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let shared = shared.clone();
-            std::thread::spawn(move || moss(s, shared));
+            std::thread::spawn(move || dashscope(s, shared));
         }
     });
     (port, seen)
@@ -201,13 +178,13 @@ fn end_to_end() {
     let (mock_port, seen) = mock();
     let home = std::env::temp_dir().join(format!("nimbus-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "qwen3.8-flash" }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "precision": "auto" }).to_string()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_nimbus"))
         .args(["--no-window", "--port", &port.to_string()])
         .env("NIMBUS_HOME", &home)
         .env("NIMBUS_TOKEN", TOKEN)
-        .env("MOSS_API_KEY", "sk-e2e-not-a-real-key")
+        .env("DASHSCOPE_API_KEY", "sk-e2e-not-a-real-key")
         .spawn()
         .expect("start nimbus");
     let mut app = App { port, child };
@@ -245,31 +222,45 @@ fn end_to_end() {
 
     let ev = app.task("打开记事本");
     let done = ev.iter().find(|e| e["type"] == "done");
-    check("instant command without model", done.is_some_and(|d| d["billedMs"] == 0) && seen.lock().unwrap().sessions == 0, format!("{ev:?}"));
+    check("instant command without model", done.is_some() && seen.lock().unwrap().main.is_empty(), format!("{ev:?}"));
 
     let ev = app.task("write a line in notepad and finish");
     let results: Vec<&Value> = ev.iter().filter(|e| e["type"] == "tool_result").collect();
     let labels: Vec<&str> = ev.iter().filter(|e| e["type"] == "tool").filter_map(|e| e["label"].as_str()).collect();
     check("model flow finishes", ev.iter().any(|e| e["type"] == "done" && e["success"] == true && e["summary"] == "E2E finished"), format!("{ev:?}"));
     check("open, type, click succeed", results.iter().filter(|r| r["ok"] == true).count() >= 3, format!("{results:?}"));
-    check("several tool calls become separate actions", labels.iter().any(|l| l.starts_with("Type")) && labels.iter().any(|l| l.starts_with("Click")), format!("{labels:?}"));
-    check("rejected tool names renamed", seen.lock().unwrap().events.iter().any(|e| e.1["session"]["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "pc_delegate"))), String::new());
+    check("several tool calls become separate actions", labels.iter().any(|l| l.starts_with("Type")) && labels.iter().filter(|l| l.starts_with("Click")).count() >= 6 && labels.iter().any(|l| l.starts_with("Drag")) && labels.iter().any(|l| l.starts_with("Press")), format!("{labels:?}"));
+    // 连点：同一回复里后续点击的完成时刻间隔
+    let clicks: Vec<u64> = {
+        let ids: Vec<&str> = ev.iter().filter(|e| e["type"] == "tool" && e["name"] == "click").filter_map(|e| e["callId"].as_str()).collect();
+        ev.iter().filter(|e| e["type"] == "tool_result" && e["callId"].as_str().is_some_and(|i| ids.contains(&i))).filter_map(|e| e["at"].as_u64()).collect()
+    };
+    let gaps: Vec<u64> = clicks.windows(2).map(|w| w[1] - w[0]).collect();
+    println!("click gaps ms: {gaps:?}");
+    println!("step 2: failed {:?}", results.iter().filter(|r| r["ok"] == false).collect::<Vec<_>>());
+    check("burst clicks 12-35 ms apart", gaps.iter().filter(|&&g| (12..=35).contains(&g)).count() >= 4, format!("{gaps:?}"));
+    let usage = ev.iter().find(|e| e["type"] == "usage" && e["step"] == 2);
+    println!("step 2: {usage:?}");
+    check("first action before the reply ends", usage.is_some_and(|u| u["firstActionMs"].as_u64() < u["elapsed"].as_u64()), format!("{usage:?}"));
     check("dangerous command confirmed and denied", ev.iter().any(|e| e["type"] == "confirm") && results.iter().any(|r| r["output"].as_str().is_some_and(|o| o.contains("denied"))), format!("{results:?}"));
     check("events", ["text", "usage", "timing", "screenshot", "observation"].iter().all(|t| ev.iter().any(|e| e["type"] == *t)), String::new());
+    check("tool_call markup hidden in log", ev.iter().filter(|e| e["type"] == "text").all(|e| !e["text"].as_str().unwrap_or("").contains("<tool")), String::new());
     {
         let s = seen.lock().unwrap();
-        let main: Vec<usize> = s.events.iter().filter(|e| e.1["session"]["tools"].as_array().is_some_and(|t| t.len() > 15)).map(|e| e.0).collect();
-        let items: Vec<&Value> = s.events.iter().filter(|e| main.contains(&e.0)).map(|e| &e.1["item"]).collect();
-        check("screenshot sent as input_image", items.iter().any(|i| i.to_string().contains("data:image/jpeg;base64,")), String::new());
-        check("tool results returned", items.iter().filter(|i| i["type"] == "function_call_output").count() >= 4, String::new());
-        check("audio acknowledged, microphone never opened", s.count("playback.chunk.completed") > 0 && s.count("mic_state") == 0, String::new());
-        check("3 sub-tasks answered in side sessions", s.sessions >= 4, s.sessions.to_string());
-        check("every session closed (billing stops)", s.count("session.close") == s.count("attach_session"), format!("{} attach, {} close", s.count("attach_session"), s.count("session.close")));
+        let first = &s.main[0];
+        let last = &s.main[s.main.len() - 1];
+        let b = &first.1;
+        check("request shape", b["model"] == "gui-plus-2026-02-26" && b["stream"] == true && b["enable_thinking"] == false && b["presence_penalty"] == 0 && first.0.contains("x-dashscope-gui-session-id:") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("screenshot sent", b.to_string().contains("data:image/jpeg;base64,"), String::new());
+        check("history keeps 2 screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 3, last.1.to_string().matches("data:image/jpeg").count().to_string());
+        check("action results returned", last.1.to_string().contains("Results:"), String::new());
+        check("3 sub-tasks answered", s.side >= 3, s.side.to_string());
+        check("connection pre-warmed", s.warmed >= 1, s.warmed.to_string());
     }
     let status = app.api("/api/model", None);
-    check("MOSS model reported, old Qwen id dropped", status["model"] == "moss-live-1.1", status.to_string());
+    check("GUI-Plus reported with token usage", status["model"] == "gui-plus-2026-02-26" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
     let log = app.api("/api/log", None);
-    check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
+    check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && log["summary"]["inputTokens"].as_u64().is_some_and(|n| n > 0) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
     let d = app.api("/api/delete", Some(json!({})));
     check("delete conversation", d["ok"] == true && app.api("/api/events?since=0", None)["events"].as_array().is_some_and(Vec::is_empty), d.to_string());
