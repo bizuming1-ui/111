@@ -74,11 +74,6 @@ pub fn px_to_absolute(px: i32, origin: i32, size: i32) -> i32 {
     ((v * 65536 + size - 1) / size) as i32
 }
 
-/// 原版算法，仅用于基准对比。
-pub fn legacy_absolute(px: i32, origin: i32, size: i32) -> i32 {
-    ((px - origin) as f64 * 65535.0 / (size - 1).max(1) as f64).round() as i32
-}
-
 pub fn windows_absolute_to_px(a: i32, origin: i32, size: i32) -> i32 {
     origin + ((a as i64 * size as i64) / 65536) as i32
 }
@@ -86,6 +81,33 @@ pub fn windows_absolute_to_px(a: i32, origin: i32, size: i32) -> i32 {
 /// 放大图内的 0-1000 坐标 → 全屏像素。
 pub fn zoom_to_px(region: Rect, nx: f64, ny: f64) -> Point {
     norm_to_px(region, nx, ny)
+}
+
+/// 紧接着上一次单击时，怎样避免被系统认成双击。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Separation {
+    /// 离上一次够远，照点
+    Clear,
+    /// 在同一控件内错开到这个点，不必等待
+    Shift(Point),
+    /// 控件太小或未知：等过双击时限
+    Wait,
+}
+
+/// `prev` 上一次按下的位置；`(w, h)` 系统双击判定框；`control` 目标控件的矩形。
+pub fn separate_click(p: Point, prev: Point, (w, h): (i32, i32), control: Option<Rect>) -> Separation {
+    if (p.x - prev.x).abs() > w || (p.y - prev.y).abs() > h {
+        return Separation::Clear;
+    }
+    if let Some(r) = control {
+        for dx in [w * 2, -w * 2] {
+            let moved = Point { x: p.x + dx, y: p.y };
+            if (moved.x - prev.x).abs() > w && r.inset_point(moved, 3) == moved {
+                return Separation::Shift(moved);
+            }
+        }
+    }
+    Separation::Wait
 }
 
 #[cfg(test)]
@@ -109,5 +131,23 @@ mod tests {
             let p = norm_to_px(s, nx, ny);
             assert_eq!(p.x, x);
         }
+    }
+}
+
+#[cfg(test)]
+mod separation_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_clicks_never_look_like_a_double_click() {
+        let button = Rect::new(100, 100, 50, 22);
+        let p = button.center();
+        assert_eq!(separate_click(p, Point { x: p.x + 40, y: p.y }, (4, 4), Some(button)), Separation::Clear);
+        let Separation::Shift(q) = separate_click(p, p, (4, 4), Some(button)) else { panic!() };
+        assert!(button.contains(q) && (q.x - p.x).abs() > 4);
+        // 第三次回到中心：与上一次的落点仍然分得开
+        assert_eq!(separate_click(p, q, (4, 4), Some(button)), Separation::Clear);
+        assert_eq!(separate_click(p, p, (4, 4), Some(Rect::new(p.x - 5, p.y - 5, 10, 10))), Separation::Wait);
+        assert_eq!(separate_click(p, p, (4, 4), None), Separation::Wait);
     }
 }
