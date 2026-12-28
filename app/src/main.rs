@@ -110,6 +110,8 @@ fn launch(args: &[String]) -> Result<(), String> {
     if let Some(ready) = value("--ready-file") {
         let _ = std::fs::write(ready, "ok");
     }
+    // 启动即预热连接并选好线路（没有 Key 时不做任何事）
+    model::preconnect(&config::Config::load());
     server::serve(listener, port, token, browser);
     Ok(())
 }
