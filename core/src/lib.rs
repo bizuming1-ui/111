@@ -12,4 +12,5 @@ pub mod ws;
 pub mod deepseek;
 pub mod safety;
 pub mod space;
+pub mod lenient;
 pub mod prompt;
