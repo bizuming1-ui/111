@@ -20,6 +20,8 @@ mod model;
 #[cfg(windows)]
 mod net;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
 mod selftest;
