@@ -1,4 +1,4 @@
-# Nimbus 5.3 · Computer Use（Rust · DeepSeek-V4.1-Flash-1214）
+# Nimbus 5.4 · Computer Use（Rust · DeepSeek-V4.1-Flash-1214）
 
 打字或开口下任务，它看着你的桌面，操作鼠标键盘完成工作。模型走 **DeepSeek 官方 API**（模型名 `deepseek-flash`，当前版本 DeepSeek-V4.1-Flash-1214）。单个 exe，支持 Windows 10 / 11。
 
@@ -10,6 +10,16 @@ irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 
 第一次运行会提示粘贴一次 DeepSeek API Key（[创建](https://platform.deepseek.com/api_keys)，账户需有余额），用 DPAPI 加密保存在本机。
 可选：`$env:NIMBUS_SELFTEST='1'`（真机点击自检）、`$env:NIMBUS_UNLEASHED='1'`（全性能档）、`$env:NIMBUS_BUILD='1'`（本地编译）。
+
+## 5.4 变更
+
+- 连点批次的“有没有反应”改为看本批最后一下：修复按键盘/计算器时误报没反应、强制深度思考、拒绝下一次点击。
+- 名称模糊匹配不再把落在另一个控件里的点抢走；OCR 纠正只接受很近的唯一匹配。
+- 宽控件移动或滚动后，落点跟随实时位置。
+- 工具调用容错：`scroll` 的 `direction`、字符串数字、单数 `key`、`type` 缺文字、`terminate` 的 `failed` 状态、直接用函数名调用。
+- 字符串形式的坐标、`keys`、`modifiers` 归一化：此前会绕过按钮名确认与危险组合键检查，或丢掉修饰键。
+- 线路实测过期后在后台重测，任务中途的请求不再被阻塞。
+- 深度思考的输出上限提高到 16384 / 65536，避免思考中途截断。
 
 ## 5.3 变更（依据真实运行日志）
 
