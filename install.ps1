@@ -1,4 +1,4 @@
-# Nimbus 5.3（Rust · DeepSeek-V4.1-Flash-1214 官方 API）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
+# Nimbus 5.4（Rust · DeepSeek-V4.1-Flash-1214 官方 API）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 没有 Key 时脚本会提示粘贴一次（DPAPI 加密保存在本机，之后不再问）。
 # 开关（环境变量）：
@@ -104,7 +104,9 @@
         foreach ($check in @(@('app/src/model.rs', 'DeepSeek'), @('app/src/main.rs', 'mod overlay;'), @('app/src/server.rs', '/api/steer'), @('app/src/overlay.rs', 'WDA_EXCLUDEFROMCAPTURE'), @('ui/app.js', 'originalFrame'), @('core/src/dsml.rs', 'visible_len'), @('core/src/space.rs', 'calibration_target'), @('core/src/align.rs', 'pub fn align'),
             @('core/src/lib.rs', 'pub mod space;'), @('core/src/deepseek.rs', 'transcript'), @('core/src/prompt.rs', 'Space'), @('app/src/ocr.rs', 'OcrEngine'), @('app/src/win.rs', 'set_space'),
             @('app/src/tools.rs', 'localOcr'), @('app/src/vision.rs', 'zoom_scale'), @('app/src/config.rs', 'coordSpace'), @('app/src/agent.rs', 'visible_len'), @('app/src/model.rs', 'calibrate'),
-            @('app/Cargo.toml', 'Media_Ocr'), @('Cargo.toml', '5.3.0'),
+            @('app/Cargo.toml', 'Media_Ocr'), @('Cargo.toml', '5.4.0'), @('Cargo.lock', '5.4.0'),
+            @('core/src/deepseek.rs', 'scroll_up'), @('core/src/lenient.rs', 'press_key'), @('core/src/target.rs', 'stolen'), @('core/src/align.rs', 'screen.w / 12'),
+            @('app/src/tools.rs', 'live_rect'), @('app/src/uia.rs', 'live_rect'), @('app/src/net.rs', 'refresh_routes'),
             @('core/src/lenient.rs', 'pub fn unwrap_call'), @('core/src/lib.rs', 'pub mod lenient;'), @('core/src/deepseek.rs', 'fn salvage'), @('core/src/policy.rs', 'migrate_config'), @('core/src/image.rs', 'server_width'),
             @('core/src/prompt.rs', 'Arguments are flat'), @('app/src/tools.rs', 'should_refine'), @('app/src/config.rs', 'migrate_config'), @('app/src/agent.rs', 'server_width'))) {
             $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
