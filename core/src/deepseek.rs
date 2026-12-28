@@ -3,6 +3,7 @@
 //! 纯逻辑、无系统调用——Windows 程序与浏览器模拟器（WASM）编译的是同一份代码。
 //! 接口文档：https://api-docs.deepseek.com/ （思考模式默认开启，这里默认显式关闭以获得最短首字时间）
 use crate::dsml::{self, Parsed};
+use crate::lenient;
 use serde_json::{Map, Value, json};
 
 /// API 模型名；服务端当前版本见 `MODEL_VERSION`
@@ -221,8 +222,10 @@ pub struct Decoder {
     /// 接口若以原生 `tool_calls` 返回：按序号拼接 (名称, 参数)
     native: Vec<(String, String)>,
     emitted: usize,
-    /// 以 DSML 标记给出的原始调用（工具名, 参数）
-    dsml: Vec<(String, Value)>,
+    /// 本轮所有解析出的调用（规范形式），写进历史用
+    canon: Vec<Value>,
+    /// 思考内容：仅当正文为空且它以完整调用结尾时用来找回动作
+    reasoning: String,
 }
 
 impl Decoder {
@@ -242,6 +245,7 @@ impl Decoder {
         let choice = &v["choices"][0];
         let delta = &choice["delta"];
         if let Some(t) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
+            self.reasoning.push_str(t);
             out.push(Ev::Reasoning(t.into()));
         }
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
@@ -266,16 +270,24 @@ impl Decoder {
     }
 
     fn emit_raw(&mut self, raw: Raw, out: &mut Vec<Ev>) {
-        let calls = match raw {
-            Raw::Json(raw) => match serde_json::from_str::<Value>(&raw).ok().and_then(named) {
-                Some((name, args)) => map_call(&name, args),
-                None => vec![("invalid".into(), json!({ "raw": raw }))],
+        match raw {
+            // 参数本身是完整调用、只是少了个括号时补齐（停在字符串中间的不补）
+            Raw::Json(raw) => match lenient::repair_json(&raw).and_then(named) {
+                Some((name, args)) => self.emit_call(&name, args, out),
+                None => {
+                    self.emitted += 1;
+                    out.push(Ev::Call("invalid".into(), json!({ "raw": raw })));
+                }
             },
-            Raw::Dsml(name, args) => {
-                self.dsml.push((name.clone(), args.clone()));
-                map_call(&name, args)
-            }
-        };
+            Raw::Dsml(name, args) => self.emit_call(&name, args, out),
+        }
+    }
+
+    fn emit_call(&mut self, name: &str, args: Value, out: &mut Vec<Ev>) {
+        let calls = map_call(name, args.clone());
+        if calls.iter().all(|c| c.0 != "invalid") {
+            self.canon.push(lenient::canonical(name, &args));
+        }
         for (n, a) in calls {
             self.emitted += 1;
             out.push(Ev::Call(n, a));
@@ -288,6 +300,7 @@ impl Decoder {
         // 模型偶尔少写末尾的花括号：补齐后能完整解析才执行（参数被截断的解析不过）
         if let Some(raw) = self.scan.unclosed()
             && serde_json::from_str::<Value>(&raw).is_ok()
+            && self.finish != "length"
         {
             self.emit_raw(Raw::Json(raw), &mut out);
         }
@@ -297,34 +310,59 @@ impl Decoder {
         }
         for (name, args) in std::mem::take(&mut self.native) {
             let v = serde_json::from_str::<Value>(if args.trim().is_empty() { "{}" } else { &args }).unwrap_or(Value::Null);
-            for (n, a) in map_call(&name, v) {
-                self.emitted += 1;
-                out.push(Ev::Call(n, a));
-            }
+            self.emit_call(&name, v, &mut out);
         }
-        if self.emitted == 0
-            && !self.content.contains("<tool_call>")
-            && !dsml::contains(&self.content)
-            && let (Some(a), Some(b)) = (self.content.find('{'), self.content.rfind('}'))
-            && a < b
-            && let Some((name, args)) = serde_json::from_str::<Value>(&self.content[a..=b]).ok().and_then(named)
-        {
-            for (n, a) in map_call(&name, args) {
-                out.push(Ev::Call(n, a));
-            }
+        if self.emitted == 0 {
+            self.salvage(&mut out);
         }
         out
     }
 
-    /// 模型用了 DSML 时，改写成提示词约定的 `<tool_call>` 文本：
-    /// 写进历史后模型下一步看到的是规范格式，界面与日志里也不会出现原生标记。
+    /// 一个动作都没解析出来时的兜底。旧版在这里静默丢弃，模型和日志都看不到原因。
+    fn salvage(&mut self, out: &mut Vec<Ev>) {
+        // 漏写标签的裸 JSON
+        if !self.content.contains("<tool_call>")
+            && !dsml::contains(&self.content)
+            && let (Some(a), Some(b)) = (self.content.find('{'), self.content.rfind('}'))
+            && a < b
+            && let Some((name, args)) = serde_json::from_str::<Value>(&self.content[a..=b]).ok().filter(|v| v.get("name").is_some()).and_then(named)
+        {
+            return self.emit_call(&name, args, out);
+        }
+        // 只在服务端明确正常结束时继续；截断或断流一律不猜
+        if !matches!(self.finish.as_str(), "stop" | "tool_calls") {
+            return;
+        }
+        // 正文空白、动作被写在思考内容末尾
+        if self.content.trim().is_empty() {
+            let tail = self.reasoning.trim_end();
+            if let Some(body) = tail.strip_suffix("</tool_call>")
+                && let Some(at) = body.rfind("<tool_call>")
+                && let Some((name, args)) = serde_json::from_str::<Value>(body[at + "<tool_call>".len()..].trim()).ok().and_then(named)
+            {
+                self.emit_call(&name, args, out);
+            }
+            return;
+        }
+        // 明显想调用工具但格式读不懂：把原文交还给模型和日志
+        if self.content.contains("<tool_call") || dsml::contains(&self.content) {
+            let raw: String = self.content.trim().chars().take(280).collect();
+            self.emitted += 1;
+            out.push(Ev::Call("invalid".into(), json!({ "raw": raw })));
+        }
+    }
+
+    /// 有动作时，历史里一律写规范的 `<tool_call>` 文本：模型下一步看到的永远是正确写法，
+    /// 界面与日志里也不会出现原生标记。
     pub fn transcript(&self) -> Option<String> {
-        if self.dsml.is_empty() {
+        if self.canon.is_empty() {
             return None;
         }
-        let mut out = self.content[..dsml::visible_len(&self.content)].trim_end().to_string();
-        for (name, args) in &self.dsml {
-            out += &format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args }));
+        let visible = &self.content[..dsml::visible_len(&self.content)];
+        // 漏写标签的裸 JSON 不重复保留
+        let mut out = if visible.trim_start().starts_with('{') { String::new() } else { visible.trim().to_string() };
+        for call in &self.canon {
+            out += &format!("\n<tool_call>\n{call}\n</tool_call>");
         }
         Some(out.trim_start().to_string())
     }
@@ -451,9 +489,12 @@ impl Scanner {
 /// `{"name":…,"arguments":…}` → `(名称, 参数)`
 fn named(v: Value) -> Option<(String, Value)> {
     let Value::Object(mut m) = v else { return None };
-    let name = m.get("name")?.as_str()?.to_string();
-    let args = match m.remove("arguments") {
-        Some(Value::String(s)) => serde_json::from_str(&s).ok()?,
+    // 只给了参数本体：{"action":…}
+    let Some(name) = m.get("name").and_then(Value::as_str).map(str::to_string) else {
+        return m.contains_key("action").then(|| ("computer_use".to_string(), Value::Object(m)));
+    };
+    let args = match m.remove("arguments").or_else(|| m.remove("parameters")) {
+        Some(Value::String(s)) => lenient::repair_json(&s)?,
         Some(v) => v,
         None => json!({}),
     };
@@ -461,19 +502,6 @@ fn named(v: Value) -> Option<(String, Value)> {
 }
 
 // ── 动作映射 ──
-
-fn point(v: &Value) -> Option<(f64, f64)> {
-    // DSML 里偶尔把数组标成字符串（`string="true"`）
-    if let Value::String(s) = v {
-        return match serde_json::from_str::<Value>(s.trim()) {
-            Ok(parsed @ Value::Array(_)) => point(&parsed),
-            _ => None,
-        };
-    }
-    let n = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
-    let a = v.as_array()?;
-    Some((n(a.first()?)?, n(a.get(1)?)?))
-}
 
 fn num(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 1e9 { json!(v as i64) } else { json!(v) }
@@ -515,10 +543,21 @@ fn key_name(k: &str) -> String {
 
 /// `computer_use` / 本地函数调用 → 本地工具（名称, 参数）。
 pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
+    let (name, mut args) = lenient::unwrap_call(name, args);
+    let name = name.as_str();
+    // 本地函数名 `click` 等：坐标可能写成 coordinate，统一成 x/y
+    if matches!(name, "click" | "type_text" | "scroll" | "hover")
+        && let Value::Object(m) = &mut args
+        && !(m.contains_key("x") && m.contains_key("y"))
+        && let Some((x, y)) = lenient::coordinate(m)
+    {
+        m.insert("x".into(), num(x));
+        m.insert("y".into(), num(y));
+    }
     let one = |n: &str, a: Value| vec![(n.to_string(), normalize(a))];
     // 偶尔直接把动作名当函数名调用
     const ACTIONS: [&str; 10] = ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move", "left_click_drag", "hscroll", "terminate", "interact"];
-    if ACTIONS.contains(&name) {
+    if ACTIONS.contains(&name) || matches!(name, "tap" | "type" | "key") {
         let mut args = if args.is_object() { args } else { json!({}) };
         args["action"] = json!(name);
         return map_call("computer_use", args);
@@ -529,7 +568,16 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
     let Value::Object(a) = args else { return vec![("invalid".into(), json!({ "raw": "computer_use without arguments" }))] };
     let get = |k: &str| a.get(k).cloned().unwrap_or(Value::Null);
     let text = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let action = text("action").to_ascii_lowercase();
+    let mut action = lenient::action_name(&text("action"));
+    if action.is_empty() {
+        action = lenient::action_name(&[text("type"), text("action_type")].concat());
+    }
+    // 把本地函数名当作动作（日志里出现过 action="observe"）
+    if crate::prompt::function_names(true).contains(&action.as_str()) {
+        let mut rest = a.clone();
+        rest.remove("action");
+        return one(&action, Value::Object(rest));
+    }
     // 所有点击类动作共用的附加字段
     let extras = |m: &mut Map<String, Value>| {
         for k in ["element", "target", "sensitive", "modifiers", "view"] {
@@ -547,10 +595,15 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
         extras(&mut m);
         m
     };
-    let coordinate = point(&get("coordinate"));
+    let coordinate = lenient::coordinate(&a);
     match action.as_str() {
         "left_click" | "click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
-            let mut points: Vec<Option<(f64, f64)>> = a.get("coordinates").and_then(Value::as_array).map(|l| l.iter().filter_map(point).map(Some).collect()).unwrap_or_default();
+            // `coordinates` 误写成单个点 `[x,y]` 时按一个点处理
+            let mut points: Vec<Option<(f64, f64)>> = match a.get("coordinates") {
+                Some(v @ Value::Array(l)) if l.iter().all(Value::is_number) => vec![lenient::point(v)],
+                Some(Value::Array(l)) => l.iter().filter_map(lenient::point).map(Some).collect(),
+                _ => Vec::new(),
+            };
             if points.is_empty() {
                 points.push(coordinate);
             }
@@ -578,9 +631,11 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
         "left_click_drag" | "drag" => {
             let mut m = Map::new();
             // 只给一个点时它是终点，起点为当前鼠标位置
-            let (from, to) = match point(&get("coordinate2")) {
-                Some(end) => (coordinate, Some(end)),
-                None => (point(&get("start_coordinate")), coordinate),
+            let end = ["coordinate2", "end_coordinate", "end"].iter().find_map(|k| lenient::point(&get(k)));
+            let start = ["start_coordinate", "start"].iter().find_map(|k| lenient::point(&get(k)));
+            let (from, to) = match end {
+                Some(end) => (start.or(coordinate), Some(end)),
+                None => (start, coordinate),
             };
             for (prefix, p) in [("from", from), ("to", to)] {
                 if let Some((x, y)) = p {
@@ -930,5 +985,61 @@ mod tests {
         assert_eq!(all.matches("data:image").count(), 2);
         assert_eq!(all.matches("Elements:").count(), 1);
         assert!(all.contains("1. a0") && all.contains("3. a2") && !all.contains("4. a3"));
+    }
+
+    fn stopped(parts: &[&str]) -> (Vec<Ev>, Decoder) {
+        let mut d = Decoder::default();
+        let mut out = Vec::new();
+        for p in parts {
+            out.extend(d.chunk(&json!({ "choices": [{ "delta": { "content": p } }] })));
+        }
+        d.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }));
+        out.extend(d.finish());
+        out.retain(|e| matches!(e, Ev::Call(..)));
+        (out, d)
+    }
+
+    fn click(out: &[Ev]) -> (&str, &Value) {
+        match out {
+            [Ev::Call(n, a)] => (n, a),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 真实日志里的 42 次失败归纳出的几种写法，每一种都必须得到同一个点击
+    #[test]
+    fn real_log_failure_shapes_now_click() {
+        for body in [
+            r#"{"name":"computer_use","arguments":{"arguments":{"action":"left_click","coordinate":[480,320]}}}"#,
+            r#"{"name":"computer_use","arguments":{"name":"computer_use","arguments":{"action":"left_click","coordinate":[480,320]}}}"#,
+            r#"{"name":"computer_use","arguments":{"action":"click","x":480,"y":320}}"#,
+            r#"{"name":"click","arguments":{"coordinate":[480,320]}}"#,
+            r#"{"name":"computer_use","arguments":{"action":"left_click","coordinate":"[480, 320]"}}"#,
+            r#"{"name":"computer_use","arguments":{"action":"left_click","coordinate":[480,320}}"#,
+        ] {
+            let (out, d) = stopped(&["<tool_call>\n", body, "\n</tool_call>"]);
+            let (name, args) = click(&out);
+            assert_eq!((name, &args["x"], &args["y"]), ("click", &json!(480), &json!(320)), "{body}");
+            let history = d.transcript().unwrap();
+            assert!(history.contains(r#""name":"computer_use""#) && history.contains("[480,320]") && history.matches("\"arguments\"").count() == 1, "{history}");
+        }
+        let (out, _) = stopped(&["<tool_call>{\"name\":\"computer_use\",\"arguments\":{\"action\":\"observe\"}}</tool_call>"]);
+        assert_eq!(click(&out).0, "observe");
+    }
+
+    #[test]
+    fn nested_dsml_arguments_are_unwrapped() {
+        let text = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"computer_use\">\n<｜DSML｜ parameter name=\"arguments\" string=\"false\">{\"action\":\"left_click\",\"coordinate\":[1,2]}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        assert_eq!(click(&stopped(&[text]).0).0, "click");
+    }
+
+    #[test]
+    fn unreadable_markup_is_reported_instead_of_silently_dropped() {
+        let (out, d) = stopped(&["\n\n<tool_call>computer_use left_click</tool_call>"]);
+        assert_eq!(click(&out).0, "invalid");
+        assert!(d.transcript().is_none());
+        assert!(stopped(&["just talking"]).0.is_empty());
+        // 没有标签、没有函数名的 JSON 只是正文，不能当动作执行
+        assert!(stopped(&[r#"Example: {"action":"left_click","coordinate":[1,2]}"#]).0.is_empty());
     }
 }
