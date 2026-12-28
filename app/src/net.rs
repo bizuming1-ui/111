@@ -1,5 +1,5 @@
-//! WinHTTP：HTTP 请求与实时会话 WebSocket。证书、TLS 全交给 Windows。
-//! 两条线路：系统代理，或绕过代理直连；访问模思时实测两个域名 × 两条线路，走最快的。
+//! WinHTTP：HTTPS 请求与 SSE 流式读取。证书、TLS 全交给 Windows，连接走 HTTP/2 连接池。
+//! 两条线路：系统代理，或绕过代理直连；访问阿里云北京站时实测两条线路，走最快的。
 use crate::win::{R, wide};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,7 +40,7 @@ impl Drop for Handle {
 
 fn new_session(direct: bool, http2: bool) -> Arc<Handle> {
     unsafe {
-        let agent = wide("Nimbus/3.1");
+        let agent = wide("Nimbus/5.0");
         let open = |access| WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
         let mut s = open(if direct { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY });
         if s.is_null() {
@@ -88,12 +88,12 @@ fn timed_get(direct: bool, url: &str, headers: &str) -> Option<(u32, u64)> {
 }
 
 /// 实测候选地址与两条线路，返回最快的地址下标。每 10 分钟最多测一次。
-/// 只请求 `/v1/models`：不建立实时会话、不发送屏幕、不计费。
+/// 只请求 `/models`：不发送屏幕、不消耗 Token。
 pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
     if mode == "direct" || mode == "system" {
         DIRECT.store(mode == "direct", Ordering::Relaxed);
     }
-    if probes.len() <= 1 && (mode != "auto" || !probes.first().is_some_and(|u| nimbus_core::moss::is_moss(u))) {
+    if probes.len() <= 1 && (mode != "auto" || !probes.first().is_some_and(|u| nimbus_core::qwen::is_dashscope(u))) {
         if mode == "auto" {
             // 自建网关等其他地址一律跟随系统代理
             DIRECT.store(false, Ordering::Relaxed);
@@ -126,7 +126,7 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
             if d && system.is_some_and(|x| x.0 != status) {
                 continue;
             }
-            if best.is_none_or(|b| nimbus_core::moss::prefer_direct(Some(b.2), Some(ms))) {
+            if best.is_none_or(|b| nimbus_core::qwen::prefer_direct(Some(b.2), Some(ms))) {
                 best = Some((i, d, ms));
             }
         }
@@ -137,116 +137,6 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
     HOST.store(index, Ordering::Relaxed);
     DIRECT.store(direct, Ordering::Relaxed);
     index
-}
-
-// ── WebSocket（实时会话）──
-/// WebSocket 走独立会话：升级请求必须是 HTTP/1.1。
-static SOCKETS: [Mutex<Option<Arc<Handle>>>; 2] = [Mutex::new(None), Mutex::new(None)];
-
-pub struct Socket {
-    ws: Arc<Handle>,
-    lock: Mutex<()>,
-    _connect: Handle,
-    _session: Arc<Handle>,
-}
-
-pub enum WsError {
-    /// 握手被拒（HTTP 状态码）
-    Refused(u32),
-    Network(String),
-}
-
-impl Socket {
-    pub fn open(url: &str, headers: &str) -> Result<Socket, WsError> {
-        let direct = DIRECT.load(Ordering::Relaxed);
-        let result = Self::open_on(direct, url, headers);
-        // 直连突然不通（换了网络）：退回系统代理，下次重新实测
-        if direct && matches!(result, Err(WsError::Network(_))) {
-            DIRECT.store(false, Ordering::Relaxed);
-            PROBE.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
-            return Self::open_on(false, url, headers);
-        }
-        result
-    }
-
-    fn open_on(direct: bool, url: &str, headers: &str) -> Result<Socket, WsError> {
-        let net = WsError::Network;
-        let url = parse_url(url).map_err(net)?;
-        unsafe {
-            let pool = SOCKETS[direct as usize].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| new_session(direct, false)).clone();
-            let host = wide(&url.host);
-            let connect = Handle::new(WinHttpConnect(pool.get(), PCWSTR(host.as_ptr()), url.port, 0));
-            if connect.get().is_null() {
-                return Err(net(err("Connect failed")));
-            }
-            let (m, p) = (wide("GET"), wide(&url.path));
-            let request = Handle::new(WinHttpOpenRequest(connect.get(), PCWSTR(m.as_ptr()), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), if url.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) }));
-            if request.get().is_null() {
-                return Err(net(err("Request failed")));
-            }
-            let _ = WinHttpSetTimeouts(request.get(), 5_000, 5_000, 30_000, 10_000);
-            WinHttpSetOption(Some(request.get()), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None).map_err(|e| net(e.to_string()))?;
-            let h: Vec<u16> = headers.encode_utf16().collect();
-            if !h.is_empty() {
-                let _ = WinHttpAddRequestHeaders(request.get(), &h, WINHTTP_ADDREQ_FLAG_ADD);
-            }
-            WinHttpSendRequest(request.get(), None, None, 0, 0, 0).map_err(|e| net(format!("Network error: {e}")))?;
-            WinHttpReceiveResponse(request.get(), std::ptr::null_mut()).map_err(|e| net(format!("Network error: {e}")))?;
-            let mut status = 0u32;
-            let mut len = 4u32;
-            WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut()).map_err(|e| net(e.to_string()))?;
-            if status != 101 {
-                return Err(WsError::Refused(status));
-            }
-            let ws = Handle::new(WinHttpWebSocketCompleteUpgrade(request.get(), None));
-            if ws.get().is_null() {
-                return Err(net(err("WebSocket upgrade failed")));
-            }
-            // 单次会话最长 60 分钟：接收不设短超时
-            let _ = WinHttpSetOption(Some(ws.get()), WINHTTP_OPTION_RECEIVE_TIMEOUT, Some(&3_700_000u32.to_le_bytes()));
-            Ok(Socket { ws: Arc::new(ws), lock: Mutex::new(()), _connect: connect, _session: pool })
-        }
-    }
-
-    pub fn send(&self, text: &str) -> R<()> {
-        let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let h = self.ws.get();
-        if h.is_null() {
-            return Err("closed".into());
-        }
-        match unsafe { WinHttpWebSocketSend(h, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, Some(text.as_bytes())) } {
-            0 => Ok(()),
-            code => Err(format!("Network error: WebSocket send failed ({code})")),
-        }
-    }
-
-    /// 读一条完整的文本消息（二进制语音直接丢弃）。`None` = 连接已结束。只能由一个读线程调用。
-    pub fn receive(&self, buf: &mut [u8]) -> Option<String> {
-        let mut message = Vec::new();
-        loop {
-            let h = self.ws.get();
-            if h.is_null() {
-                return None;
-            }
-            let mut n = 0u32;
-            let mut kind = WINHTTP_WEB_SOCKET_BUFFER_TYPE::default();
-            if unsafe { WinHttpWebSocketReceive(h, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n, &mut kind) } != 0 {
-                return None;
-            }
-            if kind == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE || kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE {
-                message.extend_from_slice(&buf[..n as usize]);
-                if kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE {
-                    return Some(String::from_utf8_lossy(&message).into_owned());
-                }
-            } else if kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
-                return None;
-            }
-        }
-    }
-
-    pub fn close(&self) {
-        self.ws.close();
-    }
 }
 
 pub struct Url {
@@ -320,6 +210,20 @@ impl Response {
         let mut n = 0u32;
         unsafe { WinHttpReadData(h, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n).map_err(|e| format!("Stream interrupted: {e}"))? };
         Ok(n as usize)
+    }
+    /// 流式读取：先问有多少数据可读，只读这么多，首个分片到达立即返回（不等缓冲区填满）。
+    pub fn read_available(&self, buf: &mut [u8]) -> R<usize> {
+        let h = self.handle.get();
+        if h.is_null() {
+            return Err("cancelled".into());
+        }
+        let mut available = 0u32;
+        unsafe { WinHttpQueryDataAvailable(h, &mut available).map_err(|e| format!("Stream interrupted: {e}"))? };
+        if available == 0 {
+            return Ok(0);
+        }
+        let n = (available as usize).min(buf.len());
+        self.read(&mut buf[..n])
     }
     pub fn body(&self, limit: usize) -> R<Vec<u8>> {
         let mut out = Vec::new();
