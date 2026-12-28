@@ -65,7 +65,19 @@ fn handle(v: &Value) -> Value {
             json!({ "text": prompt::system(&screen, s("extras")) })
         }
         "open" => json!({ "send": [moss::attach()] }),
-        "setup" => json!({ "send": moss::setup(s("system"), &moss::tools(&prompt::schema(false), true)) }),
+        "media" => json!({ "send": moss::media() }),
+        // 无状态重放：`answers` 是目前为止每条 session.update 的回执（null 接受 / 原因 拒绝）
+        "configure" => {
+            let answers = list("answers");
+            let mut next = answers.iter().map(|a| a.as_str().map(String::from));
+            let tools = moss::tools(&prompt::schema(v["subagents"].as_bool().unwrap_or(true)), true);
+            let mut profile = moss::Profile::default();
+            match moss::configure(s("system"), &tools, &mut profile, |session| next.next().ok_or(session)) {
+                Err(session) => json!({ "send": [{ "action": "session.update", "session": session }] }),
+                Ok(Ok(notes)) => json!({ "done": true, "notes": notes, "toolLevel": profile.tools }),
+                Ok(Err(r)) => json!({ "failed": r.field, "reason": r.reason }),
+            }
+        }
         "sync" => {
             let batch = sim.history.sync(&list("messages"), moss::careful(s("thinking"), v["trouble"].as_bool().unwrap_or(false)));
             json!({ "send": batch.events, "callIds": batch.call_ids })
