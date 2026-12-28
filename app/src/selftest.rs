@@ -202,6 +202,8 @@ pub fn run(trials: usize) -> String {
         // 目标语义锁定 + 画面复核 + 像素校验
         std::thread::sleep(Duration::from_millis(40));
         desk.seen = crate::vision::grab().ok();
+        // 每次瞄准都当作独立的一步：走完整精度流水线
+        desk.chain = None;
         CLICKED.store(0, Ordering::SeqCst);
         let args = json!({ "x": nx, "y": ny, "target": NAMES[i] });
         // 与任务中的顺序一致：先备好稳定判定基线，再执行点击
@@ -251,16 +253,16 @@ pub fn run(trials: usize) -> String {
     )
 }
 
-/// 到模思国内站点的实测：两个域名 × 两条线路的热连接往返；配置了 Key 时再实测建会话、首字时间和看图能力。
+/// 到阿里云北京站的实测：系统代理与直连的热连接往返；配置了 Key 时再实测首字时间和看图能力。
 fn network_report() -> String {
     let c = Config::load();
     let key = c.api_keys().into_iter().next();
     let auth = key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    let probes: Vec<String> = crate::model::endpoints(&c).iter().map(|u| nimbus_core::moss::probe_url(u)).collect();
+    let probes: Vec<String> = crate::model::endpoints(&c).iter().map(|u| nimbus_core::qwen::probe_url(u)).collect();
     crate::net::choose(&probes, &auth, &c.string("route", "auto"));
     let mut out = format!("\nNetwork            : {}", crate::net::route());
     if key.is_none() {
-        return out + "\nMOSS session       : skipped (no API Key yet; set MOSS_API_KEY or save it in Settings, then run selftest again)";
+        return out + "\nGUI-Plus          : skipped (no API Key yet; set DASHSCOPE_API_KEY or save it in Settings, then run selftest again)";
     }
     // 看图能力实测：把随机数字画进图片，让模型读出来
     let number = format!("{}", 100_000 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 900_000);
@@ -280,10 +282,9 @@ fn network_report() -> String {
         Ok(answer) => {
             let seen: String = answer.chars().filter(char::is_ascii_digit).collect();
             let verdict = if seen.contains(&number) { "PASS".to_string() } else { format!("FAIL (expected {number}, model said '{}')", nimbus_core::text::cut(answer.trim(), 80)) };
-            out += &format!("\nVision             : {verdict}\nFull round trip    : {} ms (connect + session + answer)\nModel TTFT         : {} ms", clock.elapsed().as_millis(), crate::model::status().ttft_ms);
+            out += &format!("\nVision             : {verdict}\nFull round trip    : {} ms (request + answer)\nModel TTFT         : {} ms", clock.elapsed().as_millis(), crate::model::status().ttft_ms);
         }
         Err(e) => out += &format!("\nVision             : FAIL {e}"),
     }
-    crate::model::flush();
     out
 }
