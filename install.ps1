@@ -1,12 +1,12 @@
-# Nimbus 5（Rust · 千问 gui-plus-2026-02-26 · 北京站）一键安装 / 更新 / 启动 —— PowerShell 7
+# Nimbus 5.1（Rust · DeepSeek-V4.1-Flash-1214 官方 API）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
+# 没有 Key 时脚本会提示粘贴一次（DPAPI 加密保存在本机，之后不再问）。
 # 开关（环境变量）：
-#   $env:NIMBUS_UNLEASHED='1'   全性能档（不改变确认策略）
-#   $env:NIMBUS_SELFTEST='1'    安装后运行真机点击精度自检
-#   $env:NIMBUS_NOPROBE='1'     跳过安装后的 GUI-Plus 真实连通验证（验证消耗约 2 千 Token）
-#   $env:NIMBUS_BUILD='1'       强制本地编译（不下载 GitHub Release）
-#   $env:DASHSCOPE_API_KEY='sk-…'           阿里云百炼北京地域 API Key（也可启动后在设置里填，DPAPI 加密保存）
-#   $env:DASHSCOPE_WORKSPACE_ID='llm-…'     可选：业务空间 ID，走北京专属域名
+#   $env:DEEPSEEK_API_KEY='sk-…'   DeepSeek API Key（https://platform.deepseek.com/api_keys）
+#   $env:NIMBUS_UNLEASHED='1'      全性能档（不改变确认策略）
+#   $env:NIMBUS_SELFTEST='1'       安装后运行真机点击精度自检
+#   $env:NIMBUS_NOPROBE='1'        跳过安装后的 DeepSeek 真实连通验证（验证消耗约 3 千 Token）
+#   $env:NIMBUS_BUILD='1'          强制本地编译（不下载 GitHub Release）
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -49,16 +49,28 @@
 
     function Build-Local([string]$ref, [string]$out) {
         Update-Path
+        $winget = [bool](Get-Command winget -ErrorAction Ignore)   # Windows 10 LTSC / 旧版可能没有 winget
         if (-not (Get-Command cargo -ErrorAction Ignore)) {
-            Write-Host '  * Installing Rust (winget Rustlang.Rustup)...' -ForegroundColor Cyan
-            winget install --id Rustlang.Rustup -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
+            Write-Host '  * Installing Rust (rustup)...' -ForegroundColor Cyan
+            if ($winget) { winget install --id Rustlang.Rustup -e --silent --accept-package-agreements --accept-source-agreements | Out-Host }
+            else {
+                $init = Join-Path $temp 'rustup-init.exe'
+                Invoke-WebRequest 'https://win.rustup.rs/x86_64' -OutFile $init
+                & $init -y --profile minimal --default-toolchain stable-x86_64-pc-windows-msvc | Out-Host
+            }
             Update-Path
         }
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $vc = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
         if (-not $vc) {
             Write-Host '  * Installing Visual Studio C++ Build Tools (several GB, UAC prompt)...' -ForegroundColor Cyan
-            winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements --accept-source-agreements --override '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' | Out-Host
+            $vsArgs = '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+            if ($winget) { winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements --accept-source-agreements --override $vsArgs | Out-Host }
+            else {
+                $vs = Join-Path $temp 'vs_buildtools.exe'
+                Invoke-WebRequest 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $vs
+                Start-Process $vs -ArgumentList $vsArgs -Verb RunAs -Wait
+            }
         }
         & rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal | Out-Host
         $zip = Join-Path $temp 'source.zip'
@@ -87,9 +99,11 @@
         $sha = Get-LatestSha
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
-        if ($probe -and "$probe" -notmatch 'pub mod qwen;') { throw "Commit $($sha.Substring(0, 7)) is not the 5.0 code yet: overwrite every listed file on GitHub first (core/src/qwen.rs must exist and core/src/lib.rs must declare 'pub mod qwen;')" }
-        $model = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/app/src/model.rs" -Headers $headers).Content } catch { '' }
-        if ($model -and "$model" -notmatch 'x-dashscope-gui-session-id') { throw "Commit $($sha.Substring(0, 7)) is only partly updated: app/src/model.rs is still the old file" }
+        if ($probe -and "$probe" -notmatch 'pub mod deepseek;') { throw "Commit $($sha.Substring(0, 7)) is not the DeepSeek version yet: overwrite every listed file on GitHub first (core/src/deepseek.rs, core/src/safety.rs and core/src/lib.rs)" }
+        foreach ($check in @(@('app/src/model.rs', 'DeepSeek'), @('app/src/main.rs', 'mod overlay;'), @('app/src/server.rs', '/api/steer'), @('app/src/overlay.rs', 'WDA_EXCLUDEFROMCAPTURE'), @('ui/app.js', '/api/steer'))) {
+            $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
+            if ($body -eq 'missing' -or $body -notmatch [regex]::Escape($check[1])) { throw "Commit $($sha.Substring(0, 7)) is only partly updated: $($check[0]) is missing or still the old file" }
+        }
         $new = Join-Path $temp 'nimbus.exe'
         if ($env:NIMBUS_BUILD -or -not (Get-Prebuilt $sha $new)) { Build-Local $sha $new }
 
@@ -125,22 +139,26 @@
             Get-Content (Join-Path $base 'selftest.txt') | Out-Host
         }
 
-        # 用真实 Key 验证会话配置与工具调用：与正式任务走同一条代码路径
-        $saved = try { (Get-Content (Join-Path $env:APPDATA 'Nimbus\config.json') -Raw | ConvertFrom-Json).dashscopeSecret } catch { $null }
-        if (-not $env:NIMBUS_NOPROBE -and ($env:DASHSCOPE_API_KEY -or $saved)) {
-            Write-Host '  * Verifying GUI-Plus with your key...' -ForegroundColor Cyan
+        # Key：环境变量 > 已保存 > 当场粘贴；一律用 DPAPI 加密保存，之后从桌面快捷方式启动也能用
+        $saved = try { (Get-Content (Join-Path $env:APPDATA 'Nimbus\config.json') -Raw | ConvertFrom-Json).deepseekSecret } catch { $null }
+        if (-not $env:DEEPSEEK_API_KEY -and -not $saved -and [Environment]::UserInteractive) {
+            $typed = Read-Host -MaskInput '  ? Paste your DeepSeek API Key (platform.deepseek.com/api_keys), or press Enter to set it later'
+            if ($typed) { $env:DEEPSEEK_API_KEY = $typed.Trim() }
+        }
+        if ($env:DEEPSEEK_API_KEY) {
+            $p = Start-Process $exe -ArgumentList 'save-key' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Write-Host '  ! Could not save the API Key; enter it in Settings' -ForegroundColor Yellow }
+        }
+
+        # 用真实 Key 验证模型与动作解析：与正式任务走同一条代码路径
+        if (-not $env:NIMBUS_NOPROBE -and ($env:DEEPSEEK_API_KEY -or $saved)) {
+            Write-Host '  * Verifying DeepSeek-V4.1-Flash with your key...' -ForegroundColor Cyan
             $report = Join-Path $base 'probe.txt'
             Remove-Item $report -Force -ErrorAction Ignore
             $probe = Start-Process $exe -ArgumentList 'probe' -PassThru
-            # 首次连接可能要逐个定位服务端不接受的工具，之后走缓存
-            if (-not $probe.WaitForExit(150000)) { $probe.Kill() }
+            if (-not $probe.WaitForExit(90000)) { $probe.Kill() }
             $text = if (Test-Path $report) { "$(Get-Content $report -Raw)".Trim() } else { 'FAIL no probe report' }
             Write-Host "  $text" -ForegroundColor ($text.StartsWith('OK') ? 'Green' : 'Red')
-            $log = Join-Path $env:APPDATA 'Nimbus\session.log'
-            if (-not $text.StartsWith('OK') -and (Test-Path $log)) {
-                Write-Host "  ! Last lines of $log (the app will still start):" -ForegroundColor Yellow
-                Get-Content $log -Tail 30 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-            }
         }
 
         $ready = Join-Path $temp 'ready.txt'
@@ -152,7 +170,7 @@
         $status = if (Test-Path $ready) { "$(Get-Content $ready -Raw)".Trim() } else { 'no response' }
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
         Write-Host "  [OK] Nimbus is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
-        if (-not $env:DASHSCOPE_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your DashScope Beijing API Key (https://bailian.console.aliyun.com), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
+        if (-not $env:DEEPSEEK_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your DeepSeek API Key (https://platform.deepseek.com/api_keys), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
     finally { Remove-Item $temp -Recurse -Force -ErrorAction Ignore }
