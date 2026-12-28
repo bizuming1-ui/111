@@ -253,16 +253,16 @@ pub fn run(trials: usize) -> String {
     )
 }
 
-/// 到阿里云北京站的实测：系统代理与直连的热连接往返；配置了 Key 时再实测首字时间和看图能力。
+/// 到 DeepSeek 官方接口的实测：系统代理与直连的热连接往返；配置了 Key 时再实测首字时间和看图能力。
 fn network_report() -> String {
     let c = Config::load();
     let key = c.api_keys().into_iter().next();
     let auth = key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    let probes: Vec<String> = crate::model::endpoints(&c).iter().map(|u| nimbus_core::qwen::probe_url(u)).collect();
+    let probes: Vec<String> = crate::model::endpoints(&c).iter().map(|u| nimbus_core::deepseek::probe_url(u)).collect();
     crate::net::choose(&probes, &auth, &c.string("route", "auto"));
     let mut out = format!("\nNetwork            : {}", crate::net::route());
     if key.is_none() {
-        return out + "\nGUI-Plus          : skipped (no API Key yet; set DASHSCOPE_API_KEY or save it in Settings, then run selftest again)";
+        return out + "\nDeepSeek           : skipped (no API Key yet; set DEEPSEEK_API_KEY or save it in Settings, then run selftest again)";
     }
     // 看图能力实测：把随机数字画进图片，让模型读出来
     let number = format!("{}", 100_000 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 900_000);
