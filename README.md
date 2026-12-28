@@ -1,4 +1,4 @@
-# Nimbus 5.2 · Computer Use（Rust · DeepSeek-V4.1-Flash-1214）
+# Nimbus 5.3 · Computer Use（Rust · DeepSeek-V4.1-Flash-1214）
 
 打字或开口下任务，它看着你的桌面，操作鼠标键盘完成工作。模型走 **DeepSeek 官方 API**（模型名 `deepseek-flash`，当前版本 DeepSeek-V4.1-Flash-1214）。单个 exe，支持 Windows 10 / 11。
 
@@ -11,10 +11,19 @@ irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 第一次运行会提示粘贴一次 DeepSeek API Key（[创建](https://platform.deepseek.com/api_keys)，账户需有余额），用 DPAPI 加密保存在本机。
 可选：`$env:NIMBUS_SELFTEST='1'`（真机点击自检）、`$env:NIMBUS_UNLEASHED='1'`（全性能档）、`$env:NIMBUS_BUILD='1'`（本地编译）。
 
+## 5.3 变更（依据真实运行日志）
+
+- 修复模型把参数套了两层 `arguments`、写成 `action:"click"+x/y`、坐标是字符串或少一个 `]` 时整步作废的问题。
+- 修复历史里回写本地动作名（`click`）导致模型越学越错。
+- 读不懂的调用不再静默丢弃：原文进日志并反馈给模型。
+- 坐标默认改为 0-1000（服务端会缩图，原图像素坐标对不上）；旧设置自动升级一次。
+- `auto` 精度档只在点击无反应后才请求二次指认；`deliberate` 速度自动升级为 `fast` 一次。
+- 坏调用不再弹出 “Mouse movement detected” 暂停；上传图片按服务端缩图上限压缩。
+
 ## 5.2 变更
 
 - 修复安装日志里的 `FAIL ... no terminate action was parsed`：DeepSeek 在正文里输出原生 `<｜｜DSML｜｜ invoke>` 标记时现在能正确解析执行（单/双竖线都支持），界面和历史里不再出现原生标记。
-- 坐标系默认用**原图像素 W×H**（设置里可改回 0-1000）；安装时用你的 Key 发一张测试图实测点击误差，不达标会自动切换并提示。
+- 坐标系可选原图像素 W×H 或 0-1000（5.3 起默认 0-1000）；安装时用你的 Key 发一张测试图实测点击误差，不达标会自动切换并提示。
 - 控件读不到时先用系统自带 OCR 按标签校准落点（移植自 AirCue 的 ClickAlignment）。
 
 ## 工作方式
