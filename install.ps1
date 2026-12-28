@@ -1,10 +1,10 @@
-# Nimbus 3（Rust · MOSS-VL-Realtime-1.0）一键安装 / 更新 / 启动 —— PowerShell 7
+# Nimbus 3（Rust · 混元 Hy4.1 flash）一键安装 / 更新 / 启动 —— PowerShell 7
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 开关（环境变量）：
 #   $env:NIMBUS_UNLEASHED='1'   全性能档（不改变确认策略）
 #   $env:NIMBUS_SELFTEST='1'    安装后运行真机点击精度自检
 #   $env:NIMBUS_BUILD='1'       强制本地编译（不下载 GitHub Release）
-#   $env:MOSS_API_KEY='sk-…'    MOSS Key（也可启动后在设置里填，DPAPI 加密保存）
+#   $env:HUNYUAN_API_KEY='sk-…' 腾讯云 TokenHub Key（也可启动后在设置里填，DPAPI 加密保存）
 
 & {
     $ErrorActionPreference = 'Stop'
