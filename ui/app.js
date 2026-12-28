@@ -238,7 +238,7 @@
       setStatus('Resuming', 'busy');
     },
     usage(e) {
-      const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.lanes > 1 ? ` (${e.lanes} lanes)` : ''}` : '';
+      const speed = e.ttft ? ` · TTFT ${e.ttft} ms${e.firstActionMs ? ` · first action ${e.firstActionMs} ms` : ''}` : '';
       const cache = e.hit != null ? ` · cache ${e.hit}%` : '';
       const rate = e.tps ? ` · ${e.tps} tok/s` : '';
       $('#meter').title = e.route ? `Route: ${e.route} (${e.routes} available)` : '';
@@ -333,10 +333,10 @@
     config = await api('/api/config');
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'modelId', 'thinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'modelId', 'thinking', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
     for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch']) form.elements[name].checked = config[name] !== false;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env HUNYUAN_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -679,7 +679,7 @@
     const f = ev.target.elements;
     try {
       await api('/api/config', {
-        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, modelId: f.modelId.value, thinking: f.thinking.value, frameWidth: Number(f.frameWidth.value),
+        apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, modelId: f.modelId.value, thinking: f.thinking.value, frameWidth: Number(f.frameWidth.value),
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
         fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked,
@@ -704,7 +704,7 @@
   // 工具栏的设置入口（悬浮窗模式下侧边栏隐藏）
   $('.title').ondblclick = openSettings;
 
-  // ── 混元请求状态 ──
+  // ── 模型请求状态 ──
   async function modelTick() {
     let delay = 2000;
     try {
@@ -713,7 +713,7 @@
       bar.hidden = m.state === 'off' && !m.error;
       if (!bar.hidden) {
         const state = { requesting: '… 请求中', streaming: '● 模型输出中', ready: '✓ 就绪' }[m.state] || '未连接';
-        bar.textContent = `${state} · ${m.model}${m.thinking ? ' · 深度思考' : ''} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · 缓存 ${m.cached} tok${m.error ? ` · ${m.error}` : ''}`;
+        bar.textContent = `${state} · ${m.model}${m.thinking ? ' · 深度思考' : ''} · ${m.capture} · 首字 ${m.ttftMs} ms · 整步 ${m.elapsedMs} ms · 上传 ${m.uploadKb} KB · 缓存 ${m.cached} tok · 线路 ${m.route}${m.error ? ` · ${m.error}` : ''}`;
         delay = 700;
       }
     } catch { /* 服务退出中 */ }
