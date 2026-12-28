@@ -1,10 +1,10 @@
-//! 混元 Hy4.1 flash 调用层：`turn`（带工具，边收边执行）与 `complete`（复核、子任务等旁路小问题）。
-//! 协议解析在 `nimbus_core::hy`（浏览器模拟器编译的是同一份），这里只接网络与线程。
+//! Qwen3.8-Flash 调用层：`turn`（带工具，边收边执行）与 `complete`（复核、子任务等旁路小问题）。
+//! 协议解析在 `nimbus_core::qwen`（浏览器模拟器编译的是同一份），这里只接网络与线程。
 use crate::config::Config;
 use crate::net::{self, Handle};
 use crate::win::R;
-pub use nimbus_core::hy::{Reply, Sink};
-use nimbus_core::hy::{self, Ev, MAX_CALLS, Options};
+pub use nimbus_core::qwen::{Reply, Sink};
+use nimbus_core::qwen::{self, Ev, MAX_CALLS, Options};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -36,7 +36,16 @@ fn set_status(f: impl FnOnce(&mut Status)) {
 }
 
 fn model_id(c: &Config) -> String {
-    c.string("modelId", hy::MODEL)
+    c.string("modelId", qwen::MODEL)
+}
+
+/// 接口地址：设置优先（完整 URL 或业务空间 ID），其次环境变量里的业务空间 ID，最后北京站公共域名。
+fn endpoint(c: &Config) -> String {
+    let saved = c.string("apiUrl", "");
+    if !saved.is_empty() {
+        return saved;
+    }
+    std::env::var("DASHSCOPE_WORKSPACE_ID").ok().filter(|w| qwen::is_workspace_id(w.trim())).unwrap_or_default()
 }
 
 /// 用户开始打字时就建好 TLS / HTTP2 连接：只查模型列表，不产生费用，不发送屏幕。
@@ -49,13 +58,11 @@ pub fn preconnect(c: &Config) {
         }
         *at = Some(Instant::now());
     }
-    let url = hy::models_url(&c.string("apiUrl", ""));
+    let url = qwen::models_url(&endpoint(c));
+    let mode = c.string("route", "auto");
     std::thread::spawn(move || {
-        if let Ok(r) = net::request("GET", &url, &format!("Authorization: Bearer {key}\r\n"), &[], 10_000, Default::default()) {
-            let _ = r.body(1 << 16);
-            if matches!(r.status, 401 | 403) {
-                set_status(|s| s.error = format!("API Key rejected (HTTP {})", r.status));
-            }
+        if let Some(status @ (401 | 403)) = net::warm(&url, &format!("Authorization: Bearer {key}\r\n"), &mode) {
+            set_status(|s| s.error = format!("API Key rejected (HTTP {status})"));
         }
     });
 }
@@ -101,8 +108,11 @@ fn post(url: String, key: String, body: Vec<u8>, timeout: Duration) -> (Receiver
 fn explain(status: u32, body: &str) -> String {
     let detail = serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"]["message"].as_str().or_else(|| v["message"].as_str()).map(String::from)).unwrap_or_else(|| nimbus_core::text::cut(body.trim(), 200));
     let hint = match status {
-        401 | 403 => "API Key rejected (check that the key and the endpoint region match)",
-        402 => "Model not enabled or balance exhausted: activate hy4-flash in the TokenHub console",
+        400 if body.contains("Arrearage") => "Alibaba Cloud account is in arrears: top up, then retry",
+        401 => "API Key rejected (use a China (Beijing) Model Studio key that matches the endpoint)",
+        402 => "Balance exhausted: top up the Alibaba Cloud account",
+        403 => "Access denied: activate qwen3.8-flash in Model Studio (Beijing) and check the workspace",
+        404 => "Model or endpoint not found (check Model ID and endpoint)",
         429 => "Rate limited",
         _ => "Model request failed",
     };
@@ -112,26 +122,26 @@ fn explain(status: u32, body: &str) -> String {
 struct Call<'a> {
     messages: &'a [Value],
     tools: &'a [Value],
-    thinking: bool,
+    effort: Option<&'a str>,
     max_tokens: u32,
-    cache_key: &'a str,
 }
 
 /// 发一次请求并解析到结束。已经收到内容后绝不重发（动作可能已执行）。
 fn stream(c: &Config, call: Call, stop: &dyn Fn() -> bool, limit: Duration, on: &mut dyn FnMut(Ev, &mut Reply)) -> R<Reply> {
-    let url = hy::url(&c.string("apiUrl", ""));
+    let url = qwen::url(&endpoint(c));
+    let thinking = call.effort.is_some();
     let model = model_id(c);
-    let options = Options { url: &url, model: &model, thinking: call.thinking, max_tokens: call.max_tokens, parallel: c.flag("batch"), cache_key: call.cache_key };
-    let body = hy::request(call.messages, call.tools, &options).to_string().into_bytes();
+    let options = Options { url: &url, model: &model, effort: call.effort, max_tokens: call.max_tokens, parallel: c.flag("batch") };
+    let body = qwen::request(call.messages, call.tools, &options).to_string().into_bytes();
     let keys = c.api_keys();
     if keys.is_empty() {
-        return Err("Enter your Hunyuan (TokenHub) API Key in Settings".into());
+        return Err("Enter your Alibaba Cloud Model Studio (Beijing) API Key in Settings".into());
     }
     // 思考模式首字更慢，空闲上限放宽一倍
-    let idle = if call.thinking { limit * 2 } else { limit };
+    let idle = if thinking { limit * 2 } else { limit };
     let clock = Instant::now();
     set_status(|s| {
-        (s.state, s.thinking, s.error) = ("requesting", call.thinking, String::new());
+        (s.state, s.thinking, s.error) = ("requesting", thinking, String::new());
         s.model = model.clone();
         s.upload_kb = body.len() as u64 / 1024;
         s.requests += 1;
@@ -140,7 +150,7 @@ fn stream(c: &Config, call: Call, stop: &dyn Fn() -> bool, limit: Duration, on: 
     let result = 'attempt: loop {
         let (rx, slot) = post(url.clone(), keys[key % keys.len()].clone(), body.clone(), idle);
         let mut reply = Reply { route: model.clone(), routes: 1, lanes: 1, ..Default::default() };
-        let mut parser = hy::Stream::default();
+        let mut parser = qwen::Stream::default();
         let mut last = Instant::now();
         let mut received = false;
         let failure = loop {
@@ -152,14 +162,18 @@ fn stream(c: &Config, call: Call, stop: &dyn Fn() -> bool, limit: Duration, on: 
             let mut ended = false;
             match rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(Chunk::Data(bytes)) => {
-                    for ev in parser.feed(&bytes) {
+                    let events = parser.feed(&bytes);
+                    if parser.started && reply.ttft == 0 {
+                        reply.ttft = clock.elapsed().as_millis().max(1) as u64;
+                        set_status(|s| (s.state, s.ttft_ms) = ("streaming", reply.ttft));
+                    }
+                    for ev in events {
                         if let Ev::Error(e) = ev {
                             slot.close();
                             break 'attempt if received { Ok(reply) } else { Err(e) };
                         }
-                        if !matches!(ev, Ev::Usage { .. } | Ev::Finish(_)) && reply.ttft == 0 {
-                            reply.ttft = clock.elapsed().as_millis().max(1) as u64;
-                            set_status(|s| (s.state, s.ttft_ms) = ("streaming", reply.ttft));
+                        if matches!(ev, Ev::Call(..)) && reply.first_action == 0 {
+                            reply.first_action = clock.elapsed().as_millis().max(1) as u64;
                         }
                         received = true;
                         on(ev, &mut reply);
@@ -171,7 +185,7 @@ fn stream(c: &Config, call: Call, stop: &dyn Fn() -> bool, limit: Duration, on: 
                 Ok(Chunk::Refused(status, text)) => {
                     let message = explain(status, &text);
                     // 鉴权、额度、限流：换下一把备用 Key
-                    if matches!(status, 401 | 402 | 403 | 429) && key + 1 < keys.len() {
+                    if (matches!(status, 401 | 402 | 403 | 429) || (status == 400 && text.contains("Arrearage"))) && key + 1 < keys.len() {
                         key += 1;
                         continue 'attempt;
                     }
@@ -237,10 +251,10 @@ fn limit(c: &Config) -> Duration {
 }
 
 /// 一轮决策。工具调用的参数一写完整就交给 `sink` 执行。
-pub fn turn(c: &Config, messages: &[Value], tools: &[Value], thinking: bool, cache_key: &str, sink: &mut dyn Sink) -> R<Reply> {
+pub fn turn(c: &Config, messages: &[Value], tools: &[Value], effort: Option<&str>, sink: &mut dyn Sink) -> R<Reply> {
     // `stream` 的停止检查与事件回调都要用到 sink
     let cell = std::cell::RefCell::new(sink);
-    let call = Call { messages, tools, thinking, max_tokens: c.int("maxTokens", 2048).clamp(256, 16384) as u32, cache_key };
+    let call = Call { messages, tools, effort, max_tokens: c.int("maxTokens", 2048).clamp(256, 16384) as u32 };
     stream(c, call, &|| cell.try_borrow().is_ok_and(|s| s.stop()), limit(c), &mut |ev, reply| match ev {
         Ev::Text(t) => {
             reply.content.push_str(&t);
@@ -266,7 +280,7 @@ pub fn turn(c: &Config, messages: &[Value], tools: &[Value], thinking: bool, cac
 /// 单次无工具请求（子任务、点击精确定位复核、看图回答是否）。可并行调用。
 pub fn complete(c: &Config, messages: Vec<Value>, max_tokens: u32, stop: &dyn Fn() -> bool, timeout: Duration) -> R<(String, [u64; 5])> {
     let clock = Instant::now();
-    let call = Call { messages: &messages, tools: &[], thinking: false, max_tokens, cache_key: "" };
+    let call = Call { messages: &messages, tools: &[], effort: None, max_tokens };
     let reply = stream(c, call, &|| stop() || clock.elapsed() > timeout, timeout, &mut |ev, reply| match ev {
         Ev::Text(t) => reply.content.push_str(&t),
         Ev::Usage { total, cached, input, output } => reply.usage = [total, cached, input, output, 0],
