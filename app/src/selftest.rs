@@ -141,6 +141,7 @@ pub fn run(trials: usize) -> String {
     c.set("speed", json!("turbo"));
     c.set("precision", json!("auto"));
     c.api_key.clear();
+    c.extra_keys.clear();
     let mut desk = Desk::new(Arc::new(|| false));
     desk.read_tree();
     let elements = desk.tree.elements();
@@ -204,7 +205,8 @@ pub fn run(trials: usize) -> String {
         let _ = PostMessageW(Some(win::hwnd(main)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     let pct = |n: usize| n * 100 / trials.max(1);
-    let capture = format!("Click latency      : {:.1} ms average (speed=turbo)\n{}", spent.as_secs_f64() * 1000.0 / trials.max(1) as f64, capture_report()) + &detection;
+    let network = network_report();
+    let capture = format!("Click latency      : {:.1} ms average (speed=turbo)\n{}", spent.as_secs_f64() * 1000.0 / trials.max(1) as f64, capture_report()) + &detection + &network;
     format!(
         "Screen {}x{}  |  Controls read: {named}/{}\nOriginal algorithm : {old_hits}/{trials} hit ({}%)\nNimbus 2 pipeline  : {new_hits}/{trials} hit ({}%)  (executed without error: {exact})\nMoved-target check : {} ({})\n{capture}\n{}",
         screen.w,
@@ -220,4 +222,29 @@ pub fn run(trials: usize) -> String {
         },
         if named == 0 { "WARNING: no controls could be read; semantic locking was not exercised on this system" } else { "OK" }
     )
+}
+
+/// 到北京站的实测：两条线路的建连与热连接往返；配置了 Key 时再测 5 次真实首字时间（只发一句文字，不发屏幕）。
+fn network_report() -> String {
+    let c = Config::load();
+    let custom = c.string("apiUrl", "");
+    let custom = if custom.is_empty() { std::env::var("DASHSCOPE_WORKSPACE_ID").unwrap_or_default() } else { custom };
+    let key = c.api_keys().into_iter().next();
+    let auth = key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    let status = crate::net::warm(&nimbus_core::qwen::models_url(&custom), &auth, &c.string("route", "auto"));
+    let mut out = format!("\nNetwork            : {} via {}", status.map_or("unreachable".into(), |s| format!("HTTP {s}")), crate::net::route());
+    if key.is_none() {
+        return out + "\nModel TTFT         : skipped (no API Key yet; set DASHSCOPE_API_KEY or save it in Settings, then run selftest again)";
+    }
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let ask = vec![json!({ "role": "user", "content": "Reply with OK" })];
+        match crate::model::complete(&c, ask, 8, &|| false, Duration::from_secs(15)) {
+            Ok(_) => times.push(crate::model::status().ttft_ms),
+            Err(e) => return out + &format!("\nModel TTFT         : FAIL {e}"),
+        }
+    }
+    times.sort();
+    out += &format!("\nModel TTFT         : median {} ms (min {}, max {}; 5 text-only requests)", times[2], times[0], times[4]);
+    out
 }
