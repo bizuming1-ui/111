@@ -1,31 +1,37 @@
-//! Qwen3.8-Flash 调用层：`turn`（带工具，边收边执行）与 `complete`（复核、子任务等旁路小问题）。
-//! 协议解析在 `nimbus_core::qwen`（浏览器模拟器编译的是同一份），这里只接网络与线程。
+//! MOSS-Live-1.1 会话层：一个任务一条实时连接，任务结束立即 `session.close` 停止计费。
+//! `turn`（带工具，参数一到就执行）与 `complete`（复核、子任务用的旁路小会话）。
+//! 协议在 `nimbus_core::moss`（浏览器模拟器编译的是同一份），这里只接网络与线程。
 use crate::config::Config;
-use crate::net::{self, Handle};
+use crate::net::{self, Socket, WsError};
 use crate::win::R;
-pub use nimbus_core::qwen::{Reply, Sink};
-use nimbus_core::qwen::{self, Ev, MAX_CALLS, Options};
+use nimbus_core::moss::{self, Ev, History, MAX_CALLS, Parser, Round};
+pub use nimbus_core::moss::{Reply, Sink};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Default, Clone)]
 pub struct Status {
     pub state: &'static str,
-    pub model: String,
     pub requests: u64,
     pub ttft_ms: u64,
     pub elapsed_ms: u64,
     pub upload_kb: u64,
-    pub tokens: u64,
-    pub cached: u64,
-    pub thinking: bool,
+    /// 本次程序运行累计的计费毫秒（从 session_attached 到 session.close）
+    pub billed_ms: u64,
     pub error: String,
 }
 
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| Mutex::new(Status { state: "off", ..Default::default() }));
-static WARMED: Mutex<Option<Instant>> = Mutex::new(None);
+/// 预先握手好的连接（未 attach_session，不计费）
+static WARM: Mutex<Option<(u64, Conn)>> = Mutex::new(None);
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+static WARMING: AtomicBool = AtomicBool::new(false);
+/// 正在后台挂断的会话数；退出前要等它清零
+static CLOSING: AtomicU64 = AtomicU64::new(0);
 
 pub fn status() -> Status {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -35,260 +41,386 @@ fn set_status(f: impl FnOnce(&mut Status)) {
     f(&mut STATUS.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
-fn model_id(c: &Config) -> String {
-    c.string("modelId", qwen::MODEL)
-}
-
-/// 接口地址：设置优先（完整 URL 或业务空间 ID），其次环境变量里的业务空间 ID，最后北京站公共域名。
-fn endpoint(c: &Config) -> String {
-    let saved = c.string("apiUrl", "");
-    if !saved.is_empty() {
-        return saved;
+/// 退出前把挂断发完，避免会话挂在服务端继续计费。
+pub fn flush() {
+    let until = Instant::now() + Duration::from_secs(6);
+    while CLOSING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
     }
-    std::env::var("DASHSCOPE_WORKSPACE_ID").ok().filter(|w| qwen::is_workspace_id(w.trim())).unwrap_or_default()
 }
 
-/// 用户开始打字时就建好 TLS / HTTP2 连接：只查模型列表，不产生费用，不发送屏幕。
-pub fn preconnect(c: &Config) {
-    let Some(key) = c.api_keys().into_iter().next() else { return };
-    {
-        let mut at = WARMED.lock().unwrap_or_else(|e| e.into_inner());
-        if at.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
-            return;
-        }
-        *at = Some(Instant::now());
-    }
-    let url = qwen::models_url(&endpoint(c));
-    let mode = c.string("route", "auto");
-    std::thread::spawn(move || {
-        if let Some(status @ (401 | 403)) = net::warm(&url, &format!("Authorization: Bearer {key}\r\n"), &mode) {
-            set_status(|s| s.error = format!("API Key rejected (HTTP {status})"));
-        }
-    });
+/// 候选实时地址：设置里填了就只用它，否则两个官方域名一起实测。
+pub fn endpoints(c: &Config) -> Vec<String> {
+    let custom = c.string("apiUrl", "");
+    if custom.is_empty() { moss::HOSTS.iter().map(|h| moss::url(h)).collect() } else { vec![moss::url(&custom)] }
 }
 
-enum Chunk {
-    Data(Vec<u8>),
-    Refused(u32, String),
-    Failed(String),
-    End,
+struct Conn {
+    socket: Arc<Socket>,
+    events: Receiver<Ev>,
+    alive: Arc<AtomicBool>,
 }
 
-/// 读线程独占连接：动作执行期间网络照常接收。关闭 `slot` 即取消。
-fn post(url: String, key: String, body: Vec<u8>, timeout: Duration) -> (Receiver<Chunk>, Arc<Handle>) {
-    let (tx, rx) = channel();
-    let slot: Arc<Handle> = Default::default();
-    let cancel = slot.clone();
-    std::thread::spawn(move || {
-        let headers = format!("Authorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\n");
-        let response = match net::request("POST", &url, &headers, &body, timeout.as_millis() as i32, slot) {
-            Ok(r) => r,
-            Err(e) => return drop(tx.send(Chunk::Failed(e))),
-        };
-        if response.status != 200 {
-            let text = response.body(4096).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-            return drop(tx.send(Chunk::Refused(response.status, text)));
+impl Conn {
+    fn open(c: &Config, key: usize) -> R<Conn> {
+        let keys = c.api_keys();
+        if keys.is_empty() {
+            return Err("Enter your MOSS API Key in Settings".into());
         }
-        let mut buf = [0u8; 16384];
+        let urls = endpoints(c);
+        let mode = c.string("route", "auto");
+        let mut index = key;
         loop {
-            match response.read(&mut buf) {
-                Ok(0) => break drop(tx.send(Chunk::End)),
-                Ok(n) => {
-                    if tx.send(Chunk::Data(buf[..n].to_vec())).is_err() {
-                        break;
+            let headers = format!("Authorization: Bearer {}\r\n", keys[index % keys.len()]);
+            let probes: Vec<String> = urls.iter().map(|u| moss::probe_url(u)).collect();
+            let chosen = net::choose(&probes, &headers, &mode);
+            match Socket::open(&urls[chosen], &headers) {
+                Ok(socket) => return Ok(Conn::start(Arc::new(socket))),
+                // 鉴权、额度、限流：换下一把备用 Key
+                Err(WsError::Refused(s)) if matches!(s, 401 | 402 | 403 | 429) && index + 1 < keys.len() => index += 1,
+                Err(WsError::Refused(s)) => return Err(explain(s)),
+                Err(WsError::Network(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// 读线程：解析事件，语音收到即确认，动作执行期间网络照常接收。
+    fn start(socket: Arc<Socket>) -> Conn {
+        let (tx, events) = channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (reader, flag) = (socket.clone(), alive.clone());
+        std::thread::spawn(move || {
+            let mut parser = Parser::default();
+            let mut buf = vec![0u8; 65536];
+            while let Some(text) = reader.receive(&mut buf) {
+                for ev in parser.parse(&text) {
+                    if let Some(ack) = parser.ack(&ev) {
+                        let _ = reader.send(&ack.to_string());
+                    }
+                    if tx.send(ev).is_err() {
+                        return;
                     }
                 }
-                Err(e) => break drop(tx.send(Chunk::Failed(e))),
             }
+            flag.store(false, Ordering::SeqCst);
+        });
+        Conn { socket, events, alive }
+    }
+
+    fn send(&self, v: &Value) -> R<()> {
+        let text = v.to_string();
+        set_status(|s| s.upload_kb = text.len() as u64 / 1024);
+        self.socket.send(&text)
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.socket.close();
+    }
+}
+
+fn explain(status: u32) -> String {
+    let hint = match status {
+        401 => "MOSS API Key rejected (create one at platform.moss.cn)",
+        402 => "MOSS balance exhausted: top up, then retry",
+        403 => "Access denied by MOSS (check the key; a proxy exit outside China can also cause this)",
+        404 => "Endpoint not found (check the endpoint setting)",
+        429 => "Rate limited: MOSS-Live allows 3 concurrent sessions per account",
+        _ => "MOSS connection failed",
+    };
+    format!("{hint} (HTTP {status})")
+}
+
+/// 用户开始打字时就完成 DNS / TCP / TLS / WebSocket 握手；不发 `attach_session`，所以不计费。
+/// 60 秒内没有任务就关掉。
+pub fn preconnect(c: &Config) {
+    if c.api_keys().is_empty() || WARM.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.1.alive.load(Ordering::SeqCst)) || WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let c = c.clone();
+    std::thread::spawn(move || {
+        let id = SERIAL.fetch_add(1, Ordering::SeqCst);
+        match Conn::open(&c, 0) {
+            Ok(conn) => *WARM.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, conn)),
+            Err(e) => set_status(|s| s.error = e),
+        }
+        WARMING.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(60));
+        let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
+        if warm.as_ref().is_some_and(|w| w.0 == id) {
+            *warm = None;
         }
     });
-    (rx, cancel)
 }
 
-fn explain(status: u32, body: &str) -> String {
-    let detail = serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"]["message"].as_str().or_else(|| v["message"].as_str()).map(String::from)).unwrap_or_else(|| nimbus_core::text::cut(body.trim(), 200));
-    let hint = match status {
-        400 if body.contains("Arrearage") => "Alibaba Cloud account is in arrears: top up, then retry",
-        401 => "API Key rejected (use a China (Beijing) Model Studio key that matches the endpoint)",
-        402 => "Balance exhausted: top up the Alibaba Cloud account",
-        403 => "Access denied: activate qwen3.8-flash in Model Studio (Beijing) and check the workspace",
-        404 => "Model or endpoint not found (check Model ID and endpoint)",
-        429 => "Rate limited",
-        _ => "Model request failed",
-    };
-    format!("{hint} (HTTP {status}) {detail}").trim().to_string()
-}
-
-struct Call<'a> {
-    messages: &'a [Value],
-    tools: &'a [Value],
-    effort: Option<&'a str>,
-    max_tokens: u32,
-}
-
-/// 发一次请求并解析到结束。已经收到内容后绝不重发（动作可能已执行）。
-fn stream(c: &Config, call: Call, stop: &dyn Fn() -> bool, limit: Duration, on: &mut dyn FnMut(Ev, &mut Reply)) -> R<Reply> {
-    let url = qwen::url(&endpoint(c));
-    let thinking = call.effort.is_some();
-    let model = model_id(c);
-    let options = Options { url: &url, model: &model, effort: call.effort, max_tokens: call.max_tokens, parallel: c.flag("batch") };
-    let body = qwen::request(call.messages, call.tools, &options).to_string().into_bytes();
-    let keys = c.api_keys();
-    if keys.is_empty() {
-        return Err("Enter your Alibaba Cloud Model Studio (Beijing) API Key in Settings".into());
-    }
-    // 思考模式首字更慢，空闲上限放宽一倍
-    let idle = if thinking { limit * 2 } else { limit };
-    let clock = Instant::now();
-    set_status(|s| {
-        (s.state, s.thinking, s.error) = ("requesting", thinking, String::new());
-        s.model = model.clone();
-        s.upload_kb = body.len() as u64 / 1024;
-        s.requests += 1;
-    });
-    let (mut key, mut retries) = (0usize, 0u32);
-    let result = 'attempt: loop {
-        let (rx, slot) = post(url.clone(), keys[key % keys.len()].clone(), body.clone(), idle);
-        let mut reply = Reply { route: model.clone(), routes: 1, lanes: 1, ..Default::default() };
-        let mut parser = qwen::Stream::default();
-        let mut last = Instant::now();
-        let mut received = false;
-        let failure = loop {
-            if stop() {
-                slot.close();
-                reply.finish = "interrupted".into();
-                break 'attempt Ok(reply);
+/// 取预热连接（或新建）并 `attach_session`。从 `session_attached` 起计费。
+fn attach(c: &Config, key: usize) -> R<(Conn, Instant)> {
+    let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner()).take().map(|w| w.1).filter(|w| w.alive.load(Ordering::SeqCst));
+    loop {
+        let reused = warm.is_some();
+        let conn = match warm.take() {
+            Some(conn) => conn,
+            None => Conn::open(c, key)?,
+        };
+        if conn.send(&moss::attach()).is_ok() {
+            let until = Instant::now() + Duration::from_secs(8);
+            while let Ok(ev) = conn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                match ev {
+                    Ev::Attached(_) => return Ok((conn, Instant::now())),
+                    Ev::Error { code, message } => return Err(format!("MOSS refused the session: {code} {message}")),
+                    _ => {}
+                }
             }
-            let mut ended = false;
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(Chunk::Data(bytes)) => {
-                    let events = parser.feed(&bytes);
-                    if parser.started && reply.ttft == 0 {
-                        reply.ttft = clock.elapsed().as_millis().max(1) as u64;
-                        set_status(|s| (s.state, s.ttft_ms) = ("streaming", reply.ttft));
+        }
+        // 预热连接可能已被服务端回收：新建一条再试一次
+        if !reused {
+            return Err("MOSS did not attach a session within 8 s".into());
+        }
+    }
+}
+
+/// 一个任务（或一次旁路提问）的实时会话。丢弃即挂断。
+#[derive(Default)]
+pub struct Live {
+    conn: Option<Conn>,
+    since: Option<Instant>,
+    opening: Option<JoinHandle<R<(Conn, Instant)>>>,
+    history: History,
+    configured: bool,
+    billed_ms: u64,
+}
+
+impl Live {
+    /// 任务一开始就并行建会话，与截屏同时进行。
+    pub fn start(&mut self, c: &Config) {
+        if self.conn.is_none() && self.opening.is_none() {
+            let c = c.clone();
+            self.opening = Some(std::thread::spawn(move || attach(&c, 0)));
+        }
+    }
+
+    fn ensure(&mut self, c: &Config) -> R<()> {
+        if self.conn.as_ref().is_some_and(|x| !x.alive.load(Ordering::SeqCst)) {
+            self.close();
+        }
+        if self.conn.is_none() {
+            let (conn, at) = match self.opening.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err("connection thread failed".into()))?,
+                None => attach(c, 0)?,
+            };
+            (self.conn, self.since) = (Some(conn), Some(at));
+            (self.history, self.configured) = (History::default(), false);
+        }
+        Ok(())
+    }
+
+    pub fn billed_ms(&self) -> u64 {
+        self.billed_ms + self.since.map_or(0, |s| s.elapsed().as_millis() as u64)
+    }
+
+    /// 立即挂断（停止计费）。回执在后台等待，不耽误界面。下次 `turn` 会新建会话并重放历史。
+    pub fn close(&mut self) {
+        if let Some(h) = self.opening.take()
+            && let Ok(Ok((conn, at))) = h.join()
+        {
+            (self.conn, self.since) = (Some(conn), Some(at));
+        }
+        let Some(conn) = self.conn.take() else { return };
+        let ms = self.since.take().map_or(0, |s| s.elapsed().as_millis() as u64);
+        self.billed_ms += ms;
+        set_status(|s| (s.billed_ms, s.state) = (s.billed_ms + ms, "off"));
+        CLOSING.fetch_add(1, Ordering::SeqCst);
+        let sent = conn.send(&moss::close()).is_ok();
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while sent && let Ok(ev) = conn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                if matches!(ev, Ev::Closed(_)) {
+                    break;
+                }
+            }
+            drop(conn);
+            CLOSING.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    /// 一轮决策。`messages` 为完整对话（首条 system）；工具调用参数一到就交给 `sink` 执行。
+    pub fn turn(&mut self, c: &Config, messages: &[Value], tools: &[Value], careful: bool, sink: &mut dyn Sink) -> R<Reply> {
+        let timeout = Duration::from_secs(c.int("turnTimeoutSec", 45).clamp(10, 180) as u64);
+        let mut retried = false;
+        loop {
+            let mut reply = Reply::default();
+            match self.attempt(c, messages, tools, careful, timeout, sink, &mut reply) {
+                Ok(()) => {
+                    reply.billed_ms = self.billed_ms();
+                    set_status(|s| (s.state, s.elapsed_ms) = ("ready", reply.elapsed));
+                    return Ok(reply);
+                }
+                Err(e) => {
+                    self.close();
+                    // 已经收到内容后绝不重发（动作可能已执行）
+                    if !retried && reply.calls.is_empty() && reply.content.is_empty() && !sink.stop() && !e.contains("MOSS refused") && !e.contains("API Key") {
+                        retried = true;
+                        continue;
                     }
-                    for ev in events {
-                        if let Ev::Error(e) = ev {
-                            slot.close();
-                            break 'attempt if received { Ok(reply) } else { Err(e) };
+                    if !reply.calls.is_empty() {
+                        return Ok(reply);
+                    }
+                    set_status(|s| (s.state, s.error) = ("off", e.clone()));
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt(&mut self, c: &Config, messages: &[Value], tools: &[Value], careful: bool, timeout: Duration, sink: &mut dyn Sink, reply: &mut Reply) -> R<()> {
+        self.ensure(c)?;
+        let Some(conn) = &self.conn else { return Err("not connected".into()) };
+        if !self.configured {
+            let system = messages.first().filter(|m| m["role"] == "system").and_then(|m| m["content"].as_str()).unwrap_or("Answer the request.");
+            for ev in moss::setup(system, &moss::tools(tools, c.flag("batch"))) {
+                conn.send(&ev)?;
+            }
+            // 按接口文档：等配置确认后再发消息（只在建会话时多一次往返）
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match conn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(Ev::Configured(None)) => break,
+                    Ok(Ev::Configured(Some(e))) => return Err(format!("MOSS refused the session settings: {e}")),
+                    Ok(Ev::Error { code, message }) if fatal(&code) => return Err(format!("MOSS refused the request: {code} {message}")),
+                    Ok(_) => {}
+                    Err(_) => return Err("MOSS did not confirm the session settings".into()),
+                }
+            }
+            self.configured = true;
+        }
+        let batch = self.history.sync(messages, careful);
+        for ev in &batch.events {
+            conn.send(ev)?;
+        }
+        let event_id = format!("r{}", SERIAL.fetch_add(1, Ordering::SeqCst));
+        if !batch.call_ids.is_empty() {
+            // 协议要求：工具结果写入确认后才能 response.create
+            let mut waiting = batch.call_ids.clone();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !waiting.is_empty() {
+                match conn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(Ev::Written(id)) => waiting.retain(|w| w != &id),
+                    Ok(Ev::Error { code, message }) if fatal(&code) => return Err(format!("{code}: {message}")),
+                    Ok(_) => {}
+                    Err(_) => return Err("MOSS did not confirm the tool results".into()),
+                }
+            }
+            conn.send(&moss::respond_calls(&batch.call_ids, &event_id))?;
+        } else {
+            let ask = if tools.is_empty() { "Reply now with the requested result only." } else { "Act now on the latest task and screenshot by calling tools. Call task_done only when the result is visible." };
+            conn.send(&moss::respond(ask, &event_id))?;
+        }
+        let clock = Instant::now();
+        set_status(|s| {
+            (s.state, s.error) = ("requesting", String::new());
+            s.requests += 1;
+        });
+        let mut round = Round::new(&event_id);
+        let mut last = Instant::now();
+        let first = |reply: &mut Reply| {
+            if reply.ttft == 0 {
+                reply.ttft = clock.elapsed().as_millis().max(1) as u64;
+                set_status(|s| (s.state, s.ttft_ms) = ("streaming", reply.ttft));
+            }
+        };
+        loop {
+            if sink.stop() {
+                let _ = conn.send(&json!({ "action": "response.cancel" }));
+                reply.finish = "interrupted".into();
+                break;
+            }
+            match conn.events.recv_timeout(Duration::from_millis(5)) {
+                Ok(ev) => {
+                    round.feed(&ev);
+                    match ev {
+                        Ev::Text(t) => {
+                            first(reply);
+                            reply.content.push_str(&t);
+                            sink.delta("text", &t);
                         }
-                        if matches!(ev, Ev::Call(..)) && reply.first_action == 0 {
-                            reply.first_action = clock.elapsed().as_millis().max(1) as u64;
+                        Ev::Audio { .. } => first(reply),
+                        Ev::Call { call_id, name, arguments } => {
+                            first(reply);
+                            self.history.issued(&call_id);
+                            for call in moss::local_calls(&call_id, &name, &arguments) {
+                                if reply.calls.len() < MAX_CALLS && !reply.calls.iter().any(|x| x["function"]["name"] == "task_done") {
+                                    if reply.first_action == 0 {
+                                        reply.first_action = clock.elapsed().as_millis().max(1) as u64;
+                                    }
+                                    reply.calls.push(call.clone());
+                                    sink.tool(&call);
+                                }
+                            }
                         }
-                        received = true;
-                        on(ev, &mut reply);
+                        Ev::Configured(Some(e)) => return Err(format!("MOSS refused the session settings: {e}")),
+                        Ev::Error { code, message } if fatal(&code) => {
+                            let hint = if code.contains("item") { " (the server rejected the screenshot or a history item)" } else { "" };
+                            return Err(format!("MOSS refused the request: {code} {message}{hint}"));
+                        }
+                        Ev::Closed(_) => return Err("MOSS closed the session".into()),
+                        _ => {}
                     }
                     // 动作在回调里执行：执行耗时不算模型沉默
                     last = Instant::now();
                 }
-                Ok(Chunk::End) => ended = true,
-                Ok(Chunk::Refused(status, text)) => {
-                    let message = explain(status, &text);
-                    // 鉴权、额度、限流：换下一把备用 Key
-                    if (matches!(status, 401 | 402 | 403 | 429) || (status == 400 && text.contains("Arrearage"))) && key + 1 < keys.len() {
-                        key += 1;
-                        continue 'attempt;
-                    }
-                    if (status == 429 || status >= 500) && retries < 2 {
-                        break (message, Duration::from_millis(if status == 429 { 1500 } else { 400 }));
-                    }
-                    break 'attempt Err(message);
-                }
-                Ok(Chunk::Failed(e)) => {
-                    if !received && retries < 2 {
-                        break (e, Duration::from_millis(300));
-                    }
-                    break 'attempt if reply.calls.is_empty() && !parser.complete { Err(e) } else { Ok(reply) };
-                }
                 Err(RecvTimeoutError::Timeout) => {
-                    if last.elapsed() > idle || clock.elapsed() > idle * 4 {
-                        slot.close();
-                        break 'attempt if reply.calls.is_empty() { Err(format!("The model gave no answer within {} s", idle.as_secs())) } else { Ok(reply) };
+                    if last.elapsed() > timeout || clock.elapsed() > timeout * 4 {
+                        return Err(format!("The model gave no answer within {} s", timeout.as_secs()));
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => ended = true,
+                Err(RecvTimeoutError::Disconnected) => return Err("Network error: the realtime connection dropped".into()),
             }
-            // `[DONE]` 之后不必等服务器关流
-            if ended || (parser.complete && !reply.finish.is_empty() && reply.usage[0] > 0) {
-                if !parser.complete && reply.calls.is_empty() {
-                    if reply.content.is_empty() && retries < 2 {
-                        break ("The model stream ended early".to_string(), Duration::from_millis(300));
-                    }
-                    break 'attempt Err("The model stream ended early".into());
-                }
-                break 'attempt Ok(reply);
+            if round.finished(last.elapsed().as_millis() as u64) {
+                break;
             }
-        };
-        retries += 1;
-        let (_, wait) = failure;
-        let until = Instant::now() + wait;
-        while Instant::now() < until && !stop() {
-            std::thread::sleep(Duration::from_millis(20));
         }
-    };
-    match result {
-        Ok(mut reply) => {
-            reply.elapsed = clock.elapsed().as_millis() as u64;
-            if reply.finish.is_empty() {
-                reply.finish = if reply.calls.is_empty() { "stop".into() } else { "tool_calls".into() };
-            }
-            set_status(|s| {
-                (s.state, s.elapsed_ms) = ("ready", reply.elapsed);
-                s.tokens = reply.usage[0];
-                s.cached = reply.usage[1];
-            });
-            Ok(reply)
+        reply.elapsed = clock.elapsed().as_millis() as u64;
+        reply.route = moss::MODEL.into();
+        if reply.finish.is_empty() {
+            reply.finish = if reply.calls.is_empty() { "stop".into() } else { "tool_calls".into() };
         }
-        Err(e) => {
-            set_status(|s| (s.state, s.error) = ("off", e.clone()));
-            Err(e)
+        if !reply.calls.is_empty() || !reply.content.is_empty() {
+            self.history.replied();
         }
+        Ok(())
     }
 }
 
-fn limit(c: &Config) -> Duration {
-    Duration::from_secs(c.int("turnTimeoutSec", 45).clamp(10, 180) as u64)
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
-/// 一轮决策。工具调用的参数一写完整就交给 `sink` 执行。
-pub fn turn(c: &Config, messages: &[Value], tools: &[Value], effort: Option<&str>, sink: &mut dyn Sink) -> R<Reply> {
-    // `stream` 的停止检查与事件回调都要用到 sink
-    let cell = std::cell::RefCell::new(sink);
-    let call = Call { messages, tools, effort, max_tokens: c.int("maxTokens", 2048).clamp(256, 16384) as u32 };
-    stream(c, call, &|| cell.try_borrow().is_ok_and(|s| s.stop()), limit(c), &mut |ev, reply| match ev {
-        Ev::Text(t) => {
-            reply.content.push_str(&t);
-            cell.borrow_mut().delta("text", &t);
-        }
-        Ev::Reasoning(t) => {
-            reply.reasoning.push_str(&t);
-            cell.borrow_mut().delta("thinking", &t);
-        }
-        Ev::Call(name, args) => {
-            if reply.calls.len() < MAX_CALLS && !reply.calls.iter().any(|x| x["function"]["name"] == "task_done") {
-                let call = json!({ "id": format!("call_{}", crate::agent::new_id()), "type": "function", "function": { "name": name, "arguments": args.to_string() } });
-                reply.calls.push(call.clone());
-                cell.borrow_mut().tool(&call);
-            }
-        }
-        Ev::Usage { total, cached, input, output } => reply.usage = [total, cached, input, output, 0],
-        Ev::Finish(reason) => reply.finish = reason,
-        Ev::Error(_) => {}
-    })
+/// 可忽略的控制类错误之外都算失败。
+fn fatal(code: &str) -> bool {
+    !matches!(code, "unsupported_control" | "unknown_response" | "unknown_item" | "unknown_call_id")
 }
 
-/// 单次无工具请求（子任务、点击精确定位复核、看图回答是否）。可并行调用。
-pub fn complete(c: &Config, messages: Vec<Value>, max_tokens: u32, stop: &dyn Fn() -> bool, timeout: Duration) -> R<(String, [u64; 5])> {
+struct Quiet<'a>(&'a dyn Fn() -> bool);
+impl Sink for Quiet<'_> {
+    fn delta(&mut self, _: &str, _: &str) {}
+    fn tool(&mut self, _: &Value) {}
+    fn stop(&self) -> bool {
+        (self.0)()
+    }
+}
+
+/// 单次无工具提问（子任务、点击定位复核、看图回答是否）：独立短会话，答完立即挂断。
+pub fn complete(c: &Config, messages: Vec<Value>, stop: &dyn Fn() -> bool, timeout: Duration) -> R<String> {
     let clock = Instant::now();
-    let call = Call { messages: &messages, tools: &[], effort: None, max_tokens };
-    let reply = stream(c, call, &|| stop() || clock.elapsed() > timeout, timeout, &mut |ev, reply| match ev {
-        Ev::Text(t) => reply.content.push_str(&t),
-        Ev::Usage { total, cached, input, output } => reply.usage = [total, cached, input, output, 0],
-        Ev::Finish(reason) => reply.finish = reason,
-        _ => {}
-    })?;
+    let halted = || stop() || clock.elapsed() > timeout;
+    let mut sink = Quiet(&halted);
+    let reply = Live::default().turn(c, &messages, &[], false, &mut sink)?;
     if reply.content.trim().is_empty() {
         return Err(if stop() { "stopped by user".into() } else { "timed out".into() });
     }
-    Ok((reply.content, reply.usage))
+    Ok(reply.content)
 }
