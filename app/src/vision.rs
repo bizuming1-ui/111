@@ -52,14 +52,11 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
     Ok(f)
 }
 
-/// 推给 MOSS 的实时帧（带光标标记）。
-pub fn stream_jpeg(f: &Frame, width: i32) -> R<Vec<u8>> {
-    jpeg_bytes(&marked(scaled(f, width.min(f.w))), 72)
-}
-
-/// 界面日志里的缩略图。
-pub fn thumbnail(raw: &Frame) -> R<String> {
-    jpeg(&scaled(raw, 560), 60)
+/// 发给模型的当前画面（带光标标记）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
+pub fn model_view(raw: &Frame, width: i32, quality: u8) -> R<(String, String)> {
+    let small = scaled(raw, width.min(raw.w));
+    let thumb = jpeg(&scaled(&small, 560), 60)?;
+    Ok((jpeg(&marked(small), quality)?, thumb))
 }
 
 fn marked(mut f: Frame) -> Frame {
@@ -146,31 +143,24 @@ pub fn small_frame() -> Option<Frame> {
 #[derive(Default)]
 pub struct LiveData {
     pub active: bool,
-    pub paused: bool,
     pub viewed: Option<Instant>,
     pub seq: u64,
-    pub sent: u64,
     pub change: f64,
     pub full: String,
     pub thumb: String,
     pub at: Option<Instant>,
-    pub keyframes: Vec<String>,
 }
 
 pub type Live = Arc<Mutex<LiveData>>;
 
-/// 有人在看或任务执行时才截屏；任务中画面明显变化时保留关键帧。
+/// 只在界面有人看时才截屏编码：任务执行中无人观看不再白白耗 CPU。
 pub fn start_live(live: Live) {
     std::thread::spawn(move || {
         let mut previous: Option<Frame> = None;
-        let mut last_key = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let (active, viewed) = {
-                let l = live.lock().unwrap();
-                (l.active && !l.paused, l.viewed.is_some_and(|v| v.elapsed() < Duration::from_secs(3)))
-            };
-            if !active && !viewed {
+            let viewed = live.lock().unwrap().viewed.is_some_and(|v| v.elapsed() < Duration::from_secs(3));
+            if !viewed {
                 previous = None;
                 continue;
             }
@@ -181,29 +171,14 @@ pub fn start_live(live: Live) {
                 continue;
             }
             previous = Some(small);
-            let thumb_frame = scaled(&raw, 560);
-            let thumb = jpeg(&thumb_frame, 60).unwrap_or_default();
-            let full = if viewed { jpeg(&scaled(&raw, 1600), 75).unwrap_or_default() } else { String::new() };
-            let key = if active && change > 0.08 && last_key.elapsed() > Duration::from_millis(600) {
-                last_key = Instant::now();
-                jpeg(&scaled(&raw, 1280), 70).ok()
-            } else {
-                None
-            };
+            let thumb = jpeg(&scaled(&raw, 560), 60).unwrap_or_default();
+            let full = jpeg(&scaled(&raw, 1600), 75).unwrap_or_default();
             let mut l = live.lock().unwrap();
             l.seq += 1;
             l.change = change;
             l.thumb = thumb;
             l.full = full;
             l.at = Some(Instant::now());
-            if active {
-                l.sent += 1;
-            }
-            if let Some(k) = key {
-                l.keyframes.push(k);
-                let excess = l.keyframes.len().saturating_sub(3);
-                l.keyframes.drain(..excess);
-            }
         }
     });
 }
