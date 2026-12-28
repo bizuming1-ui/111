@@ -209,6 +209,12 @@ impl Ui {
         }
     }
 
+    /// 控件此刻的矩形（屏幕像素）。读不到返回 None。
+    pub fn live_rect(&self, node: &Node) -> Option<Rect> {
+        let r = unsafe { node.source.as_ref()?.CurrentBoundingRectangle().ok()? };
+        Some(Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+
     /// 坐标处的实际控件（即使它没进控件树，例如列表被截断时）。
     pub fn element_at(&self, p: Point) -> Option<Element> {
         let auto = self.auto.as_ref()?;
