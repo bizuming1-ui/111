@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::tools::Desk;
 use crate::win::{self, wide};
-use nimbus_core::geom::{Point, px_to_norm};
+use nimbus_core::geom::Point;
 use serde_json::json;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::Arc;
@@ -145,7 +145,7 @@ fn repeat_report(main: isize, desk: &mut Desk, c: &Config) -> String {
         let mut refused = 0;
         for n in 0..N {
             let i = pair[n % 2];
-            let (nx, ny) = px_to_norm(win::screen(), screen_center(main, i));
+            let (nx, ny) = win::space().from_screen(win::screen(), screen_center(main, i));
             let args = json!({ "x": nx, "y": ny, "target": NAMES[i] });
             desk.arm_baseline("click", &args, c);
             refused += desk.invoke("click", &args, c).is_err() as usize;
@@ -175,6 +175,7 @@ pub fn run(trials: usize) -> String {
     std::thread::sleep(Duration::from_millis(300));
     let screen = win::screen();
     let mut c = Config::load();
+    win::set_space(c.space());
     c.set("speed", json!("turbo"));
     c.set("precision", json!("auto"));
     c.api_key.clear();
@@ -195,9 +196,9 @@ pub fn run(trials: usize) -> String {
     for t in 0..trials {
         let i = (t * 7) % NAMES.len();
         let truth = screen_center(main, i);
-        // 模型偏差压力测试：横向 ±36 px、纵向 ±14 px（会落到相邻按钮上），取整到 0-1000
+        // 模型偏差压力测试：横向 ±36 px、纵向 ±14 px（会落到相邻按钮上），取整到模型坐标
         let noisy = Point { x: truth.x + random(36), y: truth.y + random(14) };
-        let (nx, ny) = px_to_norm(screen, noisy);
+        let (nx, ny) = win::space().from_screen(screen, noisy);
         let (nx, ny) = (nx.round(), ny.round());
         // 目标语义锁定 + 画面复核 + 像素校验
         std::thread::sleep(Duration::from_millis(40));
@@ -219,7 +220,7 @@ pub fn run(trials: usize) -> String {
     // 目标跟随：截图之后整个窗口移动了
     desk.seen = crate::vision::grab().ok();
     let before = screen_center(main, 8);
-    let (nx, ny) = px_to_norm(screen, before);
+    let (nx, ny) = win::space().from_screen(screen, before);
     unsafe {
         let _ = SetWindowPos(win::hwnd(main), None, 130, 140, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     }
