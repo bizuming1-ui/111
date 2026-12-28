@@ -63,6 +63,8 @@ pub fn align(p: Point, label: &str, lines: &[Vec<(String, Rect)>], screen: Rect)
     }
     match found.as_slice() {
         [] => Align::NotFound,
+        // 纠正只接受很近的唯一匹配：几百像素外的同名文字多半是标题或说明，挪过去就是点错
+        [one] if (one.center().x - p.x).abs() > screen.w / 12 || (one.center().y - p.y).abs() > screen.h / 12 => Align::NotFound,
         [one] => Align::Corrected(one.center()),
         _ => Align::Ambiguous,
     }
@@ -83,6 +85,8 @@ mod tests {
         assert_eq!(align(Point { x: 120, y: 110 }, "文件", &lines, screen), Align::Confirmed);
         assert_eq!(align(Point { x: 300, y: 160 }, "edit", &lines, screen), Align::Corrected(Point { x: 290, y: 110 }));
         assert_eq!(align(Point { x: 1800, y: 900 }, "Edit", &lines, screen), Align::NotFound);
+        // 唯一匹配但离得远（190 px）：不猜
+        assert_eq!(align(Point { x: 480, y: 110 }, "Edit", &lines, screen), Align::NotFound);
         let twice = vec![vec![word("OK", 100, 100)], vec![word("OK", 100, 180)]];
         assert_eq!(align(Point { x: 130, y: 150 }, "OK", &twice, screen), Align::Ambiguous);
         assert_eq!(align(Point { x: 1, y: 1 }, "…", &twice, screen), Align::NotFound);
