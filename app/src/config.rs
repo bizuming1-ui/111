@@ -25,7 +25,7 @@ fn defaults() -> Map<String, Value> {
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
         "frameWidth": 1280, "imageQuality": 75, "turnTimeoutSec": 45, "maxTokens": 1024, "thinking": "auto", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
         "historyImages": 2, "treeChars": 2500, "clickIntervalMs": 18, "hiRes": false,
-        "coordSpace": "pixel", "originalFrame": true, "localOcr": true
+        "coordSpace": "norm", "originalFrame": true, "localOcr": true
     })
     .as_object()
     .unwrap()
@@ -56,7 +56,8 @@ fn read_saved() -> (Map<String, Value>, bool) {
 impl Config {
     pub fn load() -> Self {
         let mut c = Config { values: defaults(), key_source: "none".into(), ..Default::default() };
-        let (saved, _) = read_saved();
+        let (mut saved, _) = read_saved();
+        nimbus_core::policy::migrate_config(&mut saved);
         for (k, v) in c.values.iter_mut() {
             if let Some(s) = saved.get(k).filter(|s| !s.is_null()) {
                 *v = s.clone();
@@ -88,7 +89,7 @@ impl Config {
         self.values.get(k).and_then(Value::as_i64).unwrap_or(d)
     }
     pub fn space(&self) -> nimbus_core::space::Space {
-        nimbus_core::space::Space::parse(&self.string("coordSpace", "pixel"))
+        nimbus_core::space::Space::parse(&self.string("coordSpace", "norm"))
     }
     pub fn speed(&self) -> String {
         self.string("speed", "fast")
@@ -118,6 +119,7 @@ pub fn save(incoming: &Value) -> R<()> {
     if broken {
         let _ = std::fs::copy(&path, path.with_extension("json.bak"));
     }
+    nimbus_core::policy::migrate_config(&mut saved);
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
