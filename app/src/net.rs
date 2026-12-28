@@ -67,6 +67,7 @@ static SESSIONS: [Mutex<Option<Arc<Handle>>>; 2] = [Mutex::new(None), Mutex::new
 static DIRECT: AtomicBool = AtomicBool::new(false);
 static PROBE: Mutex<(Option<Instant>, String)> = Mutex::new((None, String::new()));
 static HOST: AtomicUsize = AtomicUsize::new(0);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 
 fn session(direct: bool) -> Arc<Handle> {
     SESSIONS[direct as usize].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| new_session(direct, true)).clone()
@@ -101,9 +102,43 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
         return 0;
     }
     let mut cache = PROBE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.0.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+    if let Some(at) = cache.0 {
+        // 过期后先用现有线路立即返回，后台重测：任务中途的请求不再被实测拖住（稳定首字时间）
+        if at.elapsed() >= Duration::from_secs(600) && !REFRESHING.swap(true, Ordering::SeqCst) {
+            let (probes, headers, mode) = (probes.to_vec(), headers.to_string(), mode.to_string());
+            std::thread::spawn(move || {
+                refresh_routes(&probes, &headers, &mode, &PROBE);
+                REFRESHING.store(false, Ordering::SeqCst);
+            });
+        }
         return HOST.load(Ordering::Relaxed).min(probes.len() - 1);
     }
+    // 还没有任何结果（首次启动、直连失效之后）：持锁实测，同时到来的请求合并成一次
+    let (best, report) = measure_routes(probes, headers, mode);
+    apply_route(&mut cache, best, report, mode)
+}
+
+fn refresh_routes(probes: &[String], headers: &str, mode: &str, cache: &Mutex<(Option<Instant>, String)>) {
+    let (best, report) = measure_routes(probes, headers, mode);
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // 本次全部不通（网络瞬断）：保留原线路，下次过期再测
+    if best.is_some() {
+        apply_route(&mut cache, best, report, mode);
+    } else {
+        cache.0 = Some(Instant::now());
+    }
+}
+
+fn apply_route(cache: &mut (Option<Instant>, String), best: Option<(usize, bool, u64)>, report: String, mode: &str) -> usize {
+    *cache = (best.is_some().then(Instant::now), report);
+    let (index, direct) = best.map_or((0, mode == "direct"), |b| (b.0, b.1));
+    HOST.store(index, Ordering::Relaxed);
+    DIRECT.store(direct, Ordering::Relaxed);
+    index
+}
+
+/// 返回最快的 (地址下标, 是否直连, 毫秒) 与实测报告。
+fn measure_routes(probes: &[String], headers: &str, mode: &str) -> (Option<(usize, bool, u64)>, String) {
     // 第一次请求含建连，第二次才是热连接往返
     let measure = |direct: bool, url: &str| {
         let (status, cold) = timed_get(direct, url, headers)?;
@@ -132,11 +167,7 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
         }
     }
     let report = results.iter().map(|(i, d, r)| format!("{} {}: {}", probes[*i].split('/').nth(2).unwrap_or(""), if *d { "direct" } else { "system" }, r.map_or("unreachable".into(), |r| format!("{} ms", r.1)))).collect::<Vec<_>>().join("; ");
-    *cache = (best.is_some().then(Instant::now), report);
-    let (index, direct) = best.map_or((0, mode == "direct"), |b| (b.0, b.1));
-    HOST.store(index, Ordering::Relaxed);
-    DIRECT.store(direct, Ordering::Relaxed);
-    index
+    (best, report)
 }
 
 pub struct Url {
