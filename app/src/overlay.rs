@@ -23,11 +23,12 @@ struct Shape {
 
 fn parse(shapes: &Value, w: i32, h: i32) -> R<Vec<Shape>> {
     let list = shapes.as_array().ok_or("shapes must be an array")?;
-    let px = |v: &Value, len: i32| v.as_f64().map(|n| (n.clamp(0.0, 1000.0) / 1000.0 * len as f64) as i32);
+    let pixel = win::space() == nimbus_core::space::Space::Pixel;
+    let px = |v: &Value, len: i32| v.as_f64().map(|n| if pixel { n.clamp(0.0, len as f64) as i32 } else { (n.clamp(0.0, 1000.0) / 1000.0 * len as f64) as i32 });
     list.iter()
         .take(24)
         .map(|s| {
-            let (Some(x), Some(y)) = (px(&s["x"], w), px(&s["y"], h)) else { return Err("every shape needs x and y (0-1000)".to_string()) };
+            let (Some(x), Some(y)) = (px(&s["x"], w), px(&s["y"], h)) else { return Err("every shape needs x and y".to_string()) };
             Ok(Shape {
                 kind: s["type"].as_str().unwrap_or("rect").to_string(),
                 x,
