@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::net::{self, Socket, WsError};
 use crate::win::R;
-use nimbus_core::moss::{self, Ev, History, MAX_CALLS, Parser, Round};
+use nimbus_core::moss::{self, Ev, History, MAX_CALLS, Parser, Profile, Round};
 pub use nimbus_core::moss::{Reply, Sink};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +32,8 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 static WARMING: AtomicBool = AtomicBool::new(false);
 /// 正在后台挂断的会话数；退出前要等它清零
 static CLOSING: AtomicU64 = AtomicU64::new(0);
+/// 服务端接受过的会话配置形状
+static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 
 pub fn status() -> Status {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -279,20 +281,7 @@ impl Live {
         let Some(conn) = &self.conn else { return Err("not connected".into()) };
         if !self.configured {
             let system = messages.first().filter(|m| m["role"] == "system").and_then(|m| m["content"].as_str()).unwrap_or("Answer the request.");
-            for ev in moss::setup(system, &moss::tools(tools, c.flag("batch"))) {
-                conn.send(&ev)?;
-            }
-            // 按接口文档：等配置确认后再发消息（只在建会话时多一次往返）
-            let until = Instant::now() + Duration::from_secs(5);
-            loop {
-                match conn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(Ev::Configured(None)) => break,
-                    Ok(Ev::Configured(Some(e))) => return Err(format!("MOSS refused the session settings: {e}")),
-                    Ok(Ev::Error { code, message }) if fatal(&code) => return Err(format!("MOSS refused the request: {code} {message}")),
-                    Ok(_) => {}
-                    Err(_) => return Err("MOSS did not confirm the session settings".into()),
-                }
-            }
+            configure(conn, system, &moss::tools(tools, c.flag("batch")))?;
             self.configured = true;
         }
         let batch = self.history.sync(messages, careful);
@@ -399,6 +388,57 @@ impl Drop for Live {
     }
 }
 
+/// 建会话后的配置：逐条发送并等回执；被拒时由 `moss::configure` 定位字段、降级重试。
+fn configure(conn: &Conn, system: &str, tools: &[Value]) -> R<()> {
+    for event in moss::media() {
+        conn.send(&event)?;
+    }
+    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
+    let outcome = moss::configure(system, tools, &mut profile, |session| {
+        conn.send(&json!({ "action": "session.update", "session": session }))?;
+        // 按接口文档：等配置确认后再继续
+        let mut until = Instant::now() + Duration::from_secs(5);
+        let mut error = None;
+        loop {
+            match conn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Ev::Configured(result)) => return Ok(result),
+                // 有的拒绝以 `error` 事件返回；媒体设置出错也走这里，所以再等一会儿配置回执
+                Ok(Ev::Error { code, message }) if fatal(&code) => {
+                    error = Some(format!("{code} {message}"));
+                    until = until.min(Instant::now() + Duration::from_secs(1));
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) if error.is_some() => return Ok(error),
+                Err(RecvTimeoutError::Timeout) => return Err("MOSS did not confirm the session settings".to_string()),
+                Err(RecvTimeoutError::Disconnected) => return Err(error.map_or("Network error: the realtime connection dropped".into(), |e| format!("MOSS refused the session settings: {e}"))),
+            }
+        }
+    })?;
+    match outcome {
+        Ok(notes) => {
+            if !notes.is_empty() {
+                note_session(&notes.join("\n"));
+            }
+            *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(profile);
+            Ok(())
+        }
+        Err(r) => {
+            note_session(&format!("failed at {}: {}", r.field, r.reason));
+            Err(format!("MOSS refused the session settings: {} (field: {}; see %APPDATA%\\Nimbus\\session.log)", r.reason, r.field))
+        }
+    }
+}
+
+/// 协商记录：只写字段名与服务端的原因，不含指令内容和 Key。
+fn note_session(text: &str) {
+    use std::io::Write;
+    let path = crate::config::home().join("session.log");
+    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!fresh).truncate(fresh).open(path) {
+        let _ = writeln!(f, "[{}]\n{text}", crate::win::local_time("iso"));
+    }
+}
+
 /// 可忽略的控制类错误之外都算失败。
 fn fatal(code: &str) -> bool {
     !matches!(code, "unsupported_control" | "unknown_response" | "unknown_item" | "unknown_call_id")
@@ -411,6 +451,26 @@ impl Sink for Quiet<'_> {
     fn stop(&self) -> bool {
         (self.0)()
     }
+}
+
+/// `nimbus probe`：用正式任务同一条路径验证会话配置与工具调用（不截屏、不执行动作，按实际连接时长计费几秒）。
+pub fn probe(c: &Config) -> R<String> {
+    let screen = crate::win::screen();
+    let system = nimbus_core::prompt::system(&nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait") }, "");
+    let messages = [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": "Connection check, no screen action: call task_done now with summary \"ok\" and success true." })];
+    let clock = Instant::now();
+    let halted = || clock.elapsed() > Duration::from_secs(60);
+    let mut sink = Quiet(&halted);
+    let tools = nimbus_core::prompt::schema(c.flag("subagents"));
+    let reply = Live::default().turn(c, &messages, &tools, false, &mut sink)?;
+    let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
+    let called: Vec<&str> = reply.calls.iter().filter_map(|x| x["function"]["name"].as_str()).collect();
+    if !called.contains(&"task_done") {
+        return Err(format!("session settings accepted, but the model did not call the tool (said: {})", reply.content.trim()));
+    }
+    let plain = profile == Profile::default();
+    let shape = if plain { "full settings".to_string() } else { format!("downgraded: instructions<={}, persona={}, tool level {}", profile.limit, profile.persona, profile.tools) };
+    Ok(format!("OK MOSS session accepted ({shape}); tool call works; first response {} ms", reply.ttft))
 }
 
 /// 单次无工具提问（子任务、点击定位复核、看图回答是否）：独立短会话，答完立即挂断。
