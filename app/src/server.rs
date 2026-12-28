@@ -86,8 +86,8 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let events = state.events.lock().unwrap().clone();
     let mut timeline: Vec<Map<String, Value>> = Vec::new();
     let mut steps = Vec::new();
-    let (mut tasks, mut tools_n, mut failed, mut errors, mut prompt, mut cached, mut completion) = (0, 0, 0, 0, 0u64, 0u64, 0u64);
-    let (mut tps, mut ttft, mut gaps): (Vec<u64>, Vec<u64>, Vec<u64>) = Default::default();
+    let (mut tasks, mut tools_n, mut failed, mut errors, mut billed) = (0, 0, 0, 0, 0u64);
+    let (mut ttft, mut gaps): (Vec<u64>, Vec<u64>) = Default::default();
     let first = events.first().and_then(|e| e["at"].as_u64()).unwrap_or(0);
     let mut previous = first;
     let mut last = first;
@@ -125,20 +125,10 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
             "user" => tasks += 1,
             "usage" => {
                 steps.push(Value::Object(item.clone()));
-                prompt += n("prompt");
-                cached += n("cached");
-                completion += n("completion");
-                if let Some(v) = e["tps"].as_u64() {
-                    tps.push(v);
-                }
                 ttft.push(n("ttft"));
             }
             "timing" if n("step") > 1 => gaps.push(n("stepGapMs")),
-            "subagent" => {
-                prompt += n("prompt");
-                cached += n("cached");
-                completion += n("completion");
-            }
+            "done" => billed += n("billedMs"),
             "tool" => tools_n += 1,
             "tool_result" if e["ok"] == false => failed += 1,
             "error" => errors += 1,
@@ -153,14 +143,14 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
     let mut settings = Map::new();
     // 只列白名单里的设置项：Key、业务空间 ID、接口地址不进日志
-    for k in ["speed", "approval", "thinking", "modelId", "frameWidth", "imageQuality", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause", "route"] {
+    for k in ["grid", "speed", "approval", "thinking", "modelId", "frameWidth", "imageQuality", "turnTimeoutSec", "eager", "instant", "maxSteps", "smartWait", "fastSettle", "subagents", "precision", "capture", "batch", "userPause", "route"] {
         settings.insert(k.into(), c.values.get(k).cloned().unwrap_or(Value::Null));
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
     json!({
-        "app": "Nimbus", "format": 1, "model": c.string("modelId", nimbus_core::qwen::MODEL), "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
-        "summary": { "tasks": tasks, "steps": steps.len(), "prompt": prompt, "cached": cached, "completion": completion, "tools": tools_n, "failed": failed, "errors": errors,
-            "hitPercent": (prompt > 0).then(|| (1000.0 * cached as f64 / prompt as f64).round() / 10.0), "avgTps": avg(&tps), "avgTtftMs": avg(&ttft), "durationMs": last - first,
+        "app": "Nimbus", "format": 1, "model": c.string("modelId", nimbus_core::moss::MODEL), "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
+        "summary": { "tasks": tasks, "steps": steps.len(), "billedMs": billed, "tools": tools_n, "failed": failed, "errors": errors,
+            "avgTtftMs": avg(&ttft), "durationMs": last - first,
             "avgStepGapMs": avg(&gaps), "maxStepGapMs": gaps.iter().max() },
         "steps": steps, "total": total, "timeline": timeline
     })
@@ -251,7 +241,7 @@ impl Server {
             ("GET", "/api/model") => {
                 let s = crate::model::status();
                 let c = Config::load();
-                Ok((200, json!({ "model": c.string("modelId", nimbus_core::qwen::MODEL), "configured": !c.api_key.is_empty(), "state": s.state, "requests": s.requests, "ttftMs": s.ttft_ms, "elapsedMs": s.elapsed_ms, "uploadKb": s.upload_kb, "tokens": s.tokens, "cached": s.cached, "thinking": s.thinking, "error": s.error, "route": crate::net::route(), "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
+                Ok((200, json!({ "model": nimbus_core::moss::MODEL, "configured": !c.api_key.is_empty(), "state": s.state, "requests": s.requests, "ttftMs": s.ttft_ms, "elapsedMs": s.elapsed_ms, "uploadKb": s.upload_kb, "billedMs": s.billed_ms, "error": s.error, "route": crate::net::route(), "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
             }
             // 用户开始打字时预热连接
             ("POST", "/api/warm") => {
@@ -331,7 +321,7 @@ fn start_task(state: &Arc<State>, task: String, c: Config) -> Result<(), (u16, S
     // 本地能直接执行的单步指令不需要模型
     let instant = c.flag("instant") && nimbus_core::text::instant(&task).is_some();
     if c.api_key.is_empty() && !instant {
-        return Err((400, "Enter your Alibaba Cloud (Beijing) API Key in Settings first".into()));
+        return Err((400, "Enter your MOSS API Key in Settings first".into()));
     }
     if state.running.swap(true, Ordering::SeqCst) {
         return Err((409, "A task is already running".into()));
