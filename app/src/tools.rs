@@ -269,7 +269,7 @@ impl Desk {
             { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
         ] })];
         let stop = self.stop.clone();
-        let (reply, _) = crate::model::complete(c, messages, 128, &move || stop(), Duration::from_secs(8)).ok()?;
+        let reply = crate::model::complete(c, messages, &move || stop(), Duration::from_secs(10)).ok()?;
         let v: Value = serde_json::from_str(&reply[reply.find('{')?..=reply.rfind('}')?]).ok()?;
         if v["found"] != true {
             return None;
