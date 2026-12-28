@@ -1,10 +1,9 @@
 //! 真机精度自检：真实窗口 + 真实按钮 + 真实 SendInput。
-//! 给“模型坐标”加入固定种子的偏差，对比原版算法与新流水线谁点中了目标按钮。
+//! 给“模型坐标”加入固定种子的偏差测命中率，再测连续点击：一次不漏、不被系统认成双击。
 use crate::config::Config;
 use crate::tools::Desk;
 use crate::win::{self, wide};
-use nimbus_core::geom::{Point, legacy_absolute, norm_to_px, px_to_norm, windows_absolute_to_px};
-use nimbus_core::target::legacy_resolve;
+use nimbus_core::geom::{Point, px_to_norm};
 use serde_json::json;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::Arc;
@@ -16,6 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 static CLICKED: AtomicI32 = AtomicI32::new(0);
+/// 累计单击通知与双击通知
+static CLICKS: AtomicI32 = AtomicI32::new(0);
+static DOUBLES: AtomicI32 = AtomicI32::new(0);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 const NAMES: &[&str] = &["Save", "Delete", "Open", "Copy", "Paste", "Undo", "Redo", "Print", "Share", "Close", "New", "Find", "Cut", "Help", "Send", "Back", "Next", "Stop", "Play", "Edit", "View", "Sort", "Lock", "Zoom"];
@@ -24,7 +26,16 @@ unsafe extern "system" fn proc(h: HWND, message: u32, wp: WPARAM, lp: LPARAM) ->
     unsafe {
         match message {
             WM_COMMAND => {
-                CLICKED.store((wp.0 & 0xFFFF) as i32, Ordering::SeqCst);
+                match (wp.0 >> 16) as u32 {
+                    BN_CLICKED => {
+                        CLICKED.store((wp.0 & 0xFFFF) as i32, Ordering::SeqCst);
+                        CLICKS.fetch_add(1, Ordering::SeqCst);
+                    }
+                    BN_DOUBLECLICKED => {
+                        DOUBLES.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -51,7 +62,7 @@ fn open_window() {
         for (i, name) in NAMES.iter().enumerate() {
             let text = wide(name);
             let (x, y, wdt, hgt) = button_rect(i);
-            let _ = CreateWindowExW(Default::default(), w!("BUTTON"), PCWSTR(text.as_ptr()), WS_CHILD | WS_VISIBLE, x, y, wdt, hgt, Some(main), Some(HMENU((i + 1) as *mut _)), Some(instance), None);
+            let _ = CreateWindowExW(Default::default(), w!("BUTTON"), PCWSTR(text.as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_NOTIFY as u32), x, y, wdt, hgt, Some(main), Some(HMENU((i + 1) as *mut _)), Some(instance), None);
         }
         let _ = UpdateWindow(main);
         WINDOW.store(main.0 as isize, Ordering::SeqCst);
@@ -121,6 +132,32 @@ fn detection_report(main: isize) -> String {
     "\nChange detection   : no new DXGI frame within 1 s (check the display driver)".into()
 }
 
+/// 同一张截图上连续单击（模型一次给出一串动作时就是这样）：一次不能少，也不能变成双击。
+fn repeat_report(main: isize, desk: &mut Desk, c: &Config) -> String {
+    const N: usize = 10;
+    let mut out = Vec::new();
+    for (label, pair) in [("Same button x10   ", [2usize, 2]), ("Two buttons x10   ", [9, 10])] {
+        std::thread::sleep(Duration::from_millis(win::double_click_ms() + 50));
+        desk.read_tree();
+        desk.seen = crate::vision::grab().ok();
+        let (clicks, doubles) = (CLICKS.load(Ordering::SeqCst), DOUBLES.load(Ordering::SeqCst));
+        let clock = std::time::Instant::now();
+        let mut refused = 0;
+        for n in 0..N {
+            let i = pair[n % 2];
+            let (nx, ny) = px_to_norm(win::screen(), screen_center(main, i));
+            let args = json!({ "x": nx, "y": ny, "target": NAMES[i] });
+            desk.arm_baseline("click", &args, c);
+            refused += desk.invoke("click", &args, c).is_err() as usize;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let (got, double) = (CLICKS.load(Ordering::SeqCst) - clicks, DOUBLES.load(Ordering::SeqCst) - doubles);
+        let verdict = if got == N as i32 && double == 0 && refused == 0 { "PASS" } else { "FAIL" };
+        out.push(format!("{label} : {verdict}  {got}/{N} registered, {double} accidental double-click(s), {refused} refused, {:.0} ms each", clock.elapsed().as_secs_f64() * 1000.0 / N as f64));
+    }
+    out.join("\n")
+}
+
 pub fn run(trials: usize) -> String {
     open_window();
     for _ in 0..200 {
@@ -153,7 +190,7 @@ pub fn run(trials: usize) -> String {
         seed ^= seed << 17;
         (seed % (range as u64 * 2 + 1)) as i32 - range
     };
-    let (mut old_hits, mut new_hits, mut exact) = (0, 0, 0);
+    let (mut hits, mut exact) = (0, 0);
     let mut spent = Duration::ZERO;
     for t in 0..trials {
         let i = (t * 7) % NAMES.len();
@@ -162,17 +199,7 @@ pub fn run(trials: usize) -> String {
         let noisy = Point { x: truth.x + random(36), y: truth.y + random(14) };
         let (nx, ny) = px_to_norm(screen, noisy);
         let (nx, ny) = (nx.round(), ny.round());
-        // 原版：整数归一化 + 邻近吸附 + 四舍五入绝对坐标
-        let p = legacy_resolve(norm_to_px(screen, nx, ny), &elements, screen.h);
-        let old = Point { x: windows_absolute_to_px(legacy_absolute(p.x, 0, screen.w), 0, screen.w), y: windows_absolute_to_px(legacy_absolute(p.y, 0, screen.h), 0, screen.h) };
-        CLICKED.store(0, Ordering::SeqCst);
-        if win::place_cursor(old).is_ok() {
-            let _ = win::mouse(windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTDOWN, 0);
-            std::thread::sleep(Duration::from_millis(8));
-            let _ = win::mouse(windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTUP, 0);
-        }
-        old_hits += clicked_after(i) as usize;
-        // 新版：目标语义锁定 + 画面复核 + 像素校验
+        // 目标语义锁定 + 画面复核 + 像素校验
         std::thread::sleep(Duration::from_millis(40));
         desk.seen = crate::vision::grab().ok();
         CLICKED.store(0, Ordering::SeqCst);
@@ -182,10 +209,11 @@ pub fn run(trials: usize) -> String {
         desk.arm_baseline("click", &args, &c);
         let result = desk.invoke("click", &args, &c);
         spent += clock.elapsed();
-        new_hits += clicked_after(i) as usize;
+        hits += clicked_after(i) as usize;
         exact += result.is_ok() as usize;
         std::thread::sleep(Duration::from_millis(win::double_click_ms().min(120)));
     }
+    let repeated = repeat_report(main, &mut desk, &c);
     // 目标跟随：截图之后整个窗口移动了
     desk.seen = crate::vision::grab().ok();
     let before = screen_center(main, 8);
@@ -208,12 +236,11 @@ pub fn run(trials: usize) -> String {
     let network = network_report();
     let capture = format!("Click latency      : {:.1} ms average (speed=turbo)\n{}", spent.as_secs_f64() * 1000.0 / trials.max(1) as f64, capture_report()) + &detection + &network;
     format!(
-        "Screen {}x{}  |  Controls read: {named}/{}\nOriginal algorithm : {old_hits}/{trials} hit ({}%)\nNimbus 2 pipeline  : {new_hits}/{trials} hit ({}%)  (executed without error: {exact})\nMoved-target check : {} ({})\n{capture}\n{}",
+        "Screen {}x{}  |  Controls read: {named}/{}\nAimed clicks       : {hits}/{trials} hit ({}%)  (executed without error: {exact})\n{repeated}\nMoved-target check : {} ({})\n{capture}\n{}",
         screen.w,
         screen.h,
         NAMES.len(),
-        pct(old_hits),
-        pct(new_hits),
+        pct(hits),
         if safe { "PASS" } else { "FAIL" },
         match (&moved, followed) {
             (_, true) => "followed the target to its new position".to_string(),
