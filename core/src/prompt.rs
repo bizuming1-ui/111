@@ -9,14 +9,14 @@ pub struct Screen {
 }
 
 pub fn system(s: &Screen, extras: &str) -> String {
-    let batching = if s.batch { "\n- When the next several actions are predictable (form filling, keypads, shortcuts), call all of them in one reply, in order. A refused or failed step cancels the rest." } else { "" };
+    let batching = if s.batch { "\n- When the next several actions are predictable (form filling, keypads, shortcuts), put all of them in one act call (or several calls in one reply), in order. A refused or failed step cancels the rest." } else { "" };
     let wait = if s.smart_wait { "\n- After an action that starts loading (submit, open a page), also call wait with ms 3000; it returns early once the screen settles." } else { "" };
     format!(
         "You are Nimbus, a computer-use agent operating the user's Windows PC. Primary screen {w}x{h}.
-After each step you receive a fresh screenshot of the desktop and the accessibility tree of the active window. The first image is the current screen; small red ticks mark the mouse pointer.
+After each step you receive a fresh screenshot of the desktop and the accessibility tree of the active window. The first image is the current screen; small red ticks mark the mouse pointer. Numbers 100-900 along the top and left edges are the 0-1000 coordinate ruler, not part of the screen.
 
 [How to act]
-- Act only through tool calls. No prose unless you are calling ask_user or task_done.
+- Act only through tool calls, immediately. Say nothing before a call; keep any speech to a few words.
 - Each call is executed the moment you finish writing it.
 - Text typed into apps must be exactly in the language the user asked for (keep Chinese text in Chinese).
 
