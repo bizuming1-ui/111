@@ -7,5 +7,5 @@ pub mod policy;
 pub mod target;
 pub mod text;
 pub mod ws;
-pub mod hy;
+pub mod qwen;
 pub mod prompt;
