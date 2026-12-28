@@ -118,6 +118,48 @@ pub fn mark_cursor(img: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
     }
 }
 
+/// 四舍五入到 14 的倍数（至少 14）
+pub fn align14(v: i32) -> i32 {
+    ((v + 7) / 14).max(1) * 14
+}
+
+/// 在 BGRA 画面上画空心红十字（AirCue 的落点复核标记）：中心留空，不遮住目标本身。
+pub fn mark_crosshair(bgra: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
+    if x < 0 || y < 0 || x >= w || y >= h || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let mut dot = |px: i32, py: i32| {
+        if px >= 0 && py >= 0 && px < w && py < h {
+            let i = ((py * w + px) * 4) as usize;
+            bgra[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+        }
+    };
+    for d in 5..=14 {
+        for t in 0..2 {
+            dot(x + d, y + t);
+            dot(x - d, y + t);
+            dot(x + t, y + d);
+            dot(x + t, y - d);
+        }
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn crosshair_leaves_the_centre_and_stays_in_bounds() {
+        let mut p = vec![0u8; 40 * 40 * 4];
+        mark_crosshair(&mut p, 40, 40, 20, 20);
+        let at = |x: usize, y: usize| p[(y * 40 + x) * 4 + 2];
+        assert_eq!((at(20, 20), at(30, 20), at(20, 8)), (0, 255, 255));
+        mark_crosshair(&mut p, 40, 40, 0, 39);
+        mark_crosshair(&mut p, 40, 40, 100, 100);
+        assert_eq!((align14(1280), align14(800), align14(1), align14(720)), (1274, 798, 14, 714));
+    }
+}
+
 #[cfg(test)]
 mod resize_tests {
     use super::*;
