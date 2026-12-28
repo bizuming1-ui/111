@@ -347,10 +347,10 @@
   let config = {};
   async function loadConfig() {
     config = await api('/api/config');
-    document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', Number(b.dataset.width) === config.frameWidth));
+    document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', !config.originalFrame && Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
-    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'thinking', 'clickIntervalMs', 'historyImages', 'treeChars', 'maxTokens', 'frameWidth', 'imageQuality', 'turnTimeoutSec']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'marker']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'thinking', 'clickIntervalMs', 'historyImages', 'treeChars', 'maxTokens', 'frameWidth', 'imageQuality', 'turnTimeoutSec', 'coordSpace']) form.elements[name].value = config[name] ?? '';
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'marker', 'originalFrame', 'localOcr']) form.elements[name].checked = config[name] !== false;
     for (const name of ['grid', 'hiRes', 'guide']) form.elements[name].checked = config[name] === true;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
       : config.keySource === 'env' ? '✓ From env DEEPSEEK_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
@@ -421,7 +421,7 @@
   document.querySelectorAll('.suggestions button').forEach((b) => { b.onclick = () => submit(b.dataset.task); });
   document.querySelectorAll('#quality button').forEach((b) => {
     b.onclick = async () => {
-      try { await api('/api/config', { frameWidth: Number(b.dataset.width) }); await loadConfig(); } catch (err) { toast(err.message); }
+      try { await api('/api/config', { frameWidth: Number(b.dataset.width), originalFrame: false }); await loadConfig(); } catch (err) { toast(err.message); }
     };
   });
   document.querySelectorAll('[data-window]').forEach((b) => {
@@ -738,6 +738,7 @@
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
         fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, grid: f.grid.checked, guide: f.guide.checked, marker: f.marker.checked,
+        coordSpace: f.coordSpace.value, originalFrame: f.originalFrame.checked, localOcr: f.localOcr.checked,
       });
       f.apiKey.value = '';
       f.extraKeys.value = '';
