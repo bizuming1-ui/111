@@ -245,18 +245,21 @@ pub fn inline_actions(buffer: &mut String) -> Vec<(String, String)> {
         .collect()
 }
 
+// 每次观察都要做摘要：正则只编译一次
+static TREE_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^\[\d+\] (\w+) "(.+?)" @"#).unwrap());
+static ELEMENT_INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\d+\] ").unwrap());
+static ELEMENT_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" @\(-?[\d.]+,-?[\d.]+\)").unwrap());
+static IMPORTANT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#" value="| \(focused\)| \(password\)|^\[\d+\] (Text|DataItem) ".*\d"#).unwrap());
+
 fn tree_keys(tree: &str) -> Vec<String> {
-    let re = Regex::new(r#"(?m)^\[\d+\] (\w+) "(.+?)" @"#).unwrap();
     let mut seen = HashSet::new();
-    re.captures_iter(tree).map(|c| format!("{} \"{}\"", &c[1], &c[2])).filter(|k| seen.insert(k.clone())).collect()
+    TREE_KEY.captures_iter(tree).map(|c| format!("{} \"{}\"", &c[1], &c[2])).filter(|k| seen.insert(k.clone())).collect()
 }
 
 /// 旧观察压成带指针的摘要。
 pub fn digest(tree: &str, previous: &str, id: usize) -> String {
     let header = cut(tree.lines().next().unwrap_or(""), 160);
-    let index = Regex::new(r"^\[\d+\] ").unwrap();
-    let strip = Regex::new(r" @\(-?[\d.]+,-?[\d.]+\)").unwrap();
-    let important = Regex::new(r#" value="| \(focused\)| \(password\)|^\[\d+\] (Text|DataItem) ".*\d"#).unwrap();
+    let (index, strip, important) = (&*ELEMENT_INDEX, &*ELEMENT_AT, &*IMPORTANT);
     let elements: Vec<&str> = tree.lines().filter(|l| index.is_match(l)).collect();
     let key: Vec<String> = elements.iter().filter(|l| important.is_match(l)).take(8).map(|l| cut(&strip.replace_all(&index.replace(l, ""), ""), 110)).collect();
     let mut text = format!("[Memory #M{id}] {header}, {} elements", elements.len());
