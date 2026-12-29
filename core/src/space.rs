@@ -15,9 +15,9 @@ pub enum Space {
 pub const ZOOM_LEFT: i32 = 46;
 pub const ZOOM_TOP: i32 = 24;
 
-/// 放大图的缩放倍数（生成放大图与反算坐标共用）
+/// 放大图的缩放倍数（生成放大图与反算坐标共用）。上限使整张放大图（含刻度）落在上传像素预算内，不被服务端二次缩小。
 pub fn zoom_scale(region: Rect) -> f64 {
-    4f64.min(2048.0 / region.w.max(1) as f64).min(1536.0 / region.h.max(1) as f64)
+    4f64.min(1450.0 / region.w.max(1) as f64).min(1100.0 / region.h.max(1) as f64)
 }
 
 /// 越界容差（像素）：模型偶尔贴边给出 W 或 H
@@ -67,7 +67,15 @@ impl Space {
     /// 像素模式下刻度标的就是全屏像素：落在放大区域内按全屏像素理解；否则按放大图自身像素反算。
     pub fn zoom_point(self, screen: Rect, region: Rect, x: f64, y: f64) -> Point {
         match self {
-            Space::Norm => norm_to_px(region, x, y),
+            // 模型看到的是带刻度留白的整张放大图：0-1000 按整张图换算，再扣掉留白
+            Space::Norm => {
+                let scale = zoom_scale(region);
+                let f = |v: f64, pad: i32, origin: i32, len: i32| {
+                    let canvas = (len as f64 * scale) as i32 + pad;
+                    origin + (((v.clamp(0.0, 1000.0) / 1000.0 * canvas as f64 - pad as f64) / scale).floor() as i32).clamp(0, (len - 1).max(0))
+                };
+                Point { x: f(x, ZOOM_LEFT, region.x, region.w), y: f(y, ZOOM_TOP, region.y, region.h) }
+            }
             Space::Pixel => {
                 let full = self.to_screen(screen, x, y);
                 if region.contains(full) && self.in_range(screen, x, y) {
@@ -133,5 +141,8 @@ mod tests {
         // 放大 4 倍：图内 (46+400, 24+200) 对应区域内 (100, 50)
         assert_eq!(Space::Pixel.zoom_point(s, region, 446.0, 224.0), Point { x: 1100, y: 550 });
         assert_eq!(Space::Norm.zoom_point(s, region, 0.0, 0.0), Point { x: 1000, y: 500 });
+        // 4 倍放大图 846×424（含 46/24 留白）：区域内 (100, 50) 在图内 (446, 224)
+        assert_eq!(Space::Norm.zoom_point(s, region, 446.0 / 846.0 * 1000.0 + 0.1, 224.0 / 424.0 * 1000.0 + 0.1), Point { x: 1100, y: 550 });
+        assert_eq!(Space::Norm.zoom_point(s, region, 1000.0, 1000.0), Point { x: 1199, y: 599 });
     }
 }
