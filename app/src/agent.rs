@@ -733,7 +733,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         }
         let same_screen = |steps: &[Step], text: String| {
             let last = &steps[steps.len() - 1];
-            Step { feedback: text, elements: last.elements.clone(), images: last.images.iter().take(1).cloned().collect(), ..Default::default() }
+            Step { feedback: text, elements: last.elements.clone(), images: last.images.iter().take(1).cloned().collect(), reuse_image: true, ..Default::default() }
         };
         if reply.calls.is_empty() {
             if !reply.content.is_empty() {
