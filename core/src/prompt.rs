@@ -15,6 +15,8 @@ pub struct Screen {
     pub guide: bool,
     /// 模型使用的坐标空间
     pub space: Space,
+    /// 提供 `ril` 紧凑动作程序（FlashCUA 的实时交互语言）
+    pub ril: bool,
 }
 
 /// 除 `computer_use` 外的本地函数：(名称, 说明, 参数 JSON Schema `properties`, 必填)
@@ -32,6 +34,13 @@ const FUNCTIONS: [(&str, &str, &str, &str); 12] = [
     ("delegate", "Run up to 4 independent text-only subtasks in parallel", r#"{"tasks":{"type":"array","items":{"type":"string"},"maxItems":4},"context":{"type":"string"}}"#, "tasks"),
     ("observe", "Take a new screenshot without doing anything", "{}", ""),
 ];
+
+const RIL: &str = "Fast path for several certain actions on targets that are ALREADY visible: one compact program, executed event by event while you are still writing it. Events are joined by '>': click!X,Y  right!X,Y  middle!X,Y  double!X,Y  triple!X,Y  move!X,Y  drag!X1,Y1,X2,Y2  scroll!N,X,Y (N wheel notches, positive up)  key!ctrl,a  type!\"text\"  wait!SECONDS. X,Y use the same units as computer_use. A quoted label locks a click onto the real control: click!500,300,\"Save\". Held keys: click!X,Y,(ctrl). Example: click!320,410,\"Name\">type!\"Ann\">key!tab>type!\"42\". Never use it to send, pay, order, delete or anything irreversible: use computer_use with sensitive=true. It stops at the first invalid or failed event.";
+
+/// `ril` 只在允许连续动作、不是引导模式且当前角色可以点击时提供（展开后的每个动作仍按角色权限逐个校验）
+fn offers_ril(s: &Screen, allowed: &[String]) -> bool {
+    s.ril && s.batch && !s.guide && (allowed.is_empty() || allowed.iter().any(|a| a == "click"))
+}
 
 /// 模型可见的本地函数名（角色限制了工具时据此过滤）
 pub fn function_names(subagents: bool) -> Vec<&'static str> {
@@ -99,6 +108,9 @@ pub fn tools(s: &Screen, allowed: &[String]) -> Vec<Value> {
         let description = if s.space == Space::Pixel { description.replace("0-1000", "pixels") } else { description.to_string() };
         tools.push(function(name, &description, params, required));
     }
+    if offers_ril(s, allowed) {
+        tools.push(function("ril", RIL, r#"{"program":{"type":"string"}}"#, "program"));
+    }
     tools
 }
 
@@ -108,8 +120,9 @@ pub fn system(s: &Screen, extras: &str) -> String {
     } else {
         ""
     };
+    let program = if offers_ril(s, &[]) { " When the ril function is available, prefer one ril program for them." } else { "" };
     let batching = if s.batch {
-        format!("\n- Speed matters: when the next actions are certain and their targets are ALREADY visible in this screenshot (keypads, calculator, form fields, toolbar, checklist, shortcuts), issue ALL of them now in this reply — several tool calls, or one computer_use left_click with \"coordinates\". The client runs them in order, {} ms apart. Stop the list before anything that opens a page, menu or dialog you have not seen yet.", s.interval_ms)
+        format!("\n- Speed matters: when the next actions are certain and their targets are ALREADY visible in this screenshot (keypads, calculator, form fields, toolbar, checklist, shortcuts), issue ALL of them now in this reply — several tool calls, or one computer_use left_click with \"coordinates\". The client runs them in order, {} ms apart. Stop the list before anything that opens a page, menu or dialog you have not seen yet.{program}", s.interval_ms)
     } else {
         "\n- One action per reply.".into()
     };
@@ -157,7 +170,7 @@ mod tests {
 
     #[test]
     fn prompt_and_tools_respect_restrictions() {
-        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm };
+        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm, ril: true };
         let names = |t: &[Value]| t.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
         let all = tools(&s, &[]);
         let text = json!(all).to_string();
@@ -171,9 +184,14 @@ mod tests {
         let prompt = system(&s, "");
         assert!(prompt.contains("computer_use") && prompt.contains("18 ms apart") && !prompt.contains("Guide mode") && !prompt.contains("<tool_call>"));
         assert!(system(&Screen { guide: true, ..s }, "").contains("Guide mode"));
+        assert!(names(&all).contains(&"ril".to_string()) && prompt.contains("prefer one ril program"));
+        for off in [Screen { ril: false, ..s }, Screen { batch: false, ..s }, Screen { guide: true, ..s }] {
+            assert!(!names(&tools(&off, &[])).contains(&"ril".to_string()) && !system(&off, "").contains("ril program"));
+        }
         let px = Screen { space: Space::Pixel, w: 2560, h: 1440, ..s };
         assert!(system(&px, "").contains("x 0-2559, y 0-1439") && json!(tools(&px, &[])).to_string().contains("resolution is 2560x1440"));
         assert_eq!(names(&tools(&s, &["open_app".into()])), ["computer_use", "open_app"]);
+        assert_eq!(names(&tools(&s, &["click".into()])), ["computer_use", "ril"]);
         assert!(system(&s, "[Role]").ends_with("[Role]"));
     }
 }
