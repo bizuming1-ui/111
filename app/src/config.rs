@@ -22,9 +22,9 @@ fn defaults() -> Map<String, Value> {
     json!({
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
-        "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
+        "precision": "auto", "capture": "auto", "batch": true, "ril": true, "userPause": true,
         "frameWidth": 1280, "imageQuality": 85, "turnTimeoutSec": 45, "maxTokens": 8192, "thinking": "smart", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
-        "historyImages": 4, "treeChars": 3500, "clickIntervalMs": 18, "hiRes": false,
+        "historyImages": 3, "treeChars": 3500, "clickIntervalMs": 18, "hiRes": false,
         "coordSpace": "norm", "originalFrame": true, "localOcr": true
     })
     .as_object()
@@ -132,7 +132,7 @@ pub fn save(incoming: &Value) -> R<()> {
             saved.insert((*k).into(), json!(text(k)));
         }
     }
-    for k in ["grid", "smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "userPause", "hiRes", "guide", "marker", "originalFrame", "localOcr"] {
+    for k in ["grid", "smartWait", "subagents", "eager", "instant", "journal", "fastSettle", "batch", "ril", "userPause", "hiRes", "guide", "marker", "originalFrame", "localOcr"] {
         if let Some(b) = incoming.get(k).and_then(Value::as_bool) {
             saved.insert(k.into(), json!(b));
         }
