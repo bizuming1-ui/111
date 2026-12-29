@@ -138,9 +138,9 @@ fn main() {
             // 窗口子系统下控制台不可见，同时写入文件
             let _ = std::fs::write(data_dir().join("selftest.txt"), &report);
         }
-        // 把环境变量里的 DeepSeek Key 用 DPAPI 加密保存（安装脚本用；命令行里不出现 Key）
+        // 把环境变量里的百炼 Key 用 DPAPI 加密保存（安装脚本用；命令行里不出现 Key）
         Some("save-key") => {
-            let key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+            let key = std::env::var("DASHSCOPE_API_KEY").unwrap_or_default();
             let ok = !key.trim().is_empty() && config::save(&serde_json::json!({ "apiKey": key.trim() })).is_ok();
             std::process::exit(if ok { 0 } else { 1 });
         }
