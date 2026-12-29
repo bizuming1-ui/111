@@ -105,7 +105,9 @@
             @('core/src/prompt.rs', 'Never write a call as text'), @('core/src/image.rs', 'pub fn upload_size'), @('core/src/space.rs', '1450.0'), @('core/src/policy.rs', 'CONFIG_VERSION: i64 = 5'),
             @('app/src/model.rs', 'complete_with'), @('app/src/agent.rs', 'last.reasoning'), @('app/src/tools.rs', 'zoom_point(win::screen(), region'),
             @('app/src/config.rs', 'deepseekSecret'), @('app/src/server.rs', 'costUsd'), @('app/src/main.rs', 'DEEPSEEK_API_KEY'), @('app/src/vision.rs', 'upload_size'),
-            @('app/src/net.rs', 'deepseek::is_official'), @('app/src/selftest.rs', 'DeepSeek-V4.1-Flash'), @('ui/index.html', 'DeepSeek-V4.1-Flash-1214'), @('ui/app.js', 'costUsd'))) {
+            @('app/src/net.rs', 'deepseek::is_official'), @('app/src/selftest.rs', 'DeepSeek-V4.1-Flash'), @('ui/index.html', 'DeepSeek-V4.1-Flash-1214'), @('ui/app.js', 'costUsd'),
+            @('core/src/deepseek.rs', 'fn server_confirmed_end'), @('app/src/agent.rs', 'reuse_image: true'), @('app/src/tools.rs', 'self.tree.window == window'),
+            @('core/src/policy.rs', 'static CLOCK'), @('core/src/text.rs', 'static ELEMENT_INDEX'))) {
             $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
             if ($body -eq 'missing' -or $body -notmatch [regex]::Escape($check[1])) { throw "Commit $($sha.Substring(0, 7)) is only partly updated: $($check[0]) is missing or still the old file" }
         }
