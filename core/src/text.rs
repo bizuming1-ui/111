@@ -1,4 +1,4 @@
-//! 按键、本地直达指令、记忆摘要、脱敏、边思考边执行。
+//! 按键、本地直达指令、记忆摘要、脱敏。
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -223,26 +223,6 @@ pub fn instant(task: &str) -> Option<(&'static str, Value)> {
         return Some(("scroll", json!({ "direction": if d == "上" || d == "up" { "up" } else { "down" } })));
     }
     None
-}
-
-/// 思考流中的 `@do` 行：只放行可逆的导航键与滚动。
-pub fn inline_actions(buffer: &mut String) -> Vec<(String, String)> {
-    let Some(end) = buffer.rfind('\n') else { return vec![] };
-    let done: String = buffer.drain(..=end).collect();
-    let re = Regex::new(r"^\s*@do\s+(press_keys|scroll)\s+(\{.*\})\s*$").unwrap();
-    let allowed = ["left", "right", "up", "down", "pageup", "pagedown", "tab", "home", "end"];
-    done.lines()
-        .filter_map(|line| {
-            let c = re.captures(line)?;
-            let a: Value = serde_json::from_str(&c[2]).ok()?;
-            let ok = if &c[1] == "press_keys" {
-                a["keys"].as_array().is_some_and(|k| !k.is_empty() && k.iter().all(|k| k.as_str().is_some_and(|k| allowed.contains(&k))))
-            } else {
-                matches!(a["direction"].as_str(), Some("up" | "down" | "left" | "right")) && a.get("modifiers").is_none()
-            };
-            ok.then(|| (c[1].to_string(), c[2].to_string()))
-        })
-        .collect()
 }
 
 // 每次观察都要做摘要：正则只编译一次
