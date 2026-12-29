@@ -70,3 +70,10 @@ cargo test --release -p nimbus --test e2e -- --ignored --nocapture   # 端到端
 - 语音输入需要 Edge / Chrome 且能访问其语音识别服务。
 - 屏幕标注“不进入截图”需要 Windows 10 2004 及以上。
 - 模型不保证零失误。
+
+## RIL 紧凑动作与 Token 节省
+
+- **RIL 动作程序**（移植自 [FlashCUA](https://github.com/Pranjal2041/flashcua)，实现见 `core/src/ril.rs`）：`click!320,410,"Name">type!"Ann">key!tab`。事件一闭合就执行，不等整条回复；断流时半截事件绝不执行；安全确认与拦截规则和 `computer_use` 完全相同。设置里可关闭。
+- **历史不重发**：同一份动作结果只发送一次。
+- **缓存**：历史窗口步长 4、默认保留 3 张截图（单次请求最多仍是 6 张）。想要更长的画面记忆可在设置里调回 4 或 5。
+
