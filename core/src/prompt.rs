@@ -1,6 +1,7 @@
 //! 系统提示词：exe 与浏览器模拟器发给模型的内容逐字一致。
-//! 文本 `<tool_call>` 格式 + 1000×1000 归一化坐标：不带 `tools` 参数，DeepSeek 无需回传思考内容，上下文更短。
-//! 在 `computer_use` 上加了 Nimbus 的字段，其余本地能力作为并列函数。内容固定不变，利于服务端缓存。
+//! 以阿里云为 `gui-plus-2026-02-26` 推荐的电脑端提示词为骨架（官方注明偏离会影响输出质量）：
+//! `computer_use` 的动作枚举与参数说明沿用原文，Nimbus 的扩展字段和本地函数追加在后面。
+//! 文本 `<tool_call>` 格式 + 0-1000 归一化坐标，不带 `tools` 参数。
 use crate::space::Space;
 use serde_json::{Value, json};
 
@@ -46,31 +47,53 @@ fn function(name: &str, description: &str, params: &str, required: &str) -> Valu
 
 fn computer_use(s_: &Screen) -> Value {
     let (batch, pixel) = (s_.batch, s_.space == Space::Pixel);
-    let s = |d: &str| json!({ "type": "string", "description": d });
-    let a = |d: &str| json!({ "type": "array", "description": d });
-    let n = |d: &str| json!({ "type": "number", "description": d });
+    let field = |kind: &str, d: &str| json!({ "description": d, "type": kind });
+    let s = |d: &str| field("string", d);
+    let a = |d: &str| field("array", d);
+    let n = |d: &str| field("number", d);
+    let actions = "The action to perform. The available actions are:\n\
+* `key`: Performs key down presses on the arguments passed in order, then performs key releases in reverse order.\n\
+* `type`: Type a string of text on the keyboard.\n\
+* `mouse_move`: Move the cursor to a specified (x, y) pixel coordinate on the screen.\n\
+* `left_click`: Click the left mouse button at a specified (x, y) pixel coordinate on the screen.\n\
+* `left_click_drag`: Click and drag the cursor to a specified (x, y) pixel coordinate on the screen.\n\
+* `right_click`: Click the right mouse button at a specified (x, y) pixel coordinate on the screen.\n\
+* `middle_click`: Click the middle mouse button at a specified (x, y) pixel coordinate on the screen.\n\
+* `double_click`: Double-click the left mouse button at a specified (x, y) pixel coordinate on the screen.\n\
+* `triple_click`: Triple-click the left mouse button at a specified (x, y) pixel coordinate on the screen.\n\
+* `scroll`: Performs a scroll of the mouse scroll wheel.\n\
+* `hscroll`: Performs a horizontal scroll (mapped to regular scroll).\n\
+* `wait`: Wait specified seconds for the change to happen.\n\
+* `terminate`: Terminate the current task and report its completion status.\n\
+* `answer`: Answer a question.\n\
+* `interact`: Resolve the blocking window by interacting with the user.";
     let mut properties = serde_json::Map::new();
-    properties.insert("action".into(), json!({ "type": "string", "enum": ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move", "left_click_drag", "type", "key", "scroll", "hscroll", "wait", "answer", "interact", "terminate"] }));
-    properties.insert("coordinate".into(), a(if pixel { "[x,y] integer pixels of the original screenshot; for left_click_drag the start point" } else { "[x,y] in 0-1000; for left_click_drag the start point" }));
-    properties.insert("coordinate2".into(), a("[x,y] drag end point"));
+    properties.insert("action".into(), json!({ "description": actions, "enum": ["key", "type", "mouse_move", "left_click", "left_click_drag", "right_click", "middle_click", "double_click", "triple_click", "scroll", "hscroll", "wait", "terminate", "answer", "interact"], "type": "string" }));
+    properties.insert("keys".into(), a("Required only by `action=key`."));
+    properties.insert("text".into(), s("Required only by `action=type`, `action=answer` and `action=interact`."));
+    properties.insert("coordinate".into(), a("(x, y): The x (pixels from the left edge) and y (pixels from the top edge) coordinates to move the mouse to. Required only by `action=mouse_move` and `action=left_click_drag`."));
+    properties.insert("pixels".into(), n("The amount of scrolling to perform. Positive values scroll up, negative values scroll down. Required only by `action=scroll` and `action=hscroll`."));
+    properties.insert("time".into(), n("The seconds to wait. Required only by `action=wait`."));
+    properties.insert("status".into(), json!({ "description": "The status of the task. Required only by `action=terminate`.", "type": "string", "enum": ["success", "failure"] }));
+    // ── Nimbus 扩展字段 ──
+    properties.insert("coordinate2".into(), a("Drag end point; when given, `coordinate` is the start point."));
     if batch {
-        properties.insert("coordinates".into(), a("left_click only: [[x,y],...] several visible points clicked in this order at high speed"));
+        properties.insert("coordinates".into(), a("left_click only: [[x,y],...] several visible points clicked in this order at high speed."));
     }
-    properties.insert("target".into(), s("short visible label of what you click"));
-    properties.insert("element".into(), json!({ "type": "integer", "description": "number from the Elements list, instead of coordinate" }));
-    properties.insert("keys".into(), a("for key: one combination, e.g. [\"ctrl\",\"s\"] or [\"enter\"]"));
-    properties.insert("text".into(), s("for type, interact (question), answer and terminate (result summary in the user's language)"));
-    properties.insert("clear".into(), n("type: 1 = replace existing text"));
-    properties.insert("enter".into(), n("type: 1 = press Enter afterwards"));
-    properties.insert("pixels".into(), n("scroll notches: positive up (hscroll: right), negative down"));
-    properties.insert("time".into(), n("seconds to wait"));
-    properties.insert("status".into(), json!({ "type": "string", "enum": ["success", "failure"] }));
-    properties.insert("modifiers".into(), a("keys held during a click, e.g. [\"ctrl\"]"));
-    properties.insert("view".into(), s("\"zoom\" = coordinate is inside the last zoomed image"));
-    properties.insert("sensitive".into(), json!({ "type": "boolean", "description": "true if this sends, pays, orders, deletes, submits or is irreversible" }));
-    let resolution = if pixel { format!("{}x{} (all coordinates are pixels of this original image)", s_.w, s_.h) } else { "1000x1000".into() };
-    let description = format!("Use a mouse and keyboard to interact with a computer.\n* The screen's resolution is {resolution}.\n* Click the center of buttons, links and icons.");
-    json!({ "type": "function", "function": { "name": "computer_use", "description": description, "parameters": { "type": "object", "properties": properties, "required": ["action"] } } })
+    properties.insert("target".into(), s("Short visible label of what you click."));
+    properties.insert("element".into(), field("integer", "Number from the Elements list, instead of coordinate."));
+    properties.insert("clear".into(), n("type: 1 = replace existing text."));
+    properties.insert("enter".into(), n("type: 1 = press Enter afterwards."));
+    properties.insert("modifiers".into(), a("Keys held during a click, e.g. [\"ctrl\"]."));
+    properties.insert("view".into(), s("\"zoom\" = coordinate is inside the last zoomed image."));
+    properties.insert("sensitive".into(), field("boolean", "true if this sends, pays, orders, deletes, submits or is irreversible."));
+    let resolution = if pixel { format!("{}x{}", s_.w, s_.h) } else { "1000x1000".into() };
+    let description = format!("Use a mouse and keyboard to interact with a computer, and take screenshots.\n\
+* This is an interface to a Windows desktop GUI.\n\
+* Some applications may take time to start or process actions, so you may need to wait and take successive screenshots to see the results of your actions. E.g. if you click on an icon and a window doesn't open, try wait and taking another screenshot.\n\
+* The screen's resolution is {resolution}.\n\
+* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don't click boxes on their edges unless asked.");
+    json!({ "type": "function", "function": { "name": "computer_use", "description": description, "parameters": { "properties": properties, "required": ["action"], "type": "object" } } })
 }
 
 /// `allowed` 为空表示全部可用。
@@ -103,8 +126,10 @@ pub fn system(s: &Screen, allowed: &[String], extras: &str) -> String {
     format!(
         "# Tools
 
-You may call one or more functions to complete the user's task on their Windows PC (primary screen {w}x{h}).
+You may call one or more functions to assist with the user query.
+The task is on the user's Windows PC (primary screen {w}x{h}).
 
+You are provided with function signatures within <tools></tools> XML tags:
 <tools>
 {tools}
 </tools>
@@ -115,12 +140,14 @@ For each function call, return a json object with function name and arguments wi
 </tool_call>
 
 # Response format
-Action: <one short imperative in the user's language>
-<tool_call>...</tool_call>
-Output nothing else.
-Arguments are flat. Correct: {{\"name\":\"computer_use\",\"arguments\":{{\"action\":\"left_click\",\"coordinate\":[500,300]}}}}. Never put another \"arguments\" or \"name\" inside \"arguments\".
 
-# Rules
+Response format for every step:
+1) Action: a short imperative in the user's language describing what to do in the UI.
+2) <tool_call>...</tool_call> block(s) containing only the JSON.
+
+Rules:
+- Output exactly in the order: Action, <tool_call>. Do not output anything else.
+- Arguments are flat. Correct: {{\"name\":\"computer_use\",\"arguments\":{{\"action\":\"left_click\",\"coordinate\":[500,300]}}}}. Never put another \"arguments\" or \"name\" inside \"arguments\".
 - Open apps and URLs with open_app; prefer keyboard shortcuts over menus. Never type a javascript: URL.{batching}{wait}{coordinates}
 - Forms: click the first field, then type, key tab, type — in one reply. Do not press enter in between unless that is meant to submit.
 - A red crosshair in the screenshot marks where your last click landed: if it missed the target, correct the coordinate or use zoom.
@@ -154,8 +181,10 @@ mod tests {
         assert!(all.contains("18 ms apart") && all.contains("annotate") && !all.contains("Guide mode"));
         assert!(system(&Screen { guide: true, ..s }, &[], "").contains("Guide mode"));
         assert!(all.contains("1000x1000") && !all.contains("absolute pixels"));
+        assert!(all.starts_with("# Tools\n\nYou may call one or more functions to assist with the user query."));
+        assert!(all.contains("`terminate`: Terminate the current task"));
         let px = system(&Screen { space: Space::Pixel, w: 2560, h: 1440, ..s }, &[], "");
-        assert!(px.contains("2560x1440 (all coordinates are pixels") && px.contains("x 0-2559, y 0-1439") && !px.contains("in 0-1000"));
+        assert!(px.contains("resolution is 2560x1440") && px.contains("x 0-2559, y 0-1439") && !px.contains("1000x1000"));
         let limited = system(&s, &["open_app".into()], "[Role]");
         assert!(limited.contains("\"open_app\"") && !limited.contains("run_powershell") && limited.ends_with("[Role]"));
     }
