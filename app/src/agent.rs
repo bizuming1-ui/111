@@ -6,7 +6,7 @@ use crate::vision;
 use crate::win::{self, R};
 use nimbus_core::image::change_ratio;
 use nimbus_core::prompt;
-use nimbus_core::deepseek::{self, Step, Usage};
+use nimbus_core::qwen::{self, Step, Usage};
 use nimbus_core::safety::{self, Verdict};
 use nimbus_core::policy::Guard;
 use nimbus_core::text::{self, cut, protect};
@@ -168,7 +168,7 @@ fn restore_records(state: &State) {
 
 fn system_prompt(c: &Config, allowed: &[String], extras: &str) -> String {
     let s = win::screen();
-    let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide"), space: c.space() };
+    let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: qwen::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide"), space: c.space() };
     prompt::system(&screen, allowed, extras)
 }
 
@@ -407,7 +407,7 @@ impl Agent {
     /// 让模型看当前画面回答一个是非问题；任何错误都按“否”处理。
     fn look(&self, question: &str) -> bool {
         let stop = || self.state.stop.load(Ordering::Relaxed);
-        let Ok((image, _)) = vision::grab().and_then(|f| vision::model_view(&f, 1274, 75, false, None, false)) else { return false };
+        let Ok((image, _)) = vision::grab().and_then(|f| vision::model_view(&f, 1280, 75, false, None, false)) else { return false };
         let messages = vec![json!({ "role": "user", "content": [
             { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } },
             { "type": "text", "text": format!("{question} Answer only yes or no.") }
@@ -458,20 +458,20 @@ impl Agent {
 
     fn observe(&mut self) -> Observation {
         let watch = Instant::now();
-        // 高清模式：更宽的帧 + 不做色度抽样，小字更清楚（服务端上限约 1300×1300 像素）
+        // 高清模式：更宽的帧 + 不做色度抽样，小字更清楚
         let hi = self.c.flag("hiRes");
         let width = self.c.int("frameWidth", 1280).clamp(640, 2560) as i32;
         let width = if hi { width.max(1680) } else { width };
         let quality = self.c.int("imageQuality", 80).clamp(50, 95) as u8;
         let quality = if hi { quality.max(90) } else { quality };
         let grid = self.c.flag("grid");
-        // 原图模式：直接发送 W×H 原始截图（超过 2560 宽时缩到 2560，服务端本来也只看约 1300×1300 像素）
+        // 原图模式：直接发送 W×H 原始截图（超过 2560 宽时缩到 2560）
         let original = self.c.flag("originalFrame");
         let width = if original { win::screen().w.min(2560) } else { width };
-        // 0-1000 坐标与图片尺寸无关：超过服务端缩图上限的像素只会白白拖慢编码和上传
+        // 0-1000 坐标与图片尺寸无关：超过像素预算只会多花 Token、拖慢首字；高清模式按所选宽度发送
         let (original, width) = if win::space() == nimbus_core::space::Space::Norm {
             let screen = win::screen();
-            (false, width.min(nimbus_core::image::server_width(screen.w, screen.h)))
+            (false, if hi { width } else { width.min(nimbus_core::image::upload_width(screen.w, screen.h)) })
         } else {
             (original, width)
         };
@@ -512,7 +512,7 @@ impl Agent {
             m.add(&tree);
         }
         self.state.event("observation", json!({ "ms": watch.elapsed().as_millis() as u64, "images": frames.len(), "treeChars": tree.len() }));
-        let elements = deepseek::trim_elements(&tree, self.c.int("treeChars", 2500).clamp(0, 7000) as usize);
+        let elements = qwen::trim_elements(&tree, self.c.int("treeChars", 2500).clamp(0, 7000) as usize);
         let screen = win::screen();
         let size = if win::space() == nimbus_core::space::Space::Pixel { format!(" (original screen {}x{} px; give coordinates in these pixels)", screen.w, screen.h) } else { String::new() };
         let text = format!("Screenshot at {}{size}.{note}", win::local_time("clock"));
@@ -569,8 +569,8 @@ impl Sink for Stream<'_> {
             return self.agent.state.event(kind, json!({ "text": text }));
         }
         self.said.push_str(text);
-        // 到第一个 `<tool_call>` / DSML 标记为止（含被分包切开的半截标记）
-        let end = nimbus_core::dsml::visible_len(&self.said);
+        // 到第一个 `<tool_call>` 标记为止（含被分包切开的半截标记）
+        let end = qwen::visible_len(&self.said);
         if end > self.shown {
             self.agent.state.event(kind, json!({ "text": &self.said[self.shown..end] }));
             self.shown = end;
@@ -673,8 +673,8 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             break;
         }
         streak = if std::mem::take(&mut trouble) { streak + 1 } else { 0 };
-        let think = deepseek::careful(&thinking_mode, streak);
-        state.event("status", json!({ "text": format!("Step {step} · {}", match think { deepseek::Think::Off => "acting", deepseek::Think::High => "deep thinking", deepseek::Think::Max => "max thinking" }) }));
+        let think = qwen::careful(&thinking_mode, streak);
+        state.event("status", json!({ "text": format!("Step {step} · {}", match think { qwen::Think::Off => "acting", qwen::Think::High => "deep thinking", qwen::Think::Max => "max thinking" }) }));
         let added: Vec<String> = std::mem::take(&mut *state.steer.lock().unwrap());
         if !added.is_empty() && let Some(last) = steps.last_mut() {
             last.feedback += &format!("\n[User update, highest priority] {}", added.join(" / "));
@@ -683,7 +683,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         if streak > 0 && step > 1 && let Some(last) = steps.last_mut() {
             last.feedback += "\nCheck carefully whether the previous actions had their intended effect. If not, find out why and use a different, more precise method.";
         }
-        let messages = deepseek::messages(&system, &head, &steps, keep);
+        let messages = qwen::messages(&system, &head, &steps, keep);
         let gap = between.elapsed().as_millis() as u64;
         if step > 1 {
             state.event("timing", json!({ "step": step, "stepGapMs": gap, "actMs": phase[0], "settleMs": phase[1], "observeMs": phase[2] }));
@@ -707,7 +707,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             "inputTokens": reply.usage.input, "outputTokens": reply.usage.output, "cachedTokens": reply.usage.cached,
             "elapsed": reply.elapsed, "finish": reply.finish, "reasoningChars": reply.reasoning_chars, "toolCalls": reply.calls.len(), "model": reply.route
         }));
-        let spoken = deepseek::action_line(&reply.content);
+        let spoken = qwen::action_line(&reply.content);
         if !spoken.is_empty() {
             record(&state, "assistant", &spoken);
         }
@@ -720,7 +720,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             };
         }
         // 更早步骤的截图不会再发送：释放内存
-        let old = deepseek::window_start(steps.len(), keep);
+        let old = qwen::window_start(steps.len(), keep);
         for s in &mut steps[..old] {
             s.images.clear();
             s.elements.clear();
@@ -835,7 +835,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
 }
 
 fn done_event(summary: &str, success: bool, watch: Instant, usage: Usage) -> Value {
-    json!({ "summary": summary, "success": success, "seconds": watch.elapsed().as_secs(), "inputTokens": usage.input, "outputTokens": usage.output, "cachedTokens": usage.cached, "costUsd": (usage.usd() * 1e6).round() / 1e6 })
+    json!({ "summary": summary, "success": success, "seconds": watch.elapsed().as_secs(), "inputTokens": usage.input, "outputTokens": usage.output, "cachedTokens": usage.cached, "costCny": (usage.cny() * 1e6).round() / 1e6 })
 }
 
 pub fn run_task(task: String, state: Arc<State>, c: Config) {
@@ -854,7 +854,8 @@ pub fn run_task(task: String, state: Arc<State>, c: Config) {
     }
     let stop_state = state.clone();
     let desk = Desk::new(Arc::new(move || stop_state.stopped()));
-    let mut agent = Agent { state: state.clone(), c, desk, live: Default::default(), usage: Default::default() };
+    let live = model::Live { session: state.session.lock().unwrap().clone() };
+    let mut agent = Agent { state: state.clone(), c, desk, live, usage: Default::default() };
     crate::capture::force_gdi(agent.c.string("capture", "auto") == "gdi");
     win::set_space(agent.c.space());
     crate::input_watch::take_escape();
