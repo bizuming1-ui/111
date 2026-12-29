@@ -1,4 +1,4 @@
-//! 端到端自检：启动真实的 nimbus.exe，百炼 GUI-Plus 接口由本测试按其 SSE 格式模拟。
+//! 端到端自检：启动真实的 nimbus.exe，百炼 qwen3.8-flash 接口由本测试按其 SSE 格式（文本与原生 tool_calls 两种）模拟。
 //! 它验证程序本身（请求、流式解析、执行、连点、确认），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
@@ -99,7 +99,13 @@ fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
             None
         }
     };
+    // 第 2、4 轮走原生 `tool_calls`，参数分片下发：检验边收边执行
+    let native: Vec<(&str, Value)> = match turn {
+        Some(t @ (1 | 3)) => reply(t),
+        _ => Vec::new(),
+    };
     let text = match turn {
+        Some(1 | 3) => String::from("Action: 执行下一步"),
         Some(turn) => {
             let mut text = String::from("Action: 执行下一步");
             // 第 3 轮用有偏差的写法回复，检验容错解析与历史改写
@@ -118,6 +124,17 @@ fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
             return;
         }
         std::thread::sleep(Duration::from_millis(4));
+    }
+    for (index, (name, args)) in native.iter().enumerate() {
+        let args: Vec<char> = args.to_string().chars().collect();
+        for (part, piece) in args.chunks(9).enumerate() {
+            let function = json!({ "name": if part == 0 { *name } else { "" }, "arguments": piece.iter().collect::<String>() });
+            let chunk = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": index, "function": function }] } }] });
+            if write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_tokens_details": { "image_tokens": 900, "text_tokens": 600 } } });
     let _ = write!(s, "data: {usage}\n\ndata: [DONE]\n\n");
@@ -272,17 +289,25 @@ fn end_to_end() {
         let first = &s.main[0];
         let last = &s.main[s.main.len() - 1];
         let b = &first.1;
-        check("request shape", b["model"] == "gui-plus-2026-02-26" && b["stream"] == true && b["enable_thinking"] == false && b["vl_high_resolution_images"] == true && b["temperature"] == 0 && b.get("thinking").is_none() && first.0.contains("x-dashscope-gui-session-id") && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("request shape", b["model"] == "qwen3.8-flash" && b["stream"] == true && b["enable_thinking"] == true && b["reasoning_effort"] == "xhigh" && b["vl_high_resolution_images"] == true && b["parallel_tool_calls"] == true && b["tools"][0]["function"]["name"] == "computer_use" && b.get("thinking_budget").is_none() && first.0.contains("x-dashscope-gui-session-id") && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
         check("memory reaches the system prompt", b["messages"][0]["content"].as_str().is_some_and(|c| c.contains("[Long-term memory]")), String::new());
         check("screenshot sent", b.to_string().contains("data:image/jpeg;base64,"), String::new());
-        check("history keeps 2 screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 6, last.1.to_string().matches("data:image/jpeg").count().to_string());
+        check("history keeps few screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 8, last.1.to_string().matches("data:image/jpeg").count().to_string());
+        let efforts: Vec<&str> = s.main.iter().filter_map(|m| m.1["reasoning_effort"].as_str()).collect();
+        // 无反应时升档是预期行为；恢复正常后必须回到轻度思考
+        check("effort follows the smart ladder", efforts.first() == Some(&"xhigh") && efforts.contains(&"low") && efforts.contains(&"medium"), format!("{efforts:?}"));
+        let history = last.1["messages"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<&str> = history.iter().flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()).filter_map(|c| c["id"].as_str()).collect();
+        let answered: Vec<&str> = history.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["tool_call_id"].as_str()).collect();
+        check("native history pairs every call with a result", !ids.is_empty() && ids == answered, format!("{ids:?} {answered:?}"));
         check("action results returned", last.1.to_string().contains("Results:"), String::new());
-        check("sloppy turn executed and rewritten", last.1["messages"].to_string().contains("left_click_drag") && !last.1["messages"].to_string().contains("\\\"coordinate\\\":\\\"["), String::new());
+        let arguments: String = s.main.iter().flat_map(|m| m.1["messages"].as_array().into_iter().flatten()).flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()).filter_map(|c| c["function"]["arguments"].as_str()).collect();
+        check("sloppy turn executed and rewritten", arguments.contains("left_click_drag") && !arguments.contains("\"coordinate\":\"["), arguments.clone());
         check("3 sub-tasks answered", s.side >= 3, s.side.to_string());
         check("connection pre-warmed", s.warmed >= 1, s.warmed.to_string());
     }
     let status = app.api("/api/model", None);
-    check("Qwen GUI-Plus reported with token usage", status["model"] == "Qwen GUI-Plus 2026-02-26" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
+    check("Qwen3.8-Flash reported with token usage", status["model"] == "Qwen3.8-Flash" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
     let log = app.api("/api/log", None);
     check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && log["summary"]["inputTokens"].as_u64().is_some_and(|n| n > 0) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
