@@ -78,11 +78,6 @@ pub fn windows_absolute_to_px(a: i32, origin: i32, size: i32) -> i32 {
     origin + ((a as i64 * size as i64) / 65536) as i32
 }
 
-/// 放大图内的 0-1000 坐标 → 全屏像素。
-pub fn zoom_to_px(region: Rect, nx: f64, ny: f64) -> Point {
-    norm_to_px(region, nx, ny)
-}
-
 /// 紧接着上一次单击时，怎样避免被系统认成双击。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Separation {
