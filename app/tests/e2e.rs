@@ -1,4 +1,4 @@
-//! 端到端自检：启动真实的 nimbus.exe，DeepSeek 接口由本测试按其 SSE 格式模拟。
+//! 端到端自检：启动真实的 nimbus.exe，百炼 GUI-Plus 接口由本测试按其 SSE 格式模拟。
 //! 它验证程序本身（请求、流式解析、执行、连点、确认），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
@@ -50,16 +50,18 @@ fn reply(turn: usize) -> Vec<(&'static str, Value)> {
     }
 }
 
-fn dsml(name: &str, args: &Value) -> String {
-    let mut out = format!("\n<｜｜DSML｜｜ invoke name=\"{name}\">");
-    for (k, v) in args.as_object().into_iter().flatten() {
-        let (string, value) = v.as_str().map_or(("false", v.to_string()), |s| ("true", s.to_string()));
-        out += &format!("\n<｜｜DSML｜｜ parameter name=\"{k}\" string=\"{string}\">{value}</｜｜DSML｜｜ parameter>");
+/// 千问偶尔的写法偏差：漏写 `</tool_call>`、坐标写成字符串。
+fn sloppy(name: &str, args: &Value) -> String {
+    let mut args = args.clone();
+    for k in ["coordinate", "coordinate2"] {
+        if let Some(v) = args.get(k) {
+            args[k] = json!(v.to_string());
+        }
     }
-    out + "\n</｜｜DSML｜｜ invoke>"
+    format!("\n<tool_call>\n{}\n", json!({ "name": name, "arguments": args }))
 }
 
-fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
+fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
     let mut buf = [0u8; 65536];
     let split = loop {
@@ -100,9 +102,9 @@ fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let text = match turn {
         Some(turn) => {
             let mut text = String::from("Action: 执行下一步");
-            // 第 3 轮按 DeepSeek 原生 DSML 标记回复（用户日志里的格式）
+            // 第 3 轮用有偏差的写法回复，检验容错解析与历史改写
             for (name, args) in reply(turn) {
-                text += &if turn == 2 { dsml(name, &args) } else { format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args })) };
+                text += &if turn == 2 { sloppy(name, &args) } else { format!("\n<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args })) };
             }
             text
         }
@@ -117,7 +119,7 @@ fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_cache_hit_tokens": 600, "prompt_cache_miss_tokens": 900 } });
+    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_tokens_details": { "image_tokens": 900, "text_tokens": 600 } } });
     let _ = write!(s, "data: {usage}\n\ndata: [DONE]\n\n");
 }
 
@@ -129,7 +131,7 @@ fn mock() -> (u16, Arc<Mutex<Seen>>) {
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let shared = shared.clone();
-            std::thread::spawn(move || deepseek(s, shared));
+            std::thread::spawn(move || qwen(s, shared));
         }
     });
     (port, seen)
@@ -195,13 +197,13 @@ fn end_to_end() {
     let (mock_port, seen) = mock();
     let home = std::env::temp_dir().join(format!("nimbus-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "precision": "auto", "coordSpace": "norm" }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "deepseekSecret": "00", "precision": "auto", "coordSpace": "norm" }).to_string()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_nimbus"))
         .args(["--no-window", "--port", &port.to_string()])
         .env("NIMBUS_HOME", &home)
         .env("NIMBUS_TOKEN", TOKEN)
-        .env("DEEPSEEK_API_KEY", "sk-e2e-not-a-real-key")
+        .env("DASHSCOPE_API_KEY", "sk-e2e-not-a-real-key")
         .spawn()
         .expect("start nimbus");
     let mut app = App { port, child };
@@ -264,23 +266,23 @@ fn end_to_end() {
     check("first action before the reply ends", usage.is_some_and(|u| u["firstActionMs"].as_u64() < u["elapsed"].as_u64()), format!("{usage:?}"));
     check("dangerous command confirmed and denied", ev.iter().any(|e| e["type"] == "confirm") && results.iter().any(|r| r["output"].as_str().is_some_and(|o| o.contains("denied"))), format!("{results:?}"));
     check("events", ["text", "usage", "timing", "screenshot", "observation"].iter().all(|t| ev.iter().any(|e| e["type"] == *t)), String::new());
-    check("tool_call markup hidden in log", ev.iter().filter(|e| e["type"] == "text").all(|e| !e["text"].as_str().unwrap_or("").contains("<tool") && !e["text"].as_str().unwrap_or("").contains("DSML")), String::new());
+    check("tool_call markup hidden in log", ev.iter().filter(|e| e["type"] == "text").all(|e| !e["text"].as_str().unwrap_or("").contains("<tool")), String::new());
     {
         let s = seen.lock().unwrap();
         let first = &s.main[0];
         let last = &s.main[s.main.len() - 1];
         let b = &first.1;
-        check("request shape", b["model"] == "deepseek-flash" && b["stream"] == true && b["thinking"]["type"] == "disabled" && b["temperature"] == 0 && !first.0.contains("x-dashscope") && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("request shape", b["model"] == "gui-plus-2026-02-26" && b["stream"] == true && b["enable_thinking"] == false && b["vl_high_resolution_images"] == true && b["temperature"] == 0 && b.get("thinking").is_none() && first.0.contains("x-dashscope-gui-session-id") && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
         check("memory reaches the system prompt", b["messages"][0]["content"].as_str().is_some_and(|c| c.contains("[Long-term memory]")), String::new());
         check("screenshot sent", b.to_string().contains("data:image/jpeg;base64,"), String::new());
         check("history keeps 2 screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 6, last.1.to_string().matches("data:image/jpeg").count().to_string());
         check("action results returned", last.1.to_string().contains("Results:"), String::new());
-        check("DSML turn executed and rewritten", s.main.iter().any(|(_, b)| b.to_string().contains("left_click_drag")) && !last.1.to_string().contains("DSML"), String::new());
+        check("sloppy turn executed and rewritten", last.1["messages"].to_string().contains("left_click_drag") && !last.1["messages"].to_string().contains("\\\"coordinate\\\":\\\"["), String::new());
         check("3 sub-tasks answered", s.side >= 3, s.side.to_string());
         check("connection pre-warmed", s.warmed >= 1, s.warmed.to_string());
     }
     let status = app.api("/api/model", None);
-    check("DeepSeek reported with token usage", status["model"] == "DeepSeek-V4.1-Flash-1214" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
+    check("Qwen GUI-Plus reported with token usage", status["model"] == "Qwen GUI-Plus 2026-02-26" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
     let log = app.api("/api/log", None);
     check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && log["summary"]["inputTokens"].as_u64().is_some_and(|n| n > 0) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
