@@ -251,7 +251,7 @@
     done(e) {
       endStream();
       $('#sense').hidden = true;
-      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · no tokens used` : `${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens (≤ $${e.costUsd || 0})`));
+      append(result(e.success ? '' : 'bad', e.summary, e.ms != null ? `Local execution ${e.ms} ms · no tokens used` : `${e.seconds}s · ${e.inputTokens || 0}+${e.outputTokens || 0} tokens (≈ ¥${e.costCny || 0})`));
       loadHistory();
     },
     error(e) { endStream(); append(result('error', e.text)); },
@@ -353,7 +353,7 @@
     for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'marker', 'originalFrame', 'localOcr']) form.elements[name].checked = config[name] !== false;
     for (const name of ['grid', 'hiRes', 'guide']) form.elements[name].checked = config[name] === true;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env DEEPSEEK_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
@@ -561,8 +561,8 @@
     const metrics = $('#logMetrics');
     metrics.textContent = '';
     for (const [label, value] of [
-      ['Model', 'DeepSeek-V4.1-Flash-1214'], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
-      ['Tokens in / out', `${s.inputTokens || 0} / ${s.outputTokens || 0}`], ['Cost ≤', `$${s.costUsd || 0}`],
+      ['Model', log.model], ['Steps', s.steps], ['TTFT', show(s.avgTtftMs, ' ms')],
+      ['Tokens in / out', `${s.inputTokens || 0} / ${s.outputTokens || 0}`], ['Cost ≈', `¥${s.costCny || 0}`],
       ['Actions / Failed', `${s.tools} / ${s.failed}`], ['Duration', s.durationMs + ' ms'], ['Step gap avg / max', `${show(s.avgStepGapMs, ' ms')} / ${show(s.maxStepGapMs, ' ms')}`],
     ]) {
       const tile = el('div');
@@ -613,7 +613,7 @@
     const s = log.summary;
     const cell = (v) => String(v ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     const lines = ['# Nimbus run log', '', `Exported: ${log.generatedAt}  State: ${stateNames[log.state] || log.state}`, '',
-      `Model DeepSeek-V4.1-Flash-1214 · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · tokens ${s.inputTokens || 0}/${s.outputTokens || 0} · actions ${s.tools} (failed ${s.failed})`,
+      `Model ${log.model} · steps ${s.steps} · TTFT ${show(s.avgTtftMs, ' ms')} · tokens ${s.inputTokens || 0}/${s.outputTokens || 0} · actions ${s.tools} (failed ${s.failed})`,
       `Step gap avg ${show(s.avgStepGapMs, ' ms')} · max ${show(s.maxStepGapMs, ' ms')} · total ${s.durationMs} ms`,
       '', '| Time | Gap ms | Since task start ms | Type | Content |', '| --- | ---: | ---: | --- | --- |'];
     for (const e of log.timeline) lines.push(`| ${clockTime(e.at)} | +${e.gapMs} | ${e.taskMs} | ${e.type} | ${cell(describe(e))} |`);
