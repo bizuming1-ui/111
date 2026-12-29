@@ -5,7 +5,7 @@
 use serde_json::{Map, Value, json};
 
 /// 反馈给模型的正确写法
-pub const EXAMPLE: &str = r#"<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[500,300],"target":"label"}}</tool_call>"#;
+pub const EXAMPLE: &str = r#"call the function computer_use with arguments {"action":"left_click","coordinate":[500,300],"target":"label"}"#;
 
 const WRAPPERS: [&str; 5] = ["arguments", "parameters", "args", "input", "params"];
 
