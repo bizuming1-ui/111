@@ -1,4 +1,4 @@
-# Nimbus 6.0（Rust · 千问 GUI-Plus 2026-02-26，阿里云百炼）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
+# Nimbus 6.1（Rust · qwen3.8-flash，阿里云百炼）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 没有 Key 时脚本会提示粘贴一次（DPAPI 加密保存在本机，之后不再问）。
 # 开关（环境变量）：
@@ -101,11 +101,11 @@
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
         if ($probe -and "$probe" -notmatch 'pub mod qwen;') { throw "Commit $($sha.Substring(0, 7)) is not the Qwen version yet: upload every listed file to GitHub first (core/src/qwen.rs, core/src/prompt.rs and core/src/lib.rs)" }
-        foreach ($check in @(@('Cargo.toml', '6.0.0'), @('Cargo.lock', '6.0.0'), @('core/src/lib.rs', 'pub mod qwen;'), @('core/src/qwen.rs', 'thinking_budget'),
-            @('core/src/prompt.rs', 'assist with the user query'), @('core/src/lenient.rs', 'pub fn located'), @('core/src/image.rs', 'UPLOAD_PIXELS'), @('core/src/policy.rs', 'CONFIG_VERSION: i64 = 3'),
-            @('core/src/safety.rs', 'dashscope_api_key'), @('core/src/text.rs', 'sk-ws-H'), @('app/src/model.rs', 'x-dashscope-gui-session-id'), @('app/src/agent.rs', 'costCny'),
-            @('app/src/tools.rs', 'lenient::located'), @('app/src/config.rs', 'dashscopeSecret'), @('app/src/server.rs', 'costCny'), @('app/src/main.rs', 'DASHSCOPE_API_KEY'),
-            @('app/src/vision.rs', 'align28'), @('app/src/net.rs', 'qwen::is_official'), @('app/src/selftest.rs', 'qwen::probe_url'), @('ui/index.html', 'gui-plus-2026-02-26'), @('ui/app.js', 'costCny'))) {
+        foreach ($check in @(@('Cargo.toml', '6.1.0'), @('Cargo.lock', '6.1.0'), @('core/src/lib.rs', 'pub mod qwen;'), @('core/src/qwen.rs', 'qwen3.8-flash'),
+            @('core/src/prompt.rs', 'pub fn tools'), @('core/src/lenient.rs', 'call the function computer_use'), @('core/src/image.rs', 'pub fn align32'), @('core/src/policy.rs', 'CONFIG_VERSION: i64 = 4'),
+            @('core/src/safety.rs', 'dashscope_api_key'), @('core/src/text.rs', 'sk-ws-H'), @('app/src/model.rs', 'parallel_tool_calls'), @('app/src/agent.rs', 'fn model_results'),
+            @('app/src/tools.rs', 'lenient::located'), @('app/src/config.rs', '"smart", "auto", "on"'), @('app/src/server.rs', 'costCny'), @('app/src/main.rs', 'DASHSCOPE_API_KEY'),
+            @('app/src/vision.rs', 'align32'), @('app/src/net.rs', 'qwen::is_official'), @('app/src/selftest.rs', 'Qwen3.8-Flash'), @('ui/index.html', 'qwen3.8-flash'), @('ui/app.js', 'costCny'))) {
             $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
             if ($body -eq 'missing' -or $body -notmatch [regex]::Escape($check[1])) { throw "Commit $($sha.Substring(0, 7)) is only partly updated: $($check[0]) is missing or still the old file" }
         }
@@ -157,7 +157,7 @@
 
         # 用真实 Key 验证模型与动作解析：与正式任务走同一条代码路径
         if (-not $env:NIMBUS_NOPROBE -and ($env:DASHSCOPE_API_KEY -or $saved)) {
-            Write-Host '  * Verifying Qwen GUI-Plus 2026-02-26 with your key...' -ForegroundColor Cyan
+            Write-Host '  * Verifying qwen3.8-flash with your key...' -ForegroundColor Cyan
             $report = Join-Path $base 'probe.txt'
             Remove-Item $report -Force -ErrorAction Ignore
             $probe = Start-Process $exe -ArgumentList 'probe' -PassThru
