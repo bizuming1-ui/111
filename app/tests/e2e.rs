@@ -19,6 +19,7 @@ struct Seen {
     warmed: usize,
     /// 违反 DeepSeek 回传规则的请求数
     rejected: usize,
+    ril: Vec<Value>,
 }
 
 fn computer(args: Value) -> (&'static str, Value) {
@@ -100,6 +101,27 @@ fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
         return;
     }
     let thinking = body["thinking"]["type"] == "enabled";
+    // RIL 场景：参数分两段下发，中间停 400 ms
+    let text_of_body = body.to_string();
+    if text_of_body.contains("RIL-FORM") && body["tools"].is_array() {
+        let done = body["messages"].as_array().into_iter().flatten().any(|m| m["role"] == "tool");
+        seen.lock().unwrap().ril.push(body.clone());
+        let parts: &[&str] = if done {
+            &[r#"{"action":"terminate","status":"success","text":"RIL finished"}"#]
+        } else {
+            &[r#"{"program":"click!400,400>click!410,400>cli"#, r#"ck!420,400>click!430,400>type!\"ril\">key!tab"}"#]
+        };
+        let name = if done { "computer_use" } else { "ril" };
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        for (i, piece) in parts.iter().enumerate() {
+            let chunk = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": if i == 0 { name } else { "" }, "arguments": piece } }] } }] });
+            let _ = write!(s, "data: {chunk}\n\n").and_then(|_| s.flush());
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let end = json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] });
+        let _ = write!(s, "data: {end}\n\ndata: [DONE]\n\n");
+        return;
+    }
     let turn = {
         let mut seen = seen.lock().unwrap();
         if body["messages"][0]["content"].as_str().is_some_and(|c| c.contains("computer_use")) {
@@ -349,6 +371,22 @@ fn end_to_end() {
     check("mid-run steering reaches the model", seen.lock().unwrap().main.iter().any(|m| m.1.to_string().contains("[User update, highest priority] also say hello")), String::new());
     check("guide annotations drawn", ev.iter().any(|e| e["type"] == "tool" && e["name"] == "annotate") && ev.iter().any(|e| e["type"] == "tool_result" && e["ok"] == true), format!("{ev:?}"));
     check("catastrophic command blocked without asking", ev.iter().any(|e| e["output"].as_str().is_some_and(|o| o.contains("Blocked: formatting"))) && !ev.iter().any(|e| e["type"] == "confirm"), format!("{ev:?}"));
+
+    let ev = app.task("RIL-FORM: click the four keys, type, then finish");
+    let order: Vec<&str> = ev.iter().filter(|e| e["type"] == "tool").filter_map(|e| e["name"].as_str()).collect();
+    check("ril program expands to native actions", order.starts_with(&["click", "click", "click", "click", "type_text", "press_keys"]), format!("{order:?}"));
+    let usage = ev.iter().find(|e| e["type"] == "usage" && e["step"] == 1);
+    let lead = usage.map(|u| u["elapsed"].as_u64().unwrap_or(0).saturating_sub(u["firstActionMs"].as_u64().unwrap_or(u64::MAX)));
+    println!("ril: first action ran {lead:?} ms before the reply ended");
+    check("ril runs while the arguments are still arriving", lead.is_some_and(|l| l >= 350), format!("{usage:?}"));
+    let done_at: Vec<u64> = ev.iter().filter(|e| e["type"] == "tool_result").filter_map(|e| e["at"].as_u64()).collect();
+    println!("ril action gaps ms: {:?}", done_at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
+    check("ril task succeeds", ev.iter().any(|e| e["type"] == "done" && e["success"] == true && e["summary"] == "RIL finished"), format!("{ev:?}"));
+    {
+        let s = seen.lock().unwrap();
+        let history = s.ril.last().map(|b| b["messages"].to_string()).unwrap_or_default();
+        check("ril history keeps the program and one compact result", history.contains("click!420,400") && history.contains("\"role\":\"tool\"") && !history.contains("Clicked at ("), history.chars().filter(|c| c.is_ascii()).take(0).collect());
+    }
 
     let d = app.api("/api/delete", Some(json!({})));
     check("delete conversation", d["ok"] == true && app.api("/api/events?since=0", None)["events"].as_array().is_some_and(Vec::is_empty), d.to_string());
