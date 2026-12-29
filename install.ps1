@@ -109,7 +109,8 @@
             @('core/src/deepseek.rs', 'fn server_confirmed_end'), @('app/src/agent.rs', 'reuse_image: true'), @('app/src/tools.rs', 'self.tree.window == window'),
             @('core/src/policy.rs', 'static CLOCK'), @('core/src/text.rs', 'static ELEMENT_INDEX'),
             @('core/src/ril.rs', 'pub struct ProgramArg'), @('core/src/lib.rs', 'pub mod ril;'), @('core/src/deepseek.rs', 'fn stream_ril'), @('core/src/prompt.rs', 'offers_ril'),
-            @('app/src/agent.rs', 'fn brief'), @('app/src/model.rs', 'c.flag("ril")'), @('app/src/config.rs', '"ril": true'), @('ui/index.html', 'name="ril"'), @('ui/app.js', 'f.ril.checked'))) {
+            @('app/src/agent.rs', 'fn brief'), @('app/src/model.rs', 'c.flag("ril")'), @('app/src/config.rs', '"ril": true'), @('ui/index.html', 'name="ril"'), @('ui/app.js', 'f.ril.checked'),
+            @('core/src/deepseek.rs', 'pub fn pick_route'), @('app/src/net.rs', 'deepseek::pick_route'), @('app/src/model.rs', 'deepseek::retry_delay'), @('app/src/agent.rs', 'model::STREAM_LOST'))) {
             $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
             if ($body -eq 'missing' -or $body -notmatch [regex]::Escape($check[1])) { throw "Commit $($sha.Substring(0, 7)) is only partly updated: $($check[0]) is missing or still the old file" }
         }
