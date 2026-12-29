@@ -1,5 +1,6 @@
 //! 卡死检测（移植自 Guard.psm1）。
 use regex::Regex;
+use std::sync::LazyLock;
 
 #[derive(Default)]
 pub struct Guard {
@@ -15,9 +16,13 @@ pub struct Stall {
     pub tool: String,
 }
 
+// 正则只编译一次（卡死检测每步都要比较三次观察）
+static FRAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)\r?\n#frame\d+$").unwrap());
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{1,2}:\d{2}(:\d{2})?\b").unwrap());
+
 fn fingerprint(obs: &str) -> String {
-    let a = Regex::new(r"(?m)\r?\n#frame\d+$").unwrap().replace_all(obs, "").into_owned();
-    Regex::new(r"\b\d{1,2}:\d{2}(:\d{2})?\b").unwrap().replace_all(&a, "<time>").into_owned()
+    let a = FRAME.replace_all(obs, "").into_owned();
+    CLOCK.replace_all(&a, "<time>").into_owned()
 }
 
 fn still(prev: &(String, String, f64), cur: &(String, String, f64)) -> bool {
