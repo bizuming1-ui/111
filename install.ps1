@@ -1,11 +1,11 @@
-# Nimbus 6.1（Rust · qwen3.8-flash，阿里云百炼）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
+# Nimbus 7.0（Rust · DeepSeek-V4.1-Flash-1214）一键安装 / 更新 / 启动 —— PowerShell 7 · Windows 10/11
 #   irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 # 没有 Key 时脚本会提示粘贴一次（DPAPI 加密保存在本机，之后不再问）。
 # 开关（环境变量）：
-#   $env:DASHSCOPE_API_KEY='sk-…'  阿里云百炼 API Key，华北2（北京）地域（https://bailian.console.aliyun.com/model/settings/api-key）
+#   $env:DEEPSEEK_API_KEY='sk-…'   DeepSeek API Key（https://platform.deepseek.com/api_keys）
 #   $env:NIMBUS_UNLEASHED='1'      全性能档（不改变确认策略）
 #   $env:NIMBUS_SELFTEST='1'       安装后运行真机点击精度自检
-#   $env:NIMBUS_NOPROBE='1'        跳过安装后的千问真实连通验证（连通 + 坐标校准，消耗约 1 万 Token）
+#   $env:NIMBUS_NOPROBE='1'        跳过安装后的 DeepSeek 真实连通验证（连通 + 坐标校准，消耗约 1 万 Token）
 #   $env:NIMBUS_BUILD='1'          强制本地编译（不下载 GitHub Release）
 
 & {
@@ -100,12 +100,12 @@
         $sha = Get-LatestSha
         Write-Host "  * Latest commit $($sha.Substring(0, 7))" -ForegroundColor DarkGray
         $probe = try { (Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/core/src/lib.rs" -Headers $headers).Content } catch { '' }
-        if ($probe -and "$probe" -notmatch 'pub mod qwen;') { throw "Commit $($sha.Substring(0, 7)) is not the Qwen version yet: upload every listed file to GitHub first (core/src/qwen.rs, core/src/prompt.rs and core/src/lib.rs)" }
-        foreach ($check in @(@('Cargo.toml', '6.1.0'), @('Cargo.lock', '6.1.0'), @('core/src/lib.rs', 'pub mod qwen;'), @('core/src/qwen.rs', 'qwen3.8-flash'),
-            @('core/src/prompt.rs', 'pub fn tools'), @('core/src/lenient.rs', 'call the function computer_use'), @('core/src/image.rs', 'pub fn align32'), @('core/src/policy.rs', 'CONFIG_VERSION: i64 = 4'),
-            @('core/src/safety.rs', 'dashscope_api_key'), @('core/src/text.rs', 'sk-ws-H'), @('app/src/model.rs', 'parallel_tool_calls'), @('app/src/agent.rs', 'fn model_results'),
-            @('app/src/tools.rs', 'lenient::located'), @('app/src/config.rs', '"smart", "auto", "on"'), @('app/src/server.rs', 'costCny'), @('app/src/main.rs', 'DASHSCOPE_API_KEY'),
-            @('app/src/vision.rs', 'align32'), @('app/src/net.rs', 'qwen::is_official'), @('app/src/selftest.rs', 'Qwen3.8-Flash'), @('ui/index.html', 'qwen3.8-flash'), @('ui/app.js', 'costCny'))) {
+        if ($probe -and "$probe" -notmatch 'pub mod deepseek;') { throw "Commit $($sha.Substring(0, 7)) is not the DeepSeek version yet: upload every listed file to GitHub first (core/src/deepseek.rs, core/src/prompt.rs and core/src/lib.rs)" }
+        foreach ($check in @(@('Cargo.toml', '7.0.0'), @('Cargo.lock', '7.0.0'), @('core/src/lib.rs', 'pub mod deepseek;'), @('core/src/deepseek.rs', 'deepseek-flash'),
+            @('core/src/prompt.rs', 'Never write a call as text'), @('core/src/image.rs', 'pub fn upload_size'), @('core/src/space.rs', '1450.0'), @('core/src/policy.rs', 'CONFIG_VERSION: i64 = 5'),
+            @('app/src/model.rs', 'complete_with'), @('app/src/agent.rs', 'last.reasoning'), @('app/src/tools.rs', 'zoom_point(win::screen(), region'),
+            @('app/src/config.rs', 'deepseekSecret'), @('app/src/server.rs', 'costUsd'), @('app/src/main.rs', 'DEEPSEEK_API_KEY'), @('app/src/vision.rs', 'upload_size'),
+            @('app/src/net.rs', 'deepseek::is_official'), @('app/src/selftest.rs', 'DeepSeek-V4.1-Flash'), @('ui/index.html', 'DeepSeek-V4.1-Flash-1214'), @('ui/app.js', 'costUsd'))) {
             $body = try { "$((Invoke-WebRequest "https://raw.githubusercontent.com/$repo/$sha/$($check[0])" -Headers $headers).Content)" } catch { 'missing' }
             if ($body -eq 'missing' -or $body -notmatch [regex]::Escape($check[1])) { throw "Commit $($sha.Substring(0, 7)) is only partly updated: $($check[0]) is missing or still the old file" }
         }
@@ -145,19 +145,19 @@
         }
 
         # Key：环境变量 > 已保存 > 当场粘贴；一律用 DPAPI 加密保存，之后从桌面快捷方式启动也能用
-        $saved = try { (Get-Content (Join-Path $env:APPDATA 'Nimbus\config.json') -Raw | ConvertFrom-Json).dashscopeSecret } catch { $null }
-        if (-not $env:DASHSCOPE_API_KEY -and -not $saved -and [Environment]::UserInteractive) {
-            $typed = Read-Host -MaskInput '  ? Paste your DashScope API Key (bailian.console.aliyun.com, Beijing region), or press Enter to set it later'
-            if ($typed) { $env:DASHSCOPE_API_KEY = $typed.Trim() }
+        $saved = try { (Get-Content (Join-Path $env:APPDATA 'Nimbus\config.json') -Raw | ConvertFrom-Json).deepseekSecret } catch { $null }
+        if (-not $env:DEEPSEEK_API_KEY -and -not $saved -and [Environment]::UserInteractive) {
+            $typed = Read-Host -MaskInput '  ? Paste your DeepSeek API Key (platform.deepseek.com/api_keys), or press Enter to set it later'
+            if ($typed) { $env:DEEPSEEK_API_KEY = $typed.Trim() }
         }
-        if ($env:DASHSCOPE_API_KEY) {
+        if ($env:DEEPSEEK_API_KEY) {
             $p = Start-Process $exe -ArgumentList 'save-key' -Wait -PassThru
             if ($p.ExitCode -ne 0) { Write-Host '  ! Could not save the API Key; enter it in Settings' -ForegroundColor Yellow }
         }
 
         # 用真实 Key 验证模型与动作解析：与正式任务走同一条代码路径
-        if (-not $env:NIMBUS_NOPROBE -and ($env:DASHSCOPE_API_KEY -or $saved)) {
-            Write-Host '  * Verifying qwen3.8-flash with your key...' -ForegroundColor Cyan
+        if (-not $env:NIMBUS_NOPROBE -and ($env:DEEPSEEK_API_KEY -or $saved)) {
+            Write-Host '  * Verifying DeepSeek-V4.1-Flash-1214 with your key...' -ForegroundColor Cyan
             $report = Join-Path $base 'probe.txt'
             Remove-Item $report -Force -ErrorAction Ignore
             $probe = Start-Process $exe -ArgumentList 'probe' -PassThru
@@ -178,7 +178,7 @@
         if ($status -ne 'ok') { throw "Nimbus did not start: $status (see $base\launch.log)" }
         Write-Host "  [OK] Nimbus is running ($($version.Trim()), commit $($sha.Substring(0, 7))); desktop shortcut created" -ForegroundColor Green
         if ($script:probeFailed) { Write-Host '  ! The app started but the model check FAILED: see the red line above (key, balance or network) before giving it tasks' -ForegroundColor Yellow }
-        if (-not $env:DASHSCOPE_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your DashScope API Key (https://bailian.console.aliyun.com/model/settings/api-key), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
+        if (-not $env:DEEPSEEK_API_KEY -and -not $saved) { Write-Host "  * Open Settings and save your DeepSeek API Key (https://platform.deepseek.com/api_keys), then verify with: & '$exe' probe | Out-Null; Get-Content '$base\probe.txt'" -ForegroundColor Cyan }
     }
     catch { Write-Host "  [FAILED] $($_.Exception.Message)" -ForegroundColor Red }
     finally { Remove-Item $temp -Recurse -Force -ErrorAction Ignore }
