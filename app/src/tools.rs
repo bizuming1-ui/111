@@ -359,8 +359,12 @@ impl Desk {
         }
         let said = a["target"].as_str().unwrap_or("");
         let under = match (a["x"].as_f64(), a["y"].as_f64()) {
-            (Some(x), Some(y)) if a["view"] != "zoom" => {
-                let p = win::space().to_screen(win::screen(), x, y);
+            (Some(x), Some(y)) if a["view"] != "zoom" || self.zoom_region.is_some() => {
+                // 放大图内的坐标也要读到真实控件名，否则“删除 / 支付”检查会被绕过
+                let p = match self.zoom_region.filter(|_| a["view"] == "zoom") {
+                    Some(region) => win::space().zoom_point(win::screen(), region, x, y),
+                    None => win::space().to_screen(win::screen(), x, y),
+                };
                 self.tree.elements().into_iter().filter(|e| e.rect.contains(p) && !e.name.is_empty()).min_by_key(|e| e.rect.w as i64 * e.rect.h as i64).map(|e| e.name)
             }
             _ => None,
@@ -521,7 +525,7 @@ impl Desk {
             before = Some(now);
         }
         let p = self.avoid_double_click(p, &button);
-        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
+        let interval = Duration::from_millis(nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)));
         sleep(interval.saturating_sub(last.elapsed()));
         if (self.stop)() {
             return Err("Stopped by user".into());
@@ -783,7 +787,7 @@ impl Desk {
                     send_combo(&combo, hold, &*stop)?;
                     // 导航键与单个字符按连点间隔发送；其余组合键可能打开窗口，保留原间隔
                     let plain = combo.chars().count() == 1 || ["tab", "up", "down", "left", "right", "backspace", "delete", "space"].contains(&combo.to_lowercase().as_str());
-                    ms(if plain && c.flag("batch") { nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
+                    ms(if plain && c.flag("batch") { nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
                 }
                 Ok("Keys pressed".into())
             }
