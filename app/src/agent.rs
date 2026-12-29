@@ -169,7 +169,7 @@ fn restore_records(state: &State) {
 /// (系统提示词, 原生工具定义)
 fn system_prompt(c: &Config, allowed: &[String], extras: &str) -> (String, Vec<Value>) {
     let s = win::screen();
-    let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide"), space: c.space() };
+    let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide"), space: c.space(), ril: c.flag("ril") };
     (prompt::system(&screen, extras), prompt::tools(&screen, allowed))
 }
 
@@ -522,24 +522,23 @@ struct Observation {
     tree: String,
 }
 
-/// 动作结果压成尽量短的一段：成功的只计数，失败、提示与查询类输出保留原文。
-fn feedback(calls: &[Value], results: &HashMap<String, String>) -> String {
+/// 动作结果压成尽量短的一段：成功的只计数，失败与提示保留原文。
+/// `covered` 之内的调用在原生历史里已有自己的 role=tool 结果，这里不再重复发送一遍。
+fn feedback(calls: &[Value], results: &HashMap<String, String>, covered: &[(Value, usize, usize)]) -> String {
     let mut ok = 0;
     let mut lines = Vec::new();
     for (i, call) in calls.iter().enumerate() {
         let name = name_of(call);
         let result = results.get(call["id"].as_str().unwrap_or("")).map(String::as_str).unwrap_or("Not executed");
-        if matches!(name, "run_powershell" | "list_windows" | "recall" | "delegate" | "load_skill" | "ask_user" | "wait_for" | "watch" | "zoom") {
-            lines.push(format!("{} {name}: {}", i + 1, cut(result, 4000)));
-        } else if result.starts_with("Failed") || result.starts_with("Not ") {
+        let failed = result.starts_with("Failed") || result.starts_with("Not ");
+        ok += usize::from(!failed);
+        if covered.iter().any(|(_, start, len)| (*start..start + len).contains(&i)) {
+            continue;
+        }
+        if failed {
             lines.push(format!("{} {name}: {}", i + 1, cut(result, 400)));
         } else {
-            ok += 1;
-            // 点击结果里的坐标和连点耗时不回传，只回传真正的提示
-            let tail = result.split_once(" px").map_or(result, |x| x.1);
-            if let Some(at) = tail.find(" (").filter(|&at| !tail[at..].starts_with(" (+")) {
-                lines.push(format!("{} {name}:{}", i + 1, cut(&tail[at..], 200)));
-            }
+            lines.push(format!("{} {name}: {}", i + 1, cut(&brief(result), 4000)));
         }
     }
     let mut out = format!("Results: {ok}/{} ok.", calls.len());
@@ -550,14 +549,37 @@ fn feedback(calls: &[Value], results: &HashMap<String, String>) -> String {
     out
 }
 
+/// 点击结果里的屏幕像素坐标与连点耗时对模型没有用（它用的是 0-1000 坐标）：只留提示。
+fn brief(result: &str) -> String {
+    let Some((_, mut tail)) = result.strip_prefix("Clicked at (").and_then(|r| r.split_once(" px")) else { return result.to_string() };
+    if tail.starts_with(" (+")
+        && let Some((_, after)) = tail.split_once(" ms)")
+    {
+        tail = after;
+    }
+    format!("ok{tail}")
+}
+
 /// 模型的每个调用 → 它对应的本地动作结果（原生历史里的 role=tool 内容）。
-/// 一个调用可能展开成多次本地点击（`coordinates`），结果合并；超出单次上限的如实标为未执行。
+/// 一个调用可能展开成多次本地动作（`coordinates`、`ril`），相同的连续结果合并成“起-止 结果”；超出单次上限的如实标为未执行。
 fn model_results(model_calls: &[(Value, usize, usize)], calls: &[Value], results: &HashMap<String, String>) -> Vec<(Value, String)> {
     model_calls
         .iter()
         .map(|(call, start, len)| {
-            let mut lines: Vec<&str> = (*start..start + len).map(|i| calls.get(i).and_then(|c| results.get(c["id"].as_str().unwrap_or(""))).map_or("Not executed", String::as_str)).collect();
-            lines.dedup();
+            let each: Vec<String> = (*start..start + len).map(|i| calls.get(i).and_then(|c| results.get(c["id"].as_str().unwrap_or(""))).map_or_else(|| "Not executed".into(), |r| brief(r))).collect();
+            let mut lines = Vec::new();
+            let mut from = 0;
+            for i in 0..each.len() {
+                if i + 1 < each.len() && each[i + 1] == each[from] {
+                    continue;
+                }
+                lines.push(match (each.len(), i - from) {
+                    (1, _) => each[from].clone(),
+                    (_, 0) => format!("{} {}", i + 1, each[from]),
+                    _ => format!("{}-{} {}", from + 1, i + 1, each[from]),
+                });
+                from = i + 1;
+            }
             (call.clone(), cut(&lines.join("\n"), 4000))
         })
         .collect()
@@ -784,7 +806,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         if done || state.stopped() {
             continue;
         }
-        let results = feedback(&reply.calls, &turn.results);
+        let results = feedback(&reply.calls, &turn.results, &reply.model_calls);
         if let Some(last) = steps.last_mut() {
             last.calls = model_results(&reply.model_calls, &reply.calls, &turn.results);
             // 还要在新截图上核实：别让历史里的 terminate 看起来已经生效
@@ -900,4 +922,29 @@ pub fn run_task(task: String, state: Arc<State>, c: Config) {
     }
     config::add_history(json!({ "time": win::local_time("history"), "task": task, "summary": summary, "success": success, "session": *state.session.lock().unwrap() }));
     state.running.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn every_result_is_sent_once_and_nothing_is_lost() {
+        let calls: Vec<Value> = ["click", "click", "click", "run_powershell", "invalid"].iter().enumerate().map(|(i, n)| json!({ "id": format!("c{i}"), "function": { "name": n } })).collect();
+        let results: HashMap<String, String> = [
+            ("c0", "Clicked at (10,20) px"),
+            ("c1", "Clicked at (30,40) px (+18 ms)"),
+            ("c2", "Clicked at (50,60) px (locked onto 'Save')"),
+            ("c3", "exit 0\nhello"),
+            ("c4", "Failed: unreadable"),
+        ]
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .into();
+        // 前四个本地动作有原生历史；最后一个（读不懂的调用）没有，只能靠反馈告诉模型
+        let covered = [(json!({ "name": "ril" }), 0, 3), (json!({ "name": "run_powershell" }), 3, 1)];
+        assert_eq!(feedback(&calls, &results, &covered), "Results: 4/5 ok.\n5 invalid: Failed: unreadable");
+        let tools = model_results(&covered, &calls, &results);
+        assert_eq!(tools[0].1, "1-2 ok\n3 ok (locked onto 'Save')");
+        assert_eq!(tools[1].1, "exit 0\nhello");
+    }
 }
