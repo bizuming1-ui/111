@@ -806,7 +806,13 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         if done || state.stopped() {
             continue;
         }
-        let results = feedback(&reply.calls, &turn.results, &reply.model_calls);
+        let mut results = feedback(&reply.calls, &turn.results, &reply.model_calls);
+        if reply.finish == model::STREAM_LOST {
+            // 断流前的动作已执行，之后的从未收到：告诉模型，并让下一步认真核对
+            trouble = true;
+            results.push('\n');
+            results += &deepseek::cut_note(reply.calls.len());
+        }
         if let Some(last) = steps.last_mut() {
             last.calls = model_results(&reply.model_calls, &reply.calls, &turn.results);
             // 还要在新截图上核实：别让历史里的 terminate 看起来已经生效
