@@ -25,6 +25,8 @@ pub struct Status {
 }
 
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| Mutex::new(Status { state: "off", ..Default::default() }));
+/// 回复在交出动作之后断流（`Reply::finish`）
+pub const STREAM_LOST: &str = "stream_lost";
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 static WARMING: AtomicBool = AtomicBool::new(false);
 static WARMED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -125,7 +127,7 @@ impl Live {
             (s.state, s.error, s.upload_kb) = ("requesting", String::new(), body.len() as u64 / 1024);
             s.requests += 1;
         });
-        let (mut index, mut retried) = (0, false);
+        let (mut index, mut tried) = (0, 0);
         loop {
             let url = route(c, &keys[index]);
             let mut reply = Reply::default();
@@ -137,7 +139,10 @@ impl Live {
                     return Ok(reply);
                 }
                 // 已经收到内容后绝不重发（动作可能已执行）
-                Err(_) if !reply.calls.is_empty() => return Ok(reply),
+                Err(_) if !reply.calls.is_empty() => {
+                    reply.finish = STREAM_LOST.into();
+                    return Ok(reply);
+                }
                 Err(Fail::Key(e)) if index + 1 < keys.len() => {
                     index += 1;
                     set_status(|s| s.error = e);
@@ -167,9 +172,17 @@ impl Live {
                 body = Arc::new(request.to_string().into_bytes());
                 continue;
             }
-            if !retried && reply.content.is_empty() && !sink.stop() && (error.contains("Network") || error.contains("Stream") || error.contains("429") || error.contains("HTTP 5")) {
-                retried = true;
-                std::thread::sleep(Duration::from_millis(if error.contains("429") { 800 } else { 50 }));
+            if reply.content.is_empty() && !sink.stop() && let Some(wait) = deepseek::retry_delay(&error, tried) {
+                tried += 1;
+                // 分段等待：按停止键立即生效
+                let until = Instant::now() + Duration::from_millis(wait);
+                while Instant::now() < until && !sink.stop() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if sink.stop() {
+                    reply.finish = "interrupted".into();
+                    return Ok(reply);
+                }
                 continue;
             }
             set_status(|s| (s.state, s.error) = ("off", error.clone()));
@@ -191,6 +204,9 @@ impl Live {
         let (tx, rx) = channel();
         let (url, cancel, timeout_ms) = (url.to_string(), slot.clone(), timeout.as_millis() as i32);
         let clock = Instant::now();
+        // 首字节看门狗：僵死连接不必等到深度思考的长超时（最长 300 秒）
+        let first_byte = Duration::from_secs(deepseek::first_byte_limit_secs(base));
+        let mut received = false;
         std::thread::spawn(move || {
             let response = match net::request("POST", &url, &headers, &body, timeout_ms, slot) {
                 Ok(r) => r,
@@ -257,6 +273,7 @@ impl Live {
             }
             match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Msg::Data(bytes)) => {
+                    received = true;
                     let events: Vec<Ev> = sse.feed(&bytes).iter().flat_map(|v| decoder.chunk(v)).collect();
                     if let Err(e) = dispatch(events, reply, sink) {
                         break Err(e);
@@ -267,13 +284,25 @@ impl Live {
                     // 动作在回调里执行：执行耗时不算模型沉默
                     last = Instant::now();
                 }
-                Ok(Msg::End) => break if decoder.content.is_empty() && reply.calls.is_empty() && decoder.finish.is_empty() { Err(Fail::Other("Stream ended without any output".into())) } else { Ok(()) },
+                Ok(Msg::End) => {
+                    // 有动作但服务端从未说“说完了”：连接是半路断的
+                    if decoder.finish.is_empty() && !reply.calls.is_empty() {
+                        reply.finish = STREAM_LOST.into();
+                    }
+                    break if decoder.content.is_empty() && reply.calls.is_empty() && decoder.finish.is_empty() { Err(Fail::Other("Stream ended without any output".into())) } else { Ok(()) };
+                }
                 Ok(Msg::Http(status, text)) => {
                     let e = explain(status, &text);
                     break Err(if matches!(status, 401 | 402 | 403 | 429) || arrears(&text) { Fail::Key(e) } else { Fail::Other(e) });
                 }
                 Ok(Msg::Net(e)) => break Err(Fail::Other(e)),
                 Err(RecvTimeoutError::Timeout) => {
+                    if !received && clock.elapsed() > first_byte {
+                        cancel.close();
+                        net::reset();
+                        *WARMED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        break Err(Fail::Other(format!("Network error: no data from the server within {} s (stalled connection)", first_byte.as_secs())));
+                    }
                     if last.elapsed() > timeout || clock.elapsed() > timeout * if think == Think::Off { 4 } else { 6 } {
                         cancel.close();
                         break Err(Fail::Other(format!("The model gave no answer within {} s", timeout.as_secs())));
