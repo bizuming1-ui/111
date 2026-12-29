@@ -2,7 +2,7 @@
 //! 请求体（原生 Function Calling + 思考模式）、SSE 流、动作增量解析、动作映射、原生多轮消息（回传 `reasoning_content`）。
 //! 纯逻辑、无系统调用——Windows 程序与浏览器模拟器（WASM）编译的是同一份代码。
 //! 接口文档：https://api-docs.deepseek.com/guides/thinking_mode · /guides/vision · /api/create-chat-completion
-use crate::lenient;
+use crate::{lenient, ril};
 use serde_json::{Map, Value, json};
 
 /// API 模型名：官方用 `deepseek-flash` 提供 DeepSeek-V4.1-Flash-1214
@@ -257,6 +257,19 @@ pub struct Decoder {
     emitted: usize,
     /// 本轮所有解析出的调用（规范形式, 本地动作起点, 个数），写进历史用
     canon: Vec<(Value, usize, usize)>,
+    /// 正在边收边执行的 `ril` 程序
+    live: Option<LiveRil>,
+}
+
+/// 一个原生 `ril` 调用的流式执行状态
+#[derive(Default)]
+struct LiveRil {
+    arg: ril::ProgramArg,
+    reader: ril::Reader,
+    /// 已解出的程序文本（写进历史）
+    program: String,
+    /// 它在 `canon` 里的位置
+    slot: Option<usize>,
 }
 
 impl Decoder {
@@ -315,6 +328,15 @@ impl Decoder {
     /// 完整的 JSON 对象不可能是另一个更长对象的前缀，因此能解析成功就说明参数收全了。
     fn drain_native(&mut self, out: &mut Vec<Ev>) {
         while let Some((name, args)) = self.native.get(self.native_sent) {
+            if name == "ril" {
+                let args = args.clone();
+                match self.stream_ril(&args, out) {
+                    Streamed::Done => continue,
+                    Streamed::More => break,
+                    Streamed::Whole => {}
+                }
+            }
+            let Some((name, args)) = self.native.get(self.native_sent) else { break };
             if name.is_empty() || !args.trim_end().ends_with('}') {
                 break;
             }
@@ -322,6 +344,50 @@ impl Decoder {
             let name = name.clone();
             self.native_sent += 1;
             self.emit_call(&name, v, out);
+        }
+    }
+
+    /// `ril` 程序的参数还在路上：事件一闭合就交出执行，不等整个参数收完。
+    fn stream_ril(&mut self, args: &str, out: &mut Vec<Ev>) -> Streamed {
+        let mut live = self.live.take().unwrap_or_default();
+        let text = live.arg.feed(args);
+        if live.arg.rejected {
+            return Streamed::Whole;
+        }
+        let mut steps = Vec::new();
+        live.program.push_str(&text);
+        live.reader.feed(&text, &mut steps);
+        if live.arg.closed {
+            live.reader.finish(&mut steps);
+        }
+        self.run_ril(&mut live, steps, out);
+        if live.arg.closed && args.trim_end().ends_with('}') && serde_json::from_str::<Value>(args).is_ok() {
+            if live.slot.is_none() {
+                self.run_ril(&mut live, vec![ril::Step::Bad("empty program".into())], out);
+            }
+            self.native_sent += 1;
+            return Streamed::Done;
+        }
+        self.live = Some(live);
+        Streamed::More
+    }
+
+    /// 执行若干事件，并随时更新历史记录：断流时历史里也有已经执行过的部分
+    fn run_ril(&mut self, live: &mut LiveRil, steps: Vec<ril::Step>, out: &mut Vec<Ev>) {
+        for (name, args) in steps.into_iter().flat_map(ril_calls) {
+            if self.single && self.emitted > 0 {
+                return;
+            }
+            let slot = *live.slot.get_or_insert_with(|| {
+                self.canon.push((Value::Null, self.emitted, 0));
+                self.canon.len() - 1
+            });
+            self.emitted += 1;
+            self.canon[slot].2 += 1;
+            out.push(Ev::Call(name, args));
+        }
+        if let Some(slot) = live.slot {
+            self.canon[slot].0 = json!({ "name": "ril", "arguments": { "program": live.program } });
         }
     }
 
@@ -333,7 +399,7 @@ impl Decoder {
             }
             calls.truncate(1);
         }
-        if calls.iter().all(|c| c.0 != "invalid") {
+        if name == "ril" || calls.iter().all(|c| c.0 != "invalid") {
             self.canon.push((lenient::canonical(name, &args), self.emitted, calls.len()));
         }
         for (n, a) in calls {
@@ -355,6 +421,13 @@ impl Decoder {
             && (complete || (closed && self.finish != "length"))
         {
             self.emit_raw(&raw, &mut out);
+        }
+        // 停在半路的 `ril` 程序：已闭合的事件已经执行，半截的丢弃并如实告诉模型
+        if let Some(mut live) = self.live.take() {
+            if !live.arg.closed {
+                self.run_ril(&mut live, vec![ril::Step::Bad("the program was cut off; its unfinished end was not run".into())], &mut out);
+            }
+            self.native_sent += 1;
         }
         // 剩下的原生调用：无参数的工具补 `{}`；截断的绝不猜测执行
         for (name, args) in std::mem::take(&mut self.native).into_iter().skip(self.native_sent) {
@@ -524,7 +597,25 @@ fn named(v: Value) -> Option<(String, Value)> {
     Some((name, args))
 }
 
+/// `ril` 的处理结果
+enum Streamed {
+    /// 这个调用处理完了
+    Done,
+    /// 等更多参数
+    More,
+    /// 参数不是可流式读取的形状：收全后整体解析
+    Whole,
+}
+
 // ── 动作映射 ──
+
+/// 一个 RIL 事件 → 本地动作
+fn ril_calls(step: ril::Step) -> Vec<(String, Value)> {
+    match step {
+        ril::Step::Act(args) => map_call("computer_use", args),
+        ril::Step::Bad(raw) => vec![("invalid".into(), json!({ "raw": format!("ril: {raw}") }))],
+    }
+}
 
 fn num(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 1e9 { json!(v as i64) } else { json!(v) }
@@ -568,6 +659,13 @@ fn key_name(k: &str) -> String {
 pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
     let (name, mut args) = lenient::unwrap_call(name, args);
     let name = name.as_str();
+    if name == "ril" {
+        let mut calls: Vec<_> = ril::read(args["program"].as_str().unwrap_or("")).into_iter().flat_map(ril_calls).take(MAX_CALLS).collect();
+        if calls.is_empty() {
+            calls = ril_calls(ril::Step::Bad("empty program".into()));
+        }
+        return calls;
+    }
     // 本地函数名 `click` 等：坐标可能写成 coordinate，统一成 x/y
     if matches!(name, "click" | "type_text" | "scroll" | "hover")
         && let Value::Object(m) = &mut args
@@ -869,7 +967,7 @@ pub fn summary<'a>(output: &str, calls: impl IntoIterator<Item = &'a Value>) -> 
         .map(|c| {
             let a = &c["arguments"];
             let verb = a["action"].as_str().or_else(|| c["name"].as_str()).unwrap_or("?");
-            let detail = ["target", "text", "keys", "coordinate", "command"].iter().find_map(|k| a.get(*k)).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
+            let detail = ["program", "target", "text", "keys", "coordinate", "command"].iter().find_map(|k| a.get(*k)).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
             format!("{verb} {}", detail.chars().take(40).collect::<String>()).trim().to_string()
         })
         .collect();
@@ -880,8 +978,9 @@ fn image(b64: &str) -> Value {
     json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } })
 }
 
-/// 历史窗口每次前移的步数：保留 `keep` 到 `keep+2` 张历史截图，前缀连续几步不变（命中上下文缓存）。
-const STRIDE: usize = 3;
+/// 历史窗口每次前移的步数：保留 `keep` 到 `keep+3` 张历史截图，前缀连续几步不变（命中上下文缓存）。
+/// 窗口每前移一次，留下的 `keep` 张截图要按未命中重新计费；步子越大、`keep` 越小，重算越少。
+const STRIDE: usize = 4;
 
 /// 第一条带截图的步骤下标。窗口内的步骤数在 `keep` 到 `keep + STRIDE - 1` 之间。
 pub fn window_start(n: usize, keep: usize) -> usize {
@@ -912,6 +1011,12 @@ pub fn messages(system: &str, task: &str, steps: &[Step], keep: usize) -> Vec<Va
             text.push('\n');
         }
         text += &s.feedback;
+        // 窗口前一步的调用已不在原生历史里：它的结果（查询输出、失败原因）跟着窗口首步走，不丢失
+        if i == first && first > 0 {
+            for (call, result) in steps[first - 1].calls.iter().filter(|c| c.1 != "ok") {
+                text += &format!("\n{}: {result}", call["name"].as_str().unwrap_or("?"));
+            }
+        }
         // 复用的截图（只查了窗口列表、读了技能等）不重复上传、不重复计费
         let repeated = s.reuse_image && i > first && s.images.len() == 1 && steps[i - 1].images.first() == s.images.first();
         if repeated {
@@ -1134,6 +1239,47 @@ mod tests {
     }
 
     #[test]
+    fn a_ril_program_runs_each_event_while_it_is_still_arriving() {
+        let mut d = Decoder::default();
+        // 第一个点击在第二个还没写完时就执行
+        let first = d.chunk(&native(0, "ril", r#"{"program":"click!100,200>click!30"#));
+        assert_eq!(first, vec![Ev::Call("click".into(), json!({ "x": 100, "y": 200 }))]);
+        let rest = d.chunk(&native(0, "", r#"0,400>type!\"hi\">key!enter"}"#));
+        assert_eq!(rest.iter().filter_map(|e| match e { Ev::Call(n, _) => Some(n.as_str()), _ => None }).collect::<Vec<_>>(), ["click", "type_text", "press_keys"]);
+        d.chunk(&native(1, "observe", "{}"));
+        assert!(d.finish().is_empty());
+        let calls = d.model_calls();
+        assert_eq!(calls.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), [(0, 4), (4, 1)]);
+        assert_eq!(calls[0].0["arguments"]["program"], "click!100,200>click!300,400>type!\"hi\">key!enter");
+    }
+
+    #[test]
+    fn a_cut_off_ril_program_never_runs_its_unfinished_event() {
+        for finish in [None, Some("length"), Some("tool_calls")] {
+            let mut d = Decoder::default();
+            let mut events = d.chunk(&native(0, "ril", r#"{"program":"click!1,2>click!500,3"#));
+            if let Some(f) = finish {
+                events.extend(d.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": f }] })));
+            }
+            // 断流（不调用 finish）时历史里也已经记下执行过的点击
+            assert_eq!(d.model_calls()[0].2, 1);
+            events.extend(d.finish());
+            let names: Vec<_> = events.iter().filter_map(|e| match e { Ev::Call(n, _) => Some(n.as_str()), _ => None }).collect();
+            assert_eq!(names, ["click", "invalid"], "{finish:?}");
+        }
+    }
+
+    #[test]
+    fn ril_also_works_when_the_arguments_arrive_wrapped_or_whole() {
+        let mut d = Decoder::default();
+        let out = d.chunk(&native(0, "ril", r#"{"arguments":{"program":"click!1,2>click!3,4"}}"#));
+        assert_eq!(calls_in(&out), 2);
+        assert_eq!(map_call("ril", json!({ "program": "" }))[0].0, "invalid");
+        let mut single = Decoder { single: true, ..Default::default() };
+        assert_eq!(calls_in(&single.chunk(&native(0, "ril", r#"{"program":"click!1,2>click!3,4"}"#))), 1);
+    }
+
+    #[test]
     fn truncated_native_arguments_are_never_executed() {
         let mut d = Decoder::default();
         d.chunk(&native(0, "run_powershell", "{\"command\":\"del C:\\\\"));
@@ -1217,7 +1363,9 @@ mod tests {
 
     #[test]
     fn window_moves_in_strides_to_keep_the_cached_prefix() {
-        assert_eq!((window_start(1, 2), window_start(4, 2), window_start(5, 2), window_start(7, 2), window_start(8, 2)), (0, 0, 3, 3, 6));
+        assert_eq!((window_start(1, 2), window_start(5, 2), window_start(6, 2), window_start(9, 2), window_start(10, 2)), (0, 0, 4, 4, 8));
+        // 默认 keep=3：请求里最多 6 张历史截图，与旧版（keep=4、步长 3）的上限相同
+        assert!((1..200).all(|n| (n - window_start(n, 3)) <= 6 && (n < 3 || n - window_start(n, 3) >= 3)));
         let step = |i: usize| Step { feedback: format!("r{i}"), elements: "[1] ok".into(), images: vec!["AA".into()], output: format!("Action: a{i}"), ..Default::default() };
         let a = messages("s", "t", &(0..3).map(step).collect::<Vec<_>>(), 2);
         let b = messages("s", "t", &(0..4).map(step).collect::<Vec<_>>(), 2);
@@ -1227,14 +1375,26 @@ mod tests {
     }
 
     #[test]
+    fn a_query_result_survives_the_window_moving_past_its_call() {
+        let call = lenient::canonical("run_powershell", &json!({ "command": "Get-Date" }));
+        let mut steps: Vec<Step> = (0..6).map(|i| Step { feedback: format!("r{i}"), images: vec!["a".into()], ..Default::default() }).collect();
+        steps[3].calls = vec![(call, "exit 0 MARKER".into())];
+        // keep=2、6 步：窗口从第 4 步开始，产生输出的第 3 步（下标）已被裁掉
+        assert_eq!(window_start(6, 2), 4);
+        let all = json!(messages("sys", "task", &steps, 2)).to_string();
+        assert_eq!(all.matches("MARKER").count(), 1);
+    }
+
+    #[test]
     fn history_keeps_few_images() {
         let steps: Vec<Step> = (0..5).map(|i| Step { feedback: format!("r{i}"), elements: "[1] ok".into(), images: vec!["AA".into()], output: format!("Action: a{i}\n<tool_call></tool_call>"), ..Default::default() }).collect();
+        let steps: Vec<Step> = steps.into_iter().chain([Step { feedback: "r5".into(), elements: "[1] ok".into(), images: vec!["AA".into()], ..Default::default() }]).collect();
         let m = messages("sys", "Task: t", &steps, 2);
         assert_eq!(m.len(), 4);
         let all = json!(m).to_string();
         assert_eq!(all.matches("data:image").count(), 2);
         assert_eq!(all.matches("Elements:").count(), 1);
-        assert!(all.contains("1. a0") && all.contains("3. a2") && !all.contains("4. a3"));
+        assert!(all.contains("1. a0") && all.contains("4. a3") && !all.contains("5. a4"));
     }
 
     fn stopped(parts: &[&str]) -> (Vec<Ev>, Decoder) {
