@@ -42,7 +42,7 @@ pub fn catastrophic_shell(command: &str) -> Option<&'static str> {
     // ` 是 PowerShell 的转义符，常被用来拆开命令名
     let c = clean(command).replace('`', "");
     let has = |w: &[&str]| w.iter().any(|w| c.contains(w));
-    if has(&["cmdkey /list", "vaultcmd", "\\.ssh\\id_", "/.ssh/id_", "\\.aws\\credentials", "/.aws/credentials", "mimikatz", "sekurlsa", "nimbus\\config.json", "nimbus/config.json", "\\login data", "deepseek_api_key"]) {
+    if has(&["cmdkey /list", "vaultcmd", "\\.ssh\\id_", "/.ssh/id_", "\\.aws\\credentials", "/.aws/credentials", "mimikatz", "sekurlsa", "nimbus\\config.json", "nimbus/config.json", "\\login data", "deepseek_api_key", "dashscope_api_key"]) {
         return Some("Blocked: the command reads credentials or secret keys");
     }
     if has(&["vssadmin delete shadows", "wbadmin delete", "format-volume", "clear-disk", "initialize-disk", "remove-partition", "cipher /w", "diskpart", "bcdedit /delete", "shadowcopy delete"]) {
@@ -155,7 +155,7 @@ mod tests {
     fn catastrophic_commands_are_blocked_but_normal_ones_pass() {
         for bad in [
             "Remove-Item -Recurse -Force C:\\", "rm -r -fo $HOME", "rd /s /q C:\\Windows", "format C: /q", "Get-Date; vssadmin delete shadows /all",
-            "Rem`ove-Item -rec 'C:\\Users'", "Remove\u{200B}-Item D:\\ -Recurse", "cmdkey /list", "type $env:USERPROFILE\\.ssh\\id_rsa",
+            "Rem`ove-Item -rec 'C:\\Users'", "Remove\u{200B}-Item D:\\ -Recurse", "cmdkey /list", "type $env:USERPROFILE\\.ssh\\id_rsa", "echo $env:DASHSCOPE_API_KEY",
         ] {
             assert!(catastrophic_shell(bad).is_some(), "{bad}");
         }
