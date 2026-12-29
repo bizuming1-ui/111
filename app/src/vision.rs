@@ -3,7 +3,7 @@ use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use nimbus_core::geom::{Point, Rect};
 use nimbus_core::space::{Space, ZOOM_LEFT, ZOOM_TOP, zoom_scale};
-use nimbus_core::image::{align28, change_ratio, mark_crosshair, mark_cursor, resize};
+use nimbus_core::image::{align32, change_ratio, mark_crosshair, mark_cursor, resize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,14 +54,14 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
 }
 
 /// 发给模型的当前画面（带光标标记与上次点击的红十字）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
-/// 需要缩放时宽高对齐到 28 的倍数（千问视觉分块大小），避免服务端二次缩放；坐标是归一化的，不受影响。
+/// 需要缩放时宽高对齐到 32 的倍数（Qwen3.8 视觉分块大小），避免服务端二次缩放；坐标是归一化的，不受影响。
 pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Option<Point>, original: bool) -> R<(String, String)> {
     // 原图模式且无需缩小：一个像素都不改，模型坐标与图片像素一一对应
     let (w, h) = if original && width >= raw.w {
         (raw.w, raw.h)
     } else {
-        let w = align28(width.min(raw.w)).min(raw.w);
-        (w, align28((raw.h as i64 * w as i64 / raw.w.max(1) as i64) as i32).min(raw.h))
+        let w = align32(width.min(raw.w)).min(raw.w);
+        (w, align32((raw.h as i64 * w as i64 / raw.w.max(1) as i64) as i32).min(raw.h))
     };
     let small = if (w, h) == (raw.w, raw.h) { raw.clone() } else { Frame { w, h, bgra: resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize).into() } };
     // 缩略图与上传图并行编码，早几毫秒发出请求
