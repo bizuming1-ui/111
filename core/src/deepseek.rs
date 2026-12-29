@@ -345,19 +345,23 @@ impl Decoder {
     /// 流结束：补上原生工具调用，以及漏写 `<tool_call>` 标签的裸 JSON。
     pub fn finish(&mut self) -> Vec<Ev> {
         let mut out = Vec::new();
-        // 模型偶尔少写末尾的花括号：补齐后能完整解析才执行（参数被截断的解析不过）
-        if let Some(raw) = self.scan.unclosed()
+        // 只有确认“说完了”才允许补括号。断流、长度截断时 `[500,3` 补齐后同样“能解析”，
+        // 但坐标是残缺的（本应是 3xx），执行就是误点
+        let complete = self.server_confirmed_end();
+        // 模型偶尔少写末尾的花括号：补齐后能完整解析才执行
+        if let Some((raw, closed)) = self.scan.unclosed()
             && serde_json::from_str::<Value>(&raw).is_ok()
-            && self.finish != "length"
+            // 模型自己写出了结束标签，同样说明调用写完了（原有容错）
+            && (complete || (closed && self.finish != "length"))
         {
             self.emit_raw(&raw, &mut out);
         }
-        // 剩下的原生调用：无参数的工具补 `{}`；被长度截断的绝不猜测执行
+        // 剩下的原生调用：无参数的工具补 `{}`；截断的绝不猜测执行
         for (name, args) in std::mem::take(&mut self.native).into_iter().skip(self.native_sent) {
             let args = if args.trim().is_empty() { "{}".to_string() } else { args };
             let parsed = match serde_json::from_str::<Value>(&args) {
                 Ok(v) => Some(v),
-                Err(_) if self.finish != "length" => lenient::repair_json(&args),
+                Err(_) if complete => lenient::repair_json(&args),
                 Err(_) => None,
             };
             match parsed {
@@ -374,6 +378,11 @@ impl Decoder {
         out
     }
 
+    /// 服务端是否明确说“这条回复说完了”
+    fn server_confirmed_end(&self) -> bool {
+        matches!(self.finish.as_str(), "stop" | "tool_calls")
+    }
+
     /// 一个动作都没解析出来时的兜底。旧版在这里静默丢弃，模型和日志都看不到原因。
     fn salvage(&mut self, out: &mut Vec<Ev>) {
         // 漏写标签的裸 JSON
@@ -385,7 +394,7 @@ impl Decoder {
             return self.emit_call(&name, args, out);
         }
         // 只在服务端明确正常结束时继续；截断或断流一律不猜
-        if !matches!(self.finish.as_str(), "stop" | "tool_calls") {
+        if !self.server_confirmed_end() {
             return;
         }
         // 明显想调用工具但没走原生接口：把原文交还给模型和日志
@@ -434,14 +443,17 @@ const OPEN: &[u8] = b"<tool_call>";
 const CLOSE: &[u8] = b"</tool_call>";
 
 impl Scanner {
-    fn unclosed(&mut self) -> Option<String> {
+    /// 返回 (补齐后的 JSON, 模型是否写出了结束标签)
+    fn unclosed(&mut self) -> Option<(String, bool)> {
         if !self.inside || self.depth == 0 || self.string {
             return None;
         }
-        let body = self.buf[self.start..].split("</tool_call>").next()?.trim_end();
+        let rest = &self.buf[self.start..];
+        let closed = rest.contains("</tool_call>");
+        let body = rest.split("</tool_call>").next()?.trim_end();
         let raw = format!("{body}{}", "}".repeat(self.depth));
         self.depth = 0;
-        Some(raw)
+        Some((raw, closed))
     }
 
     fn feed(&mut self, delta: &str) -> Vec<String> {
@@ -688,7 +700,8 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
                     m.insert(format!("{prefix}_y"), num(y));
                 }
             }
-            for k in ["modifiers", "sensitive"] {
+            // `view` 丢失会把放大图坐标当成全屏坐标，拖到错误位置
+            for k in ["modifiers", "sensitive", "view"] {
                 if let Some(v) = a.get(k) {
                     m.insert(k.into(), v.clone());
                 }
@@ -830,6 +843,8 @@ pub struct Step {
     pub reasoning: String,
     /// 模型本步发出的调用（规范形式 `{name, arguments}`）和各自的执行结果
     pub calls: Vec<(Value, String)>,
+    /// 本步没有重新截屏，`images` 是上一步那张的副本：上一步仍在请求里时不重复发送
+    pub reuse_image: bool,
 }
 
 /// 回复里的 `Action:` 那一句
@@ -883,9 +898,11 @@ pub fn messages(system: &str, task: &str, steps: &[Step], keep: usize) -> Vec<Va
     let first = window_start(n, keep);
     for (i, s) in steps.iter().enumerate().skip(first) {
         let latest = i + 1 == n;
+        let mut parts: Vec<Value> = Vec::new();
         let mut text = String::new();
         if i == first {
-            text += task;
+            // 任务说明单独放在最前：历史窗口前移时，它仍与系统提示、工具定义一起命中缓存
+            parts.push(json!({ "type": "text", "text": task }));
             if first > 0 {
                 text += "\nPrevious actions:";
                 for (k, p) in steps[..first].iter().enumerate().skip(first.saturating_sub(20)) {
@@ -895,11 +912,21 @@ pub fn messages(system: &str, task: &str, steps: &[Step], keep: usize) -> Vec<Va
             text.push('\n');
         }
         text += &s.feedback;
-        let mut parts: Vec<Value> = if latest { s.images.iter().map(|b| image(b)).collect() } else { s.images.iter().take(1).map(|b| image(b)).collect() };
+        // 复用的截图（只查了窗口列表、读了技能等）不重复上传、不重复计费
+        let repeated = s.reuse_image && i > first && s.images.len() == 1 && steps[i - 1].images.first() == s.images.first();
+        if repeated {
+            text += "\n(Screen is pixel-identical to the previous screenshot above; it is still current.)";
+        } else {
+            parts.extend(s.images.first().map(|b| image(b)));
+        }
         if !text.trim().is_empty() {
             parts.push(json!({ "type": "text", "text": text.trim() }));
         }
-        // 控件列表单独放在最后：下一轮去掉它时，前面的内容仍逐字命中缓存
+        // 只随最新一步发送的内容（放大图、录像帧、控件列表）全部排在后面：
+        // 下一轮去掉它们时，本步的截图和文字仍逐字命中缓存
+        if latest {
+            parts.extend(s.images.iter().skip(1).map(|b| image(b)));
+        }
         if latest && !s.elements.is_empty() {
             parts.push(json!({ "type": "text", "text": format!("Elements:\n{}", s.elements) }));
         }
@@ -928,11 +955,15 @@ pub fn trim_elements(tree: &str, max: usize) -> String {
         return String::new();
     }
     let mut out = String::new();
+    // 已写入的字符数（逐行累加，不再每行把整段重新数一遍）
+    let mut used = 0;
     for line in tree.lines() {
-        if out.chars().count() + line.chars().count() + 1 > max {
+        let length = line.chars().count() + 1;
+        if used + length > max {
             out += "…";
             break;
         }
+        used += length;
         out += line;
         out.push('\n');
     }
@@ -1254,5 +1285,71 @@ mod tests {
         assert!(stopped(&["just talking"]).0.is_empty());
         // 没有标签、没有函数名的 JSON 只是正文，不能当动作执行
         assert!(stopped(&[r#"Example: {"action":"left_click","coordinate":[1,2]}"#]).0.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+
+    fn delta(content: &str) -> Value {
+        json!({ "choices": [{ "delta": { "content": content } }] })
+    }
+    fn native(args: &str, finish: Option<&str>) -> Value {
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "computer_use", "arguments": args } }] }, "finish_reason": finish }] })
+    }
+    fn runs_a_click(events: &[Ev]) -> bool {
+        events.iter().any(|e| matches!(e, Ev::Call(n, _) if n == "click"))
+    }
+
+    #[test]
+    fn a_dropped_stream_never_clicks_a_half_received_coordinate() {
+        for finish in [None, Some("length"), Some("insufficient_system_resource")] {
+            let mut d = Decoder::default();
+            d.chunk(&delta("Action: go"));
+            d.chunk(&native(r#"{"action":"left_click","coordinate":[500,3"#, finish));
+            assert!(!runs_a_click(&d.finish()), "{finish:?}");
+        }
+        let mut d = Decoder::default();
+        d.chunk(&delta(r#"<tool_call>{"name":"click","arguments":{"x":500,"y":3"#));
+        assert!(!runs_a_click(&d.finish()));
+        // 服务端确认说完、只是少了括号：照旧补齐执行（原有容错保留）
+        let mut d = Decoder::default();
+        d.chunk(&native(r#"{"action":"left_click","coordinate":[500,300]"#, Some("tool_calls")));
+        assert!(runs_a_click(&d.finish()));
+    }
+
+    #[test]
+    fn a_drag_inside_the_zoomed_view_keeps_the_view() {
+        let calls = map_call("computer_use", json!({ "action": "left_click_drag", "coordinate": [1, 2], "coordinate2": [3, 4], "view": "zoom" }));
+        assert_eq!(calls[0].1["view"], "zoom");
+    }
+
+    fn step(feedback: &str, images: &[&str]) -> Step {
+        Step { feedback: feedback.into(), elements: "[1] Button".into(), images: images.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    /// 上一轮发过的用户消息，在下一轮里必须仍是逐字前缀
+    #[test]
+    fn history_keeps_the_previous_request_as_a_prefix() {
+        let mut steps = vec![step("one", &["a", "zoom"])];
+        let before = messages("sys", "task", &steps, 4);
+        steps.push(step("two", &["b"]));
+        let after = messages("sys", "task", &steps, 4);
+        let old = before[1]["content"].as_array().unwrap();
+        let new = after[1]["content"].as_array().unwrap();
+        assert_eq!(&old[..new.len()], &new[..]);
+        assert_eq!(new.len(), 3, "task, screenshot, feedback");
+    }
+
+    #[test]
+    fn a_reused_screenshot_is_sent_once() {
+        let steps = vec![step("one", &["same"]), Step { reuse_image: true, ..step("two", &["same"]) }];
+        let all = json!(messages("sys", "task", &steps, 4)).to_string();
+        assert_eq!(all.matches("data:image/jpeg").count(), 1);
+        assert!(all.contains("pixel-identical"));
+        // 窗口里的第一步必须带图
+        let one = json!(messages("sys", "task", &steps[1..], 4)).to_string();
+        assert_eq!(one.matches("data:image/jpeg").count(), 1);
     }
 }
