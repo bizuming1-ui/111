@@ -98,6 +98,16 @@ pub fn point(v: &Value) -> Option<(f64, f64)> {
     }
 }
 
+/// 从一段回答里读出 `{"found":true,"x":…,"y":…}`；模型改用工具调用格式回答时读它的 `coordinate`。
+pub fn located(reply: &str) -> Option<(f64, f64)> {
+    let v = repair_json(&reply[reply.find('{')?..=reply.rfind('}')?])?;
+    if v["found"] == false {
+        return None;
+    }
+    let map = v.get("arguments").unwrap_or(&v).as_object()?;
+    coordinate(map).filter(|(x, y)| (0.0..=1000.0).contains(x) && (0.0..=1000.0).contains(y))
+}
+
 /// 一次调用的主坐标，依次尝试常见字段名。
 pub fn coordinate(a: &Map<String, Value>) -> Option<(f64, f64)> {
     for k in ["coordinate", "point", "position", "coord", "start_box", "box"] {
@@ -260,6 +270,15 @@ mod tests {
         assert_eq!(repair_json(r#"{"c":{"a":[1,2},"b":1,}"#), Some(json!({ "c": { "a": [1, 2] }, "b": 1 })));
         assert_eq!(repair_json(r#"{"command":"rm -rf"#), None);
         assert_eq!(repair_json(r#"{"a":"#), None);
+    }
+
+    #[test]
+    fn refine_answers_are_read_as_normalized_coordinates() {
+        assert_eq!(located(r#"{"found":true,"x":500,"y":250}"#), Some((500.0, 250.0)));
+        assert_eq!(located("<tool_call>\n{\"name\":\"computer_use\",\"arguments\":{\"action\":\"left_click\",\"coordinate\":[10,20]}}\n</tool_call>"), Some((10.0, 20.0)));
+        assert_eq!(located(r#"{"found":false}"#), None);
+        assert_eq!(located(r#"{"found":true,"x":1500,"y":2}"#), None);
+        assert_eq!(located("not visible"), None);
     }
 
     #[test]
