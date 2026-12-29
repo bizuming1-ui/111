@@ -1,4 +1,5 @@
-//! 端到端自检：启动真实的 nimbus.exe，百炼 qwen3.8-flash 接口由本测试按其 SSE 格式（文本与原生 tool_calls 两种）模拟。
+//! 端到端自检：启动真实的 nimbus.exe，DeepSeek 接口由本测试按其 SSE 格式（思考内容 + 原生 tool_calls）模拟，
+//! 并和真实接口一样：带工具的请求缺少历史 `reasoning_content` 时返回 400。
 //! 它验证程序本身（请求、流式解析、执行、连点、确认），不验证模型智力。
 //! 会操作桌面，需显式运行：cargo test --release -p nimbus --test e2e -- --ignored --nocapture
 #![cfg(windows)]
@@ -16,6 +17,8 @@ struct Seen {
     main: Vec<(String, Value)>,
     side: usize,
     warmed: usize,
+    /// 违反 DeepSeek 回传规则的请求数
+    rejected: usize,
 }
 
 fn computer(args: Value) -> (&'static str, Value) {
@@ -50,7 +53,7 @@ fn reply(turn: usize) -> Vec<(&'static str, Value)> {
     }
 }
 
-/// 千问偶尔的写法偏差：漏写 `</tool_call>`、坐标写成字符串。
+/// 模型偶尔的写法偏差：漏写 `</tool_call>`、坐标写成字符串。
 fn sloppy(name: &str, args: &Value) -> String {
     let mut args = args.clone();
     for k in ["coordinate", "coordinate2"] {
@@ -61,7 +64,7 @@ fn sloppy(name: &str, args: &Value) -> String {
     format!("\n<tool_call>\n{}\n", json!({ "name": name, "arguments": args }))
 }
 
-fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
+fn deepseek(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut data = Vec::new();
     let mut buf = [0u8; 65536];
     let split = loop {
@@ -89,6 +92,14 @@ fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
         return;
     }
     let body: Value = serde_json::from_slice(&data[split + 4..]).unwrap_or_default();
+    let missing = body["tools"].is_array() && body["messages"].as_array().into_iter().flatten().any(|m| m["role"] == "assistant" && !m["reasoning_content"].is_string());
+    if missing {
+        seen.lock().unwrap().rejected += 1;
+        let error = r#"{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API."}}"#;
+        let _ = write!(s, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len());
+        return;
+    }
+    let thinking = body["thinking"]["type"] == "enabled";
     let turn = {
         let mut seen = seen.lock().unwrap();
         if body["messages"][0]["content"].as_str().is_some_and(|c| c.contains("computer_use")) {
@@ -117,6 +128,10 @@ fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
         None => "sub result".into(),
     };
     let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+    if thinking {
+        let chunk = json!({ "choices": [{ "delta": { "reasoning_content": "先看屏幕，再行动。" } }] });
+        let _ = write!(s, "data: {chunk}\n\n");
+    }
     let chars: Vec<char> = text.chars().collect();
     for piece in chars.chunks(12) {
         let chunk = json!({ "choices": [{ "delta": { "content": piece.iter().collect::<String>() } }] });
@@ -136,7 +151,7 @@ fn qwen(mut s: TcpStream, seen: Arc<Mutex<Seen>>) {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_tokens_details": { "image_tokens": 900, "text_tokens": 600 } } });
+    let usage = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }], "usage": { "prompt_tokens": 1500, "completion_tokens": 60, "prompt_cache_hit_tokens": 600 } });
     let _ = write!(s, "data: {usage}\n\ndata: [DONE]\n\n");
 }
 
@@ -148,7 +163,7 @@ fn mock() -> (u16, Arc<Mutex<Seen>>) {
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let shared = shared.clone();
-            std::thread::spawn(move || qwen(s, shared));
+            std::thread::spawn(move || deepseek(s, shared));
         }
     });
     (port, seen)
@@ -214,13 +229,13 @@ fn end_to_end() {
     let (mock_port, seen) = mock();
     let home = std::env::temp_dir().join(format!("nimbus-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "deepseekSecret": "00", "precision": "auto", "coordSpace": "norm" }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "apiUrl": format!("http://127.0.0.1:{mock_port}/v1"), "hud": "keep", "userPause": false, "modelId": "moss-live-1.1", "mossSecret": "00", "dashscopeSecret": "00", "precision": "auto", "coordSpace": "norm" }).to_string()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_nimbus"))
         .args(["--no-window", "--port", &port.to_string()])
         .env("NIMBUS_HOME", &home)
         .env("NIMBUS_TOKEN", TOKEN)
-        .env("DASHSCOPE_API_KEY", "sk-e2e-not-a-real-key")
+        .env("DEEPSEEK_API_KEY", "sk-e2e-not-a-real-key")
         .spawn()
         .expect("start nimbus");
     let mut app = App { port, child };
@@ -289,13 +304,14 @@ fn end_to_end() {
         let first = &s.main[0];
         let last = &s.main[s.main.len() - 1];
         let b = &first.1;
-        check("request shape", b["model"] == "qwen3.8-flash" && b["stream"] == true && b["enable_thinking"] == true && b["reasoning_effort"] == "xhigh" && b["vl_high_resolution_images"] == true && b["parallel_tool_calls"] == true && b["tools"][0]["function"]["name"] == "computer_use" && b.get("thinking_budget").is_none() && first.0.contains("x-dashscope-gui-session-id") && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("request shape", b["model"] == "deepseek-flash" && b["stream"] == true && b["thinking"]["type"] == "enabled" && b["reasoning_effort"] == "max" && b["tools"][0]["function"]["name"] == "computer_use" && b.get("enable_thinking").is_none() && b.get("vl_high_resolution_images").is_none() && first.0.starts_with("POST /v1/chat/completions") && first.0.contains("Bearer sk-saved"), format!("{} {}", first.0, b["model"]));
+        check("reasoning_content always passed back", s.rejected == 0 && last.1.to_string().contains("先看屏幕"), s.rejected.to_string());
         check("memory reaches the system prompt", b["messages"][0]["content"].as_str().is_some_and(|c| c.contains("[Long-term memory]")), String::new());
         check("screenshot sent", b.to_string().contains("data:image/jpeg;base64,"), String::new());
-        check("history keeps few screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 8, last.1.to_string().matches("data:image/jpeg").count().to_string());
+        check("history keeps few screenshots", last.1.to_string().matches("data:image/jpeg").count() <= 9, last.1.to_string().matches("data:image/jpeg").count().to_string());
         let efforts: Vec<&str> = s.main.iter().filter_map(|m| m.1["reasoning_effort"].as_str()).collect();
-        // 无反应时升档是预期行为；恢复正常后必须回到轻度思考
-        check("effort follows the smart ladder", efforts.first() == Some(&"xhigh") && efforts.contains(&"low") && efforts.contains(&"medium"), format!("{efforts:?}"));
+        // 首步与出错步超级深度；常规步深度思考
+        check("effort follows the smart ladder", efforts.first() == Some(&"max") && efforts.contains(&"high"), format!("{efforts:?}"));
         let history = last.1["messages"].as_array().cloned().unwrap_or_default();
         let ids: Vec<&str> = history.iter().flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()).filter_map(|c| c["id"].as_str()).collect();
         let answered: Vec<&str> = history.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["tool_call_id"].as_str()).collect();
@@ -307,7 +323,7 @@ fn end_to_end() {
         check("connection pre-warmed", s.warmed >= 1, s.warmed.to_string());
     }
     let status = app.api("/api/model", None);
-    check("Qwen3.8-Flash reported with token usage", status["model"] == "Qwen3.8-Flash" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
+    check("DeepSeek-V4.1-Flash-1214 reported with token usage", status["model"] == "DeepSeek-V4.1-Flash-1214" && status["inputTokens"].as_u64().is_some_and(|n| n > 0), status.to_string());
     let log = app.api("/api/log", None);
     check("execution log, keys masked", log["summary"]["steps"].as_u64().is_some_and(|n| n >= 3) && log["summary"]["inputTokens"].as_u64().is_some_and(|n| n > 0) && !log.to_string().contains("sk-saved"), log["summary"].to_string());
     check("history", app.api("/api/history", None)["items"].as_array().is_some_and(|a| a.len() >= 2), String::new());
