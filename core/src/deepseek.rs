@@ -69,6 +69,65 @@ pub fn prefer_direct(system: Option<u64>, direct: Option<u64>) -> bool {
     }
 }
 
+/// 一条线路的实测结果：`(地址下标, 是否直连, Some((状态码, 热连接往返毫秒)))`，`None` = 不通
+pub type Probe = (usize, bool, Option<(u32, u64)>);
+
+/// 启动实测时，首个有效答复到达后最多再等其他线路这么久（毫秒）：一条不通的线路不再拖住首个请求
+pub const PROBE_GRACE_MS: u64 = 350;
+
+/// 这个状态码是接口本身的答复（可据此提前定线路）
+pub fn probe_answered(status: u32) -> bool {
+    matches!(status, 200 | 401 | 403)
+}
+
+/// 从实测结果里选线路：同等速度保留靠前的选项（首选地址、系统代理）。结果到达顺序不影响结论。
+pub fn pick_route(results: &[Probe]) -> Option<(usize, bool, u64)> {
+    let mut ordered = results.to_vec();
+    ordered.sort_by_key(|r| (r.0, r.1));
+    let mut best: Option<(usize, bool, u64)> = None;
+    for &(i, direct, r) in &ordered {
+        let Some((status, ms)) = r else { continue };
+        // 直连的状态码须与代理一致，避免把网关拦截页当成“更快”
+        let system = ordered.iter().find(|x| x.0 == i && !x.1).and_then(|x| x.2);
+        if direct && system.is_some_and(|x| x.0 != status) {
+            continue;
+        }
+        if best.is_none_or(|b| prefer_direct(Some(b.2), Some(ms))) {
+            best = Some((i, direct, ms));
+        }
+    }
+    best
+}
+
+// ── 瞬时故障 ──
+
+/// 一步最多自动重发次数
+pub const MAX_RETRIES: u32 = 2;
+
+/// 网络、断流、限流、服务端 5xx：第 `tried + 1` 次重发前等待的毫秒；`None` = 不重发。
+/// 调用方只在**还没有任何动作交出**时才可使用（已执行的动作绝不重放）。
+pub fn retry_delay(error: &str, tried: u32) -> Option<u64> {
+    if tried >= MAX_RETRIES {
+        return None;
+    }
+    if error.contains("429") {
+        return Some(800 << tried);
+    }
+    let transient = ["Network", "Stream", "HTTP 5"].iter().any(|w| error.contains(w));
+    transient.then_some(if tried == 0 { 50 } else { 600 })
+}
+
+/// 发出请求后连一个字节（含排队时的保活注释）都收不到，多少秒视为僵死连接。
+/// `base` 为设置里的单步等待秒数；与思考强度无关：思考内容是流式返回的。
+pub fn first_byte_limit_secs(base: u64) -> u64 {
+    base.max(30)
+}
+
+/// 断流时已经执行过部分动作：如实告诉模型，避免它以为整批都做完了
+pub fn cut_note(received: usize) -> String {
+    format!("[Network] Your previous reply was cut off after {received} action(s); anything you intended after them was NOT received. Check the screen and issue only the remaining actions.")
+}
+
 /// 本步思考强度，对应接口的 `thinking.type` + `reasoning_effort`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Think {
@@ -1298,6 +1357,35 @@ mod tests {
         assert_eq!(m[2]["tool_calls"][0]["id"], m[3]["tool_call_id"]);
         assert!(m[2]["tool_calls"][0]["function"]["arguments"].as_str().is_some_and(|a| a.contains("left_click")));
         assert_eq!(summary("", [&steps[0].calls[0].0]), "left_click [1,2]");
+    }
+
+    #[test]
+    fn route_choice_ignores_arrival_order_and_dead_lines() {
+        let system = (0, false, Some((200, 120)));
+        let direct = (0, true, Some((200, 60)));
+        assert_eq!(pick_route(&[system, direct]), Some((0, true, 60)));
+        assert_eq!(pick_route(&[direct, system]), Some((0, true, 60)));
+        // 差距 15 ms 以内保留系统代理
+        assert_eq!(pick_route(&[(0, true, Some((200, 110))), system]), Some((0, false, 120)));
+        // 另一条还没返回或不通：用已经答复的那条
+        assert_eq!(pick_route(&[direct]), Some((0, true, 60)));
+        assert_eq!(pick_route(&[(0, false, None), direct]), Some((0, true, 60)));
+        // 直连返回的状态与代理不一致（拦截页）：不选
+        assert_eq!(pick_route(&[system, (0, true, Some((403, 5)))]), Some((0, false, 120)));
+        assert_eq!(pick_route(&[(0, false, None), (0, true, None)]), None);
+        assert!(probe_answered(200) && probe_answered(401) && !probe_answered(302));
+    }
+
+    #[test]
+    fn transient_errors_retry_twice_and_others_never() {
+        assert_eq!((retry_delay("Network error: x", 0), retry_delay("Stream interrupted", 1), retry_delay("Network error: x", 2)), (Some(50), Some(600), None));
+        assert_eq!((retry_delay("Rate limited on DeepSeek (HTTP 429)", 0), retry_delay("Rate limited on DeepSeek (HTTP 429)", 1)), (Some(800), Some(1600)));
+        assert!(retry_delay("DeepSeek is busy (HTTP 503)", 0).is_some());
+        for fatal in ["DeepSeek API Key rejected (HTTP 401)", "DeepSeek rejected the request (HTTP 400) stream_options", "DeepSeek balance is insufficient (HTTP 402)"] {
+            assert_eq!(retry_delay(fatal, 0), None, "{fatal}");
+        }
+        assert_eq!((first_byte_limit_secs(10), first_byte_limit_secs(45)), (30, 45));
+        assert!(cut_note(3).contains("after 3 action(s)"));
     }
 
     #[test]
