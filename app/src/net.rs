@@ -1,6 +1,8 @@
 //! WinHTTP：HTTPS 请求与 SSE 流式读取。证书、TLS 全交给 Windows，连接走 HTTP/2 连接池。
 //! 两条线路：系统代理，或绕过代理直连；访问 DeepSeek 官方接口时实测两条线路，走最快的。
 use crate::win::{R, wide};
+use nimbus_core::deepseek::{self, Probe};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -73,6 +75,12 @@ fn session(direct: bool) -> Arc<Handle> {
     SESSIONS[direct as usize].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| new_session(direct, true)).clone()
 }
 
+/// 当前线路的连接僵死时丢弃它的连接池：下一次请求重新建连。进行中的请求自己持有旧会话，不受影响。
+pub fn reset() {
+    let direct = DIRECT.load(Ordering::Relaxed);
+    *SESSIONS[direct as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// 当前线路与最近一次实测（状态栏、自检显示）。
 pub fn route() -> String {
     let name = if DIRECT.load(Ordering::Relaxed) { "direct" } else { "system" };
@@ -113,13 +121,14 @@ pub fn choose(probes: &[String], headers: &str, mode: &str) -> usize {
         }
         return HOST.load(Ordering::Relaxed).min(probes.len() - 1);
     }
-    // 还没有任何结果（首次启动、直连失效之后）：持锁实测，同时到来的请求合并成一次
-    let (best, report) = measure_routes(probes, headers, mode);
+    // 还没有任何结果（首次启动、直连失效之后）：持锁实测，同时到来的请求合并成一次。
+    // 有答复就放行首个请求，慢的或不通的线路在后台测完再修正结论
+    let (best, report) = measure_routes(probes, headers, mode, true);
     apply_route(&mut cache, best, report, mode)
 }
 
 fn refresh_routes(probes: &[String], headers: &str, mode: &str, cache: &Mutex<(Option<Instant>, String)>) {
-    let (best, report) = measure_routes(probes, headers, mode);
+    let (best, report) = measure_routes(probes, headers, mode, false);
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     // 本次全部不通（网络瞬断）：保留原线路，下次过期再测
     if best.is_some() {
@@ -138,36 +147,54 @@ fn apply_route(cache: &mut (Option<Instant>, String), best: Option<(usize, bool,
 }
 
 /// 返回最快的 (地址下标, 是否直连, 毫秒) 与实测报告。
-fn measure_routes(probes: &[String], headers: &str, mode: &str) -> (Option<(usize, bool, u64)>, String) {
-    // 第一次请求含建连，第二次才是热连接往返
-    let measure = |direct: bool, url: &str| {
-        let (status, cold) = timed_get(direct, url, headers)?;
-        let warm = timed_get(direct, url, headers).map_or(cold, |r| r.1);
-        (status < 500).then_some((status, warm))
-    };
-    let results: Vec<(usize, bool, Option<(u32, u64)>)> = std::thread::scope(|s| {
-        let measure = &measure;
-        let jobs: Vec<_> = probes.iter().enumerate().flat_map(|(i, u)| {
-            [false, true].into_iter().filter(|&d| mode == "auto" || d == (mode == "direct")).map(move |d| (i, d, s.spawn(move || measure(d, u))))
-        }).collect();
-        jobs.into_iter().map(|(i, d, j)| (i, d, j.join().ok().flatten())).collect()
-    });
-    // 同等速度时保留靠前的选项（首选域名、系统代理），差 15 ms 以上才换
-    let mut best: Option<(usize, bool, u64)> = None;
-    for &(i, d, r) in &results {
-        if let Some((status, ms)) = r {
-            // 直连的状态码须与代理一致，避免把网关拦截页当成“更快”
-            let system = results.iter().find(|x| x.0 == i && !x.1).and_then(|x| x.2);
-            if d && system.is_some_and(|x| x.0 != status) {
-                continue;
-            }
-            if best.is_none_or(|b| nimbus_core::deepseek::prefer_direct(Some(b.2), Some(ms))) {
-                best = Some((i, d, ms));
-            }
+/// `early`：首个有效答复后只再等 `PROBE_GRACE_MS`，其余结果由后台线程收齐后写回缓存。
+fn measure_routes(probes: &[String], headers: &str, mode: &str, early: bool) -> (Option<(usize, bool, u64)>, String) {
+    let (tx, rx) = channel::<Probe>();
+    let mut jobs = 0;
+    for (i, url) in probes.iter().enumerate() {
+        for direct in [false, true].into_iter().filter(|&d| mode == "auto" || d == (mode == "direct")) {
+            let (tx, url, headers) = (tx.clone(), url.clone(), headers.to_string());
+            jobs += 1;
+            std::thread::spawn(move || {
+                // 第一次请求含建连，第二次才是热连接往返
+                let measured = timed_get(direct, &url, &headers).and_then(|(status, cold)| {
+                    let warm = timed_get(direct, &url, &headers).map_or(cold, |r| r.1);
+                    (status < 500).then_some((status, warm))
+                });
+                let _ = tx.send((i, direct, measured));
+            });
         }
     }
-    let report = results.iter().map(|(i, d, r)| format!("{} {}: {}", probes[*i].split('/').nth(2).unwrap_or(""), if *d { "direct" } else { "system" }, r.map_or("unreachable".into(), |r| format!("{} ms", r.1)))).collect::<Vec<_>>().join("; ");
-    (best, report)
+    drop(tx);
+    let mut results: Vec<Probe> = Vec::new();
+    let mut deadline: Option<Instant> = None;
+    while results.len() < jobs {
+        // 单个探测最长约两次 4 秒超时；20 秒只是兜底
+        let wait = deadline.map_or(Duration::from_secs(20), |t| t.saturating_duration_since(Instant::now()));
+        let Ok(r) = rx.recv_timeout(wait) else { break };
+        if early && deadline.is_none() && r.2.is_some_and(|x| deepseek::probe_answered(x.0)) {
+            deadline = Some(Instant::now() + Duration::from_millis(deepseek::PROBE_GRACE_MS));
+        }
+        results.push(r);
+    }
+    let outcome = (deepseek::pick_route(&results), report(probes, &results));
+    if early && results.len() < jobs {
+        let (probes, mode) = (probes.to_vec(), mode.to_string());
+        std::thread::spawn(move || {
+            results.extend(rx.iter());
+            if let Some(best) = deepseek::pick_route(&results) {
+                let mut cache = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+                apply_route(&mut cache, Some(best), report(&probes, &results), &mode);
+            }
+        });
+    }
+    outcome
+}
+
+fn report(probes: &[String], results: &[Probe]) -> String {
+    let mut ordered = results.to_vec();
+    ordered.sort_by_key(|r| (r.0, r.1));
+    ordered.iter().map(|(i, d, r)| format!("{} {}: {}", probes[*i].split('/').nth(2).unwrap_or(""), if *d { "direct" } else { "system" }, r.map_or("unreachable".into(), |r| format!("{} ms", r.1)))).collect::<Vec<_>>().join("; ")
 }
 
 pub struct Url {
@@ -205,7 +232,9 @@ fn open(direct: bool, method: &str, url: &Url, headers: &str, timeout_ms: i32, b
             return Err(err("Request failed"));
         }
         slot.0.store(request as usize, Ordering::SeqCst);
-        let _ = WinHttpSetTimeouts(request, 10_000, 10_000, timeout_ms, timeout_ms);
+        // 域名解析与建连：正式请求最多 10 秒，线路探测与预热按它们自己的短超时
+        let connect_ms = timeout_ms.min(10_000);
+        let _ = WinHttpSetTimeouts(request, connect_ms, connect_ms, timeout_ms, timeout_ms);
         let h: Vec<u16> = headers.encode_utf16().collect();
         if !h.is_empty() {
             let _ = WinHttpAddRequestHeaders(request, &h, WINHTTP_ADDREQ_FLAG_ADD);
