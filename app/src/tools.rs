@@ -297,18 +297,14 @@ impl Desk {
         let big = crate::win::Frame { w: 960, h: 960 * raw.h / raw.w, bgra: nimbus_core::image::resize(&raw.bgra, raw.w as usize, raw.h as usize, 960, (960 * raw.h / raw.w) as usize).into() };
         let image = vision::jpeg(&big, 92).ok()?;
         let messages = vec![json!({ "role": "user", "content": [
-            { "type": "text", "text": format!("This is an enlarged crop of a screen. Locate the click target: \"{target}\". This image is {}x{} pixels. Reply with JSON only: {{\"found\":true,\"x\":<pixel x>,\"y\":<pixel y>}} giving the exact centre of the target inside this crop, or {{\"found\":false}} if it is not visible.", big.w, big.h) },
+            { "type": "text", "text": format!("This is an enlarged crop of a screen. Locate the click target: \"{target}\". Reply with JSON only: {{\"found\":true,\"x\":<0-1000>,\"y\":<0-1000>}} giving the exact centre of the target, normalized to 0-1000 over this image (top-left 0,0; bottom-right 1000,1000), or {{\"found\":false}} if it is not visible.") },
             { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
         ] })];
         let stop = self.stop.clone();
         let reply = crate::model::complete(c, messages, &move || stop(), Duration::from_secs(10)).ok()?;
-        let v: Value = serde_json::from_str(&reply[reply.find('{')?..=reply.rfind('}')?]).ok()?;
-        if v["found"] != true {
-            return None;
-        }
-        // 放大裁剪图内的像素 → 屏幕像素
-        let local = |v: f64, len: i32, full: i32, origin: i32| origin + ((v * full as f64 / len.max(1) as f64).floor() as i32).clamp(0, (full - 1).max(0));
-        let q = Point { x: local(v["x"].as_f64()?, big.w, crop.w, crop.x), y: local(v["y"].as_f64()?, big.h, crop.h, crop.y) };
+        // 放大裁剪图内的 0-1000 坐标 → 屏幕像素
+        let (x, y) = nimbus_core::lenient::located(&reply)?;
+        let q = nimbus_core::geom::norm_to_px(crop, x, y);
         self.refine_log.lock().unwrap().push(format!("refined ({},{}) -> ({},{})", p.x, p.y, q.x, q.y));
         Some(q)
     }
@@ -525,7 +521,7 @@ impl Desk {
             before = Some(now);
         }
         let p = self.avoid_double_click(p, &button);
-        let interval = Duration::from_millis(nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)));
+        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
         sleep(interval.saturating_sub(last.elapsed()));
         if (self.stop)() {
             return Err("Stopped by user".into());
@@ -787,7 +783,7 @@ impl Desk {
                     send_combo(&combo, hold, &*stop)?;
                     // 导航键与单个字符按连点间隔发送；其余组合键可能打开窗口，保留原间隔
                     let plain = combo.chars().count() == 1 || ["tab", "up", "down", "left", "right", "backspace", "delete", "space"].contains(&combo.to_lowercase().as_str());
-                    ms(if plain && c.flag("batch") { nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
+                    ms(if plain && c.flag("batch") { nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
                 }
                 Ok("Keys pressed".into())
             }
