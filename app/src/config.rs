@@ -23,8 +23,8 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "frameWidth": 1280, "imageQuality": 75, "turnTimeoutSec": 45, "maxTokens": 1024, "thinking": "auto", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
-        "historyImages": 2, "treeChars": 2500, "clickIntervalMs": 18, "hiRes": false,
+        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 4096, "thinking": "smart", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
+        "historyImages": 3, "treeChars": 3500, "clickIntervalMs": 18, "hiRes": false,
         "coordSpace": "norm", "originalFrame": true, "localOcr": true
     })
     .as_object()
@@ -125,7 +125,7 @@ pub fn save(incoming: &Value) -> R<()> {
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["auto", "on", "max", "off"]), ("route", &["auto", "direct", "system"]), ("coordSpace", &["pixel", "norm"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["smart", "auto", "on", "max", "off"]), ("route", &["auto", "direct", "system"]), ("coordSpace", &["pixel", "norm"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
