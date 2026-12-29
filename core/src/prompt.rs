@@ -1,7 +1,6 @@
-//! 系统提示词：exe 与浏览器模拟器发给模型的内容逐字一致。
-//! 以阿里云为 `gui-plus-2026-02-26` 推荐的电脑端提示词为骨架（官方注明偏离会影响输出质量）：
-//! `computer_use` 的动作枚举与参数说明沿用原文，Nimbus 的扩展字段和本地函数追加在后面。
-//! 文本 `<tool_call>` 格式 + 0-1000 归一化坐标，不带 `tools` 参数。
+//! 系统提示词与原生工具定义：exe 与浏览器模拟器发给模型的内容逐字一致。
+//! `computer_use` 的动作枚举与参数说明沿用千问电脑操作的标准写法（模型训练时见过的形状），
+//! Nimbus 的扩展字段和本地函数追加在后面。工具走接口原生 `tools` 参数，坐标为 0-1000 归一化。
 use crate::space::Space;
 use serde_json::{Value, json};
 
@@ -96,24 +95,27 @@ fn computer_use(s_: &Screen) -> Value {
     json!({ "type": "function", "function": { "name": "computer_use", "description": description, "parameters": { "properties": properties, "required": ["action"], "type": "object" } } })
 }
 
-/// `allowed` 为空表示全部可用。
-pub fn system(s: &Screen, allowed: &[String], extras: &str) -> String {
-    let mut tools = computer_use(s).to_string();
+/// 原生 Function Calling 的工具定义。`allowed` 为空表示全部可用。
+pub fn tools(s: &Screen, allowed: &[String]) -> Vec<Value> {
+    let mut tools = vec![computer_use(s)];
+    for (name, description, params, required) in FUNCTIONS {
+        if (name == "delegate" && !s.subagents) || (!allowed.is_empty() && !allowed.iter().any(|a| a == name)) {
+            continue;
+        }
+        let description = if s.space == Space::Pixel { description.replace("0-1000", "pixels") } else { description.to_string() };
+        tools.push(function(name, &description, params, required));
+    }
+    tools
+}
+
+pub fn system(s: &Screen, extras: &str) -> String {
     let guide = if s.guide {
         "\n\n# Guide mode (mark only)\nNever click, type, press keys, scroll or open anything. Show the user what to do with annotate (marks on the real screen), then finish with action=answer and a short explanation."
     } else {
         ""
     };
-    for (name, description, params, required) in FUNCTIONS {
-        if (name == "delegate" && !s.subagents) || (!allowed.is_empty() && !allowed.iter().any(|a| a == name)) {
-            continue;
-        }
-        tools.push('\n');
-        let description = if s.space == Space::Pixel { description.replace("0-1000", "pixels") } else { description.to_string() };
-        tools += &function(name, &description, params, required).to_string();
-    }
     let batching = if s.batch {
-        format!("\n- Speed matters: when the next actions are certain and their targets are ALREADY visible in this screenshot (keypads, calculator, form fields, toolbar, checklist, shortcuts), output ALL of them now — several <tool_call> blocks, or one left_click with \"coordinates\". The client runs them {} ms apart. Stop the list before anything that opens a page, menu or dialog you have not seen yet.", s.interval_ms)
+        format!("\n- Speed matters: when the next actions are certain and their targets are ALREADY visible in this screenshot (keypads, calculator, form fields, toolbar, checklist, shortcuts), issue ALL of them now in this reply — several tool calls, or one computer_use left_click with \"coordinates\". The client runs them in order, {} ms apart. Stop the list before anything that opens a page, menu or dialog you have not seen yet.", s.interval_ms)
     } else {
         "\n- One action per reply.".into()
     };
@@ -124,30 +126,15 @@ pub fn system(s: &Screen, allowed: &[String], extras: &str) -> String {
     };
     let wait = if s.smart_wait { "\n- After something that loads (submit, open a page), add a wait of 3 seconds; it returns early once the screen settles." } else { "" };
     format!(
-        "# Tools
-
-You may call one or more functions to assist with the user query.
-The task is on the user's Windows PC (primary screen {w}x{h}).
-
-You are provided with function signatures within <tools></tools> XML tags:
-<tools>
-{tools}
-</tools>
-
-For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
-<tool_call>
-{{\"name\": <function-name>, \"arguments\": <args-json-object>}}
-</tool_call>
+        "You operate the user's Windows PC (primary screen {w}x{h}) by calling the provided functions; `computer_use` drives the mouse and keyboard.
 
 # Response format
+Every step: first one line `Action: <short imperative in the user's language>`, then the function call(s). Nothing else.
 
-Response format for every step:
-1) Action: a short imperative in the user's language describing what to do in the UI.
-2) <tool_call>...</tool_call> block(s) containing only the JSON.
+Before acting, look carefully at the newest screenshot: identify the exact control, its centre, and whether the previous step had its effect.
 
 Rules:
-- Output exactly in the order: Action, <tool_call>. Do not output anything else.
-- Arguments are flat. Correct: {{\"name\":\"computer_use\",\"arguments\":{{\"action\":\"left_click\",\"coordinate\":[500,300]}}}}. Never put another \"arguments\" or \"name\" inside \"arguments\".
+- Act only through function calls; describing an action does nothing.
 - Open apps and URLs with open_app; prefer keyboard shortcuts over menus. Never type a javascript: URL.{batching}{wait}{coordinates}
 - Forms: click the first field, then type, key tab, type — in one reply. Do not press enter in between unless that is meant to submit.
 - A red crosshair in the screenshot marks where your last click landed: if it missed the target, correct the coordinate or use zoom.
@@ -174,18 +161,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_lists_tools_and_respects_restrictions() {
+    fn prompt_and_tools_respect_restrictions() {
         let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm };
-        let all = system(&s, &[], "");
-        assert!(all.contains("computer_use") && all.contains("run_powershell") && !all.contains("\"delegate\""));
-        assert!(all.contains("18 ms apart") && all.contains("annotate") && !all.contains("Guide mode"));
-        assert!(system(&Screen { guide: true, ..s }, &[], "").contains("Guide mode"));
-        assert!(all.contains("1000x1000") && !all.contains("absolute pixels"));
-        assert!(all.starts_with("# Tools\n\nYou may call one or more functions to assist with the user query."));
-        assert!(all.contains("`terminate`: Terminate the current task"));
-        let px = system(&Screen { space: Space::Pixel, w: 2560, h: 1440, ..s }, &[], "");
-        assert!(px.contains("resolution is 2560x1440") && px.contains("x 0-2559, y 0-1439") && !px.contains("1000x1000"));
-        let limited = system(&s, &["open_app".into()], "[Role]");
-        assert!(limited.contains("\"open_app\"") && !limited.contains("run_powershell") && limited.ends_with("[Role]"));
+        let names = |t: &[Value]| t.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        let all = tools(&s, &[]);
+        let text = json!(all).to_string();
+        assert!(names(&all).starts_with(&["computer_use".into(), "annotate".into()]) && text.contains("run_powershell") && !text.contains("\"delegate\""));
+        assert!(text.contains("1000x1000") && text.contains("`terminate`: Terminate the current task"));
+        let prompt = system(&s, "");
+        assert!(prompt.contains("computer_use") && prompt.contains("18 ms apart") && !prompt.contains("Guide mode") && !prompt.contains("<tool_call>"));
+        assert!(system(&Screen { guide: true, ..s }, "").contains("Guide mode"));
+        let px = Screen { space: Space::Pixel, w: 2560, h: 1440, ..s };
+        assert!(system(&px, "").contains("x 0-2559, y 0-1439") && json!(tools(&px, &[])).to_string().contains("resolution is 2560x1440"));
+        assert_eq!(names(&tools(&s, &["open_app".into()])), ["computer_use", "open_app"]);
+        assert!(system(&s, "[Role]").ends_with("[Role]"));
     }
 }
