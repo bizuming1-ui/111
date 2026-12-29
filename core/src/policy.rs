@@ -141,12 +141,13 @@ pub fn should_refine(precision: &str, resolved: bool, recent_dead_click: bool) -
 }
 
 /// 设置版本
-pub const CONFIG_VERSION: i64 = 4;
+pub const CONFIG_VERSION: i64 = 5;
 
 /// 一次性升级旧设置（升级后在设置里手动改回会被保留）：
 /// v2：`deliberate`（每次点击 0.2–0.9 秒移动 + 至少 0.5 秒等待）改为 `fast`；
 /// v3：换用千问 GUI-Plus，它按 0-1000 归一化坐标输出；旧模型校准出的像素坐标系作废。
 /// v4：换用 qwen3.8-flash。旧模型校准的坐标系作废；仍是旧默认值的思考档、输出上限、历史截图数改用新默认。
+/// v5：换用 DeepSeek-V4.1-Flash-1214。坐标系重新按 0-1000；仍是旧默认值的历史截图数与画质改用新默认。
 pub fn migrate_config(saved: &mut serde_json::Map<String, serde_json::Value>) {
     let version = saved.get("configVersion").and_then(serde_json::Value::as_i64).unwrap_or(1);
     if version >= CONFIG_VERSION {
@@ -167,6 +168,13 @@ pub fn migrate_config(saved: &mut serde_json::Map<String, serde_json::Value>) {
             }
         }
     }
+    if version < 5 {
+        for (key, old) in [("historyImages", 3), ("imageQuality", 80), ("maxTokens", 4096)] {
+            if saved.get(key).and_then(serde_json::Value::as_i64) == Some(old) {
+                saved.remove(key);
+            }
+        }
+    }
     saved.insert("configVersion".into(), CONFIG_VERSION.into());
 }
 
@@ -179,15 +187,15 @@ mod upgrade_tests {
     fn migrates_once_and_keeps_later_choices() {
         let mut m = json!({ "coordSpace": "pixel", "speed": "deliberate", "approval": "auto" }).as_object().unwrap().clone();
         migrate_config(&mut m);
-        assert_eq!(serde_json::Value::Object(m.clone()), json!({ "approval": "auto", "configVersion": 4 }));
+        assert_eq!(serde_json::Value::Object(m.clone()), json!({ "approval": "auto", "configVersion": 5 }));
         // 从 v2 升级只清坐标系，保留用户后来选的速度
         let mut v2 = json!({ "configVersion": 2, "coordSpace": "pixel", "speed": "deliberate" }).as_object().unwrap().clone();
         migrate_config(&mut v2);
-        assert_eq!(serde_json::Value::Object(v2), json!({ "configVersion": 4, "speed": "deliberate" }));
+        assert_eq!(serde_json::Value::Object(v2), json!({ "configVersion": 5, "speed": "deliberate" }));
         // 从 GUI-Plus 版升级：旧默认值换新，手动改过的保留
         let mut v3 = json!({ "configVersion": 3, "thinking": "auto", "maxTokens": 1024, "historyImages": 4 }).as_object().unwrap().clone();
         migrate_config(&mut v3);
-        assert_eq!(serde_json::Value::Object(v3), json!({ "configVersion": 4, "historyImages": 4 }));
+        assert_eq!(serde_json::Value::Object(v3), json!({ "configVersion": 5, "historyImages": 4 }));
         m.insert("speed".into(), json!("deliberate"));
         migrate_config(&mut m);
         assert_eq!(m["speed"], "deliberate");
