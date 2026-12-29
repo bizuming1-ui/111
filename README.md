@@ -11,6 +11,14 @@ irm https://raw.githubusercontent.com/bizuming1-ui/111/main/install.ps1 | iex
 第一次运行会提示粘贴一次 DeepSeek API Key（[创建](https://platform.deepseek.com/api_keys)），用 DPAPI 加密保存在本机。百炼的旧 Key 不会被读取或发送。
 可选：`$env:NIMBUS_SELFTEST='1'`（真机点击自检）、`$env:NIMBUS_UNLEASHED='1'`（全性能档）、`$env:NIMBUS_BUILD='1'`（本地编译）。
 
+## 网络稳定性与首字时间优化
+
+- 首次线路实测：有线路答复后最多再等 350 ms 就发请求，不通的线路在后台测完，不再卡住首个请求；探测的建连超时 4 秒（原 10 秒）。
+- 首字节看门狗：45 秒（跟随“单步最长等待”，至少 30 秒）收不到任何数据就丢弃该连接池并重发，不再干等 150–300 秒。
+- 瞬时故障（网络 / 断流 / 429 / 5xx）且还没有任何动作时最多重发 2 次；已执行的动作绝不重放。
+- 回复在动作中途断流时告知模型只补发剩下的动作。
+- 删除三个从未被调用的函数。
+
 ## 7.0 变更
 
 - 模型换为 DeepSeek-V4.1-Flash-1214，全部走原生 `tools`（完整 JSON Schema）与原生 `tool_calls`；一次回复可并行给出多个调用，按顺序执行，参数一收全就执行。
