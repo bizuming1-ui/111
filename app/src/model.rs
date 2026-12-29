@@ -313,7 +313,7 @@ impl Sink for Quiet<'_> {
 pub fn probe(c: &Config) -> R<String> {
     crate::win::set_space(c.space());
     let screen = crate::win::screen();
-    let view = nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: false, space: c.space() };
+    let view = nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: deepseek::click_interval(c.int("clickIntervalMs", 18)), guide: false, space: c.space(), ril: c.flag("ril") };
     let system = nimbus_core::prompt::system(&view, "");
     let messages = [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": "Connection check, no screen action: call computer_use with action=terminate, status=success and text=ok now." })];
     let clock = Instant::now();
@@ -377,7 +377,7 @@ fn click_error(c: &Config, s: Space) -> R<f64> {
     let width = if s == Space::Pixel { 2560 } else { nimbus_core::image::upload_size(w, h, 2560).0 };
     let frame = crate::vision::scaled(&frame, width);
     let image = crate::vision::jpeg(&frame, 85)?;
-    let view = nimbus_core::prompt::Screen { w, h, batch: false, smart_wait: false, subagents: false, interval_ms: 18, guide: false, space: s };
+    let view = nimbus_core::prompt::Screen { w, h, batch: false, smart_wait: false, subagents: false, interval_ms: 18, guide: false, space: s, ril: false };
     let system = nimbus_core::prompt::system(&view, "");
     let size = if s == Space::Pixel { format!(" (original screen {w}x{h} px; give coordinates in these pixels)") } else { String::new() };
     let messages = [
