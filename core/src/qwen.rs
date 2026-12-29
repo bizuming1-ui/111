@@ -1,25 +1,23 @@
-//! 千问 GUI-Plus（`gui-plus-2026-02-26`，阿里云百炼，华北2 北京）协议层：
-//! 请求体、SSE 流、`<tool_call>` 增量解析、动作映射、多轮消息。
+//! 千问 `qwen3.8-flash`（阿里云百炼 OpenAI 兼容接口）协议层：
+//! 请求体（原生 Function Calling）、SSE 流、动作增量解析、动作映射、原生多轮消息。
 //! 纯逻辑、无系统调用——Windows 程序与浏览器模拟器（WASM）编译的是同一份代码。
-//! 接口文档：https://help.aliyun.com/zh/model-studio/gui-automation
+//! 接口文档：https://help.aliyun.com/zh/model-studio/qwen3-8-flash
 use crate::lenient;
 use serde_json::{Map, Value, json};
 
-/// API 模型名（快照版本，行为固定）
-pub const MODEL: &str = "gui-plus-2026-02-26";
+/// API 模型名
+pub const MODEL: &str = "qwen3.8-flash";
 /// 界面与日志显示名
-pub const MODEL_NAME: &str = "Qwen GUI-Plus 2026-02-26";
+pub const MODEL_NAME: &str = "Qwen3.8-Flash";
 pub const HOST: &str = "dashscope.aliyuncs.com";
 /// 接口允许的最大回复长度；超过会被直接拒绝（HTTP 400）
-pub const MAX_OUTPUT: i64 = 32_768;
-/// “深度思考”档的思考长度上限；“超级深度思考”不设限（模型最长 81920）
-pub const HIGH_THINKING_BUDGET: i64 = 4096;
+pub const MAX_OUTPUT: i64 = 131_072;
 /// 一次回复最多执行的动作数（防止模型复读）
 pub const MAX_CALLS: usize = 24;
 /// 连点间隔范围（毫秒）
 pub const CLICK_INTERVAL: (u64, u64) = (12, 30);
-/// 单价：人民币元 / 百万 Token（未命中缓存输入, 命中缓存输入, 输出）。该模型不支持上下文缓存，两档输入同价。
-pub const PRICE: (f64, f64, f64) = (1.5, 1.5, 4.5);
+/// 单价：人民币元 / 百万 Token（未命中缓存输入, 命中缓存输入, 输出），华北2（北京）原价。思考内容按输出计费。
+pub const PRICE: (f64, f64, f64) = (0.8, 0.1, 2.7);
 
 pub fn click_interval(ms: i64) -> u64 {
     (ms.max(0) as u64).clamp(CLICK_INTERVAL.0, CLICK_INTERVAL.1)
@@ -77,41 +75,52 @@ pub fn prefer_direct(system: Option<u64>, direct: Option<u64>) -> bool {
     }
 }
 
-/// 本步思考强度。
+/// 本步思考强度，对应接口的 `enable_thinking` + `reasoning_effort`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Think {
     /// 不思考：首字最快
     #[default]
     Off,
-    /// 深度思考（enable_thinking，限定思考长度）
-    High,
-    /// 超级深度思考（enable_thinking，思考长度不设限）
+    /// 轻度思考（low）：保持连续操作的节奏
+    Low,
+    /// 深度思考（medium）
+    Medium,
+    /// 超级深度思考（xhigh，模型最强档）
     Max,
 }
 
 impl Think {
-    /// 日志与界面里的档位名
+    /// 接口的 `reasoning_effort` 取值，同时也是日志与界面里的档位名
     pub fn effort(self) -> Option<&'static str> {
         match self {
             Think::Off => None,
-            Think::High => Some("high"),
-            Think::Max => Some("max"),
+            Think::Low => Some("low"),
+            Think::Medium => Some("medium"),
+            Think::Max => Some("xhigh"),
         }
     }
 }
 
-/// `max` 每步超级深度思考；`on` 每步深度思考；`auto` 仅在失败、没反应或打转时思考，
-/// 连续两步出问题自动升到超级深度；`off` 从不。`trouble` 是连续出问题的步数。
-pub fn careful(mode: &str, trouble: u32) -> Think {
+/// 本步用哪一档。`trouble` 是连续出问题（失败、没反应、打转）的步数，`step` 从 1 开始。
+/// - `smart`（默认）：任务第一步超级深度思考做整体规划，之后轻度思考保证连点节奏；出问题升到深度，连续出问题升到超级深度
+/// - `max`：每步超级深度思考
+/// - `on`：每步深度思考，连续两步出问题升到超级深度
+/// - `auto`：极速档，平时不思考，出问题时才思考
+/// - `off`：从不思考
+pub fn careful(mode: &str, trouble: u32, step: usize) -> Think {
     match mode {
         "max" => Think::Max,
-        "on" => Think::High,
+        "on" if trouble >= 2 => Think::Max,
+        "on" => Think::Medium,
         "off" => Think::Off,
-        _ => match trouble {
+        "auto" => match trouble {
             0 => Think::Off,
-            1 => Think::High,
+            1 => Think::Medium,
             _ => Think::Max,
         },
+        _ if trouble >= 2 || step <= 1 => Think::Max,
+        _ if trouble == 1 => Think::Medium,
+        _ => Think::Low,
     }
 }
 
@@ -120,31 +129,41 @@ pub fn careful(mode: &str, trouble: u32) -> Think {
 pub struct Options {
     pub think: Think,
     pub max_tokens: i64,
+    /// 允许一次回复给出多个工具调用（连续点击）
+    pub parallel: bool,
 }
 
-pub fn request(messages: &[Value], o: Options) -> Value {
+/// `tools` 为空时不带工具字段（复核、子任务等纯文字提问）。
+pub fn request(messages: &[Value], tools: &[Value], o: Options) -> Value {
     let mut body = json!({
         "model": MODEL,
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
-        // 不开启时服务端默认把截图缩到约 100 万像素，小字和小图标看不清
+        // 按原始分辨率识别截图，小字和小图标看得清
         "vl_high_resolution_images": true,
         "enable_thinking": o.think != Think::Off,
     });
+    // 上限只防止动作被截断，不影响首字时间。`reasoning_effort` 与 `thinking_budget` 不能同时传，这里只传前者
     let max_tokens = match o.think {
         Think::Off => {
             body["temperature"] = json!(0);
             o.max_tokens
         }
-        // 上限只防止动作被截断，不影响首字时间
-        Think::High => {
-            body["thinking_budget"] = json!(HIGH_THINKING_BUDGET);
-            o.max_tokens.max(16_384)
-        }
+        Think::Low => o.max_tokens.max(16_384),
+        Think::Medium => o.max_tokens.max(32_768),
         Think::Max => MAX_OUTPUT,
     };
+    if let Some(effort) = o.think.effort() {
+        body["reasoning_effort"] = json!(effort);
+        // 历史里不回传思考内容（省 Token、首字更快），明确告诉接口
+        body["preserve_thinking"] = json!(false);
+    }
     body["max_tokens"] = json!(max_tokens.min(MAX_OUTPUT));
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["parallel_tool_calls"] = json!(o.parallel);
+    }
     body
 }
 
@@ -174,6 +193,8 @@ pub struct Reply {
     pub content: String,
     pub reasoning_chars: usize,
     pub calls: Vec<Value>,
+    /// 模型发出的调用（规范形式）及其对应的本地动作区间 `(起点, 个数)`，用于原生历史消息
+    pub model_calls: Vec<(Value, usize, usize)>,
     pub finish: String,
     /// 发出请求到首个模型输出的毫秒数
     pub ttft: u64,
@@ -235,11 +256,13 @@ pub struct Decoder {
     pub usage: Usage,
     pub finish: String,
     scan: Scanner,
-    /// 接口若以原生 `tool_calls` 返回：按序号拼接 (名称, 参数)
+    /// 原生 `tool_calls`：按序号拼接 (名称, 参数)
     native: Vec<(String, String)>,
+    /// 已经交出执行的原生调用个数（按序号）
+    native_sent: usize,
     emitted: usize,
-    /// 本轮所有解析出的调用（规范形式），写进历史用
-    canon: Vec<Value>,
+    /// 本轮所有解析出的调用（规范形式, 本地动作起点, 个数），写进历史用
+    canon: Vec<(Value, usize, usize)>,
     /// 思考内容：仅当正文为空且它以完整调用结尾时用来找回动作
     reasoning: String,
 }
@@ -279,6 +302,7 @@ impl Decoder {
             self.native[i].0.push_str(c["function"]["name"].as_str().unwrap_or(""));
             self.native[i].1.push_str(c["function"]["arguments"].as_str().unwrap_or(""));
         }
+        self.drain_native(&mut out);
         if let Some(f) = choice["finish_reason"].as_str() {
             self.finish = f.into();
         }
@@ -295,13 +319,28 @@ impl Decoder {
                     out.push(Ev::Call("invalid".into(), json!({ "raw": raw })));
                 }
             },
+            Raw::Xml(name, args) => self.emit_call(&name, args, out),
+        }
+    }
+
+    /// 参数已经是完整 JSON 对象的原生调用按序号立即交出（不等整个回复结束）。
+    /// 完整的 JSON 对象不可能是另一个更长对象的前缀，因此能解析成功就说明参数收全了。
+    fn drain_native(&mut self, out: &mut Vec<Ev>) {
+        while let Some((name, args)) = self.native.get(self.native_sent) {
+            if name.is_empty() || !args.trim_end().ends_with('}') {
+                break;
+            }
+            let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(args) else { break };
+            let name = name.clone();
+            self.native_sent += 1;
+            self.emit_call(&name, v, out);
         }
     }
 
     fn emit_call(&mut self, name: &str, args: Value, out: &mut Vec<Ev>) {
         let calls = map_call(name, args.clone());
         if calls.iter().all(|c| c.0 != "invalid") {
-            self.canon.push(lenient::canonical(name, &args));
+            self.canon.push((lenient::canonical(name, &args), self.emitted, calls.len()));
         }
         for (n, a) in calls {
             self.emitted += 1;
@@ -319,9 +358,21 @@ impl Decoder {
         {
             self.emit_raw(Raw::Json(raw), &mut out);
         }
-        for (name, args) in std::mem::take(&mut self.native) {
-            let v = serde_json::from_str::<Value>(if args.trim().is_empty() { "{}" } else { &args }).unwrap_or(Value::Null);
-            self.emit_call(&name, v, &mut out);
+        // 剩下的原生调用：无参数的工具补 `{}`；被长度截断的绝不猜测执行
+        for (name, args) in std::mem::take(&mut self.native).into_iter().skip(self.native_sent) {
+            let args = if args.trim().is_empty() { "{}".to_string() } else { args };
+            let parsed = match serde_json::from_str::<Value>(&args) {
+                Ok(v) => Some(v),
+                Err(_) if self.finish != "length" => lenient::repair_json(&args),
+                Err(_) => None,
+            };
+            match parsed {
+                Some(v @ Value::Object(_)) if !name.is_empty() => self.emit_call(&name, v, &mut out),
+                _ => {
+                    self.emitted += 1;
+                    out.push(Ev::Call("invalid".into(), json!({ "raw": format!("{name} {args}") })));
+                }
+            }
         }
         if self.emitted == 0 {
             self.salvage(&mut out);
@@ -354,37 +405,104 @@ impl Decoder {
             }
             return;
         }
+        // 漏写 `<tool_call>` 外层的 XML 参数格式
+        if !self.content.contains("<tool_call")
+            && let Some(at) = self.content.find(XML_OPEN)
+            && let Xml::Done(_, name, args) = parse_xml(&self.content[at..])
+        {
+            return self.emit_call(&name, args, out);
+        }
         // 明显想调用工具但格式读不懂：把原文交还给模型和日志
-        if self.content.contains("<tool_call") {
+        if self.content.contains("<tool_call") || self.content.contains(XML_OPEN) {
             let raw: String = self.content.trim().chars().take(280).collect();
             self.emitted += 1;
             out.push(Ev::Call("invalid".into(), json!({ "raw": raw })));
         }
     }
 
-    /// 有动作时，历史里一律写规范的 `<tool_call>` 文本：模型下一步看到的永远是正确写法。
-    pub fn transcript(&self) -> Option<String> {
-        if self.canon.is_empty() {
-            return None;
-        }
-        let visible = &self.content[..visible_len(&self.content)];
+    /// 写进历史的正文：去掉动作标记，只留模型说的话。
+    pub fn spoken(&self) -> String {
+        let visible = self.content[..visible_len(&self.content)].trim();
         // 漏写标签的裸 JSON 不重复保留
-        let mut out = if visible.trim_start().starts_with('{') { String::new() } else { visible.trim().to_string() };
-        for call in &self.canon {
-            out += &format!("\n<tool_call>\n{call}\n</tool_call>");
-        }
-        Some(out.trim_start().to_string())
+        if visible.starts_with('{') && !self.canon.is_empty() { String::new() } else { visible.to_string() }
+    }
+
+    /// 本轮解析出的调用：(规范形式, 本地动作起点, 个数)
+    pub fn model_calls(&self) -> &[(Value, usize, usize)] {
+        &self.canon
     }
 }
 
 enum Raw {
     Json(String),
+    Xml(String, Value),
 }
 
-/// 正文里可以展示给用户的长度：到第一个 `<tool_call>`（含被分包切开的半截标记）为止。
+/// 正文里可以展示给用户的长度：到第一个动作标记（含被分包切开的半截标记）为止。
 pub fn visible_len(s: &str) -> usize {
-    const TAG: &str = "<tool_call>";
-    s.match_indices('<').find(|&(i, _)| s[i..].starts_with(TAG) || TAG.starts_with(&s[i..])).map_or(s.len(), |(i, _)| i)
+    const TAGS: [&str; 2] = ["<tool_call>", XML_OPEN];
+    s.match_indices('<').find(|&(i, _)| TAGS.iter().any(|tag| s[i..].starts_with(tag) || tag.starts_with(&s[i..]))).map_or(s.len(), |(i, _)| i)
+}
+
+// ── 千问原生 XML 参数格式 ──
+// <function=computer_use><parameter=action>left_click</parameter><parameter=coordinate>[1,2]</parameter></function>
+const XML_OPEN: &str = "<function=";
+const XML_CLOSE: &str = "</function>";
+const PARAM_OPEN: &str = "<parameter=";
+const PARAM_CLOSE: &str = "</parameter>";
+/// 这些参数是文字，原样保留（`"123"`、`[x]` 之类的输入内容不能被当成 JSON）
+const TEXT_PARAMS: [&str; 13] = ["action", "text", "content", "value", "target", "command", "title", "query", "context", "name", "view", "status", "direction"];
+
+enum Xml {
+    /// (消耗的字节数, 函数名, 参数)
+    Done(usize, String, Value),
+    /// 还没收全
+    More,
+    Bad,
+}
+
+/// `s` 以 `<function=` 开头。只有看到闭合标记才算完整，截断的内容永远不会执行。
+fn parse_xml(s: &str) -> Xml {
+    let partial = |rest: &str, tag: &str| rest.len() < tag.len() && tag.starts_with(rest);
+    let Some(head) = s.find('>') else { return Xml::More };
+    let name = s[XML_OPEN.len()..head].trim().to_string();
+    let mut args = Map::new();
+    let mut pos = head + 1;
+    loop {
+        let rest = s[pos..].trim_start();
+        let at = s.len() - rest.len();
+        if rest.starts_with(XML_CLOSE) {
+            return Xml::Done(at + XML_CLOSE.len(), name, Value::Object(args));
+        }
+        if partial(rest, XML_CLOSE) || partial(rest, PARAM_OPEN) {
+            return Xml::More;
+        }
+        if !rest.starts_with(PARAM_OPEN) {
+            return Xml::Bad;
+        }
+        let Some(key_end) = rest.find('>') else { return Xml::More };
+        let key = rest[PARAM_OPEN.len()..key_end].trim().to_string();
+        let start = at + key_end + 1;
+        // 值里可能出现 `</parameter>` 字样：只认后面紧跟下一个参数或函数结束的那一个
+        let mut search = start;
+        let end = loop {
+            let Some(found) = s[search..].find(PARAM_CLOSE).map(|i| i + search) else { return Xml::More };
+            let after = s[found + PARAM_CLOSE.len()..].trim_start();
+            if after.starts_with(PARAM_OPEN) || after.starts_with(XML_CLOSE) {
+                break found;
+            }
+            if partial(after, PARAM_OPEN) || partial(after, XML_CLOSE) {
+                return Xml::More;
+            }
+            search = found + PARAM_CLOSE.len();
+        };
+        let raw = &s[start..end];
+        let raw = raw.strip_prefix('\n').unwrap_or(raw);
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let value = if TEXT_PARAMS.contains(&key.as_str()) { Value::String(raw.into()) } else { serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.into())) };
+        args.insert(key, value);
+        pos = end + PARAM_CLOSE.len();
+    }
 }
 
 /// `<tool_call>` 块里逐个闭合的 JSON 对象：花括号一配平就交出，不等结束标签。
@@ -450,6 +568,20 @@ impl Scanner {
                     out.push(Raw::Json(self.buf[self.start..=i].to_string()));
                 }
             } else if b == b'<' && self.depth == 0 {
+                if bytes[i..].starts_with(XML_OPEN.as_bytes()) {
+                    match parse_xml(&self.buf[i..]) {
+                        Xml::Done(used, name, args) => {
+                            out.push(Raw::Xml(name, args));
+                            i += used;
+                            continue;
+                        }
+                        Xml::More => break,
+                        Xml::Bad => {}
+                    }
+                }
+                if XML_OPEN.as_bytes().starts_with(&bytes[i..]) {
+                    break;
+                }
                 if bytes[i..].starts_with(CLOSE) {
                     self.inside = false;
                     i += CLOSE.len();
@@ -793,8 +925,10 @@ pub struct Step {
     pub elements: String,
     /// JPEG base64；第一张是当前屏幕
     pub images: Vec<String>,
-    /// 模型原样输出
+    /// 模型说的话（不含动作标记）
     pub output: String,
+    /// 模型本步发出的调用（规范形式 `{name, arguments}`）和各自的执行结果
+    pub calls: Vec<(Value, String)>,
 }
 
 /// 回复里的 `Action:` 那一句
@@ -806,6 +940,24 @@ pub fn action_line(output: &str) -> String {
     }
     let head = head.strip_prefix("Action:").or_else(|| head.strip_prefix("Action：")).unwrap_or(head).trim();
     head.lines().next().unwrap_or("").chars().take(100).collect()
+}
+
+/// 一步做了什么：优先用模型自己的说明，原生调用常常不带正文，这时用调用本身概括。
+pub fn summary<'a>(output: &str, calls: impl IntoIterator<Item = &'a Value>) -> String {
+    let line = action_line(output);
+    if !line.is_empty() {
+        return line;
+    }
+    let brief: Vec<String> = calls
+        .into_iter()
+        .map(|c| {
+            let a = &c["arguments"];
+            let verb = a["action"].as_str().or_else(|| c["name"].as_str()).unwrap_or("?");
+            let detail = ["target", "text", "keys", "coordinate", "command"].iter().find_map(|k| a.get(*k)).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
+            format!("{verb} {}", detail.chars().take(40).collect::<String>()).trim().to_string()
+        })
+        .collect();
+    brief.join(", ").chars().take(100).collect()
 }
 
 fn image(b64: &str) -> Value {
@@ -836,7 +988,7 @@ pub fn messages(system: &str, task: &str, steps: &[Step], keep: usize) -> Vec<Va
             if first > 0 {
                 text += "\nPrevious actions:";
                 for (k, p) in steps[..first].iter().enumerate().skip(first.saturating_sub(20)) {
-                    text += &format!("\n{}. {}", k + 1, action_line(&p.output));
+                    text += &format!("\n{}. {}", k + 1, summary(&p.output, p.calls.iter().map(|c| &c.0)));
                 }
             }
             text.push('\n');
@@ -851,8 +1003,19 @@ pub fn messages(system: &str, task: &str, steps: &[Step], keep: usize) -> Vec<Va
             parts.push(json!({ "type": "text", "text": format!("Elements:\n{}", s.elements) }));
         }
         out.push(json!({ "role": "user", "content": parts }));
-        if !latest {
+        if latest {
+            continue;
+        }
+        if s.calls.is_empty() {
             out.push(json!({ "role": "assistant", "content": if s.output.is_empty() { "Action: (none)" } else { &s.output } }));
+            continue;
+        }
+        // 原生历史：assistant.tool_calls 后面必须逐个跟上 role=tool 的结果
+        let id = |k: usize| format!("call_{i}_{k}");
+        let calls: Vec<Value> = s.calls.iter().enumerate().map(|(k, (c, _))| json!({ "id": id(k), "type": "function", "function": { "name": c["name"], "arguments": c["arguments"].to_string() } })).collect();
+        out.push(json!({ "role": "assistant", "content": s.output, "tool_calls": calls }));
+        for (k, (_, result)) in s.calls.iter().enumerate() {
+            out.push(json!({ "role": "tool", "tool_call_id": id(k), "content": result }));
         }
     }
     out
@@ -969,25 +1132,93 @@ mod tests {
 
     #[test]
     fn thinking_requests_stay_within_the_api_limit() {
-        let max = request(&[], Options { think: Think::Max, max_tokens: 1024 });
-        assert_eq!((max["enable_thinking"].as_bool(), max["max_tokens"].as_i64()), (Some(true), Some(32_768)));
-        assert!(max.get("thinking_budget").is_none() && max.get("temperature").is_none());
-        let high = request(&[], Options { think: Think::High, max_tokens: 1024 });
-        assert_eq!((high["thinking_budget"].as_i64(), high["max_tokens"].as_i64()), (Some(4096), Some(16_384)));
-        let off = request(&[], Options { think: Think::Off, max_tokens: 1024 });
-        assert_eq!((off["enable_thinking"].as_bool(), off["max_tokens"].as_i64()), (Some(false), Some(1024)));
-        assert_eq!(off["vl_high_resolution_images"], true);
-        // DeepSeek 专用字段不能再出现
-        assert!(off.get("thinking").is_none() && max.get("reasoning_effort").is_none());
+        let o = |think| Options { think, max_tokens: 1024, parallel: true };
+        let max = request(&[], &[], o(Think::Max));
+        assert_eq!((max["enable_thinking"].as_bool(), max["max_tokens"].as_i64(), max["reasoning_effort"].as_str()), (Some(true), Some(131_072), Some("xhigh")));
+        assert!(max.get("thinking_budget").is_none() && max.get("temperature").is_none() && max.get("tools").is_none());
+        let low = request(&[], &[], o(Think::Low));
+        assert_eq!((low["reasoning_effort"].as_str(), low["max_tokens"].as_i64()), (Some("low"), Some(16_384)));
+        assert_eq!(request(&[], &[], o(Think::Medium))["reasoning_effort"], "medium");
+        let off = request(&[], &[json!({ "type": "function" })], o(Think::Off));
+        assert_eq!((off["enable_thinking"].as_bool(), off["max_tokens"].as_i64(), off["parallel_tool_calls"].as_bool()), (Some(false), Some(1024), Some(true)));
+        assert_eq!((off["model"].as_str(), off["vl_high_resolution_images"].as_bool()), (Some("qwen3.8-flash"), Some(true)));
+        assert!(off.get("thinking").is_none() && off.get("reasoning_effort").is_none());
+    }
+
+    fn native(index: u64, name: &str, args: &str) -> Value {
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": index, "function": { "name": name, "arguments": args } }] } }] })
+    }
+
+    fn calls_in(events: &[Ev]) -> usize {
+        events.iter().filter(|e| matches!(e, Ev::Call(..))).count()
+    }
+
+    #[test]
+    fn native_calls_run_as_soon_as_their_arguments_are_complete() {
+        let mut d = Decoder::default();
+        assert_eq!(calls_in(&d.chunk(&native(0, "computer_use", "{\"action\":\"left_click\",\"coordinate\":[1,"))), 0);
+        // 第一个调用一收全就执行，不等第二个
+        assert_eq!(calls_in(&d.chunk(&native(0, "", "2]}"))), 1);
+        assert_eq!(calls_in(&d.chunk(&native(1, "computer_use", "{\"action\":\"left_click\",\"coordinates\":[[3,4],[5,6]]}"))), 2);
+        assert_eq!(calls_in(&d.chunk(&native(2, "observe", ""))), 0);
+        assert_eq!(calls_in(&d.finish()), 1);
+        assert_eq!(d.model_calls().iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), vec![(0, 1), (1, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn truncated_native_arguments_are_never_executed() {
+        let mut d = Decoder::default();
+        d.chunk(&native(0, "run_powershell", "{\"command\":\"del C:\\\\"));
+        d.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] }));
+        let out = d.finish();
+        assert!(matches!(&out[..], [Ev::Call(n, _)] if n == "invalid"), "{out:?}");
+    }
+
+    #[test]
+    fn xml_parameter_format_streams_one_character_at_a_time() {
+        let text = "Action: 输入\n<tool_call>\n<function=computer_use>\n<parameter=action>\ntype\n</parameter>\n<parameter=text>\n[1] </parameter> </tool_call>\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=computer_use>\n<parameter=action>\nleft_click\n</parameter>\n<parameter=coordinate>\n[10, 20]\n</parameter>\n</function>\n</tool_call>";
+        let pieces: Vec<String> = text.chars().map(String::from).collect();
+        let calls = stream(&pieces.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(calls, vec![("type_text".into(), json!({ "text": "[1] </parameter> </tool_call>" })), ("click".into(), json!({ "x": 10, "y": 20 }))]);
+        assert_eq!(visible_len(text), "Action: 输入\n".len());
+    }
+
+    #[test]
+    fn unclosed_xml_never_runs_and_bare_xml_is_recovered() {
+        let mut d = Decoder::default();
+        d.chunk(&json!({ "choices": [{ "delta": { "content": "<tool_call><function=run_powershell><parameter=command>del x" }, "finish_reason": "length" }] }));
+        assert!(d.finish().iter().all(|e| !matches!(e, Ev::Call(n, _) if n != "invalid")));
+        let mut d = Decoder::default();
+        d.chunk(&json!({ "choices": [{ "delta": { "content": "<function=open_app><parameter=target>calc</parameter></function>" }, "finish_reason": "stop" }] }));
+        assert_eq!(d.finish(), vec![Ev::Call("open_app".into(), json!({ "target": "calc" }))]);
+    }
+
+    #[test]
+    fn history_is_native_and_every_call_has_a_result() {
+        let call = lenient::canonical("click", &json!({ "x": 1, "y": 2 }));
+        let steps = [Step { images: vec!["a".into()], calls: vec![(call, "ok".into())], ..Default::default() }, Step { images: vec!["b".into()], feedback: "Results: 1/1 ok.".into(), ..Default::default() }];
+        let m = messages("sys", "task", &steps, 3);
+        let roles: Vec<&str> = m.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+        assert_eq!(m[2]["tool_calls"][0]["id"], m[3]["tool_call_id"]);
+        assert!(m[2]["tool_calls"][0]["function"]["arguments"].as_str().is_some_and(|a| a.contains("left_click")));
+        assert_eq!(summary("", [&steps[0].calls[0].0]), "left_click [1,2]");
+    }
+
+    #[test]
+    fn smart_mode_plans_deeply_then_clicks_fast() {
+        assert_eq!((careful("smart", 0, 1), careful("smart", 0, 2), careful("smart", 1, 5), careful("smart", 2, 6)), (Think::Max, Think::Low, Think::Medium, Think::Max));
+        assert_eq!((careful("on", 0, 1), careful("on", 2, 3)), (Think::Medium, Think::Max));
     }
 
     #[test]
     fn bare_json_and_native_tool_calls() {
         assert_eq!(stream(&["{\"name\":\"open_app\",\"arguments\":{\"target\":\"calc\"}}"])[0].0, "open_app");
         let mut d = Decoder::default();
-        d.chunk(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "computer_use", "arguments": "{\"action\":\"wait\"" } }] } }] }));
-        d.chunk(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": ",\"time\":1}" } }] }, "finish_reason": "tool_calls" }] }));
-        assert_eq!(d.finish(), vec![Ev::Call("wait".into(), json!({ "ms": 1000 }))]);
+        let mut got = d.chunk(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "computer_use", "arguments": "{\"action\":\"wait\"" } }] } }] }));
+        got.extend(d.chunk(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": ",\"time\":1}" } }] }, "finish_reason": "tool_calls" }] })));
+        got.extend(d.finish());
+        assert_eq!(got, vec![Ev::Call("wait".into(), json!({ "ms": 1000 }))]);
     }
 
     #[test]
@@ -1024,9 +1255,9 @@ mod tests {
         assert_eq!(probe_url(&url("")), "https://dashscope.aliyuncs.com/compatible-mode/v1/models");
         assert!(is_official(&url("")) && is_official("https://llm-abc.cn-beijing.maas.aliyuncs.com/x"));
         assert!(!is_official("https://dashscope.aliyuncs.com.evil.example/") && !is_official("https://api.deepseek.com/"));
-        let r = request(&[], Options { think: Think::Off, max_tokens: 1024 });
-        assert_eq!(r["model"], "gui-plus-2026-02-26");
-        assert_eq!((careful("auto", 0), careful("auto", 1), careful("auto", 3), careful("off", 3), careful("max", 0)), (Think::Off, Think::High, Think::Max, Think::Off, Think::Max));
+        let r = request(&[], &[], Options { think: Think::Off, max_tokens: 1024, parallel: false });
+        assert_eq!(r["model"], "qwen3.8-flash");
+        assert_eq!((careful("auto", 0, 1), careful("auto", 1, 2), careful("auto", 3, 4), careful("off", 3, 1), careful("max", 0, 9)), (Think::Off, Think::Medium, Think::Max, Think::Off, Think::Max));
         assert_eq!((click_interval(1), click_interval(20), click_interval(99)), (12, 20, 30));
     }
 
@@ -1035,13 +1266,13 @@ mod tests {
         let mut d = Decoder::default();
         d.chunk(&json!({ "choices": [], "usage": { "prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": { "image_tokens": 700, "text_tokens": 300 } } }));
         assert_eq!(d.usage, Usage { input: 1000, output: 100, cached: 0 });
-        assert!((d.usage.cny() - (1000.0 * 1.5 + 100.0 * 4.5) / 1e6).abs() < 1e-12);
+        assert!((d.usage.cny() - (1000.0 * 0.8 + 100.0 * 2.7) / 1e6).abs() < 1e-12);
     }
 
     #[test]
     fn window_moves_in_strides_to_keep_the_cached_prefix() {
         assert_eq!((window_start(1, 2), window_start(4, 2), window_start(5, 2), window_start(7, 2), window_start(8, 2)), (0, 0, 3, 3, 6));
-        let step = |i: usize| Step { feedback: format!("r{i}"), elements: "[1] ok".into(), images: vec!["AA".into()], output: format!("Action: a{i}") };
+        let step = |i: usize| Step { feedback: format!("r{i}"), elements: "[1] ok".into(), images: vec!["AA".into()], output: format!("Action: a{i}"), ..Default::default() };
         let a = messages("s", "t", &(0..3).map(step).collect::<Vec<_>>(), 2);
         let b = messages("s", "t", &(0..4).map(step).collect::<Vec<_>>(), 2);
         // 下一步请求的前缀与上一步逐字相同（除去控件列表）
@@ -1051,7 +1282,7 @@ mod tests {
 
     #[test]
     fn history_keeps_few_images() {
-        let steps: Vec<Step> = (0..5).map(|i| Step { feedback: format!("r{i}"), elements: "[1] ok".into(), images: vec!["AA".into()], output: format!("Action: a{i}\n<tool_call></tool_call>") }).collect();
+        let steps: Vec<Step> = (0..5).map(|i| Step { feedback: format!("r{i}"), elements: "[1] ok".into(), images: vec!["AA".into()], output: format!("Action: a{i}\n<tool_call></tool_call>"), ..Default::default() }).collect();
         let m = messages("sys", "Task: t", &steps, 2);
         assert_eq!(m.len(), 4);
         let all = json!(m).to_string();
@@ -1093,7 +1324,7 @@ mod tests {
             let (out, d) = stopped(&["<tool_call>\n", body, "\n</tool_call>"]);
             let (name, args) = click(&out);
             assert_eq!((name, &args["x"], &args["y"]), ("click", &json!(480), &json!(320)), "{body}");
-            let history = d.transcript().unwrap();
+            let history = d.model_calls()[0].0.to_string();
             assert!(history.contains(r#""name":"computer_use""#) && history.contains("[480,320]") && history.matches("\"arguments\"").count() == 1, "{history}");
         }
         let (out, _) = stopped(&["<tool_call>{\"name\":\"computer_use\",\"arguments\":{\"action\":\"observe\"}}</tool_call>"]);
@@ -1104,7 +1335,7 @@ mod tests {
     fn unreadable_markup_is_reported_instead_of_silently_dropped() {
         let (out, d) = stopped(&["\n\n<tool_call>computer_use left_click</tool_call>"]);
         assert_eq!(click(&out).0, "invalid");
-        assert!(d.transcript().is_none());
+        assert!(d.model_calls().is_empty());
         assert!(stopped(&["just talking"]).0.is_empty());
         // 没有标签、没有函数名的 JSON 只是正文，不能当动作执行
         assert!(stopped(&[r#"Example: {"action":"left_click","coordinate":[1,2]}"#]).0.is_empty());
