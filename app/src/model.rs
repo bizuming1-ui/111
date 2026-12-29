@@ -1,4 +1,4 @@
-//! 千问 GUI-Plus 调用层：阿里云百炼 OpenAI 兼容接口 HTTPS(HTTP/2) + SSE 流。读线程收字节，主线程解析并在动作 JSON 闭合的瞬间执行。
+//! qwen3.8-flash 调用层：阿里云百炼 OpenAI 兼容接口 HTTPS(HTTP/2) + SSE 流。读线程收字节，主线程解析并在动作参数收全的瞬间执行。
 //! `Live::turn`（主循环一步）与 `complete`（复核、子任务的旁路提问）。协议在 `nimbus_core::qwen`。
 use crate::config::Config;
 use crate::net::{self, Handle};
@@ -82,7 +82,7 @@ fn explain(status: u32, body: &str) -> String {
         400 if code.to_ascii_lowercase().contains("datainspection") || code.contains("data_inspection") => "Blocked by Alibaba Cloud content moderation (close sensitive content on screen)",
         400 => "Qwen rejected the request",
         401 => "DashScope API Key rejected: create a China (Beijing) key at bailian.console.aliyun.com and paste it in Settings",
-        403 => "Access denied: activate Model Studio (百炼) and use a Beijing-region key that may call gui-plus",
+        403 => "Access denied: activate Model Studio (百炼) and use a Beijing-region key that may call qwen3.8-flash",
         404 => "Model or endpoint not found (leave the endpoint blank to use dashscope.aliyuncs.com)",
         429 => "Rate limited or quota exhausted on DashScope",
         500 | 502 | 503 => "DashScope is busy",
@@ -118,13 +118,13 @@ pub struct Live {
 
 impl Live {
     /// 一轮决策。动作一解析出来就交给 `sink` 执行。
-    pub fn turn(&mut self, c: &Config, messages: &[Value], think: Think, sink: &mut dyn Sink) -> R<Reply> {
+    pub fn turn(&mut self, c: &Config, messages: &[Value], tools: &[Value], think: Think, sink: &mut dyn Sink) -> R<Reply> {
         let keys = c.api_keys();
         if keys.is_empty() {
             return Err("Enter your DashScope API Key in Settings".into());
         }
-        let options = Options { think, max_tokens: c.int("maxTokens", 1024).clamp(256, 16384) };
-        let mut request = qwen::request(messages, options);
+        let options = Options { think, max_tokens: c.int("maxTokens", 4096).clamp(256, 16384), parallel: c.flag("batch") };
+        let mut request = qwen::request(messages, tools, options);
         let mut body = Arc::new(request.to_string().into_bytes());
         set_status(|s| {
             (s.state, s.error, s.upload_kb) = ("requesting", String::new(), body.len() as u64 / 1024);
@@ -150,8 +150,16 @@ impl Live {
                 }
                 Err(Fail::Key(e) | Fail::Other(e)) => e,
             };
-            // 个别接入点不接受思考长度上限：去掉后重发一次
-            if error.contains("thinking_budget") && request.as_object_mut().is_some_and(|r| r.remove("thinking_budget").is_some()) {
+            // 个别接入点（自建网关、旧版业务空间域名）不认识某个可选参数：去掉它重发一次
+            if let Some(field) = ["reasoning_effort", "preserve_thinking", "parallel_tool_calls", "vl_high_resolution_images"].into_iter().find(|f| error.contains(f))
+                && request.as_object_mut().is_some_and(|r| r.remove(field).is_some())
+            {
+                body = Arc::new(request.to_string().into_bytes());
+                continue;
+            }
+            // 接入点的输出上限比官方小：降到通用值重发
+            if error.contains("max_tokens") && request["max_tokens"].as_i64().is_some_and(|n| n > 16_384) {
+                request["max_tokens"] = json!(16_384);
                 body = Arc::new(request.to_string().into_bytes());
                 continue;
             }
@@ -167,9 +175,13 @@ impl Live {
 
     #[allow(clippy::too_many_arguments)]
     fn attempt(&mut self, c: &Config, url: &str, key: &str, body: Arc<Vec<u8>>, think: Think, sink: &mut dyn Sink, reply: &mut Reply) -> Result<(), Fail> {
-        // 超级深度思考允许更长的静默与总时长
+        // 深度思考允许更长的静默与总时长
         let base = c.int("turnTimeoutSec", 45).clamp(10, 180) as u64;
-        let timeout = Duration::from_secs(if think == Think::Max { base.max(120) } else { base });
+        let timeout = Duration::from_secs(match think {
+            Think::Max => base.max(150),
+            Think::Medium => base.max(90),
+            _ => base,
+        });
         let mut headers = format!("{}Content-Type: application/json\r\nAccept: text/event-stream\r\n", auth(key));
         if !self.session.is_empty() {
             headers += &format!("x-dashscope-gui-session-id: {}\r\n", self.session);
@@ -269,10 +281,9 @@ impl Live {
         };
         reply.usage = decoder.usage;
         let result = result.and_then(|()| if reply.finish == "interrupted" { Ok(()) } else { dispatch(decoder.finish(), reply, sink) });
-        // 回复改写为规范的调用格式后再进历史与日志
-        if let Some(t) = decoder.transcript() {
-            reply.content = t;
-        }
+        // 历史与日志只留模型说的话；调用本身以原生 tool_calls 写进下一轮
+        reply.content = decoder.spoken();
+        reply.model_calls = decoder.model_calls().to_vec();
         reply.elapsed = clock.elapsed().as_millis() as u64;
         reply.route = qwen::MODEL.into();
         if reply.finish.is_empty() {
@@ -295,11 +306,12 @@ impl Sink for Quiet<'_> {
 pub fn probe(c: &Config) -> R<String> {
     crate::win::set_space(c.space());
     let screen = crate::win::screen();
-    let system = nimbus_core::prompt::system(&nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: qwen::click_interval(c.int("clickIntervalMs", 18)), guide: false, space: c.space() }, &[], "");
+    let view = nimbus_core::prompt::Screen { w: screen.w, h: screen.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: qwen::click_interval(c.int("clickIntervalMs", 18)), guide: false, space: c.space() };
+    let system = nimbus_core::prompt::system(&view, "");
     let messages = [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": "Connection check, no screen action: call computer_use with action=terminate, status=success and text=ok now." })];
     let clock = Instant::now();
     let halted = || clock.elapsed() > Duration::from_secs(60);
-    let reply = Live::default().turn(c, &messages, Think::Off, &mut Quiet(&halted))?;
+    let reply = Live::default().turn(c, &messages, &nimbus_core::prompt::tools(&view, &[]), Think::Off, &mut Quiet(&halted))?;
     if !reply.calls.iter().any(|x| x["function"]["name"] == "task_done") {
         return Err(format!("the model answered but no terminate action was parsed (said: {})", nimbus_core::text::cut(reply.content.trim(), 200)));
     }
@@ -356,7 +368,8 @@ fn click_error(c: &Config, s: Space) -> R<f64> {
     let frame = crate::win::Frame { w, h, bgra: bgra.into() };
     let frame = if w > 2560 { crate::vision::scaled(&frame, 2560) } else { frame };
     let image = crate::vision::jpeg(&frame, 80)?;
-    let system = nimbus_core::prompt::system(&nimbus_core::prompt::Screen { w, h, batch: false, smart_wait: false, subagents: false, interval_ms: 18, guide: false, space: s }, &[], "");
+    let view = nimbus_core::prompt::Screen { w, h, batch: false, smart_wait: false, subagents: false, interval_ms: 18, guide: false, space: s };
+    let system = nimbus_core::prompt::system(&view, "");
     let size = if s == Space::Pixel { format!(" (original screen {w}x{h} px; give coordinates in these pixels)") } else { String::new() };
     let messages = [
         json!({ "role": "system", "content": system }),
@@ -367,7 +380,7 @@ fn click_error(c: &Config, s: Space) -> R<f64> {
     ];
     let clock = Instant::now();
     let halted = || clock.elapsed() > Duration::from_secs(30);
-    let reply = Live::default().turn(c, &messages, Think::Off, &mut Quiet(&halted))?;
+    let reply = Live::default().turn(c, &messages, &nimbus_core::prompt::tools(&view, &[]), Think::Off, &mut Quiet(&halted))?;
     let args = reply.calls.iter().find(|x| x["function"]["name"] == "click").and_then(|x| x["function"]["arguments"].as_str()).and_then(|a| serde_json::from_str::<Value>(a).ok()).ok_or("no click in the answer")?;
     let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) else { return Err("no coordinate in the answer".into()) };
     Ok(space::calibration_error(s, screen, x, y))
@@ -381,7 +394,7 @@ pub fn complete(c: &Config, mut messages: Vec<Value>, stop: &dyn Fn() -> bool, t
     if messages.first().is_some_and(|m| m["role"] != "system") {
         messages.insert(0, json!({ "role": "system", "content": "Answer the question directly in plain text exactly in the requested format. Do not call any tool." }));
     }
-    let reply = Live::default().turn(c, &messages, Think::Off, &mut Quiet(&halted))?;
+    let reply = Live::default().turn(c, &messages, &[], Think::Off, &mut Quiet(&halted))?;
     if reply.content.trim().is_empty() {
         return Err(if stop() { "stopped by user".into() } else { "timed out".into() });
     }
