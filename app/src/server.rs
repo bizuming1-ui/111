@@ -87,7 +87,7 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     let mut timeline: Vec<Map<String, Value>> = Vec::new();
     let mut steps = Vec::new();
     let (mut tasks, mut tools_n, mut failed, mut errors) = (0, 0, 0, 0);
-    let mut usage = nimbus_core::deepseek::Usage::default();
+    let mut usage = nimbus_core::qwen::Usage::default();
     let (mut ttft, mut gaps): (Vec<u64>, Vec<u64>) = Default::default();
     let first = events.first().and_then(|e| e["at"].as_u64()).unwrap_or(0);
     let mut previous = first;
@@ -127,7 +127,7 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
             "usage" => {
                 steps.push(Value::Object(item.clone()));
                 ttft.push(n("ttft"));
-                usage.add(nimbus_core::deepseek::Usage { input: n("inputTokens"), output: n("outputTokens"), cached: n("cachedTokens") });
+                usage.add(nimbus_core::qwen::Usage { input: n("inputTokens"), output: n("outputTokens"), cached: n("cachedTokens") });
             }
             "timing" if n("step") > 1 => gaps.push(n("stepGapMs")),
             "tool" => tools_n += 1,
@@ -149,8 +149,8 @@ pub fn execution_log(state: &State, c: &Config, tail: usize) -> Value {
     }
     let status = if state.pending.lock().unwrap().is_some() { "waiting" } else if state.running.load(Ordering::SeqCst) { "running" } else { "idle" };
     json!({
-        "app": "Nimbus", "format": 1, "model": nimbus_core::deepseek::MODEL_VERSION, "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
-        "summary": { "tasks": tasks, "steps": steps.len(), "inputTokens": usage.input, "outputTokens": usage.output, "cachedTokens": usage.cached, "costUsd": (usage.usd() * 1e6).round() / 1e6, "tools": tools_n, "failed": failed, "errors": errors,
+        "app": "Nimbus", "format": 1, "model": nimbus_core::qwen::MODEL_NAME, "generatedAt": crate::win::local_time("iso"), "session": *state.session.lock().unwrap(), "state": status, "settings": settings,
+        "summary": { "tasks": tasks, "steps": steps.len(), "inputTokens": usage.input, "outputTokens": usage.output, "cachedTokens": usage.cached, "costCny": (usage.cny() * 1e6).round() / 1e6, "tools": tools_n, "failed": failed, "errors": errors,
             "avgTtftMs": avg(&ttft), "durationMs": last - first,
             "avgStepGapMs": avg(&gaps), "maxStepGapMs": gaps.iter().max() },
         "steps": steps, "total": total, "timeline": timeline
@@ -242,7 +242,7 @@ impl Server {
             ("GET", "/api/model") => {
                 let s = crate::model::status();
                 let c = Config::load();
-                Ok((200, json!({ "model": nimbus_core::deepseek::MODEL_VERSION, "configured": !c.api_key.is_empty(), "state": s.state, "requests": s.requests, "ttftMs": s.ttft_ms, "elapsedMs": s.elapsed_ms, "uploadKb": s.upload_kb, "inputTokens": s.usage.input, "outputTokens": s.usage.output, "costUsd": (s.usage.usd() * 1e6).round() / 1e6, "error": s.error, "route": crate::net::route(), "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
+                Ok((200, json!({ "model": nimbus_core::qwen::MODEL_NAME, "configured": !c.api_key.is_empty(), "state": s.state, "requests": s.requests, "ttftMs": s.ttft_ms, "elapsedMs": s.elapsed_ms, "uploadKb": s.upload_kb, "inputTokens": s.usage.input, "outputTokens": s.usage.output, "costCny": (s.usage.cny() * 1e6).round() / 1e6, "error": s.error, "route": crate::net::route(), "capture": if crate::capture::poll().is_some() { "DXGI" } else { "GDI" } })))
             }
             // 执行中追加要求：冻结尚未执行的动作，下一步按新要求重新规划
             ("POST", "/api/steer") => {
@@ -332,7 +332,7 @@ fn start_task(state: &Arc<State>, task: String, c: Config) -> Result<(), (u16, S
     // 本地能直接执行的单步指令不需要模型
     let instant = c.flag("instant") && nimbus_core::text::instant(&task).is_some();
     if c.api_key.is_empty() && !instant {
-        return Err((400, "Enter your DeepSeek API Key in Settings first".into()));
+        return Err((400, "Enter your DashScope API Key in Settings first".into()));
     }
     if state.running.swap(true, Ordering::SeqCst) {
         return Err((409, "A task is already running".into()));
