@@ -118,9 +118,9 @@ pub fn mark_cursor(img: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
     }
 }
 
-/// 四舍五入到 28 的倍数（至少 28）：千问视觉编码器的分块大小
-pub fn align28(v: i32) -> i32 {
-    ((v + 14) / 28).max(1) * 28
+/// 四舍五入到 32 的倍数（至少 32）：Qwen3.8 系列每个视觉 Token 对应 32×32 像素
+pub fn align32(v: i32) -> i32 {
+    ((v + 16) / 32).max(1) * 32
 }
 
 /// 在 BGRA 画面上画空心红十字（AirCue 的落点复核标记）：中心留空，不遮住目标本身。
@@ -156,7 +156,7 @@ mod marker_tests {
         assert_eq!((at(20, 20), at(30, 20), at(20, 8)), (0, 255, 255));
         mark_crosshair(&mut p, 40, 40, 0, 39);
         mark_crosshair(&mut p, 40, 40, 100, 100);
-        assert_eq!((align28(1280), align28(800), align28(1), align28(720)), (1288, 812, 28, 728));
+        assert_eq!((align32(1280), align32(800), align32(1), align32(1080)), (1280, 800, 32, 1088));
     }
 }
 
@@ -229,14 +229,14 @@ mod resize_tests {
 }
 
 /// 上传截图的像素预算。开启 `vl_high_resolution_images` 后服务端按原样识别（上限约 1284 万像素），
-/// 这里限制在约 210 万像素：1920×1080 原样发送，更大的屏幕缩到同等清晰度，避免 Token 与首字时间成倍增加。
-pub const UPLOAD_PIXELS: f64 = 2_100_000.0;
+/// 预算约 410 万像素（约 4000 视觉 Token / 张）：1080p、1440p、2560×1600 全部原样发送，4K 缩到同等清晰度。
+pub const UPLOAD_PIXELS: f64 = 4_096_000.0;
 
-/// 按像素预算得到上传宽度；需要缩小时按视觉分块 28 px 向下对齐。
+/// 按像素预算得到上传宽度；需要缩小时按视觉分块 32 px 向下对齐。
 pub fn upload_width(w: i32, h: i32) -> i32 {
     let (w, h) = (w.max(1), h.max(1));
     let scale = (UPLOAD_PIXELS / (w as f64 * h as f64)).sqrt();
-    if scale >= 1.0 { w } else { (((w as f64 * scale) as i32) / 28 * 28).max(28) }
+    if scale >= 1.0 { w } else { (((w as f64 * scale) as i32) / 32 * 32).max(32) }
 }
 
 #[cfg(test)]
@@ -245,8 +245,8 @@ mod server_tests {
     fn upload_width_respects_the_pixel_budget() {
         assert_eq!(super::upload_width(1920, 1080), 1920);
         assert_eq!(super::upload_width(1280, 720), 1280);
-        assert_eq!(super::upload_width(2560, 1440), 1932);
-        assert_eq!(super::upload_width(2560, 1600), 1820);
-        assert_eq!(super::upload_width(3840, 2160), 1932);
+        assert_eq!(super::upload_width(2560, 1440), 2560);
+        assert_eq!(super::upload_width(2560, 1600), 2560);
+        assert_eq!(super::upload_width(3840, 2160), 2688);
     }
 }
