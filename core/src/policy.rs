@@ -141,17 +141,18 @@ pub fn should_refine(precision: &str, resolved: bool, recent_dead_click: bool) -
 }
 
 /// 设置版本
-pub const CONFIG_VERSION: i64 = 2;
+pub const CONFIG_VERSION: i64 = 3;
 
-/// 一次性升级旧设置：像素坐标（服务端缩图后与模型看到的图对不上）改回 0-1000；
-/// `deliberate`（每次点击 0.2–0.9 秒移动 + 至少 0.5 秒等待）改为 `fast`。
-/// 升级后在设置里手动改回会被保留。
+/// 一次性升级旧设置（升级后在设置里手动改回会被保留）：
+/// v2：`deliberate`（每次点击 0.2–0.9 秒移动 + 至少 0.5 秒等待）改为 `fast`；
+/// v3：换用千问 GUI-Plus，它按 0-1000 归一化坐标输出；旧模型校准出的像素坐标系作废。
 pub fn migrate_config(saved: &mut serde_json::Map<String, serde_json::Value>) {
-    if saved.get("configVersion").and_then(serde_json::Value::as_i64).unwrap_or(1) >= CONFIG_VERSION {
+    let version = saved.get("configVersion").and_then(serde_json::Value::as_i64).unwrap_or(1);
+    if version >= CONFIG_VERSION {
         return;
     }
     saved.remove("coordSpace");
-    if saved.get("speed").and_then(serde_json::Value::as_str) == Some("deliberate") {
+    if version < 2 && saved.get("speed").and_then(serde_json::Value::as_str) == Some("deliberate") {
         saved.remove("speed");
     }
     saved.insert("configVersion".into(), CONFIG_VERSION.into());
@@ -166,7 +167,11 @@ mod upgrade_tests {
     fn migrates_once_and_keeps_later_choices() {
         let mut m = json!({ "coordSpace": "pixel", "speed": "deliberate", "approval": "auto" }).as_object().unwrap().clone();
         migrate_config(&mut m);
-        assert_eq!(serde_json::Value::Object(m.clone()), json!({ "approval": "auto", "configVersion": 2 }));
+        assert_eq!(serde_json::Value::Object(m.clone()), json!({ "approval": "auto", "configVersion": 3 }));
+        // 从 v2 升级只清坐标系，保留用户后来选的速度
+        let mut v2 = json!({ "configVersion": 2, "coordSpace": "pixel", "speed": "deliberate" }).as_object().unwrap().clone();
+        migrate_config(&mut v2);
+        assert_eq!(serde_json::Value::Object(v2), json!({ "configVersion": 3, "speed": "deliberate" }));
         m.insert("speed".into(), json!("deliberate"));
         migrate_config(&mut m);
         assert_eq!(m["speed"], "deliberate");
