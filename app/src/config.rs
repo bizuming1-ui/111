@@ -12,7 +12,7 @@ pub fn home() -> PathBuf {
 #[derive(Clone, Default)]
 pub struct Config {
     pub values: Map<String, Value>,
-    /// 阿里云百炼 API Key（bailian.console.aliyun.com，华北2 北京）
+    /// DeepSeek API Key（platform.deepseek.com/api_keys）
     pub api_key: String,
     pub extra_keys: Vec<String>,
     pub key_source: String,
@@ -23,8 +23,8 @@ fn defaults() -> Map<String, Value> {
         "approval": "smart", "speed": "fast", "hud": "mini", "maxSteps": 60, "agent": "general", "eager": true, "disabledSkills": [],
         "fastSettle": true, "instant": true, "journal": true, "smartWait": true, "subagents": true,
         "precision": "auto", "capture": "auto", "batch": true, "userPause": true,
-        "frameWidth": 1280, "imageQuality": 80, "turnTimeoutSec": 45, "maxTokens": 4096, "thinking": "smart", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
-        "historyImages": 3, "treeChars": 3500, "clickIntervalMs": 18, "hiRes": false,
+        "frameWidth": 1280, "imageQuality": 85, "turnTimeoutSec": 45, "maxTokens": 8192, "thinking": "smart", "grid": false, "apiUrl": "", "route": "auto", "guide": false, "marker": true,
+        "historyImages": 4, "treeChars": 3500, "clickIntervalMs": 18, "hiRes": false,
         "coordSpace": "norm", "originalFrame": true, "localOcr": true
     })
     .as_object()
@@ -33,15 +33,15 @@ fn defaults() -> Map<String, Value> {
 }
 
 fn safe_url(u: &str) -> bool {
-    // 不带协议时只接受百炼域名（如业务空间域名）
-    let bare = !u.contains("://") && nimbus_core::qwen::is_official(&format!("https://{u}"));
+    // 不带协议时只接受 DeepSeek 域名
+    let bare = !u.contains("://") && nimbus_core::deepseek::is_official(&format!("https://{u}"));
     bare || ["https://", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
 }
 
-/// 升级迁移：旧版为其他厂商（DeepSeek 等）保存的接口地址一律失效，否则百炼 Key 会发错地方。
+/// 升级迁移：旧版为其他厂商（百炼等）保存的接口地址一律失效，否则 DeepSeek Key 会发错地方。
 fn drop_foreign_endpoint(values: &mut Map<String, Value>) {
     let url = values.get("apiUrl").and_then(Value::as_str).unwrap_or("");
-    if nimbus_core::qwen::foreign_endpoint(url) {
+    if nimbus_core::deepseek::foreign_endpoint(url) {
         values.insert("apiUrl".into(), json!(""));
     }
 }
@@ -66,13 +66,13 @@ impl Config {
             }
         }
         drop_foreign_endpoint(&mut c.values);
-        // 只读百炼字段：旧版保存的 DeepSeek、MOSS、混元 Key 绝不发给阿里云
+        // 只读 DeepSeek 字段：百炼、MOSS、混元 Key 绝不发给 DeepSeek（更早的 DeepSeek 版保存的 Key 会直接沿用）
         let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
-        if let Some(k) = saved.get("dashscopeSecret").and_then(secret).filter(|k| !k.is_empty()) {
+        if let Some(k) = saved.get("deepseekSecret").and_then(secret).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "saved".into());
         }
-        c.extra_keys = saved.get("dashscopeExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
-        if c.api_key.is_empty() && let Some(k) = std::env::var("DASHSCOPE_API_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        c.extra_keys = saved.get("deepseekExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
+        if c.api_key.is_empty() && let Some(k) = std::env::var("DEEPSEEK_API_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "env".into());
         }
         c
@@ -110,7 +110,7 @@ impl Config {
         v.insert("hasKey".into(), json!(!self.api_key.is_empty()));
         v.insert("keyCount".into(), json!(self.api_keys().len()));
         v.insert("keySource".into(), json!(self.key_source));
-        v.insert("model".into(), json!(nimbus_core::qwen::MODEL_NAME));
+        v.insert("model".into(), json!(nimbus_core::deepseek::MODEL_NAME));
         Value::Object(v)
     }
 }
@@ -125,7 +125,7 @@ pub fn save(incoming: &Value) -> R<()> {
     let text = |k: &str| incoming.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
     let choices: &[(&str, &[&str])] = &[
         ("approval", &["strict", "smart", "auto"]), ("speed", &["turbo", "fast", "balanced", "deliberate"]), ("hud", &["mini", "minimize", "keep"]),
-        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["smart", "auto", "on", "max", "off"]), ("route", &["auto", "direct", "system"]), ("coordSpace", &["pixel", "norm"]),
+        ("precision", &["auto", "max", "off"]), ("capture", &["auto", "gdi"]), ("thinking", &["smart", "fast", "auto", "on", "max", "off"]), ("route", &["auto", "direct", "system"]), ("coordSpace", &["pixel", "norm"]),
     ];
     for (k, allowed) in choices {
         if allowed.contains(&text(k)) {
@@ -153,7 +153,7 @@ pub fn save(incoming: &Value) -> R<()> {
     if incoming.get("apiUrl").is_some_and(|v| v.is_string()) {
         let url = text("apiUrl");
         if !url.is_empty() && !safe_url(url) {
-            return Err("Endpoint must be an Alibaba Cloud DashScope host, or start with https:// (http:// only for localhost)".into());
+            return Err("Endpoint must be a DeepSeek host, or start with https:// (http:// only for localhost)".into());
         }
         saved.insert("apiUrl".into(), json!(url));
     }
@@ -161,11 +161,11 @@ pub fn save(incoming: &Value) -> R<()> {
         saved.insert("maxSteps".into(), json!(n.clamp(5, 200)));
     }
     if !text("apiKey").is_empty() {
-        saved.insert("dashscopeSecret".into(), json!(win::protect_secret(text("apiKey"))?));
+        saved.insert("deepseekSecret".into(), json!(win::protect_secret(text("apiKey"))?));
     }
     let extra = text("extraKeys");
     if extra == "-" {
-        saved.remove("dashscopeExtra");
+        saved.remove("deepseekExtra");
     } else if !extra.is_empty() {
         let mut keys: Vec<&str> = Vec::new();
         for k in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|k| !k.is_empty()) {
@@ -174,7 +174,7 @@ pub fn save(incoming: &Value) -> R<()> {
             }
         }
         let protected: R<Vec<String>> = keys.iter().map(|k| win::protect_secret(k)).collect();
-        saved.insert("dashscopeExtra".into(), json!(protected?));
+        saved.insert("deepseekExtra".into(), json!(protected?));
     }
     std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())
 }
