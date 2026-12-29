@@ -139,7 +139,7 @@ pub fn risk(name: &str, a: &Value, approval: &str, process: &str) -> Option<&'st
 }
 
 pub fn protect(text: &str) -> String {
-    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_\-]{8,}").unwrap());
+    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)*").unwrap());
     KEY.replace_all(text, "sk-***").into_owned()
 }
 
@@ -312,5 +312,6 @@ mod tests {
         assert_eq!(instant("最大化窗口").unwrap().1["keys"][0], "win+up");
         assert!(instant("打开 report.docx 然后打印").is_none());
         assert_eq!(protect("key sk-abcdefghijkl"), "key sk-***");
+        assert_eq!(protect("sk-ws-H.RYxx.abc123 end."), "sk-*** end.");
     }
 }
