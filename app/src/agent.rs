@@ -166,10 +166,11 @@ fn restore_records(state: &State) {
     }
 }
 
-fn system_prompt(c: &Config, allowed: &[String], extras: &str) -> String {
+/// (系统提示词, 原生工具定义)
+fn system_prompt(c: &Config, allowed: &[String], extras: &str) -> (String, Vec<Value>) {
     let s = win::screen();
     let screen = prompt::Screen { w: s.w, h: s.h, batch: c.flag("batch"), smart_wait: c.flag("smartWait"), subagents: c.flag("subagents"), interval_ms: qwen::click_interval(c.int("clickIntervalMs", 18)), guide: c.flag("guide"), space: c.space() };
-    prompt::system(&screen, allowed, extras)
+    (prompt::system(&screen, extras), prompt::tools(&screen, allowed))
 }
 
 struct Turn {
@@ -555,10 +556,23 @@ fn feedback(calls: &[Value], results: &HashMap<String, String>) -> String {
     out
 }
 
+/// 模型的每个调用 → 它对应的本地动作结果（原生历史里的 role=tool 内容）。
+/// 一个调用可能展开成多次本地点击（`coordinates`），结果合并；超出单次上限的如实标为未执行。
+fn model_results(model_calls: &[(Value, usize, usize)], calls: &[Value], results: &HashMap<String, String>) -> Vec<(Value, String)> {
+    model_calls
+        .iter()
+        .map(|(call, start, len)| {
+            let mut lines: Vec<&str> = (*start..start + len).map(|i| calls.get(i).and_then(|c| results.get(c["id"].as_str().unwrap_or(""))).map_or("Not executed", String::as_str)).collect();
+            lines.dedup();
+            (call.clone(), cut(&lines.join("\n"), 4000))
+        })
+        .collect()
+}
+
 struct Stream<'a> {
     agent: &'a mut Agent,
     turn: &'a mut Turn,
-    /// 回复原文与已显示到界面的长度：日志只显示动作说明，不显示 `<tool_call>` 原文
+    /// 回复原文与已显示到界面的长度：日志只显示动作说明，不显示调用标记原文
     said: String,
     shown: usize,
 }
@@ -641,7 +655,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         let mut l = state.live.lock().unwrap();
         l.active = true;
     }
-    let system = system_prompt(&agent.c, &allowed, &extras);
+    let (system, tools) = system_prompt(&agent.c, &allowed, &extras);
     let observation = agent.observe();
     let log: String = state.messages.lock().unwrap().iter().map(|(r, c)| format!("{}: {c}\n", match r.as_str() { "user" => "User", "assistant" => "You", _ => "Action result" })).collect();
     let mut head = format!("Current time {}\n", win::local_time("full"));
@@ -651,7 +665,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     }
     head += &format!("Instruction: {task}{note}");
     record(&state, "user", &format!("{task}{note}"));
-    let mut steps = vec![Step { feedback: observation.text.clone(), elements: observation.elements.clone(), images: observation.frames, output: String::new() }];
+    let mut steps = vec![Step { feedback: observation.text.clone(), elements: observation.elements.clone(), images: observation.frames, ..Default::default() }];
     let mut previous_frame = vision::small_frame();
     let mut previous_tree = observation.tree.clone();
     let mut tree = observation.tree;
@@ -660,9 +674,9 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
     let mut between = Instant::now();
     let mut phase = [0u64; 3];
     let max_steps = agent.c.int("maxSteps", 60).clamp(5, 200);
-    let thinking_mode = agent.c.string("thinking", "auto");
-    let keep = agent.c.int("historyImages", 2).clamp(1, 5) as usize;
-    // 上一步失败、没反应或打转：auto 模式下这一步开启深度思考
+    let thinking_mode = agent.c.string("thinking", "smart");
+    let keep = agent.c.int("historyImages", 3).clamp(1, 5) as usize;
+    // 上一步失败、没反应或打转：这一步提高思考强度
     let mut trouble = false;
     let mut streak = 0u32;
     // 同一回复里“动作 + 宣布完成”要在新截图上核实一次
@@ -673,8 +687,8 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             break;
         }
         streak = if std::mem::take(&mut trouble) { streak + 1 } else { 0 };
-        let think = qwen::careful(&thinking_mode, streak);
-        state.event("status", json!({ "text": format!("Step {step} · {}", match think { qwen::Think::Off => "acting", qwen::Think::High => "deep thinking", qwen::Think::Max => "max thinking" }) }));
+        let think = qwen::careful(&thinking_mode, streak, step as usize);
+        state.event("status", json!({ "text": format!("Step {step} · {}", match think { qwen::Think::Off => "acting", qwen::Think::Low => "thinking", qwen::Think::Medium => "deep thinking", qwen::Think::Max => "max thinking" }) }));
         let added: Vec<String> = std::mem::take(&mut *state.steer.lock().unwrap());
         if !added.is_empty() && let Some(last) = steps.last_mut() {
             last.feedback += &format!("\n[User update, highest priority] {}", added.join(" / "));
@@ -695,7 +709,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             // 回调要借用整个 Agent：会话对象先取出来，调用完放回
             let mut live = std::mem::take(&mut agent.live);
             let mut sink = Stream { agent, turn: &mut turn, said: String::new(), shown: 0 };
-            let reply = live.turn(&agent_config, &messages, think, &mut sink);
+            let reply = live.turn(&agent_config, &messages, &tools, think, &mut sink);
             agent.live = live;
             reply?
         };
@@ -707,17 +721,12 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             "inputTokens": reply.usage.input, "outputTokens": reply.usage.output, "cachedTokens": reply.usage.cached,
             "elapsed": reply.elapsed, "finish": reply.finish, "reasoningChars": reply.reasoning_chars, "toolCalls": reply.calls.len(), "model": reply.route
         }));
-        let spoken = qwen::action_line(&reply.content);
+        let spoken = qwen::summary(&reply.content, reply.model_calls.iter().map(|c| &c.0));
         if !spoken.is_empty() {
             record(&state, "assistant", &spoken);
         }
         if let Some(last) = steps.last_mut() {
-            last.output = if reply.content.trim().is_empty() {
-                // 本地动作名（click 等）要换回模型自己的写法，否则下一步会照着历史写错
-                reply.calls.iter().filter(|c| name_of(c) != "invalid").map(|c| format!("<tool_call>\n{}\n</tool_call>", nimbus_core::lenient::canonical(name_of(c), &args_of(c).unwrap_or_default()))).collect::<Vec<_>>().join("\n")
-            } else {
-                reply.content.clone()
-            };
+            last.output.clone_from(&reply.content);
         }
         // 更早步骤的截图不会再发送：释放内存
         let old = qwen::window_start(steps.len(), keep);
@@ -727,7 +736,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
         }
         let same_screen = |steps: &[Step], text: String| {
             let last = &steps[steps.len() - 1];
-            Step { feedback: text, elements: last.elements.clone(), images: last.images.iter().take(1).cloned().collect(), output: String::new() }
+            Step { feedback: text, elements: last.elements.clone(), images: last.images.iter().take(1).cloned().collect(), ..Default::default() }
         };
         if reply.calls.is_empty() {
             if !reply.content.is_empty() {
@@ -737,7 +746,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             if matches!(reply.finish.as_str(), "stop" | "length" | "tool_calls") && nudged < 2 {
                 nudged += 1;
                 trouble = true;
-                let next = same_screen(&steps, format!("(system) No <tool_call> found. Output the next tool call now, exactly like this: {} If the task is visibly complete use action=terminate.", nimbus_core::lenient::EXAMPLE));
+                let next = same_screen(&steps, format!("(system) No function call found. Call the next function now, for example {}. If the task is visibly complete use action=terminate.", nimbus_core::lenient::EXAMPLE));
                 steps.push(next);
                 continue;
             }
@@ -779,6 +788,17 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
             continue;
         }
         let results = feedback(&reply.calls, &turn.results);
+        if let Some(last) = steps.last_mut() {
+            last.calls = model_results(&reply.model_calls, &reply.calls, &turn.results);
+            // 还要在新截图上核实：别让历史里的 terminate 看起来已经生效
+            if !verify.is_empty() {
+                for (call, result) in &mut last.calls {
+                    if call["arguments"]["action"] == "terminate" || call["name"] == "task_done" {
+                        *result = "Not final yet: verify on the new screenshot".into();
+                    }
+                }
+            }
+        }
         if !turn.need_observe {
             let next = same_screen(&steps, results);
             steps.push(next);
@@ -822,7 +842,7 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
                 observation.text += &format!("\n{}", Guard::hint(&found));
             }
         }
-        steps.push(Step { feedback: format!("{results}\n{}", observation.text), elements: observation.elements, images: observation.frames, output: String::new() });
+        steps.push(Step { feedback: format!("{results}\n{}", observation.text), elements: observation.elements, images: observation.frames, ..Default::default() });
     }
     if state.stopped() {
         *summary = "Task stopped".into();
