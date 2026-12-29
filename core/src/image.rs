@@ -118,11 +118,6 @@ pub fn mark_cursor(img: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
     }
 }
 
-/// 四舍五入到 32 的倍数（至少 32）：Qwen3.8 系列每个视觉 Token 对应 32×32 像素
-pub fn align32(v: i32) -> i32 {
-    ((v + 16) / 32).max(1) * 32
-}
-
 /// 在 BGRA 画面上画空心红十字（AirCue 的落点复核标记）：中心留空，不遮住目标本身。
 pub fn mark_crosshair(bgra: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
     if x < 0 || y < 0 || x >= w || y >= h || bgra.len() < (w as usize) * (h as usize) * 4 {
@@ -156,7 +151,7 @@ mod marker_tests {
         assert_eq!((at(20, 20), at(30, 20), at(20, 8)), (0, 255, 255));
         mark_crosshair(&mut p, 40, 40, 0, 39);
         mark_crosshair(&mut p, 40, 40, 100, 100);
-        assert_eq!((align32(1280), align32(800), align32(1), align32(1080)), (1280, 800, 32, 1088));
+        
     }
 }
 
@@ -228,25 +223,33 @@ mod resize_tests {
     }
 }
 
-/// 上传截图的像素预算。开启 `vl_high_resolution_images` 后服务端按原样识别（上限约 1284 万像素），
-/// 预算约 410 万像素（约 4000 视觉 Token / 张）：1080p、1440p、2560×1600 全部原样发送，4K 缩到同等清晰度。
-pub const UPLOAD_PIXELS: f64 = 4_096_000.0;
+/// 上传截图的像素预算。DeepSeek 在推理前会把更大的图缩到总像素约 1300×1300（每张最多 1024 Token），
+/// 超出部分只增加上传时间。本地用面积平均法缩到这个尺寸，细文字笔画比交给服务端缩放更可控。
+pub const UPLOAD_PIXELS: f64 = 1300.0 * 1300.0;
 
-/// 按像素预算得到上传宽度；需要缩小时按视觉分块 32 px 向下对齐。
-pub fn upload_width(w: i32, h: i32) -> i32 {
+/// 上传尺寸：宽度不超过 `max_width` 且总像素不超过预算，保持长宽比。
+pub fn upload_size(w: i32, h: i32, max_width: i32) -> (i32, i32) {
     let (w, h) = (w.max(1), h.max(1));
-    let scale = (UPLOAD_PIXELS / (w as f64 * h as f64)).sqrt();
-    if scale >= 1.0 { w } else { (((w as f64 * scale) as i32) / 32 * 32).max(32) }
+    let scale = (UPLOAD_PIXELS / (w as f64 * h as f64)).sqrt().min(max_width.max(32) as f64 / w as f64);
+    if scale >= 1.0 {
+        return (w, h);
+    }
+    let nw = ((w as f64 * scale) as i32 / 2 * 2).max(32);
+    (nw, ((h as i64 * nw as i64 + w as i64 / 2) / w as i64).max(1) as i32)
 }
 
 #[cfg(test)]
 mod server_tests {
+    use super::*;
+
     #[test]
-    fn upload_width_respects_the_pixel_budget() {
-        assert_eq!(super::upload_width(1920, 1080), 1920);
-        assert_eq!(super::upload_width(1280, 720), 1280);
-        assert_eq!(super::upload_width(2560, 1440), 2560);
-        assert_eq!(super::upload_width(2560, 1600), 2560);
-        assert_eq!(super::upload_width(3840, 2160), 2688);
+    fn upload_size_respects_the_deepseek_pixel_budget() {
+        assert_eq!(upload_size(1280, 720, 2560), (1280, 720));
+        for (w, h) in [(1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)] {
+            let (a, b) = upload_size(w, h, 2560);
+            assert!((a as f64) * (b as f64) <= UPLOAD_PIXELS * 1.001 && a < w, "{a}x{b}");
+            assert!((a as f64 / b as f64 - w as f64 / h as f64).abs() < 0.01);
+        }
+        assert_eq!(upload_size(1920, 1080, 1024), (1024, 576));
     }
 }
