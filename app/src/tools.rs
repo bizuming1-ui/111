@@ -505,8 +505,14 @@ impl Desk {
                 return Ok(None);
             }
             let p = win::space().to_screen(screen, x, y);
-            let r = resolve(p, a["target"].as_str(), &self.tree.elements(), screen.h);
-            if r.element.is_some() && !(r.how == How::Snapped && button != "left") { r.point } else { p }
+            // 控件树只属于读取它的那个窗口。连点落在弹出菜单等另一个顶层窗口上时，
+            // 用它吸附会把落点挪到底下被盖住的控件坐标上，点错菜单项
+            if self.tree.window == window {
+                let r = resolve(p, a["target"].as_str(), &self.tree.elements(), screen.h);
+                if r.element.is_some() && !(r.how == How::Snapped && button != "left") { r.point } else { p }
+            } else {
+                p
+            }
         };
         // 上一次点击弹出或切换了窗口：退回完整流水线，由画面复核决定能不能点
         if win::root_window_at(p) != window || self.wait_modifiers()? {
@@ -810,7 +816,7 @@ impl Desk {
                 Ok("Scrolled".into())
             }
             "drag" => {
-                let end = |prefix: &str| json!({ "element": a[format!("{prefix}_element")], "x": a[format!("{prefix}_x")], "y": a[format!("{prefix}_y")] });
+                let end = |prefix: &str| json!({ "element": a[format!("{prefix}_element")], "x": a[format!("{prefix}_x")], "y": a[format!("{prefix}_y")], "view": a["view"] });
                 let from = if a["from_x"].is_null() && a["from_element"].is_null() { win::cursor() } else { self.aim(c, &end("from"), true)?.0 };
                 let (to, _) = self.aim(c, &end("to"), false)?;
                 hide_if_covering(from);
