@@ -17,8 +17,11 @@ pub fn available() -> bool {
 }
 
 pub fn recognize(f: &Frame, region: Rect, scale: i32) -> Option<Vec<Vec<(String, Rect)>>> {
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    recognize_in(f, region, scale, (cores / 2).clamp(1, 6))
+    recognize_in(f, region, scale, default_bands())
+}
+
+fn default_bands() -> usize {
+    (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 6)
 }
 
 /// 横带之间上下各多带这么多原始像素，跨边界的文字行在其中一条里一定是完整的
@@ -103,72 +106,149 @@ fn cached(image: &[u8], w: usize, h: usize) -> Option<Arc<Lines>> {
     Some(lines)
 }
 
+// 预处理与常驻引擎在 C++（app/native/ocr.cpp）
+unsafe extern "C" {
+    fn nb_ocr_upscale(src: *const u8, w: usize, h: usize, k: usize, top: usize, rows: usize, out: *mut u8);
+    fn nb_ocr_layers(gray: *const u8, w: usize, h: usize, top: usize, rows: usize, dark: *mut u8, light: *mut u8) -> std::ffi::c_int;
+}
+
+/// 预处理分几条线程（行与行互不依赖，任意切分结果相同）
+fn rows_per_thread(h: usize) -> usize {
+    h.div_ceil(std::thread::available_parallelism().map_or(2, |n| n.get()).min(8)).max(1)
+}
+
 /// 双线性放大
 fn upscale(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
+    assert!(src.len() >= w * h);
     if k == 1 {
         return src.to_vec();
     }
     let (bw, bh) = (w * k, h * k);
     let mut out = vec![0u8; bw * bh];
-    for y in 0..bh {
-        let fy = ((y * 256 + 128) / k).saturating_sub(128);
-        let (y0, ty) = (fy / 256, fy % 256);
-        let y1 = (y0 + 1).min(h - 1);
-        for x in 0..bw {
-            let fx = ((x * 256 + 128) / k).saturating_sub(128);
-            let (x0, tx) = (fx / 256, fx % 256);
-            let x1 = (x0 + 1).min(w - 1);
-            let top = src[y0 * w + x0] as usize * (256 - tx) + src[y0 * w + x1] as usize * tx;
-            let bottom = src[y1 * w + x0] as usize * (256 - tx) + src[y1 * w + x1] as usize * tx;
-            out[y * bw + x] = ((top * (256 - ty) + bottom * ty) >> 16) as u8;
-        }
+    if out.is_empty() {
+        return out;
     }
+    let rows = rows_per_thread(bh);
+    std::thread::scope(|s| {
+        for (i, band) in out.chunks_mut(rows * bw).enumerate() {
+            // SAFETY: src 长度已核对；band 恰好是从第 i*rows 行起的整数行
+            s.spawn(move || unsafe { nb_ocr_upscale(src.as_ptr(), w, h, k, i * rows, band.len() / bw, band.as_mut_ptr()) });
+        }
+    });
     out
 }
 
 /// 局部对比度二值化 → (比周围暗的笔画, 比周围亮的笔画)，都输出为白底黑字
 fn layers(gray: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
-    const R: usize = 17;
-    const CONTRAST: u32 = 36;
-    // 积分图：任意窗口均值 O(1)
-    let mut sum = vec![0u64; (w + 1) * (h + 1)];
-    for y in 0..h {
-        let mut row = 0u64;
-        for x in 0..w {
-            row += gray[y * w + x] as u64;
-            sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
-        }
-    }
+    assert!(gray.len() >= w * h);
     let (mut dark, mut light) = (vec![255u8; w * h], vec![255u8; w * h]);
-    for y in 0..h {
-        let (y0, y1) = (y.saturating_sub(R), (y + R + 1).min(h));
-        for x in 0..w {
-            let (x0, x1) = (x.saturating_sub(R), (x + R + 1).min(w));
-            let total = sum[y1 * (w + 1) + x1] + sum[y0 * (w + 1) + x0] - sum[y0 * (w + 1) + x1] - sum[y1 * (w + 1) + x0];
-            let mean = (total / ((x1 - x0) * (y1 - y0)) as u64) as u32;
-            let v = gray[y * w + x] as u32;
-            if v + CONTRAST < mean {
-                dark[y * w + x] = 0;
-            } else if v > mean + CONTRAST {
-                light[y * w + x] = 0;
-            }
+    if dark.is_empty() {
+        return (dark, light);
+    }
+    let rows = rows_per_thread(h);
+    std::thread::scope(|s| {
+        for (i, (d, l)) in dark.chunks_mut(rows * w).zip(light.chunks_mut(rows * w)).enumerate() {
+            // SAFETY: gray 长度已核对；d 与 l 恰好是从第 i*rows 行起的整数行
+            s.spawn(move || unsafe { nb_ocr_layers(gray.as_ptr(), w, h, i * rows, d.len() / w, d.as_mut_ptr(), l.as_mut_ptr()) });
+        }
+    });
+    (dark, light)
+}
+
+/// 进程内常驻引擎池：语言模型只加载一次。`NIMBUS_OCR=cli` 强制走旧的命令行方式。
+#[cfg(libtess)]
+mod engine {
+    use std::ffi::{CString, c_char, c_void};
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        fn nb_ocr_new(languages: *const c_char) -> *mut c_void;
+        fn nb_ocr_run(handle: *mut c_void, pnm: *const u8, len: usize) -> *mut c_char;
+        fn nb_ocr_free_text(text: *mut c_char);
+    }
+
+    struct Engine(*mut c_void);
+    // SAFETY: 引擎从池里取出后只被一个线程使用，用完才放回
+    unsafe impl Send for Engine {}
+
+    static POOL: Mutex<Vec<Engine>> = Mutex::new(Vec::new());
+
+    fn create() -> Option<Engine> {
+        if std::env::var("NIMBUS_OCR").is_ok_and(|v| v == "cli") {
+            return None;
+        }
+        let languages = CString::new(super::languages()).ok()?;
+        // SAFETY: 以 NUL 结尾的语言名，调用期间有效
+        let handle = unsafe { nb_ocr_new(languages.as_ptr()) };
+        (!handle.is_null()).then_some(Engine(handle))
+    }
+
+    fn pool() -> std::sync::MutexGuard<'static, Vec<Engine>> {
+        POOL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 启动时在后台备好引擎，第一步不用现加载
+    pub fn warm(count: usize) {
+        while pool().len() < count {
+            let Some(e) = create() else { return };
+            pool().push(e);
         }
     }
-    (dark, light)
+
+    /// TSV（无表头）；引擎不可用时返回 `None`
+    pub fn tsv(pnm: &[u8]) -> Option<String> {
+        let idle = pool().pop();
+        let engine = idle.or_else(create)?;
+        // SAFETY: 句柄有效且当前线程独占；返回的字符串拷贝后立即释放
+        let text = unsafe {
+            let raw = nb_ocr_run(engine.0, pnm.as_ptr(), pnm.len());
+            (!raw.is_null()).then(|| {
+                let text = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+                nb_ocr_free_text(raw);
+                text
+            })
+        };
+        pool().push(engine);
+        text
+    }
+}
+
+/// 后台预加载引擎（数量 = 一次整屏识别会同时用到的个数）。
+pub fn prewarm() {
+    #[cfg(libtess)]
+    std::thread::spawn(|| {
+        if available() {
+            engine::warm(default_bands() * 2);
+        }
+    });
 }
 
 fn tesseract(image: &[u8], w: usize, h: usize) -> Option<Lines> {
     let mut pnm = format!("P5\n{w} {h}\n255\n").into_bytes();
     pnm.extend_from_slice(image);
+    #[cfg(libtess)]
+    if let Some(tsv) = engine::tsv(&pnm) {
+        return Some(parse(&tsv, 0));
+    }
+    command_line(&pnm)
+}
+
+/// 旧路径（进程内引擎不可用时的退路）
+fn command_line(pnm: &[u8]) -> Option<Lines> {
     let languages = languages();
     let mut child = Command::new("tesseract").args(["stdin", "stdout", "-l", languages, "--psm", "11", "tsv"]).env("OMP_THREAD_LIMIT", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    child.stdin.take()?.write_all(&pnm).ok()?;
+    child.stdin.take()?.write_all(pnm).ok()?;
     let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
+    Some(parse(&String::from_utf8_lossy(&out.stdout), 1))
+}
+
+/// TSV → 按行分组的词。命令行输出带一行表头，库接口不带。
+fn parse(tsv: &str, header: usize) -> Lines {
     let mut lines: Vec<((u32, u32, u32), Vec<(String, Rect)>)> = Vec::new();
-    for row in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+    for row in tsv.lines().skip(header) {
         let c: Vec<&str> = row.split('\t').collect();
         if c.len() < 12 || c[0] != "5" || c[11].trim().is_empty() {
             continue;
@@ -181,7 +261,7 @@ fn tesseract(image: &[u8], w: usize, h: usize) -> Option<Lines> {
             None => lines.push((key, vec![(c[11].to_string(), rect)])),
         }
     }
-    Some(lines.into_iter().map(|l| l.1).collect())
+    lines.into_iter().map(|l| l.1).collect()
 }
 
 
@@ -225,6 +305,106 @@ mod desktop_tests {
             let (a, b) = (count(&single, word), count(&banded, word));
             println!("  {word}: single {a}, banded {b}");
             assert!(a > 20 && b >= a * 98 / 100 && b <= 56, "{word}: {a} vs {b}");
+        }
+    }
+
+    /// 预处理：C++ 多线程结果必须与原始定义逐字节一致（不需要桌面）
+    #[test]
+    fn native_preprocessing_matches_the_definition() {
+        let (w, h) = (317usize, 203usize);
+        let src: Vec<u8> = (0..w * h).map(|i| ((i * 31 / 7) ^ (i / 97)) as u8).collect();
+        for k in 1..=3 {
+            let (bw, bh) = (w * k, h * k);
+            let big = upscale(&src, w, h, k);
+            for y in 0..bh {
+                let fy = ((y * 256 + 128) / k).saturating_sub(128);
+                let (y0, ty) = (fy / 256, fy % 256);
+                let y1 = (y0 + 1).min(h - 1);
+                for x in 0..bw {
+                    let fx = ((x * 256 + 128) / k).saturating_sub(128);
+                    let (x0, tx) = (fx / 256, fx % 256);
+                    let x1 = (x0 + 1).min(w - 1);
+                    let top = src[y0 * w + x0] as usize * (256 - tx) + src[y0 * w + x1] as usize * tx;
+                    let bottom = src[y1 * w + x0] as usize * (256 - tx) + src[y1 * w + x1] as usize * tx;
+                    let want = if k == 1 { src[y * w + x] } else { ((top * (256 - ty) + bottom * ty) >> 16) as u8 };
+                    assert_eq!(big[y * bw + x], want, "upscale k={k} at {x},{y}");
+                }
+            }
+        }
+        let (dark, light) = layers(&src, w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let (x0, x1, y0, y1) = (x.saturating_sub(17), (x + 18).min(w), y.saturating_sub(17), (y + 18).min(h));
+                let total: u64 = (y0..y1).map(|yy| src[yy * w + x0..yy * w + x1].iter().map(|&v| v as u64).sum::<u64>()).sum();
+                let mean = (total / ((x1 - x0) * (y1 - y0)) as u64) as u32;
+                let v = src[y * w + x] as u32;
+                assert_eq!(dark[y * w + x] == 0, v + 36 < mean, "dark at {x},{y}");
+                assert_eq!(light[y * w + x] == 0, v > mean + 36, "light at {x},{y}");
+            }
+        }
+    }
+
+    /// 常驻引擎与命令行 tesseract 在真实屏幕画面上必须给出完全相同的词和框
+    #[cfg(libtess)]
+    #[test]
+    #[ignore]
+    fn resident_engine_reads_exactly_what_the_command_line_reads() {
+        let script = "for i in $(seq 40); do echo \"Row $i  File Edit Delete Send Submit Save Open Cancel Settings  删除 发送 支付 $i\"; done; sleep 120";
+        let mut term = Command::new("xterm").args(["-u8", "-maximized", "-fa", "DejaVu Sans Mono", "-fs", "12", "-e", "bash", "-c", script]).env("LC_ALL", "C.UTF-8").stderr(Stdio::null()).spawn().expect("xterm");
+        std::thread::sleep(Duration::from_millis(2500));
+        let screen = win::screen();
+        let frame = win::capture(screen).unwrap();
+        let _ = term.kill();
+        let (w, h) = (frame.w as usize, frame.h as usize);
+        let gray: Vec<u8> = frame.bgra.chunks_exact(4).map(|p| ((p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) >> 8) as u8).collect();
+        let t = Instant::now();
+        let (dark, light) = layers(&upscale(&gray, w, h, 2), w * 2, h * 2);
+        println!("preprocess {w}x{h} x2: {:?}", t.elapsed());
+        engine::warm(1);
+        for (name, layer) in [("dark", dark), ("light", light)] {
+            // 整层与一条横带各比一次
+            for rows in [h * 2, h / 2] {
+                let mut pnm = format!("P5\n{} {rows}\n255\n", w * 2).into_bytes();
+                pnm.extend_from_slice(&layer[..w * 2 * rows]);
+                let t = Instant::now();
+                let cli = command_line(&pnm).unwrap();
+                let slow = t.elapsed();
+                let t = Instant::now();
+                let resident = parse(&engine::tsv(&pnm).unwrap(), 0);
+                let fast = t.elapsed();
+                println!("{name} {rows} rows: command line {slow:?}, resident {fast:?}, {} lines", cli.len());
+                assert_eq!(cli, resident, "{name} {rows}");
+                assert_eq!(resident, parse(&engine::tsv(&pnm).unwrap(), 0), "repeatable");
+            }
+        }
+    }
+
+    /// 整屏识别流水线耗时（含预处理与横带并行）。`NIMBUS_OCR=cli` 跑旧的进程方式做对照。
+    #[test]
+    #[ignore = "timing"]
+    fn bench_full_screen_recognition() {
+        for (label, rows) in [("sparse window", 4), ("dense text", 40)] {
+            let script = format!("for i in $(seq {rows}); do echo \"Row $i  File Edit Delete Send Save Open Cancel 删除 发送 $i\"; done; sleep 120");
+            let mut term = Command::new("xterm").args(["-u8", "-maximized", "-fa", "DejaVu Sans Mono", "-fs", "12", "-e", "bash", "-c", &script]).env("LC_ALL", "C.UTF-8").stderr(Stdio::null()).spawn().expect("xterm");
+            std::thread::sleep(Duration::from_millis(2500));
+            let screen = win::screen();
+            let mut frame = win::capture(screen).unwrap();
+            let _ = term.kill();
+            prewarm();
+            std::thread::sleep(Duration::from_millis(3000));
+            let mut times = Vec::new();
+            for i in 0..5u8 {
+                // 每轮改动每条横带里的几个像素，避开“画面没变直接复用”的缓存
+                let pixels = Arc::make_mut(&mut frame.bgra);
+                for y in (20..frame.h as usize).step_by(100) {
+                    pixels[(y * frame.w as usize + frame.w as usize - 8) * 4..][..12].fill(i * 50 + 5);
+                }
+                let t = Instant::now();
+                recognize(&frame, screen, 2).unwrap();
+                times.push(t.elapsed());
+            }
+            times.sort();
+            println!("BENCH {label}: median {:?}, best {:?}", times[2], times[0]);
         }
     }
 }
