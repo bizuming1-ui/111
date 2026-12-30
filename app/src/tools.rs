@@ -251,7 +251,7 @@ impl Desk {
     /// 用户按着的修饰键会把点击变成别的操作。
     fn wait_modifiers(&self) -> R<bool> {
         let start = Instant::now();
-        while [0x10, 0x11, 0x12, 0x5B].iter().any(|&k| win::key_down(k)) {
+        while win::modifiers_down() {
             if start.elapsed() > Duration::from_millis(1500) {
                 return Err("A modifier key is being held on the keyboard; release it and retry".into());
             }
