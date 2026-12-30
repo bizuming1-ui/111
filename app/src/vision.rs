@@ -7,16 +7,42 @@ use nimbus_core::image::{change_ratio, mark_crosshair, mark_cursor, resize, uplo
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// 高画质时不做色度抽样：彩色小字与细图标更清楚
+#[cfg(windows)]
 pub fn jpeg_bytes(f: &Frame, quality: u8) -> R<Vec<u8>> {
     let (Ok(w), Ok(h)) = (u16::try_from(f.w), u16::try_from(f.h)) else {
         return Err(format!("Image {}x{} is too large to encode", f.w, f.h));
     };
     let mut out = Vec::new();
     let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    // 高画质时不做色度抽样：彩色小字与细图标更清楚
     enc.set_sampling_factor(if quality >= 85 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 });
     enc.encode(&f.bgra, w, h, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Linux：C++ + libjpeg-turbo（app/native/jpeg.cpp），画质参数与上面相同
+#[cfg(not(windows))]
+pub fn jpeg_bytes(f: &Frame, quality: u8) -> R<Vec<u8>> {
+    unsafe extern "C" {
+        fn nb_jpeg_bound(width: i32, height: i32, full_chroma: i32) -> usize;
+        fn nb_jpeg_encode(bgra: *const u8, width: i32, height: i32, quality: i32, full_chroma: i32, out: *mut u8, capacity: usize) -> usize;
+    }
+    let valid = f.w > 0 && f.h > 0 && f.w <= 0xFFFF && f.h <= 0xFFFF && f.bgra.len() >= f.w as usize * f.h as usize * 4;
+    if !valid {
+        return Err(format!("Image {}x{} cannot be encoded", f.w, f.h));
+    }
+    let full = i32::from(quality >= 85);
+    // SAFETY: 尺寸与缓冲区长度已核对；输出容量由 libjpeg-turbo 给出
+    unsafe {
+        let capacity = nb_jpeg_bound(f.w, f.h, full);
+        let mut out: Vec<u8> = Vec::with_capacity(capacity);
+        let n = nb_jpeg_encode(f.bgra.as_ptr(), f.w, f.h, quality.clamp(1, 100) as i32, full, out.as_mut_ptr(), capacity);
+        if n == 0 || n > capacity {
+            return Err("JPEG encoding failed".into());
+        }
+        out.set_len(n);
+        Ok(out)
+    }
 }
 
 pub fn jpeg(f: &Frame, quality: u8) -> R<String> {
