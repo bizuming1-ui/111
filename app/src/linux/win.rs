@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use x11rb::connection::{Connection, RequestConnection};
+use x11rb::connection::Connection;
 use x11rb::protocol::Event;
-use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -65,7 +64,9 @@ impl X {
     }
 }
 
-pub fn init() {}
+pub fn init() {
+    crate::gpu::register();
+}
 
 pub fn keep_awake(on: bool) {
     // 任务期间复位屏保计时（无屏保时什么都不做）
@@ -105,79 +106,35 @@ pub struct Frame {
     pub bgra: std::sync::Arc<Vec<u8>>,
 }
 
-/// MIT-SHM 共享内存段（memfd）：X 服务端直接把像素写进来，整屏不再经过套接字传输。
-struct Shm {
-    seg: shm::Seg,
-    ptr: *mut u8,
-    len: usize,
+// 热路径在 C++（app/native/x11.cpp）
+#[repr(C)]
+struct NbEvent {
+    kind: u8,
+    detail: u8,
+    x: i16,
+    y: i16,
 }
-// 映射区只在持有 `SHM` 锁时访问
-unsafe impl Send for Shm {}
-
-#[derive(Default)]
-struct ShmState {
-    area: Option<Shm>,
-    /// 服务端不支持（远程显示、旧版本）：以后一直走 `GetImage`
-    unavailable: bool,
+unsafe extern "C" {
+    fn nb_x_input(events: *const NbEvent, count: usize) -> std::ffi::c_int;
+    fn nb_x_grab(x: i32, y: i32, w: i32, h: i32, capacity_hint: usize, mode: i32, out: *mut u8) -> std::ffi::c_int;
 }
+const GRAB_AUTO: i32 = 0;
+const GRAB_PLAIN: i32 = 1;
 
-static SHM: LazyLock<Mutex<ShmState>> = LazyLock::new(Default::default);
-
-impl Shm {
-    fn new(x: &X, len: usize) -> Option<Shm> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        x.conn.extension_information(shm::X11_EXTENSION_NAME).ok()??;
-        let version = x.conn.shm_query_version().ok()?.reply().ok()?;
-        if (version.major_version, version.minor_version) < (1, 2) {
-            return None;
-        }
-        let raw = unsafe { libc::memfd_create(c"nimbus-frame".as_ptr(), libc::MFD_CLOEXEC) };
-        if raw < 0 {
-            return None;
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
-            return None;
-        }
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
-        let area = Shm { seg: x.conn.generate_id().ok()?, ptr: ptr.cast(), len };
-        x.conn.shm_attach_fd(area.seg, fd, false).ok()?.check().ok()?;
-        Some(area)
+/// 截取屏幕内的矩形。返回实际用的方式（1 共享内存，2 GetImage）和像素。
+fn grab(r: Rect, screen: Rect, mode: i32) -> Option<(i32, Vec<u8>)> {
+    if r.w <= 0 || r.h <= 0 {
+        return None;
     }
-    fn release(self, x: &X) {
-        let _ = x.conn.shm_detach(self.seg);
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
-    }
-}
-
-/// 经共享内存截取 `r`（必须在屏幕内），按行交给 `use_pixels`。`false` = 不可用，调用方改走 `GetImage`。
-fn capture_shm(x: &X, r: Rect, use_pixels: impl FnOnce(&[u8])) -> bool {
     let len = r.w as usize * r.h as usize * 4;
-    let mut state = SHM.lock().unwrap_or_else(|e| e.into_inner());
-    if state.unavailable || std::env::var_os("NIMBUS_NO_SHM").is_some() {
-        return false;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    // SAFETY: C++ 端成功时恰好写满 len 字节
+    let how = unsafe { nb_x_grab(r.x, r.y, r.w, r.h, screen.w as usize * screen.h as usize * 4, mode, out.as_mut_ptr()) };
+    if how == 0 {
+        return None;
     }
-    if state.area.as_ref().is_none_or(|a| a.len < len) {
-        if let Some(old) = state.area.take() {
-            old.release(x);
-        }
-        let s = screen();
-        state.area = Shm::new(x, len.max(s.w as usize * s.h as usize * 4));
-    }
-    let Some(area) = &state.area else {
-        state.unavailable = true;
-        return false;
-    };
-    let reply = x.conn.shm_get_image(x.root, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0, u8::from(xproto::ImageFormat::Z_PIXMAP), area.seg, 0).ok().and_then(|c| c.reply().ok());
-    // 只接受 32 位像素；分辨率中途变化等错误本次回退，下次再试
-    if reply.is_none_or(|i| i.size as usize != len) {
-        return false;
-    }
-    use_pixels(unsafe { std::slice::from_raw_parts(area.ptr, len) });
-    true
+    unsafe { out.set_len(len) };
+    Some((how, out))
 }
 
 /// 按原始分辨率截取区域（超出屏幕的部分补黑）。
@@ -185,40 +142,23 @@ pub fn capture(r: Rect) -> R<Frame> {
     if r.w <= 0 || r.h <= 0 {
         return Err("Capture region is empty".into());
     }
-    let x = x()?;
-    let inside = r.intersect(&screen());
-    let mut out = Vec::new();
+    x()?;
+    let screen = screen();
+    let inside = r.intersect(&screen);
+    let mut out;
     if inside.w > 0 && inside.h > 0 {
-        let row = inside.w as usize * 4;
-        let mut place = |data: &[u8]| {
-            if inside == r {
-                // 整块都在屏幕内：直接复制，省掉一次整屏清零
-                out = data[..row * inside.h as usize].to_vec();
-                return;
-            }
-            out = vec![0u8; (r.w * r.h * 4) as usize];
+        let mode = if std::env::var_os("NIMBUS_NO_SHM").is_some() { GRAB_PLAIN } else { GRAB_AUTO };
+        let (_, data) = grab(inside, screen, mode).ok_or("Screen capture failed: this X server refused GetImage or is not 24/32-bit (rootless XWayland cannot be captured; use the Nimbus desktop started by run.sh)")?;
+        if inside == r {
+            // 整块都在屏幕内：零二次复制
+            out = data;
+        } else {
+            // 屏幕外保持全 0
+            out = vec![0u8; r.w as usize * r.h as usize * 4];
+            let row = inside.w as usize * 4;
             for y in 0..inside.h as usize {
                 let at = ((y + (inside.y - r.y) as usize) * r.w as usize + (inside.x - r.x) as usize) * 4;
                 out[at..at + row].copy_from_slice(&data[y * row..(y + 1) * row]);
-            }
-        };
-        if !capture_shm(x, inside, &mut place) {
-            let image = x
-                .conn
-                .get_image(xproto::ImageFormat::Z_PIXMAP, x.root, inside.x as i16, inside.y as i16, inside.w as u16, inside.h as u16, !0)
-                .map_err(err)?
-                .reply()
-                .map_err(|e| format!("Screen capture failed: {e} (rootless XWayland cannot be captured; use the Nimbus desktop started by run.sh)"))?;
-            if image.data.len() < row * inside.h as usize {
-                return Err("Screen capture failed: this X server is not 24/32-bit".into());
-            }
-            place(&image.data);
-        }
-        // 只给屏幕内的像素补不透明度，屏幕外保持全 0
-        for y in 0..inside.h as usize {
-            let at = ((y + (inside.y - r.y) as usize) * r.w as usize + (inside.x - r.x) as usize) * 4;
-            for px in out[at..at + row].chunks_exact_mut(4) {
-                px[3] = 255;
             }
         }
     } else {
@@ -278,13 +218,15 @@ const BUTTON_RELEASE: u8 = 5;
 const MOTION: u8 = 6;
 
 /// 一组 XTEST 事件连续发出，只做一次往返确认；任何一个被拒绝都会报错。
-fn fake_all(x: &X, events: &[(u8, u8, Point)]) -> R<()> {
-    let sent = events
-        .iter()
-        .map(|&(kind, detail, p)| x.conn.xtest_fake_input(kind, detail, 0, if kind == MOTION { x.root } else { 0 }, p.x as i16, p.y as i16, 0).map_err(err))
-        .collect::<R<Vec<_>>>()?;
-    // 第一个 `check` 触发一次往返，其余随之确定，不再产生额外往返
-    sent.into_iter().try_for_each(|c| c.check().map_err(|e| format!("Input rejected by the X server: {e}")))
+/// 注入走 C++ 的 XCB 连接；与本连接之间的先后由两边各自的往返确认保证。
+fn fake_all(_x: &X, events: &[(u8, u8, Point)]) -> R<()> {
+    let events: Vec<NbEvent> = events.iter().map(|&(kind, detail, p)| NbEvent { kind, detail, x: p.x as i16, y: p.y as i16 }).collect();
+    // SAFETY: 指针与长度来自同一个切片
+    match unsafe { nb_x_input(events.as_ptr(), events.len()) } {
+        0 => Ok(()),
+        -1 => Err("Input failed: lost the connection to the X server".into()),
+        code => Err(format!("Input rejected by the X server: error {code}")),
+    }
 }
 
 fn fake(x: &X, kind: u8, detail: u8, p: Point) -> R<()> {
@@ -897,10 +839,11 @@ mod desktop_tests {
         let x = x().unwrap();
         let s = screen();
         for r in [s, Rect::new(7, 11, 333, 221), Rect::new(s.w - 40, s.h - 30, 40, 30)] {
-            let mut shared = Vec::new();
-            assert!(capture_shm(x, r, |d| shared = d.to_vec()), "MIT-SHM unavailable");
+            let (how, shared) = grab(r, s, 2).expect("MIT-SHM unavailable");
+            assert_eq!(how, 1);
             let plain = x.conn.get_image(xproto::ImageFormat::Z_PIXMAP, x.root, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0).unwrap().reply().unwrap().data;
             assert!(shared.chunks(4).map(|p| &p[..3]).eq(plain.chunks(4).map(|p| &p[..3])), "{r:?}");
+            assert!(shared.chunks(4).all(|p| p[3] == 255));
         }
         // 同一个 `capture`，只切换取像素的方式
         for (label, off) in [("MIT-SHM", false), ("GetImage", true)] {
