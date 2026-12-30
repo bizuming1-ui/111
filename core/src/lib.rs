@@ -4,6 +4,7 @@ pub mod align;
 pub mod geom;
 pub mod image;
 pub mod patch;
+pub mod pjpeg;
 pub mod policy;
 pub mod target;
 pub mod text;
