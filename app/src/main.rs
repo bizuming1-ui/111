@@ -127,6 +127,9 @@ fn launch(args: &[String]) -> Result<(), String> {
         let _ = std::fs::write(ready, "ok");
     }
     gpu::warm();
+    // OCR 引擎后台预加载：第一步的安全审查不用等语言模型加载
+    #[cfg(not(windows))]
+    ocr::prewarm();
     // 启动即预热连接并选好线路（没有 Key 时不做任何事）
     model::preconnect(&config::Config::load());
     server::serve(listener, port, token, browser);
