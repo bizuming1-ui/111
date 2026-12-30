@@ -14,7 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash
 
 同一命令即更新：拉取最新代码、按 `MANIFEST.sha256` 校验每个文件、编译、启动。
 首次运行提示粘贴一次百炼 API Key（[百炼控制台](https://bailian.console.aliyun.com/)，北京与新加坡的 Key 均可，自动识别地域）。
-其他子命令：`... | bash -s -- selftest`（点击精度自检）、`probe`（真实模型连通与坐标校准）、`check`（校验 + 单元测试）。
+启动默认是满血档（`--unleashed`：turbo 速度等，不改确认策略；`NIMBUS_KEEP_SETTINGS=1` 保留原设置）。
+其他子命令：`... | bash -s -- bench`（性能实测）、`selftest`（点击精度自检）、`probe`（真实模型连通与坐标校准）、`check`（校验 + 单元测试）。
 
 > WSL2 里的 Linux 进程无法向 Windows 桌面注入输入（系统隔离），所以操控 Windows 时运行的是 Windows 版可执行文件；
 > 它通过 `run_shell` 工具在 WSL2 里执行原生 Linux 命令。
@@ -52,7 +53,9 @@ curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash
 - `selftest` 除原始输入精度外，还实测 Agent 的连点流水线（命中数、每次耗时、目标变化拦截）。
 - 中文等字符映射到空闲键码后保留（始终给其他程序留 4 个空位），不再“打完即撤销”。
 - OCR 按横带多核并行，像素没变的横带直接复用上次结果。
-- 图像处理用 CPU 多线程 / SIMD，按本机指令集编译；不使用 GPU。
+- 热路径是 C++：`app/native/x11.cpp`（XCB 截屏 + XTEST 输入）、`core/native/pixels.cpp`（缩放与变化检测，运行时选 AVX-512 / AVX2 / SSE2）、`app/native/jpeg.cpp`（libjpeg-turbo）。
+- GPU：`app/native/gpu.cpp`（OpenGL ES 3.1 计算着色器，WSL2 经 Mesa D3D12）。只有本机实测结果逐字节一致且比 CPU 快时才启用；`... | bash -s -- bench` 查看实测结论。
+- Windows 版的输入与截屏仍是 Rust（UIA / DXGI），只共享 C++ 像素内核。
 
 ```bash
 # 真实 X 服务上的端到端检查（需要 xterm、tesseract、窗口管理器）
@@ -70,7 +73,7 @@ DISPLAY=:7 cargo test --release -p nimbus -- --ignored --test-threads=1
 ## 结构与开发
 
 ```
-core/   纯逻辑：qwen.rs 协议与解析 · safety.rs 安全内核 · prompt.rs 提示词
+core/   纯逻辑（native/ 为 C++ 像素内核）：qwen.rs 协议与解析 · safety.rs 安全内核 · prompt.rs 提示词
 app/    主循环、工具、网络、界面服务；app/src/linux/ 为 Linux 后端，其余系统文件为 Windows 后端
 ui/ workbench/web/  界面
 run.sh  一键拉取 / 校验 / 编译 / 启动
