@@ -340,6 +340,11 @@ pub fn glide(to: Point, duration_ms: u64, dragging: bool) -> R<()> {
     move_absolute(to)
 }
 
+/// Shift / Ctrl / Alt / Win 是否有任何一个按着
+pub fn modifiers_down() -> bool {
+    [0x10, 0x11, 0x12, 0x5B].iter().any(|&k| key_down(k))
+}
+
 pub fn key_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
