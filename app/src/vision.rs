@@ -36,6 +36,19 @@ pub fn grab() -> R<Frame> {
     crate::capture::screen()
 }
 
+/// 连点复核用：返回包含 `area` 的画面，以及这张画面在屏幕上的位置。
+/// Linux 只抓这一小块（不到 0.2 ms）；Windows 的 DXGI 整帧本来就是增量复用，照旧返回整屏。
+pub fn grab_around(area: Rect) -> R<(Frame, Rect)> {
+    let screen = win::screen();
+    if cfg!(windows) {
+        let frame = grab()?;
+        let whole = Rect::new(0, 0, frame.w, frame.h);
+        return Ok((frame, whole));
+    }
+    let frame = win::capture(Rect::new(screen.x + area.x, screen.y + area.y, area.w, area.h))?;
+    Ok((frame, area))
+}
+
 static SHARED: std::sync::Mutex<Option<(Instant, Arc<Frame>)>> = std::sync::Mutex::new(None);
 
 /// 后台消费者（录像、实时画面、翻译官送帧）共用的画面：`max_age` 内抓过就直接复用。
