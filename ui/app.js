@@ -353,7 +353,7 @@
     for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'ril', 'marker', 'originalFrame', 'localOcr']) form.elements[name].checked = config[name] !== false;
     for (const name of ['grid', 'hiRes', 'guide']) form.elements[name].checked = config[name] === true;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
-      : config.keySource === 'env' ? '✓ From env DEEPSEEK_API_KEY' : 'Stored locally, encrypted with Windows DPAPI';
+      : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally on this computer';
     if (config.keyCount > 1) $('#keyState').textContent += ` · ${config.keyCount} keys`;
   }
 
