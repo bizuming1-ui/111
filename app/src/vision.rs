@@ -7,41 +7,68 @@ use nimbus_core::image::{change_ratio, mark_crosshair, mark_cursor, resize, uplo
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 高画质时不做色度抽样：彩色小字与细图标更清楚
-#[cfg(windows)]
+/// 高画质时不做色度抽样：彩色小字与细图标更清楚。大图多核编码（nimbus_core::pjpeg），解码像素与单线程一致。
 pub fn jpeg_bytes(f: &Frame, quality: u8) -> R<Vec<u8>> {
-    let (Ok(w), Ok(h)) = (u16::try_from(f.w), u16::try_from(f.h)) else {
-        return Err(format!("Image {}x{} is too large to encode", f.w, f.h));
-    };
+    let valid = f.w > 0 && f.h > 0 && f.w <= 0xFFFF && f.h <= 0xFFFF && f.bgra.len() >= f.w as usize * f.h as usize * 4;
+    if !valid {
+        return Err(format!("Image {}x{} cannot be encoded", f.w, f.h));
+    }
+    let (w, h) = (f.w as usize, f.h as usize);
+    let strip = |top: usize, rows: usize| encode_one(&f.bgra[top * w * 4..(top + rows) * w * 4], f.w, rows as i32, quality).ok();
+    match nimbus_core::pjpeg::encode(w, h, quality >= 85, nimbus_core::pjpeg::threads(), strip) {
+        Some(out) => Ok(out),
+        None => encode_one(&f.bgra, f.w, f.h, quality),
+    }
+}
+
+#[cfg(windows)]
+fn encode_one(bgra: &[u8], w: i32, h: i32, quality: u8) -> R<Vec<u8>> {
     let mut out = Vec::new();
     let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
     enc.set_sampling_factor(if quality >= 85 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 });
-    enc.encode(&f.bgra, w, h, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
+    enc.encode(bgra, w as u16, h as u16, jpeg_encoder::ColorType::Bgra).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
 /// Linux：C++ + libjpeg-turbo（app/native/jpeg.cpp），画质参数与上面相同
 #[cfg(not(windows))]
-pub fn jpeg_bytes(f: &Frame, quality: u8) -> R<Vec<u8>> {
+fn encode_one(bgra: &[u8], w: i32, h: i32, quality: u8) -> R<Vec<u8>> {
     unsafe extern "C" {
         fn nb_jpeg_bound(width: i32, height: i32, full_chroma: i32) -> usize;
         fn nb_jpeg_encode(bgra: *const u8, width: i32, height: i32, quality: i32, full_chroma: i32, out: *mut u8, capacity: usize) -> usize;
     }
-    let valid = f.w > 0 && f.h > 0 && f.w <= 0xFFFF && f.h <= 0xFFFF && f.bgra.len() >= f.w as usize * f.h as usize * 4;
-    if !valid {
-        return Err(format!("Image {}x{} cannot be encoded", f.w, f.h));
-    }
+    assert!(w > 0 && h > 0 && bgra.len() >= w as usize * h as usize * 4);
     let full = i32::from(quality >= 85);
     // SAFETY: 尺寸与缓冲区长度已核对；输出容量由 libjpeg-turbo 给出
     unsafe {
-        let capacity = nb_jpeg_bound(f.w, f.h, full);
+        let capacity = nb_jpeg_bound(w, h, full);
         let mut out: Vec<u8> = Vec::with_capacity(capacity);
-        let n = nb_jpeg_encode(f.bgra.as_ptr(), f.w, f.h, quality.clamp(1, 100) as i32, full, out.as_mut_ptr(), capacity);
+        let n = nb_jpeg_encode(bgra.as_ptr(), w, h, quality.clamp(1, 100) as i32, full, out.as_mut_ptr(), capacity);
         if n == 0 || n > capacity {
             return Err("JPEG encoding failed".into());
         }
         out.set_len(n);
         Ok(out)
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod jpeg_tests {
+    use super::*;
+
+    fn pixels(jpeg: &[u8]) -> Vec<u8> {
+        jpeg_decoder::Decoder::new(jpeg).decode().expect("decodable")
+    }
+
+    #[test]
+    fn parallel_libjpeg_turbo_output_decodes_identically() {
+        for (w, h) in [(1920, 1080), (1601, 901)] {
+            let bgra: Vec<u8> = (0..w * h * 4).map(|i: i32| ((i / 7) ^ (i / 1013)) as u8).collect();
+            let f = Frame { w, h, bgra: bgra.into() };
+            for q in [60, 80, 85, 92] {
+                assert!(pixels(&jpeg_bytes(&f, q).unwrap()) == pixels(&encode_one(&f.bgra, w, h, q).unwrap()), "{w}x{h} q{q}");
+            }
+        }
     }
 }
 
