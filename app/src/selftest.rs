@@ -108,7 +108,7 @@ fn capture_report() -> String {
                 (Some(a), Ok(b)) => crate::capture::mismatch(&a, &b) * 100.0,
                 _ => 100.0,
             };
-            format!("Screen capture     : DXGI {ms:.1} ms vs GDI {gdi}; pixel difference {difference:.1}%")
+            format!("Screen capture     : DXGI {ms:.1} ms vs GDI {gdi}; pixel difference {difference:.1}%\nIncremental capture: {}", crate::capture::incremental_report())
         }
         None => format!("Screen capture     : GDI {gdi} (DXGI unavailable here; automatic fallback) [{}]", crate::capture::failure()),
     }
