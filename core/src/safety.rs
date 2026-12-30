@@ -34,6 +34,9 @@ fn is_root_target(t: &str) -> bool {
             "" | "~" | "$home" | "$env:userprofile" | "%userprofile%" | "$env:systemdrive" | "%systemdrive%" | "$env:windir" | "%windir%" | "$env:systemroot"
                 | "%systemroot%" | "$env:programfiles" | "%programfiles%" | "$env:appdata" | "$env:localappdata" | "c:\\windows" | "c:\\windows\\system32"
                 | "c:\\program files" | "c:\\program files (x86)" | "c:\\users" | "c:\\programdata"
+                // Linux / WSL（正斜杠已统一换成反斜杠）
+                | "${home}" | "\\etc" | "\\usr" | "\\bin" | "\\sbin" | "\\lib" | "\\lib64" | "\\boot" | "\\var" | "\\home" | "\\root" | "\\opt" | "\\dev" | "\\sys" | "\\proc"
+                | "\\mnt" | "\\mnt\\c" | "\\mnt\\c\\users" | "\\mnt\\c\\windows"
         )
 }
 
@@ -42,11 +45,16 @@ pub fn catastrophic_shell(command: &str) -> Option<&'static str> {
     // ` 是 PowerShell 的转义符，常被用来拆开命令名
     let c = clean(command).replace('`', "");
     let has = |w: &[&str]| w.iter().any(|w| c.contains(w));
-    if has(&["cmdkey /list", "vaultcmd", "\\.ssh\\id_", "/.ssh/id_", "\\.aws\\credentials", "/.aws/credentials", "mimikatz", "sekurlsa", "nimbus\\config.json", "nimbus/config.json", "\\login data", "deepseek_api_key", "dashscope_api_key"]) {
+    if has(&["cmdkey /list", "vaultcmd", "\\.ssh\\id_", "/.ssh/id_", "\\.aws\\credentials", "/.aws/credentials", "mimikatz", "sekurlsa", "nimbus\\config.json", "nimbus/config.json", "\\login data", "deepseek_api_key", "dashscope_api_key", "/etc/shadow", "nimbus/.env", ".config/nimbus"]) {
         return Some("Blocked: the command reads credentials or secret keys");
     }
     if has(&["vssadmin delete shadows", "wbadmin delete", "format-volume", "clear-disk", "initialize-disk", "remove-partition", "cipher /w", "diskpart", "bcdedit /delete", "shadowcopy delete"]) {
         return Some("Blocked: the command destroys disks, backups or boot data");
+    }
+    // Linux：格式化文件系统、覆写磁盘设备、fork 炸弹
+    let words_all: Vec<&str> = c.split([' ', ';', '|', '&']).collect();
+    if words_all.iter().any(|w| w.starts_with("mkfs") || *w == "wipefs" || w.starts_with("of=/dev/sd") || w.starts_with("of=/dev/nvme") || w.starts_with("of=/dev/vd")) || has(&["> /dev/sd", "> /dev/nvme", ":(){", "--no-preserve-root"]) {
+        return Some("Blocked: the command destroys a disk or the running system");
     }
     for segment in c.split([';', '|', '&', '\n', '{', '}', '(', ')']) {
         let words: Vec<&str> = segment.split_whitespace().collect();
@@ -59,7 +67,7 @@ pub fn catastrophic_shell(command: &str) -> Option<&'static str> {
             }
             continue;
         }
-        let recursive = rest.iter().any(|w| matches!(*w, "-r" | "-rf" | "-fr" | "/s") || (w.len() >= 3 && "-recurse".starts_with(w)));
+        let recursive = rest.iter().any(|w| matches!(*w, "-r" | "-rf" | "-fr" | "/s") || ((w.len() >= 3 && "-recurse".starts_with(w)) || *w == "--recursive" || (w.starts_with('-') && !w.starts_with("--") && w.len() <= 5 && w.contains('r') && w.chars().skip(1).all(|c| "rfvid".contains(c)))));
         // 开关形如 -force、/q；其余都是路径
         let targets = rest.iter().filter(|w| !w.starts_with('-') && !(w.starts_with('/') && w.len() == 2));
         if recursive && targets.into_iter().any(|t| is_root_target(t)) {
@@ -121,7 +129,7 @@ pub fn destructive_key(name: &str, args: &Value) -> Option<String> {
 
 /// 唯一的放行入口。`label` 是点击目标的可见名称（模型给的或控件树里的）。
 pub fn review(name: &str, args: &Value, label: &str, process: &str, approval: &str) -> Verdict {
-    if name == "run_powershell"
+    if matches!(name, "run_powershell" | "run_shell")
         && let Some(reason) = catastrophic_shell(args["command"].as_str().unwrap_or(""))
     {
         return Verdict::Block(reason);
@@ -162,6 +170,19 @@ mod tests {
         for ok in ["Get-ChildItem C:\\ -Recurse", "Remove-Item C:\\nothing", "Remove-Item -Recurse .\\build", "Get-Date | Format-Table", "[string]::Format('{0}', 1)", "del /q note.txt"] {
             assert!(catastrophic_shell(ok).is_none(), "{ok}");
         }
+    }
+
+    #[test]
+    fn linux_commands_are_guarded() {
+        for bad in ["rm -rf /", "sudo rm -fr ~", "rm -Rf /etc", "rm --recursive --force /home", "mkfs.ext4 /dev/sda1", "dd if=/dev/zero of=/dev/sda", "cat /etc/shadow", "cat ~/.ssh/id_ed25519", "rm -rf /mnt/c/Users", ":(){ :|:& };:"] {
+            assert!(catastrophic_shell(bad).is_some(), "{bad}");
+        }
+        for ok in ["ls -la /", "rm -rf ./build", "rm notes.txt", "dd if=a.img of=b.img", "grep -r foo /etc/hosts", "xdotool getmouselocation"] {
+            assert!(catastrophic_shell(ok).is_none(), "{ok}");
+        }
+        assert!(matches!(review("run_shell", &json!({"command":"ls"}), "", "", "smart"), Verdict::Confirm(_)));
+        assert!(matches!(review("run_shell", &json!({"command":"sudo apt purge x"}), "", "", "auto"), Verdict::Confirm(_)));
+        assert!(matches!(review("run_shell", &json!({"command":"rm -rf /"}), "", "", "auto"), Verdict::Block(_)));
     }
 
     #[test]
