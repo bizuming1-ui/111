@@ -61,6 +61,43 @@ mod jpeg_tests {
     }
 
     #[test]
+    fn cached_libjpeg_turbo_output_decodes_identically() {
+        let (w, h) = (1920i32, 1080i32);
+        let mut bgra: Vec<u8> = (0..w * h * 4).map(|i: i32| ((i / 7) ^ (i / 1013)) as u8).collect();
+        for step in 0..3u8 {
+            bgra[(w * 4 * 500 + 80) as usize] = step * 90;
+            let f = Frame { w, h, bgra: bgra.clone().into() };
+            let got = B64.decode(jpeg_incremental(&f, 80).unwrap()).unwrap();
+            assert!(pixels(&got) == pixels(&encode_one(&f.bgra, w, h, 80).unwrap()), "step {step}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn bench_incremental_jpeg() {
+        let (w, h) = (1920i32, 1080i32);
+        // 类似界面的画面：色块 + 文字状条纹
+        let mut bgra: Vec<u8> = (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); let v = if y % 22 < 12 && (x * 7 + y * 3) % 11 < 4 { 40 } else { 235 - ((x / 320) * 9) as u8 }; [v, v, v, 255] }).collect();
+        let (mut plain, mut cached) = (Duration::MAX, Duration::MAX);
+        for step in 0..30u8 {
+            // 每步改一个按钮大小的区域
+            for y in 500..540 {
+                bgra[(y * w + 900) as usize * 4..(y * w + 1020) as usize * 4].fill(step.wrapping_mul(8));
+            }
+            let f = Frame { w, h, bgra: bgra.clone().into() };
+            let t = Instant::now();
+            std::hint::black_box(jpeg(&f, 80).unwrap());
+            plain = plain.min(t.elapsed());
+            let t = Instant::now();
+            std::hint::black_box(jpeg_incremental(&f, 80).unwrap());
+            if step > 0 {
+                cached = cached.min(t.elapsed());
+            }
+        }
+        println!("1920x1080 q80, one button changed: full encode {plain:?}, incremental {cached:?}");
+    }
+
+    #[test]
     fn parallel_libjpeg_turbo_output_decodes_identically() {
         for (w, h) in [(1920, 1080), (1601, 901)] {
             let bgra: Vec<u8> = (0..w * h * 4).map(|i: i32| ((i / 7) ^ (i / 1013)) as u8).collect();
@@ -69,6 +106,19 @@ mod jpeg_tests {
                 assert!(pixels(&jpeg_bytes(&f, q).unwrap()) == pixels(&encode_one(&f.bgra, w, h, q).unwrap()), "{w}x{h} q{q}");
             }
         }
+    }
+}
+
+/// 发给模型的整屏图：与上一张相比没变的条带不再重编（只用于这一条序列，免得别的图把缓存冲掉）。
+fn jpeg_incremental(f: &Frame, quality: u8) -> R<String> {
+    static CACHE: Mutex<Option<nimbus_core::pjpeg::Cache>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_default();
+    let (w, h) = (f.w.max(0) as usize, f.h.max(0) as usize);
+    let strip = |top: usize, rows: usize| encode_one(&f.bgra[top * w * 4..(top + rows) * w * 4], f.w, rows as i32, quality).ok();
+    match nimbus_core::pjpeg::encode_cached(cache, &f.bgra, w, h, quality, quality >= 85, nimbus_core::pjpeg::threads(), strip) {
+        Some(out) => Ok(B64.encode(out)),
+        None => jpeg(f, quality),
     }
 }
 
@@ -139,7 +189,7 @@ pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Optio
         if grid {
             ruler(&mut shown);
         }
-        let image = jpeg(&shown, quality)?;
+        let image = jpeg_incremental(&shown, quality)?;
         Ok((image, thumb.join().map_err(|_| "thumbnail thread failed")??))
     })
 }
