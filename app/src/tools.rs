@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::uia::{Tree, Ui};
 use crate::vision;
 use crate::win::{self, Frame, R};
+#[cfg(windows)]
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use nimbus_core::geom::{Point, Rect, Separation, separate_click};
 use nimbus_core::align::{self, Align};
@@ -15,8 +16,13 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[cfg(not(windows))]
+use crate::win::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+use nimbus_core::prompt::Os;
 
 fn ms(n: u64) {
     sleep(Duration::from_millis(n));
@@ -51,6 +57,7 @@ pub fn label(desk: &Desk, name: &str, a: &Value) -> String {
         "list_windows" => "List windows".into(),
         "focus_window" => format!("Focus '{}'", s("title")),
         "run_powershell" => format!("PowerShell: {}", cut(s("command"), 120)),
+        "run_shell" => format!("Linux: {}", cut(s("command"), 120)),
         "wait" => format!("Wait {} ms", a["ms"]),
         "watch" => format!("Watch {} s", a["seconds"]),
         "wait_for" => format!("Wait for '{}'", s("text")),
@@ -60,6 +67,15 @@ pub fn label(desk: &Desk, name: &str, a: &Value) -> String {
         "annotate" => format!("Mark {} shape(s) on screen", a["shapes"].as_array().map_or(0, Vec::len)),
         _ => name.into(),
     }
+}
+
+/// 本程序控制的桌面种类（决定提示词与可用的命令工具）
+pub fn os() -> Os {
+    if cfg!(not(windows)) {
+        return Os::Linux;
+    }
+    static WSL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("SystemRoot").is_some_and(|r| std::path::Path::new(&r).join("System32\\wsl.exe").exists()));
+    if *WSL { Os::WindowsWsl } else { Os::Windows }
 }
 
 pub struct Desk {
@@ -97,7 +113,13 @@ pub struct Desk {
 }
 
 pub fn is_own(w: &win::Window) -> bool {
-    (w.title == "Nimbus" || w.title.starts_with("Nimbus ")) && matches!(win::process_name(w.pid).to_lowercase().as_str(), "msedge" | "chrome" | "brave" | "")
+    if w.title != "Nimbus" && !w.title.starts_with("Nimbus ") {
+        return false;
+    }
+    let process = win::process_name(w.pid).to_lowercase();
+    // Windows：面板进程名读不到时仍按标题认。Linux 上很多程序不报进程号（进程名为空），
+    // 只有浏览器进程才算自己的面板，否则会把标题恰好以 Nimbus 开头的目标窗口挪走
+    matches!(process.as_str(), "msedge" | "chrome" | "brave") || (cfg!(windows) && process.is_empty()) || (cfg!(not(windows)) && matches!(process.as_str(), "chromium" | "chromium-browse" | "firefox" | "firefox-esr" | "firefox-bin"))
 }
 
 pub fn own_window() -> Option<win::Window> {
@@ -365,7 +387,15 @@ impl Desk {
                     Some(region) => win::space().zoom_point(win::screen(), region, x, y),
                     None => win::space().to_screen(win::screen(), x, y),
                 };
-                self.tree.elements().into_iter().filter(|e| e.rect.contains(p) && !e.name.is_empty()).min_by_key(|e| e.rect.w as i64 * e.rect.h as i64).map(|e| e.name)
+                let hits = self.tree.elements().into_iter().filter(|e| e.rect.contains(p) && !e.name.is_empty());
+                // Linux 的文字行来自 OCR，同一处可能有多条（含乱码）：任何一条像危险按钮都算
+                if cfg!(windows) {
+                    hits.min_by_key(|e| e.rect.w as i64 * e.rect.h as i64).map(|e| e.name)
+                } else {
+                    let mut hits: Vec<_> = hits.collect();
+                    hits.sort_by_key(|e| (!nimbus_core::safety::irreversible_label(&e.name), e.rect.area()));
+                    hits.into_iter().next().map(|e| e.name)
+                }
             }
             _ => None,
         };
@@ -531,7 +561,7 @@ impl Desk {
             before = Some(now);
         }
         let p = self.avoid_double_click(p, &button);
-        let interval = Duration::from_millis(nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)));
+        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
         sleep(interval.saturating_sub(last.elapsed()));
         if (self.stop)() {
             return Err("Stopped by user".into());
@@ -793,7 +823,7 @@ impl Desk {
                     send_combo(&combo, hold, &*stop)?;
                     // 导航键与单个字符按连点间隔发送；其余组合键可能打开窗口，保留原间隔
                     let plain = combo.chars().count() == 1 || ["tab", "up", "down", "left", "right", "backspace", "delete", "space"].contains(&combo.to_lowercase().as_str());
-                    ms(if plain && c.flag("batch") { nimbus_core::deepseek::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
+                    ms(if plain && c.flag("batch") { nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)) } else { gap });
                 }
                 Ok("Keys pressed".into())
             }
@@ -858,7 +888,9 @@ impl Desk {
                 self.target = w.handle;
                 Ok(format!("Focused window: {}", w.title))
             }
+            #[cfg(windows)]
             "run_powershell" => powershell(&s("command"), Duration::from_secs(90), &*stop),
+            "run_shell" => shell(&s("command"), Duration::from_secs(90), &*stop),
             "wait" => {
                 let total = a["ms"].as_u64().unwrap_or(1000).clamp(100, 10_000);
                 let start = Instant::now();
@@ -944,7 +976,8 @@ impl Desk {
     fn send_text(&mut self, value: &str, speed: &str) -> R<String> {
         let value = value.replace("\r\n", "\n");
         let stop = self.stop.clone();
-        if value.chars().count() > 40 || value.contains(['\n', '\t']) {
+        // Linux 用 XTEST 直接输入任意文字，不碰剪贴板
+        if cfg!(windows) && (value.chars().count() > 40 || value.contains(['\n', '\t'])) {
             let backup = win::clipboard_save();
             win::clipboard_set_text(&value)?;
             ms(60);
@@ -1042,14 +1075,42 @@ pub fn format_shell(stdout: &str, stderr: &str, code: i32, truncated: bool) -> S
     if out.trim().is_empty() { "(command succeeded, no output)".into() } else { out.trim().into() }
 }
 
+#[cfg(windows)]
 pub fn powershell(command: &str, timeout: Duration, stop: &dyn Fn() -> bool) -> R<String> {
-    use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let wrapped = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; if ($PSStyle) {{ $PSStyle.OutputRendering='PlainText' }}; {command}");
     let encoded = B64.encode(wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>());
     let spawn = |exe: &str| Command::new(exe).args(["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", &encoded]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x0800_0000).spawn();
-    let mut child = spawn("pwsh.exe").or_else(|_| spawn("powershell.exe")).map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+    let child = spawn("pwsh.exe").or_else(|_| spawn("powershell.exe")).map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+    collect(child, timeout, stop, |id| {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &id.to_string()]).creation_flags(0x0800_0000).output();
+    })
+}
+
+/// Windows 版的“原生 Linux 命令”：在 WSL2 里执行（`wsl.exe -e bash -lc`），不经过 PowerShell。
+#[cfg(windows)]
+pub fn shell(command: &str, timeout: Duration, stop: &dyn Fn() -> bool) -> R<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let child = Command::new("wsl.exe").args(["-e", "bash", "-lc", command]).env("WSL_UTF8", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x0800_0000).spawn().map_err(|e| format!("Cannot start WSL bash: {e}"))?;
+    collect(child, timeout, stop, |_| {})
+}
+
+/// Linux 版：独立进程组里执行 bash，超时 / 停止时整组终止
+#[cfg(not(windows))]
+pub fn shell(command: &str, timeout: Duration, stop: &dyn Fn() -> bool) -> R<String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let child = Command::new("bash").args(["-lc", command]).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Cannot start bash: {e}"))?;
+    collect(child, timeout, stop, |id| unsafe {
+        libc::kill(-(id as i32), libc::SIGKILL);
+    })
+}
+
+/// 读取子进程输出（有上限），超时或停止时终止进程树
+fn collect(mut child: std::process::Child, timeout: Duration, stop: &dyn Fn() -> bool, kill_tree: impl Fn(u32)) -> R<String> {
+    use std::io::Read;
     let drain = |mut pipe: Box<dyn Read + Send>| {
         let data = Arc::new(Mutex::new((Vec::new(), false, false)));
         let shared = data.clone();
@@ -1077,7 +1138,7 @@ pub fn powershell(command: &str, timeout: Duration, stop: &dyn Fn() -> bool) -> 
         }
         let stopped = stop();
         if stopped || start.elapsed() > timeout {
-            let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(0x0800_0000).output();
+            kill_tree(child.id());
             let _ = child.kill();
             return Ok(if stopped { "Task stopped by user; command terminated".into() } else { format!("Command timed out ({} s) and was terminated", timeout.as_secs()) });
         }
