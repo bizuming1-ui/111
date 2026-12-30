@@ -1,232 +1,79 @@
-#!/usr/bin/env bash
-# Nimbus 8（Rust · Qwen3.8-Flash）一条命令：拉取最新代码 → 校验完整 → 编译 → 启动（WSL2 / Linux，不需要 PowerShell）
-#
-#   curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash                 # 原生 Linux 版
-#   curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash -s -- windows   # 在 WSL2 里编译并启动 Windows 版（操控 Windows 桌面）
-#
-# 之后的参数原样传给 nimbus：selftest [次数] · probe · bench（性能实测）· check（只校验并跑测试，不启动）
-# 环境变量：DASHSCOPE_API_KEY（不填则首次运行时提示粘贴一次）
-#   NIMBUS_DIR=~/nimbus-111   NIMBUS_SCREEN=1600x900（Linux 桌面分辨率）
-#   NIMBUS_DESKTOP=nested|current（默认：WSL / Wayland 用独立桌面，原生 X11 直接用当前桌面）
-#   NIMBUS_SKIP_VERIFY=1（跳过文件完整性校验）
-#   NIMBUS_KEEP_SETTINGS=1（保留界面里的速度设置；默认按“满血档”--unleashed 启动）
-#   NIMBUS_GPU=off（禁用 GPU 缩放） NIMBUS_STANDBY=off（禁用待机连接保温）
-#   NIMBUS_CAPTURE=full（Windows 版关闭增量截屏，每帧整屏拷贝）
-#   NIMBUS_PORTABLE=1（Windows 版不按本机 CPU 指令集编译；要把 exe 拷到别的电脑时用）
-set -euo pipefail
-
-say() { printf '\033[36m  * %s\033[0m\n' "$*"; }
-die() { printf '\033[31m  ! %s\033[0m\n' "$*" >&2; exit 1; }
-is_wsl() { grep -qi microsoft /proc/version 2>/dev/null; }
-
-apt_need() {
-    local missing=()
-    for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
-    [ ${#missing[@]} -eq 0 ] && return 0
-    command -v apt-get >/dev/null || die "请先安装：${missing[*]}"
-    say "安装系统依赖：${missing[*]}（需要 sudo 密码）"
-    sudo apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
-}
-
-ensure_rust() {
-    export PATH="$HOME/.cargo/bin:$PATH"
-    if ! command -v rustup >/dev/null; then
-        say "安装 Rust（rustup）"
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-    fi
-    # Rust 2024 let-chains 需要 1.88+
-    local minor
-    minor=$(rustc -V 2>/dev/null | sed -E 's/rustc 1\.([0-9]+).*/\1/' || echo 0)
-    if [ "${minor:-0}" -lt 88 ] 2>/dev/null; then rustup toolchain install stable --profile minimal && rustup default stable; fi
-}
-
-# 与网页“浏览器模拟器”一致的指纹：忽略回车符与结尾空行
-fingerprint() { printf '%s' "$(tr -d '\r' < "$1")" | sha256sum | cut -d' ' -f1; }
-
-# 启动界面时默认满血档（turbo 速度、连点、快速稳定判定；不改变确认策略）
-full_power() {
-    ARGS=("$@")
-    [ "${NIMBUS_KEEP_SETTINGS:-}" = 1 ] && return 0
-    case "${1:-}" in
-        ""|--*) ARGS+=(--unleashed) ;;
-    esac
-}
-
-verify() {
-    [ "${NIMBUS_SKIP_VERIFY:-}" = 1 ] && return 0
-    [ -f MANIFEST.sha256 ] || die "仓库里没有 MANIFEST.sha256：请先把优化版的全部文件上传到 GitHub"
-    local bad=() hash path
-    while read -r hash path; do
-        path=${path%$'\r'}
-        [ -z "$path" ] && continue
-        if [ ! -f "$path" ]; then bad+=("缺失  $path")
-        elif [ "$(fingerprint "$path")" != "$hash" ]; then bad+=("内容不一致  $path"); fi
-    done < MANIFEST.sha256
-    if [ ${#bad[@]} -gt 0 ]; then
-        printf '    %s\n' "${bad[@]}" >&2
-        die "GitHub 上有 ${#bad[@]} 个文件没有更新完整（见上），上传后重新运行同一条命令"
-    fi
-    say "文件完整性校验通过（$(grep -c . MANIFEST.sha256) 个文件）"
-    for old in core/src/deepseek.rs install.ps1 app/src/linux/gpu.rs; do
-        if [ -e "$old" ]; then say "提示：$old 已废弃，可以在 GitHub 上删除"; fi
-    done
-}
-
-fetch_code() {
-    local repo=${NIMBUS_REPO:-https://github.com/bizuming1-ui/111.git}
-    if [ -d "$DIR/.git" ]; then
-        say "拉取最新代码到 $DIR"
-        git -C "$DIR" fetch --depth 1 "$repo" main
-        git -C "$DIR" reset --hard -q FETCH_HEAD
-    else
-        say "下载代码到 $DIR"
-        git clone --depth 1 --branch main "$repo" "$DIR"
-    fi
-    say "版本 $(git -C "$DIR" log -1 --format='%h %s')"
-}
-
-# 没有 Key 时提示粘贴一次
-ask_key() {
-    [ -n "${DASHSCOPE_API_KEY:-}" ] && return 0
-    { true </dev/tty; } 2>/dev/null || return 0
-    printf '  粘贴百炼 DashScope API Key（bailian.console.aliyun.com，直接回车可稍后在界面里填）: ' >/dev/tty
-    read -rs DASHSCOPE_API_KEY </dev/tty || true
-    echo >/dev/tty
-    export DASHSCOPE_API_KEY
-}
-
-start_desktop() {
-    local mode=${NIMBUS_DESKTOP:-}
-    if [ -z "$mode" ]; then
-        if is_wsl || [ -z "${DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = wayland ]; then mode=nested; else mode=current; fi
-    fi
-    if [ "$mode" = current ]; then say "直接操控当前 X11 桌面 $DISPLAY"; return 0; fi
-    local screen=${NIMBUS_SCREEN:-1600x900} display=:7
-    if ! xdpyinfo -display $display >/dev/null 2>&1; then
-        if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
-            say "打开独立 Linux 桌面窗口（Xephyr $screen）"
-            nohup Xephyr $display -screen "$screen" -title "Nimbus Linux Desktop" -nolisten tcp >/tmp/nimbus-desktop.log 2>&1 &
-        else
-            say "没有图形显示：启动虚拟桌面（Xvfb $screen，在界面的 Live 里观看）"
-            nohup Xvfb $display -screen 0 "${screen}x24" -nolisten tcp >/tmp/nimbus-desktop.log 2>&1 &
-        fi
-        for _ in $(seq 50); do xdpyinfo -display $display >/dev/null 2>&1 && break; sleep 0.1; done
-        xdpyinfo -display $display >/dev/null 2>&1 || die "桌面启动失败，见 /tmp/nimbus-desktop.log"
-    fi
-    export DISPLAY=$display
-    # 让之后启动的程序进这个 X 桌面，而不是跑到 WSLg 的 Wayland 上
-    unset WAYLAND_DISPLAY BROWSER
-    export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb MOZ_ENABLE_WAYLAND=0 XDG_SESSION_TYPE=x11
-    if ! pgrep -f "openbox --sm-disable" >/dev/null; then
-        nohup dbus-launch --exit-with-x11 openbox --sm-disable >/dev/null 2>&1 &
-        sleep 0.5
-        nohup tint2 >/dev/null 2>&1 &
-        nohup xterm -geometry 90x24+40+40 >/dev/null 2>&1 &
-    fi
-}
-
-run_linux() {
-    if is_wsl; then say "注意：这个模式操控的是独立的 Linux 桌面窗口。要让它看到并操控你的 Windows 屏幕，请用：curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash -s -- windows"; fi
-    apt_need build-essential git curl ca-certificates
-    # C++ 热路径：XCB 截屏与输入、libjpeg-turbo、EGL / GLES（GPU）
-    apt_need libxcb1-dev libxcb-shm0-dev libxcb-xtest0-dev libturbojpeg0-dev libegl-dev libgles-dev libegl1 libgl1-mesa-dri
-    # OCR 引擎常驻进程内（app/native/ocr.cpp）：省掉每次启动 tesseract 进程、重新加载语言模型
-    apt_need libtesseract-dev libleptonica-dev
-    apt_need xserver-xephyr xvfb openbox tint2 xterm x11-utils dbus-x11 mousepad galculator thunar tesseract-ocr tesseract-ocr-chi-sim fonts-noto-cjk
-    # 浏览器可选：Debian 用 firefox-esr，Ubuntu 用 firefox
-    command -v firefox >/dev/null || command -v firefox-esr >/dev/null || command -v chromium >/dev/null ||
-        sudo apt-get install -y -qq firefox-esr 2>/dev/null || sudo apt-get install -y -qq firefox || say "浏览器未能自动安装（不影响启动）"
-    ensure_rust
-    fetch_code
-    cd "$DIR"
-    verify
-    if [ "${1:-}" = check ]; then cargo test --release -p nimbus-core -p nimbus; say "校验与测试通过"; return 0; fi
-    say "编译（首次约几分钟；按本机 CPU 指令集优化）"
-    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build --release -p nimbus
-    local exe="$DIR/target/release/nimbus" config="${XDG_CONFIG_HOME:-$HOME/.config}/Nimbus/config.json"
-    if ! grep -q dashscopeSecret "$config" 2>/dev/null; then
-        ask_key
-        if [ -n "${DASHSCOPE_API_KEY:-}" ]; then "$exe" save-key && say "API Key 已保存（$config，仅本人可读）"; fi
-    fi
-    start_desktop
-    pkill -x nimbus 2>/dev/null && sleep 0.5 || true
-    # WSL2 的显卡（如 Radeon 780M）经 /dev/dxg 由 Mesa D3D12 驱动访问
-    if [ -e /dev/dxg ]; then export NIMBUS_GALLIUM=d3d12; fi
-    if [ $# -eq 0 ] || [[ "${1:-}" == --* ]]; then
-        say "本机性能实测（决定是否启用 GPU）"
-        if ! timeout 60 "$exe" bench 2>/dev/null; then
-            export NIMBUS_GPU=off
-            unset NIMBUS_GALLIUM
-            say "性能实测未完成（多半是显卡驱动问题）：本次禁用 GPU，使用 CPU"
-        fi
-    fi
-    full_power "$@"
-    say "启动 Nimbus（原生 Linux · C++ 截屏与 XTEST 鼠标键盘）"
-    exec "$exe" "${ARGS[@]}"
-}
-
-run_windows() {
-    is_wsl || die "windows 模式需要在 WSL2 里运行"
-    apt_need build-essential git curl ca-certificates gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
-    ensure_rust
-    fetch_code
-    cd "$DIR"
-    verify
-    rustup target add x86_64-pc-windows-gnu >/dev/null
-    if [ "${1:-}" = check ]; then
-        cargo test --release -p nimbus-core
-        cargo build --release -p nimbus --target x86_64-pc-windows-gnu
-        say "校验、核心测试与 Windows 版编译通过"
-        return 0
-    fi
-    say "在 WSL2 里交叉编译 Windows 版（首次约几分钟）"
-    # WSL2 与 Windows 是同一颗 CPU：按本机指令集优化
-    local flags='-C target-feature=+crt-static'
-    [ "${NIMBUS_PORTABLE:-}" = 1 ] || flags+=' -C target-cpu=native'
-    RUSTFLAGS="$flags" cargo build --release -p nimbus --target x86_64-pc-windows-gnu
-    local appdata dest roaming
-    appdata=$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')
-    roaming=$(cd /mnt/c && cmd.exe /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')
-    [ -n "$appdata" ] || die "读不到 Windows 目录：请确认 WSL interop 已开启"
-    dest="$(wslpath "$appdata")/Nimbus/rust"
-    mkdir -p "$dest"
-    (cd /mnt/c && taskkill.exe /F /IM nimbus.exe >/dev/null 2>&1) && sleep 0.5 || true
-    cp target/x86_64-pc-windows-gnu/release/nimbus.exe "$dest/nimbus.exe"
-    cd "$dest"
-    # WSL 里的环境变量默认传不到 Windows 进程：显式转发这几个开关
-    export WSLENV="NIMBUS_GPU:NIMBUS_STANDBY:NIMBUS_CAPTURE:${WSLENV:-}"
-    if ! grep -q dashscopeSecret "$(wslpath "$roaming")/Nimbus/config.json" 2>/dev/null; then
-        ask_key
-        if [ -n "${DASHSCOPE_API_KEY:-}" ]; then WSLENV="DASHSCOPE_API_KEY:${WSLENV:-}" ./nimbus.exe save-key && say "API Key 已用 Windows DPAPI 加密保存"; fi
-    fi
-    case "${1:-}" in
-        selftest|probe|bench) ./nimbus.exe "$@" >/dev/null 2>&1 || true; cat "$(wslpath "$appdata")/Nimbus/$1.txt"; echo ;;
-        *) full_power "$@"; start_windows ;;
-    esac
-}
-
-# 启动后等程序自己确认就绪，启动失败要看得见
-start_windows() {
-    say "启动 Nimbus Windows 版"
-    rm -f ready.txt
-    nohup ./nimbus.exe "${ARGS[@]}" --ready-file ready.txt >/dev/null 2>&1 &
-    disown
-    for _ in $(seq 150); do [ -s ready.txt ] && break; sleep 0.2; done
-    case "$(cat ready.txt 2>/dev/null)" in
-        ok) say "启动成功：Nimbus 控制面板已在 Windows 上打开" ;;
-        "") die "30 秒内没有收到启动确认：请查看 Windows 上的 %LOCALAPPDATA%\\Nimbus\\launch.log（也可能被杀毒软件拦截）" ;;
-        *) die "启动失败：$(cat ready.txt)" ;;
-    esac
-}
-
-main() {
-    DIR=${NIMBUS_DIR:-$HOME/nimbus-111}
-    case "${1:-}" in
-        windows) shift; run_windows "$@" ;;
-        linux) shift; run_linux "$@" ;;
-        *) run_linux "$@" ;;
-    esac
-}
-
-main "$@"
+58cf15925ff10b2c765b5510f2f9c03009bae62069cce2dc409f75739dcab54f  .gitignore
+1b12adef61d77a569021fefd7daf1a0a60134d63a2d2e936bc43b445684f34b7  Cargo.lock
+49358d0bf0ff8db8769836f9f64889076786000955c35c101d7e4c4c7add76aa  Cargo.toml
+cb8edc53a87cfdae5a140b2f827c9e2e691b82a2e8d391f990b1a7296af8693e  README.md
+96a5c24590785e9fe438730688622ec04cab30b82331b69a71a572d8dd43539f  agents/browser-pilot/AGENT.md
+cf8401a852ab111acdcb39b0e38d6708db7edb9176506018dad9d73fdee4ac0d  agents/file-keeper/AGENT.md
+5a3a05e0418644a2dc572f40c208c025711e1286cfa010ac0a30693251869396  agents/screen-reader/AGENT.md
+5631fa958f144739200272ddebe55bbe8a1bcf6498e7e65269e1cfb6e4a59a41  app/Cargo.toml
+f66f4495ecfb01cdd373674ee45389be96aa2fb52582a03ca9537ec5bd3f8787  app/build.rs
+67f6918dff4942250e998e09c479b79b8a644d164d7189374c5879f3d7498384  app/native/d3d11.cpp
+982f4f150f8ae5a43f61ff58d72a6d56bac4e773f27f4fc337f584c4f0ccb828  app/native/gpu.cpp
+45ea82a8ebe2853b83d5217161928d0b3e5003499a03bf46f1e727932b25c914  app/native/jpeg.cpp
+f6b6de26638db4de13b2f50ab3d58b76b6f1c0c5e88097b29a35a5a11d2c62d2  app/native/ocr.cpp
+759eb29faa49e09701d709f5b6bd418564bef34a1c450946e1c6d0a54a8705a9  app/native/x11.cpp
+335e7c56342f51967aeed7fcf926325e91e374f1c31adf310d84b89b31947dbd  app/src/agent.rs
+31d520fff3f1935d85bb09a68f527e9eafcbcd7c9a9256812854c40869d4b49b  app/src/capture.rs
+2a55d8a14cab0315f47f5e833ddd31c52bb2efb56f91c7d54aad59874dbaf668  app/src/config.rs
+e40fe33d6312df388ba9edacc43e4c7400506f098df88897de335de3695e4997  app/src/gpu.rs
+54db8ccf704632d037251436b01d6fc75c08e714c4be62db4f695c36bcf07443  app/src/input_watch.rs
+906c6858c6f7a702a817acc7a7444d23b4f04922935addbf3044f8aa78fa2bde  app/src/linux/capture.rs
+feba1b6c9544339fe20850abc6ed4b5cd441965845a874549e3f10a4e265810f  app/src/linux/input_watch.rs
+64eddf25c62422e22ef9dfb6d0f9f48478d41a3e0b52cb94676a5f6010f08e12  app/src/linux/net.rs
+0326ca6649d085e9058df725ff2f76b998b7ccb7c2c9db52cc993a0ef51e2b75  app/src/linux/ocr.rs
+03468a637e4c9dfe50650cde855ad263f37e3639ba59e7bb4482281613c12d11  app/src/linux/overlay.rs
+91357e3f9cc03b4ef31705347cc1bb32e9ba6bfe2599edd95dc24b3f63f4a4dd  app/src/linux/selftest.rs
+947df28a6ed6cc07d4a274b66213e0b4371b9bd30f8246980fa62c00d7302e49  app/src/linux/uia.rs
+1516a04bb1aeb861ee105011d07b1245b42dc5a65ea89130acbaf58b65b94e48  app/src/linux/win.rs
+8bade8f8623cb21a2ea7f17773e920faccef92b1af94fecbb8bbc2a6b1435048  app/src/main.rs
+4d6953a28f9046a9514cf30407423ec435b0c75e865a4edd63e3192e950d94c9  app/src/model.rs
+08c6788b791354ec2cb52e0e4bb4b3f1c7a10e39b5c6f1468382eed7f455a003  app/src/net.rs
+eab88d28867dea7a5fe11904b5e588065dbba881af378d62bf22fb622b064a84  app/src/net_winhttp.rs
+cb609b2de77269c577b87fcd69aa080d195f814c47773c155b1cdd1af845bf34  app/src/ocr.rs
+0e62a103ffc9e4153f6dca88c4e1cdc099ed538cc12d5a75da69ce6036dd442a  app/src/overlay.rs
+efc20f1c1093048c6344817c8f775626b3b72e99a30a9b81b141ed90336d248b  app/src/selftest.rs
+0b76bc210a5976e61e2ec1f4c2486bba476b9d5d349ef63db3b3dbb037cfb507  app/src/server.rs
+86c2b44f22fb89d7b8085f4e647e94936610b7e86873fe04b4d378bfbc496cb9  app/src/tools.rs
+3311c90cfbdf15ddf3ba77f7e34aabf093702d8af6b72aa49844e7b9743d007f  app/src/uia.rs
+4b43fcee54ec199b57ce635341c5d917db700d3814a0fd828cbf68f6b7b43ad5  app/src/vision.rs
+46e935b1a0300c7b47c4c09b58019d4f5a6df007b3079ac078ad9068349c6626  app/src/win.rs
+d7af89b9f273d44de05528ca62c2b53ee381ea7a9638bbc98d6b088c71f2cd27  app/src/workbench.rs
+706daa95ae99cd8cd106d23c610046b7ea77fec68e2ddd2ca11f9e8e366fe56c  app/tests/e2e.rs
+fad2bb72596785c10e51ce0a1c79c9ec5f8a8c8597f3a89587eb48b75b3d4cfc  catalog/agents/speed-runner/AGENT.md
+f2d30430246ef62e95dcbf353aa0a834b1c895b763884169a7d6f0f213dda21d  catalog/agents/tutor/AGENT.md
+34b95d2afd92a5028e4dacc9487de486f96835239fb4e90628fb1d50bb66ccc4  catalog/agents/writer/AGENT.md
+da33ca8eb69c4322c99464d82db58169463af1a6c0c1f541955d26fdca3547c8  catalog/skills/excel-data/SKILL.md
+69ad3a7885efd3a8d540b8c15ea58c60257d9d29c587cd0d9ec7fc7d863160cf  catalog/skills/screen-reading/SKILL.md
+6fa6aea2c5a1fdd148bc6db2b862b4f462247f95c912b503b631f3d2e25a6c0e  catalog/skills/system-diagnose/SKILL.md
+fa775cab75bf1f2c4a00125c788a8a4275e7fae6efa66d953d9f0269b4469f98  catalog/skills/windows-settings/SKILL.md
+dd4f3285d2cb11a82e7d608bcb32178b319a4dd41588c6e8d85abbedd8e15e05  core/Cargo.toml
+bfc78fb8782dec7f0396875e6a2c5baa10f3ee6a48de37abd2a24a1b4085963f  core/build.rs
+76c931e0f350b102d5f3e00682b6307224fb2b7428dce9e8b4cb07cea0cc7f01  core/native/pixels.cpp
+791938ee404686ab72d67f8c93ee18dfb889a9711d0105ac3ff3267127160480  core/src/align.rs
+518cf259d55c9869448abad3ef488c7eafb2f111ec0a2c36c85a17472b659712  core/src/damage.rs
+c3151b0807e2ffd3c1531277e25aaf762161e73987570d4d3b538866e228f27c  core/src/geom.rs
+a7e201c42b167732101f461296beaedd17ee84585c67a6923a0d3b3a3f9d31f6  core/src/image.rs
+935983cce307b4f5019551a681f9dd2894a446ab342836389692fc036de6f229  core/src/lenient.rs
+1ef7be19b2fe6d993e5e10de45e6730455e0453b1f4bef29cf35f05623ae0dfd  core/src/lib.rs
+009e0d9d6c977b224aa0a6430e18f58bd8bd3261f21c04f697c7d1030ed918c9  core/src/motion.rs
+1fa086fc0d5a46ae674d3ef9f7e2aefb39f0b5c578b0136d93b5ede3c99854f6  core/src/patch.rs
+caf06db889a59df8a5d5dd3f92e0da50f505cbcfdfe11bb90dafb7b36a9f9573  core/src/pjpeg.rs
+47291550ef70fa3294816feeca39c03d6dcdd831cb84f2f1030278b6e1396376  core/src/policy.rs
+a4d402d7c81fee72c24efe49bcfebf392ade9646998189aa5de1221c078b6f7b  core/src/prompt.rs
+0be79993f2de278d6ce6c4c4df8d9400ce7fd5fc8ebadb4d4581812e28d226e0  core/src/qwen.rs
+6ef9c2e19d7cad9a8f089124d45f05c2d3c2e6601732649779f4ea8796c18a27  core/src/ril.rs
+0ba38916beae94d660131c3226832dfc349487863e0867602f052a2380f99834  core/src/safety.rs
+9429fa8f2e2235bb20018edc256b36ad384ff59fc2a59bd4b76c64961bdb90c8  core/src/space.rs
+b7281da9c8271d8b9d02037d88c0f8942eba008bdf1673be619b039276701417  core/src/stillness.rs
+ef8d27bc08a23845d4a343ba076909bd8cf7b294c048603baad7724763c3a4c6  core/src/target.rs
+68a9ee52bd9e81e45cedec2e2a5b333d030235d8f9f71d15f7669dc2e83479dd  core/src/text.rs
+087e930c0d196cc6424b6c528aa4d72b3c3a8ac745ff8296831f5b74b850f840  core/src/ws.rs
+e844d3ab0d8cfee95e2803b32b9c4adafde9e434f2218377674a38c6e7b98801  run.sh
+5f615718c383fc6ff15392ce67eb604f04a19f1892a19cac00911af59ba261a4  skills/file-management/SKILL.md
+a082d532dff17351611126ff592f19377f9ac02d7c1af9b4f928d8e6a47df2de  skills/keyboard-shortcuts/SKILL.md
+bf145d097ab620998415707490e1e6d1bd2ed8365dea6511a90854036048be06  skills/office-writing/SKILL.md
+19e2214a104a329ac52adb99f3f50a358b801c4d13f86a44f983d26576a96a2d  skills/web-browsing/SKILL.md
+43866f81f3ee9cf836c02086156f30d479c1f65793ddafbea2a8fb313f4029b3  ui/app.css
+ccfef774be87a2186a5d5e4b15765c8f0463705537b1571f9238669ad92ad7b2  ui/app.js
+ce3fdd985a3fc59cbeb5f33f182cef33cdc2d2e7f9c9eb330fb69c63320172a9  ui/index.html
+6da4dffae92d619bc1e1498c68fef8ef51d65c9c45f9a7a9ab273eaa696fda97  workbench/web/page.html
