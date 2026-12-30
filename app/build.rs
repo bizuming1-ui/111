@@ -15,7 +15,50 @@ fn walk(dir: &Path, root: &Path, out: &mut String) {
     }
 }
 
+fn native() {
+    // 只给 Linux 目标编译 X11 / GPU 的 C++ 代码；Windows 版沿用原后端
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=native/x11.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .cpp_link_stdlib(None)
+        .std("c++17")
+        .opt_level(3)
+        .flag_if_supported("-fno-exceptions")
+        .flag_if_supported("-fno-rtti")
+        .flag_if_supported("-fno-threadsafe-statics")
+        .file("native/x11.cpp")
+        .compile("nimbus_native");
+    println!("cargo:rerun-if-changed=native/gpu.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .cpp_link_stdlib(None)
+        .std("c++17")
+        .opt_level(3)
+        .flag_if_supported("-fno-exceptions")
+        .flag_if_supported("-fno-rtti")
+        .flag_if_supported("-fno-threadsafe-statics")
+        .file("native/gpu.cpp")
+        .compile("nimbus_gpu");
+    println!("cargo:rerun-if-changed=native/jpeg.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .cpp_link_stdlib(None)
+        .std("c++17")
+        .opt_level(3)
+        .flag_if_supported("-fno-exceptions")
+        .flag_if_supported("-fno-rtti")
+        .file("native/jpeg.cpp")
+        .compile("nimbus_jpeg");
+    for lib in ["xcb", "xcb-shm", "xcb-xtest", "dl", "turbojpeg"] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+}
+
 fn main() {
+    native();
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).parent().unwrap();
     let mut out = String::from("pub static ASSETS: &[(&str, &[u8])] = &[\n");
