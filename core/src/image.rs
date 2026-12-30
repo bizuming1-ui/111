@@ -223,14 +223,20 @@ mod resize_tests {
     }
 }
 
-/// 上传截图的像素预算。DeepSeek 在推理前会把更大的图缩到总像素约 1300×1300（每张最多 1024 Token），
-/// 超出部分只增加上传时间。本地用面积平均法缩到这个尺寸，细文字笔画比交给服务端缩放更可控。
-pub const UPLOAD_PIXELS: f64 = 1300.0 * 1300.0;
+/// 上传截图的像素预算：qwen3.8-flash 默认 `max_pixels` = 2621440（每 32×32 像素 1 个视觉 Token）。
+/// 1920×1080 原生发送；更大的屏幕本地用面积平均法缩到预算内，细文字比交给服务端缩放更可控。
+pub const UPLOAD_PIXELS: f64 = 2_621_440.0;
+/// 高清模式（`vl_high_resolution_images`）下允许到 4K 原图
+pub const HI_RES_PIXELS: f64 = 3840.0 * 2160.0;
 
-/// 上传尺寸：宽度不超过 `max_width` 且总像素不超过预算，保持长宽比。
+/// 上传尺寸：宽度不超过 `max_width` 且总像素不超过默认预算，保持长宽比。
 pub fn upload_size(w: i32, h: i32, max_width: i32) -> (i32, i32) {
+    upload_size_within(w, h, max_width, UPLOAD_PIXELS)
+}
+
+pub fn upload_size_within(w: i32, h: i32, max_width: i32, pixels: f64) -> (i32, i32) {
     let (w, h) = (w.max(1), h.max(1));
-    let scale = (UPLOAD_PIXELS / (w as f64 * h as f64)).sqrt().min(max_width.max(32) as f64 / w as f64);
+    let scale = (pixels / (w as f64 * h as f64)).sqrt().min(max_width.max(32) as f64 / w as f64);
     if scale >= 1.0 {
         return (w, h);
     }
@@ -243,9 +249,11 @@ mod server_tests {
     use super::*;
 
     #[test]
-    fn upload_size_respects_the_deepseek_pixel_budget() {
+    fn upload_size_respects_the_qwen_pixel_budget() {
         assert_eq!(upload_size(1280, 720, 2560), (1280, 720));
-        for (w, h) in [(1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)] {
+        assert_eq!(upload_size(1920, 1080, 2560), (1920, 1080));
+        assert_eq!(upload_size_within(3840, 2160, 3840, HI_RES_PIXELS), (3840, 2160));
+        for (w, h) in [(2560, 1440), (2560, 1600), (3840, 2160)] {
             let (a, b) = upload_size(w, h, 2560);
             assert!((a as f64) * (b as f64) <= UPLOAD_PIXELS * 1.001 && a < w, "{a}x{b}");
             assert!((a as f64 / b as f64 - w as f64 / h as f64).abs() < 0.01);
