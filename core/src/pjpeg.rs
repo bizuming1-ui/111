@@ -41,6 +41,67 @@ where
     stitch(&parts.into_iter().collect::<Option<Vec<_>>>()?, height as u16, (strip * per_row) as u16)
 }
 
+/// 条带高度（MCU 行数）：切得细，改动一处只需重编一小条
+const BAND: usize = 8;
+
+/// 上一张图的像素与各条带编码结果。画面大部分没变时（点一个按钮、敲几个字）只重编变化的条带。
+#[derive(Default)]
+pub struct Cache {
+    key: (usize, usize, u8),
+    pixels: std::sync::Arc<Vec<u8>>,
+    parts: Vec<Vec<u8>>,
+    /// 最近一次复用的条带数
+    pub reused: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+/// 与 `encode` 相同，但像素逐字节没变的条带直接沿用上次结果。输出与不用缓存时逐字节一致。
+pub fn encode_cached<F>(cache: &mut Cache, bgra: &std::sync::Arc<Vec<u8>>, width: usize, height: usize, quality: u8, full_chroma: bool, threads: usize, encode: F) -> Option<Vec<u8>>
+where
+    F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
+{
+    let mcu = if full_chroma { 8 } else { 16 };
+    if threads < 2 || width == 0 || height > 0xFFFF || width * height < MIN_PIXELS || bgra.len() < width * height * 4 {
+        return None;
+    }
+    let (per_row, rows) = (width.div_ceil(mcu), height.div_ceil(mcu));
+    let strip = BAND.min(0xFFFF / per_row);
+    if strip == 0 || strip >= rows {
+        return None;
+    }
+    let (count, lines) = (rows.div_ceil(strip), strip * mcu);
+    let usable = cache.key == (width, height, quality) && cache.parts.len() == count;
+    let range = |i: usize| i * lines * width * 4..(height.min((i + 1) * lines)) * width * 4;
+    let todo: Vec<usize> = (0..count).filter(|&i| !usable || cache.pixels[range(i)] != bgra[range(i)]).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(usize, Option<Vec<u8>>)> = std::thread::scope(|s| {
+        let (encode, todo, next) = (&encode, &todo, &next);
+        let workers: Vec<_> = (0..threads.min(todo.len()))
+            .map(|_| {
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    while let Some(&i) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        out.push((i, encode(i * lines, (height - i * lines).min(lines))));
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut parts = if usable { std::mem::take(&mut cache.parts) } else { vec![Vec::new(); count] };
+    *cache = Cache::default();
+    if done.len() != todo.len() {
+        return None;
+    }
+    for (i, part) in done {
+        parts[i] = part?;
+    }
+    let out = stitch(&parts, height as u16, (strip * per_row) as u16)?;
+    *cache = Cache { key: (width, height, quality), pixels: bgra.clone(), parts, reused: count - todo.len() };
+    Some(out)
+}
+
 struct Parsed<'a> {
     /// SOI 到 SOS 之前的各段
     head: &'a [u8],
@@ -140,6 +201,27 @@ mod tests {
                     let split = encode(w, h, full, threads, |top, rows| Some(one(&src, w, top, rows, quality, full))).expect("parallel path");
                     assert!(pixels(&whole) == pixels(&split), "{w}x{h} q{quality} t{threads}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_output_is_byte_identical_to_a_fresh_encode() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut src: Vec<u8> = (0..w * h * 4).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        let mut cache = Cache::default();
+        for (step, (quality, full)) in [(85, true), (85, true), (85, true), (60, false), (60, false), (92, true)].into_iter().enumerate() {
+            // 每一步改一小块（含最后一行），其余条带应沿用缓存
+            let at = (step * 210).min(h - 1) * w * 4 + 400;
+            src[at..at + 64].fill(step as u8 * 40);
+            src[w * h * 4 - 8] = step as u8;
+            let frame = std::sync::Arc::new(src.clone());
+            let go = |c: &mut Cache| encode_cached(c, &frame, w, h, quality, full, 8, |top, rows| Some(one(&src, w, top, rows, quality, full))).expect("banded");
+            let cached = go(&mut cache);
+            assert!(cached == go(&mut Cache::default()), "step {step}");
+            assert!(pixels(&cached) == pixels(&one(&src, w, 0, h, quality, full)), "step {step}");
+            if step == 1 || step == 2 {
+                assert!(cache.reused >= 10, "reused {}", cache.reused);
             }
         }
     }
