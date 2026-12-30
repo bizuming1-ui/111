@@ -980,7 +980,7 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
         "key" | "hotkey" | "press" => {
             // 兼容单数 `key` 写法
             let given = ["keys", "key", "key_combination"].iter().map(|k| get(k)).find(|v| !v.is_null()).unwrap_or(Value::Null);
-            let keys: Vec<String> = match given {
+            let keys: Vec<String> = match unstring_list(given) {
                 Value::Array(l) => l.iter().filter_map(Value::as_str).map(key_name).collect(),
                 Value::String(s) => vec![s.split('+').map(key_name).collect::<Vec<_>>().join("+")],
                 _ => text("text").split('+').filter(|s| !s.is_empty()).map(key_name).collect(),
@@ -1033,6 +1033,12 @@ pub fn map_call(name: &str, args: Value) -> Vec<(String, Value)> {
     }
 }
 
+/// 数组被写成了字符串（实际日志：`"keys":"[\"ctrl\", \"t\"]"`）：还原成数组。单独的 `[` 键不受影响。
+fn unstring_list(v: Value) -> Value {
+    let parsed = v.as_str().filter(|s| s.trim_start().starts_with('[')).and_then(|s| serde_json::from_str::<Vec<String>>(s.trim()).ok());
+    parsed.map_or(v, |l| json!(l))
+}
+
 /// 模型偶尔把数字和布尔写成字符串或小数（`"element":"3"`、`"sensitive":"true"`）。
 /// 执行层按类型读取，不归一化会丢参数；`sensitive` 读不出来还会绕过确认，所以除明确的“否”外一律按敏感处理。
 pub fn normalize(mut args: Value) -> Value {
@@ -1055,6 +1061,7 @@ pub fn normalize(mut args: Value) -> Value {
             }
             // 写成单个字符串的组合键：危险键检查只看数组，修饰键非数组会被静默丢弃
             "keys" => {
+                *v = unstring_list(v.take());
                 if let Some(s) = v.as_str() {
                     *v = json!([s]);
                 }
@@ -1307,6 +1314,8 @@ mod tests {
         assert_eq!(cu(json!({ "action": "scroll", "direction": "up" })).1["direction"], "up");
         assert_eq!(cu(json!({ "action": "scroll", "amount": 5 })).1, json!({ "direction": "down", "amount": 5 }));
         assert_eq!(one("click", json!({ "x": "5", "y": "6", "modifiers": "ctrl" })).1, json!({ "x": 5, "y": 6, "modifiers": ["ctrl"] }));
+        assert_eq!(normalize(json!({ "keys": "[\"ctrl\", \"t\"]" }))["keys"], json!(["ctrl", "t"]));
+        assert_eq!(normalize(json!({ "keys": "[" }))["keys"], json!(["["]));
         assert_eq!(one("press_keys", json!({ "keys": "alt+f4" })).1["keys"], json!(["alt+f4"]));
         assert_eq!(cu(json!({ "action": "scroll", "pixels": "-3" })).1, json!({ "direction": "down", "amount": 3 }));
         assert_eq!(cu(json!({ "action": "scroll_up" })).1["direction"], "up");
