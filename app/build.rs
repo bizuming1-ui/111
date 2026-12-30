@@ -68,12 +68,35 @@ fn native() {
         .flag_if_supported("-fno-rtti")
         .file("native/jpeg.cpp")
         .compile("nimbus_jpeg");
+    // OCR：装了 libtesseract-dev 就把引擎常驻在进程里；没装照样能编译（退回命令行 tesseract）
+    println!("cargo:rerun-if-changed=native/ocr.cpp");
+    let libtess = Path::new("/usr/include/tesseract/capi.h").exists() && Path::new("/usr/include/leptonica/allheaders.h").exists();
+    println!("cargo:rerun-if-changed=/usr/include/tesseract/capi.h");
+    let mut ocr = cc::Build::new();
+    ocr.cpp(true)
+        .cpp_link_stdlib(None)
+        .std("c++17")
+        .opt_level(3)
+        .flag_if_supported("-fno-exceptions")
+        .flag_if_supported("-fno-rtti")
+        .file("native/ocr.cpp");
+    if libtess {
+        ocr.define("NB_LIBTESS", None);
+        println!("cargo:rustc-cfg=libtess");
+    }
+    ocr.compile("nimbus_ocr");
+    if libtess {
+        for lib in ["tesseract", "leptonica", "gomp"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
     for lib in ["xcb", "xcb-shm", "xcb-xtest", "dl", "turbojpeg"] {
         println!("cargo:rustc-link-lib={lib}");
     }
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(libtess)");
     native();
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).parent().unwrap();
