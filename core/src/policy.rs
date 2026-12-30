@@ -88,7 +88,7 @@ impl Guard {
         };
         let advice = match found.level {
             "hint" => "Try another way: a different element, a shortcut, zoom for a closer look, or ask_user.".to_string(),
-            "disable" => format!("Stop calling {} that way; use a completely different route (shortcut, open_app, run_powershell).", found.tool),
+            "disable" => format!("Stop calling {} that way; use a completely different route (shortcut, open_app, a shell command).", found.tool),
             _ => "Still no progress: explain with ask_user now, or report failure honestly with task_done.".to_string(),
         };
         format!("[Hint] {what}. {advice}")
