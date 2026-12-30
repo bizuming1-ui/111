@@ -344,6 +344,23 @@ fn start_task(state: &Arc<State>, task: String, c: Config) -> Result<(), (u16, S
     Ok(())
 }
 
+/// 待机保温：空闲时让到模型服务的连接一直热着，下一个任务不必现握手。
+/// 只请求 `/models`，不发屏幕、不消耗 Token。`NIMBUS_STANDBY=off` 关闭。
+fn standby(state: Arc<State>) {
+    if std::env::var("NIMBUS_STANDBY").is_ok_and(|v| v == "off") {
+        return;
+    }
+    std::thread::spawn(move || {
+        while !state.quit.load(Ordering::SeqCst) {
+            // preconnect 把 20 秒内的握手视为仍然新鲜
+            std::thread::sleep(Duration::from_secs(25));
+            if !state.running.load(Ordering::SeqCst) {
+                crate::model::preconnect(&Config::load());
+            }
+        }
+    });
+}
+
 /// 运行直到收到关闭请求，或窗口关闭且 75 秒无人轮询。
 pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Option<std::process::Child>) {
     let state = Arc::new(State::new());
@@ -351,6 +368,7 @@ pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Optio
     crate::input_watch::start();
     let server = Arc::new(Server { state: state.clone(), token, port, last_seen: Mutex::new(Instant::now()) });
     let _ = listener.set_nonblocking(true);
+    standby(state.clone());
     while !state.quit.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
