@@ -10,7 +10,8 @@
 #   NIMBUS_DESKTOP=nested|current（默认：WSL / Wayland 用独立桌面，原生 X11 直接用当前桌面）
 #   NIMBUS_SKIP_VERIFY=1（跳过文件完整性校验）
 #   NIMBUS_KEEP_SETTINGS=1（保留界面里的速度设置；默认按“满血档”--unleashed 启动）
-#   NIMBUS_GPU=off（禁用 GPU 缩放）
+#   NIMBUS_GPU=off（禁用 GPU 缩放） NIMBUS_STANDBY=off（禁用待机连接保温）
+#   NIMBUS_PORTABLE=1（Windows 版不按本机 CPU 指令集编译；要把 exe 拷到别的电脑时用）
 set -euo pipefail
 
 say() { printf '\033[36m  * %s\033[0m\n' "$*"; }
@@ -66,7 +67,7 @@ verify() {
         die "GitHub 上有 ${#bad[@]} 个文件没有更新完整（见上），上传后重新运行同一条命令"
     fi
     say "文件完整性校验通过（$(grep -c . MANIFEST.sha256) 个文件）"
-    for old in core/src/deepseek.rs install.ps1; do
+    for old in core/src/deepseek.rs install.ps1 app/src/linux/gpu.rs; do
         if [ -e "$old" ]; then say "提示：$old 已废弃，可以在 GitHub 上删除"; fi
     done
 }
@@ -170,8 +171,17 @@ run_windows() {
     cd "$DIR"
     verify
     rustup target add x86_64-pc-windows-gnu >/dev/null
+    if [ "${1:-}" = check ]; then
+        cargo test --release -p nimbus-core
+        cargo build --release -p nimbus --target x86_64-pc-windows-gnu
+        say "校验、核心测试与 Windows 版编译通过"
+        return 0
+    fi
     say "在 WSL2 里交叉编译 Windows 版（首次约几分钟）"
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p nimbus --target x86_64-pc-windows-gnu
+    # WSL2 与 Windows 是同一颗 CPU：按本机指令集优化
+    local flags='-C target-feature=+crt-static'
+    [ "${NIMBUS_PORTABLE:-}" = 1 ] || flags+=' -C target-cpu=native'
+    RUSTFLAGS="$flags" cargo build --release -p nimbus --target x86_64-pc-windows-gnu
     local appdata dest roaming
     appdata=$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')
     roaming=$(cd /mnt/c && cmd.exe /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')
@@ -186,9 +196,22 @@ run_windows() {
         if [ -n "${DASHSCOPE_API_KEY:-}" ]; then WSLENV="DASHSCOPE_API_KEY:${WSLENV:-}" ./nimbus.exe save-key && say "API Key 已用 Windows DPAPI 加密保存"; fi
     fi
     case "${1:-}" in
-        selftest) ./nimbus.exe "$@"; cat "$(wslpath "$appdata")/Nimbus/selftest.txt" ;;
-        probe) ./nimbus.exe probe || true; cat "$(wslpath "$appdata")/Nimbus/probe.txt" ;;
-        *) full_power "$@"; say "启动 Nimbus Windows 版"; nohup ./nimbus.exe "${ARGS[@]}" >/dev/null 2>&1 & disown ;;
+        selftest|probe|bench) ./nimbus.exe "$@" >/dev/null 2>&1 || true; cat "$(wslpath "$appdata")/Nimbus/$1.txt"; echo ;;
+        *) full_power "$@"; start_windows ;;
+    esac
+}
+
+# 启动后等程序自己确认就绪，启动失败要看得见
+start_windows() {
+    say "启动 Nimbus Windows 版"
+    rm -f ready.txt
+    nohup ./nimbus.exe "${ARGS[@]}" --ready-file ready.txt >/dev/null 2>&1 &
+    disown
+    for _ in $(seq 150); do [ -s ready.txt ] && break; sleep 0.2; done
+    case "$(cat ready.txt 2>/dev/null)" in
+        ok) say "启动成功：Nimbus 控制面板已在 Windows 上打开" ;;
+        "") die "30 秒内没有收到启动确认：请查看 Windows 上的 %LOCALAPPDATA%\\Nimbus\\launch.log（也可能被杀毒软件拦截）" ;;
+        *) die "启动失败：$(cat ready.txt)" ;;
     esac
 }
 
