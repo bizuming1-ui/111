@@ -4,15 +4,26 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub fn home() -> PathBuf {
-    let base = std::env::var_os("NIMBUS_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into())).join("Nimbus"));
+    let base = std::env::var_os("NIMBUS_HOME").map(PathBuf::from).unwrap_or_else(default_home);
     let _ = std::fs::create_dir_all(&base);
     base
+}
+
+#[cfg(windows)]
+fn default_home() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into())).join("Nimbus")
+}
+
+#[cfg(not(windows))]
+fn default_home() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".config"));
+    config.join("Nimbus")
 }
 
 #[derive(Clone, Default)]
 pub struct Config {
     pub values: Map<String, Value>,
-    /// DeepSeek API Key（platform.deepseek.com/api_keys）
+    /// 百炼 DashScope API Key（bailian.console.aliyun.com）
     pub api_key: String,
     pub extra_keys: Vec<String>,
     pub key_source: String,
@@ -33,15 +44,15 @@ fn defaults() -> Map<String, Value> {
 }
 
 fn safe_url(u: &str) -> bool {
-    // 不带协议时只接受 DeepSeek 域名
-    let bare = !u.contains("://") && nimbus_core::deepseek::is_official(&format!("https://{u}"));
+    // 不带协议时只接受百炼域名
+    let bare = !u.contains("://") && nimbus_core::qwen::is_official(&format!("https://{u}"));
     bare || ["https://", "http://localhost:", "http://127.0.0.1:"].iter().any(|p| u.starts_with(p))
 }
 
-/// 升级迁移：旧版为其他厂商（百炼等）保存的接口地址一律失效，否则 DeepSeek Key 会发错地方。
+/// 升级迁移：旧版为其他厂商（DeepSeek 等）保存的接口地址一律失效，否则百炼 Key 会发错地方。
 fn drop_foreign_endpoint(values: &mut Map<String, Value>) {
     let url = values.get("apiUrl").and_then(Value::as_str).unwrap_or("");
-    if nimbus_core::deepseek::foreign_endpoint(url) {
+    if nimbus_core::qwen::foreign_endpoint(url) {
         values.insert("apiUrl".into(), json!(""));
     }
 }
@@ -66,13 +77,13 @@ impl Config {
             }
         }
         drop_foreign_endpoint(&mut c.values);
-        // 只读 DeepSeek 字段：百炼、MOSS、混元 Key 绝不发给 DeepSeek（更早的 DeepSeek 版保存的 Key 会直接沿用）
+        // 只读百炼字段：DeepSeek 等其他厂商的 Key 绝不发给百炼（更早的千问版保存的 Key 会直接沿用）
         let secret = |v: &Value| v.as_str().and_then(|s| win::unprotect_secret(s).ok());
-        if let Some(k) = saved.get("deepseekSecret").and_then(secret).filter(|k| !k.is_empty()) {
+        if let Some(k) = saved.get("dashscopeSecret").and_then(secret).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "saved".into());
         }
-        c.extra_keys = saved.get("deepseekExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
-        if c.api_key.is_empty() && let Some(k) = std::env::var("DEEPSEEK_API_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        c.extra_keys = saved.get("dashscopeExtra").and_then(Value::as_array).map(|a| a.iter().filter_map(secret).collect()).unwrap_or_default();
+        if c.api_key.is_empty() && let Some(k) = std::env::var("DASHSCOPE_API_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
             (c.api_key, c.key_source) = (k, "env".into());
         }
         c
@@ -110,7 +121,7 @@ impl Config {
         v.insert("hasKey".into(), json!(!self.api_key.is_empty()));
         v.insert("keyCount".into(), json!(self.api_keys().len()));
         v.insert("keySource".into(), json!(self.key_source));
-        v.insert("model".into(), json!(nimbus_core::deepseek::MODEL_NAME));
+        v.insert("model".into(), json!(nimbus_core::qwen::MODEL_NAME));
         Value::Object(v)
     }
 }
@@ -138,7 +149,7 @@ pub fn save(incoming: &Value) -> R<()> {
         }
     }
     let number = |k: &str| incoming.get(k).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-    for (k, range) in [("frameWidth", 640..=2560), ("imageQuality", 50..=95), ("turnTimeoutSec", 10..=180), ("maxTokens", 256..=16384), ("historyImages", 1..=5), ("treeChars", 0..=7000), ("clickIntervalMs", 12..=30)] {
+    for (k, range) in [("frameWidth", 640..=3840), ("imageQuality", 50..=95), ("turnTimeoutSec", 10..=180), ("maxTokens", 256..=16384), ("historyImages", 1..=5), ("treeChars", 0..=7000), ("clickIntervalMs", 12..=30)] {
         if let Some(n) = number(k).filter(|n| range.contains(n)) {
             saved.insert(k.into(), json!(n));
         }
@@ -153,7 +164,7 @@ pub fn save(incoming: &Value) -> R<()> {
     if incoming.get("apiUrl").is_some_and(|v| v.is_string()) {
         let url = text("apiUrl");
         if !url.is_empty() && !safe_url(url) {
-            return Err("Endpoint must be a DeepSeek host, or start with https:// (http:// only for localhost)".into());
+            return Err("Endpoint must be a Model Studio host, or start with https:// (http:// only for localhost)".into());
         }
         saved.insert("apiUrl".into(), json!(url));
     }
@@ -161,11 +172,11 @@ pub fn save(incoming: &Value) -> R<()> {
         saved.insert("maxSteps".into(), json!(n.clamp(5, 200)));
     }
     if !text("apiKey").is_empty() {
-        saved.insert("deepseekSecret".into(), json!(win::protect_secret(text("apiKey"))?));
+        saved.insert("dashscopeSecret".into(), json!(win::protect_secret(text("apiKey"))?));
     }
     let extra = text("extraKeys");
     if extra == "-" {
-        saved.remove("deepseekExtra");
+        saved.remove("dashscopeExtra");
     } else if !extra.is_empty() {
         let mut keys: Vec<&str> = Vec::new();
         for k in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|k| !k.is_empty()) {
@@ -174,9 +185,16 @@ pub fn save(incoming: &Value) -> R<()> {
             }
         }
         let protected: R<Vec<String>> = keys.iter().map(|k| win::protect_secret(k)).collect();
-        saved.insert("deepseekExtra".into(), json!(protected?));
+        saved.insert("dashscopeExtra".into(), json!(protected?));
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())
+    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(saved)).unwrap()).map_err(|e| e.to_string())?;
+    // Linux 没有 DPAPI：配置里有 Key，只允许本人读写
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 // ── 长期记忆（“记住……”），跨任务注入系统提示词 ──
