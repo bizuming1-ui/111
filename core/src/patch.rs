@@ -210,6 +210,89 @@ pub fn reacted_bgra((w, h): (i32, i32), old: &[u8], new: &[u8], p: Point) -> boo
     reacted_scaled(&gray_rect(w, old, window), &gray_rect(w, new, window), at, h)
 }
 
+// ── 只抓目标周围一小块（连点快速通道） ──
+
+/// `reacted_bgra` 会读到的屏幕区域（复核区域 `region_around` 的 3×3 倍）。
+/// 按下前只抓这一块，之后的复核与“有没有反应”判断都够用。
+pub fn reaction_area(p: Point, w: i32, h: i32) -> Rect {
+    let r = region_around(p, w, h);
+    Rect::new(r.x - r.w, r.y - r.h, r.w * 3, r.h * 3).intersect(&Rect::new(0, 0, w, h))
+}
+
+/// 与 `check_bgra(…, radius = 0)` 结论相同；新画面只需是覆盖目标周围的一块 `patch`（它在屏幕上的位置是 `area`）。
+/// `area` 盖不住复核区域时按“变了”处理，绝不放行没看过的像素。
+pub fn check_patch((w, h): (i32, i32), old: &[u8], patch: &[u8], area: Rect, p: Point) -> Verdict {
+    let r = region_around(p, w, h);
+    if r.w < 8 || r.h < 8 {
+        return Verdict::Same;
+    }
+    if r.intersect(&area) != r || patch.len() < (area.w * area.h * 4) as usize {
+        return Verdict::Changed;
+    }
+    let local = Rect::new(r.x - area.x, r.y - area.y, r.w, r.h);
+    let at = Point { x: p.x - r.x, y: p.y - r.y };
+    check_scaled(&gray_rect(w, old, r), &gray_rect(area.w, patch, local), at, 0, h)
+}
+
+/// 与 `reacted_bgra` 结论相同；按下前画面只保留了 `area` 这一块，`new` 是整屏。
+pub fn reacted_patch((w, h): (i32, i32), before: &[u8], area: Rect, new: &[u8], p: Point) -> bool {
+    let window = reaction_area(p, w, h);
+    if window.w <= 0 || window.h <= 0 {
+        return false;
+    }
+    if window.intersect(&area) != window {
+        return true;
+    }
+    let local = Rect::new(window.x - area.x, window.y - area.y, window.w, window.h);
+    let at = Point { x: p.x - window.x, y: p.y - window.y };
+    reacted_scaled(&gray_rect(area.w, before, local), &gray_rect(w, new, window), at, h)
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    fn picture(seed: usize, w: i32, h: i32, shift: i32) -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let yy = (y - shift).rem_euclid(h);
+                let v = (((x / 7) as usize * 31 + (yy / 5) as usize * 17 + seed).wrapping_mul(2_654_435_761) >> 9) as u8;
+                [v, v, v, 255]
+            })
+            .collect()
+    }
+
+    fn crop(full: &[u8], w: i32, r: Rect) -> Vec<u8> {
+        (r.y..r.bottom()).flat_map(|y| full[((y * w + r.x) * 4) as usize..((y * w + r.right()) * 4) as usize].iter().copied()).collect()
+    }
+
+    /// 小块复核与整屏复核逐点一致：1080p / 4K 缩放、屏幕四角、换内容、轻微平移。
+    #[test]
+    fn small_capture_gives_the_same_verdicts_as_the_full_frame() {
+        for (w, h) in [(1280, 1080), (1000, 2160)] {
+            let old = picture(1, w, h, 0);
+            for new in [old.clone(), picture(1, w, h, 3), picture(1, w, h, 40), picture(9, w, h, 0)] {
+                for (x, y) in [(640, 700), (0, 0), (w - 1, h - 1), (3, h - 2), (500, 5)] {
+                    let p = Point { x, y };
+                    let area = reaction_area(p, w, h);
+                    let patch = crop(&new, w, area);
+                    assert_eq!(check_patch((w, h), &old, &patch, area, p), check_bgra((w, h), &old, &new, p, 0), "check {x},{y}");
+                    let before = crop(&old, w, area);
+                    assert_eq!(reacted_patch((w, h), &before, area, &new, p), reacted_bgra((w, h), &old, &new, p), "react {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_that_misses_the_target_is_never_accepted() {
+        let old = picture(1, 640, 480, 0);
+        let area = Rect::new(0, 0, 50, 50);
+        assert_eq!(check_patch((640, 480), &old, &crop(&old, 640, area), area, Point { x: 300, y: 300 }), Verdict::Changed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
