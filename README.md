@@ -77,6 +77,15 @@ curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash
 DISPLAY=:7 cargo test --release -p nimbus -- --ignored --test-threads=1
 ```
 
+## 8.1 本地热路径改进
+
+- **增量截屏（Windows）**：只拷贝 DXGI 报告的变化矩形（`core/src/damage.rs`）。开头 30 帧、之后每 2 秒核对一次整屏，发现漏报即自动退回整屏拷贝；`NIMBUS_CAPTURE=full` 手动关闭。`selftest` 会打印状态与次数。
+- **动画感知稳定判定**：视频、转圈持续变化时，其余画面静止即放行（至少过了原上限的一半）。
+- **`wait_for` 本地 OCR**：控件树读不到的网页 / 微信文字，直接在目标窗口画面里识别（设置 `localOcr`）。
+- **JPEG 条带缓存**：没变的条带不重编，输出与整张重编逐字节相同。
+- **连点光标连续滑动**：停在复核区域之外再落点，每下最多多花 24 ms（设置 `fluidCursor` 可关）。
+- **启动 / 待机预热截屏管线**；修复模型把 `keys` 写成字符串数组时报 `Unknown key`。
+
 ## 安全（本地 Rust 内核，模型无法放宽）
 
 - 直接拒绝：格式化 / 递归删除根与系统目录、覆写磁盘、读取凭据与密钥、自动操作密码管理器。
