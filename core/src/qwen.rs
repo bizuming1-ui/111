@@ -225,11 +225,12 @@ pub fn request(messages: &[Value], tools: &[Value], o: Options) -> Value {
     }
     let mut body = json!({
         "model": MODEL,
-        "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
         "enable_thinking": thinking,
     });
+    // 历史里带着几张 Base64 截图：直接移交所有权。写在 json! 里会整份再复制一遍，白白推迟发出请求
+    body["messages"] = Value::Array(messages);
     // `max_completion_tokens` 同时约束思维链与回答：思考档位越高给得越宽，避免动作被截断
     let max_tokens = match o.think {
         Think::Off => o.max_tokens,
