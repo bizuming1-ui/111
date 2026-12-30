@@ -2,55 +2,53 @@
 #![recursion_limit = "256"]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("Nimbus runs on Windows 10/11 only");
-}
-
-#[cfg(windows)]
 mod agent;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/capture.rs")]
 mod capture;
-#[cfg(windows)]
 mod config;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/input_watch.rs")]
 mod input_watch;
-#[cfg(windows)]
 mod model;
-#[cfg(windows)]
 mod net;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/ocr.rs")]
 mod ocr;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/overlay.rs")]
 mod overlay;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/selftest.rs")]
 mod selftest;
-#[cfg(windows)]
 mod server;
-#[cfg(windows)]
 mod tools;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/uia.rs")]
 mod uia;
-#[cfg(windows)]
 mod vision;
-#[cfg(windows)]
+#[cfg_attr(not(windows), path = "linux/win.rs")]
 mod win;
 #[cfg(windows)]
 mod workbench;
 
-#[cfg(windows)]
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
-#[cfg(windows)]
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-#[cfg(windows)]
 pub(crate) fn data_dir() -> std::path::PathBuf {
-    let d = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Nimbus");
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+    let d = base.unwrap_or_else(|| ".".into()).join("Nimbus");
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// Linux：独立应用窗口用 Chromium 系浏览器；没有则打印地址
+#[cfg(not(windows))]
+pub(crate) fn find_browser() -> Option<std::path::PathBuf> {
+    if win::is_wsl() {
+        return None;
+    }
+    ["chromium", "chromium-browser", "google-chrome", "microsoft-edge", "brave-browser"].iter().find_map(|p| win::which(p))
 }
 
 #[cfg(windows)]
@@ -65,7 +63,6 @@ pub(crate) fn find_browser() -> Option<std::path::PathBuf> {
     candidates.iter().filter_map(|(var, rel)| Some(std::path::PathBuf::from(std::env::var_os(var)?).join(rel))).find(|p| p.exists())
 }
 
-#[cfg(windows)]
 pub(crate) fn token() -> String {
     use std::hash::{BuildHasher, Hasher};
     // RandomState 由系统安全随机数播种
@@ -79,6 +76,20 @@ pub(crate) fn token() -> String {
 }
 
 #[cfg(windows)]
+fn open_url(url: &str) -> Result<(), String> {
+    win::shell_open(url, "")
+}
+
+/// WSL2 里用 Windows 默认浏览器打开控制面板（localhost 端口自动转发），面板不会挡住被操控的 Linux 桌面
+#[cfg(not(windows))]
+fn open_url(url: &str) -> Result<(), String> {
+    println!("Nimbus: {url}");
+    if win::is_wsl() {
+        let _ = win::spawn_detached("cmd.exe", &["/c", "start", "", url]);
+    }
+    Ok(())
+}
+
 fn launch(args: &[String]) -> Result<(), String> {
     let value = |name: &str| args.iter().position(|a| a.eq_ignore_ascii_case(name)).and_then(|i| args.get(i + 1)).cloned();
     let has = |name: &str| args.iter().any(|a| a.eq_ignore_ascii_case(name));
@@ -106,10 +117,10 @@ fn launch(args: &[String]) -> Result<(), String> {
             .spawn()
         {
             Ok(child) => browser = Some(child),
-            Err(_) => win::shell_open(&url, "")?,
+            Err(_) => open_url(&url)?,
         }
     } else {
-        win::shell_open(&url, "")?;
+        open_url(&url)?;
     }
     if let Some(ready) = value("--ready-file") {
         let _ = std::fs::write(ready, "ok");
@@ -120,7 +131,6 @@ fn launch(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     win::init();
@@ -138,9 +148,9 @@ fn main() {
             // 窗口子系统下控制台不可见，同时写入文件
             let _ = std::fs::write(data_dir().join("selftest.txt"), &report);
         }
-        // 把环境变量里的 DeepSeek Key 用 DPAPI 加密保存（安装脚本用；命令行里不出现 Key）
+        // 把环境变量里的 百炼 Key 用 DPAPI 加密保存（安装脚本用；命令行里不出现 Key）
         Some("save-key") => {
-            let key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+            let key = std::env::var("DASHSCOPE_API_KEY").unwrap_or_default();
             let ok = !key.trim().is_empty() && config::save(&serde_json::json!({ "apiKey": key.trim() })).is_ok();
             std::process::exit(if ok { 0 } else { 1 });
         }
@@ -153,6 +163,12 @@ fn main() {
             let _ = std::fs::write(data_dir().join("probe.txt"), &report);
             std::process::exit(if ok { 0 } else { 1 });
         }
+        #[cfg(not(windows))]
+        Some("workbench") => {
+            eprintln!("workbench is part of the Windows build (./run.sh windows workbench)");
+            std::process::exit(1);
+        }
+        #[cfg(windows)]
         Some("workbench") => {
             if let Err(e) = workbench::run(&args[1..]) {
                 win::message_box(&format!("Nimbus Workbench failed: {e}"));
