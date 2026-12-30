@@ -350,7 +350,7 @@
     document.querySelectorAll('#quality button').forEach((b) => b.classList.toggle('on', !config.originalFrame && Number(b.dataset.width) === config.frameWidth));
     const form = $('#settings');
     for (const name of ['approval', 'speed', 'hud', 'maxSteps', 'apiUrl', 'route', 'thinking', 'clickIntervalMs', 'historyImages', 'treeChars', 'maxTokens', 'frameWidth', 'imageQuality', 'turnTimeoutSec', 'coordSpace']) form.elements[name].value = config[name] ?? '';
-    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'ril', 'marker', 'originalFrame', 'localOcr']) form.elements[name].checked = config[name] !== false;
+    for (const name of ['eager', 'instant', 'journal', 'smartWait', 'fastSettle', 'subagents', 'batch', 'fluidCursor', 'ril', 'marker', 'originalFrame', 'localOcr']) form.elements[name].checked = config[name] !== false;
     for (const name of ['grid', 'hiRes', 'guide']) form.elements[name].checked = config[name] === true;
     $('#keyState').textContent = config.keySource === 'saved' ? '✓ Saved (leave blank to keep)'
       : config.keySource === 'env' ? '✓ From env DASHSCOPE_API_KEY' : 'Stored locally on this computer';
@@ -737,7 +737,7 @@
         apiKey: f.apiKey.value.trim(), extraKeys: f.extraKeys.value, apiUrl: f.apiUrl.value, route: f.route.value, thinking: f.thinking.value, clickIntervalMs: Number(f.clickIntervalMs.value), historyImages: Number(f.historyImages.value), treeChars: Number(f.treeChars.value), maxTokens: Number(f.maxTokens.value), hiRes: f.hiRes.checked, frameWidth: Number(f.frameWidth.value),
         imageQuality: Number(f.imageQuality.value), turnTimeoutSec: Number(f.turnTimeoutSec.value), approval: f.approval.value, speed: f.speed.value, hud: f.hud.value,
         maxSteps: Number(f.maxSteps.value), instant: f.instant.checked, eager: f.eager.checked, journal: f.journal.checked, smartWait: f.smartWait.checked,
-        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, ril: f.ril.checked, grid: f.grid.checked, guide: f.guide.checked, marker: f.marker.checked,
+        fastSettle: f.fastSettle.checked, subagents: f.subagents.checked, batch: f.batch.checked, fluidCursor: f.fluidCursor.checked, ril: f.ril.checked, grid: f.grid.checked, guide: f.guide.checked, marker: f.marker.checked,
         coordSpace: f.coordSpace.value, originalFrame: f.originalFrame.checked, localOcr: f.localOcr.checked,
       });
       f.apiKey.value = '';
