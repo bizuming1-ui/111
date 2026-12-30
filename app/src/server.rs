@@ -355,6 +355,8 @@ fn standby(state: Arc<State>) {
             // preconnect 把 20 秒内的握手视为仍然新鲜
             std::thread::sleep(Duration::from_secs(25));
             if !state.running.load(Ordering::SeqCst) {
+                // 顺带收掉积压的桌面更新（锁屏等导致会话失效时在空闲期就重建），下一个任务直接可用
+                let _ = crate::vision::grab();
                 crate::model::preconnect(&Config::load());
             }
         }
@@ -369,6 +371,10 @@ pub fn serve(listener: TcpListener, port: u16, token: String, mut browser: Optio
     let server = Arc::new(Server { state: state.clone(), token, port, last_seen: Mutex::new(Instant::now()) });
     let _ = listener.set_nonblocking(true);
     standby(state.clone());
+    // 截屏管线（DXGI 会话与首帧对照，最长近 1 秒）提前建好，第一个任务不为它等待
+    std::thread::spawn(|| {
+        let _ = crate::vision::grab();
+    });
     while !state.quit.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
