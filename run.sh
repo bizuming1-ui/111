@@ -131,6 +131,8 @@ run_linux() {
     apt_need build-essential git curl ca-certificates
     # C++ 热路径：XCB 截屏与输入、libjpeg-turbo、EGL / GLES（GPU）
     apt_need libxcb1-dev libxcb-shm0-dev libxcb-xtest0-dev libturbojpeg0-dev libegl-dev libgles-dev libegl1 libgl1-mesa-dri
+    # OCR 引擎常驻进程内（app/native/ocr.cpp）：省掉每次启动 tesseract 进程、重新加载语言模型
+    apt_need libtesseract-dev libleptonica-dev
     apt_need xserver-xephyr xvfb openbox tint2 xterm x11-utils dbus-x11 mousepad galculator thunar tesseract-ocr tesseract-ocr-chi-sim fonts-noto-cjk
     # 浏览器可选：Debian 用 firefox-esr，Ubuntu 用 firefox
     command -v firefox >/dev/null || command -v firefox-esr >/dev/null || command -v chromium >/dev/null ||
