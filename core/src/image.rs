@@ -2,6 +2,30 @@
 /// 面积平均缩放：缩小时比双三次更能保住细文字的笔画。
 /// 大图按行分给多个线程，逐行独立计算，输出与单线程逐字节一致。
 pub fn resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    // 缩小大图时可交给外部加速器（GPU）；它返回 false 就走 CPU
+    if let Some(accelerate) = ACCELERATOR.get()
+        && dw <= sw
+        && dh <= sh
+        && (dw, dh) != (sw, sh)
+    {
+        let mut out = vec![0u8; dw * dh * 4];
+        if accelerate(src, (sw, sh), (dw, dh), &mut out) {
+            return out;
+        }
+    }
+    resize_cpu(src, sw, sh, dw, dh)
+}
+
+/// 加速器签名：(源像素, 源尺寸, 目标尺寸, 输出) → 是否完成
+pub type Accelerator = fn(&[u8], (usize, usize), (usize, usize), &mut [u8]) -> bool;
+static ACCELERATOR: std::sync::OnceLock<Accelerator> = std::sync::OnceLock::new();
+
+pub fn set_accelerator(f: Accelerator) {
+    let _ = ACCELERATOR.set(f);
+}
+
+/// CPU 路径（多线程 + C++ SIMD）
+pub fn resize_cpu(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     if sw == dw && sh == dh {
         return src.to_vec();
     }
@@ -20,19 +44,32 @@ pub fn resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8>
     out
 }
 
-/// 小图开线程不划算；浏览器（WASM）没有线程。
+/// 小图开线程不划算。
 fn threads(source_pixels: usize) -> usize {
-    if cfg!(target_arch = "wasm32") || source_pixels < 500_000 {
+    if source_pixels < 500_000 {
         return 1;
     }
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
 }
 
+// C++ 内核（core/native/pixels.cpp）
+unsafe extern "C" {
+    fn nb_resize_area_rows(src: *const u8, sw: usize, sh: usize, dw: usize, dh: usize, top: usize, rows: usize, out: *mut u8);
+    fn nb_count_changed(a: *const u8, b: *const u8, len: usize, threshold: u8) -> usize;
+    fn nb_simd_name() -> *const std::ffi::c_char;
+}
+
+/// 本机实际启用的指令集
+pub fn simd_name() -> &'static str {
+    // C++ 端返回静态字符串
+    unsafe { std::ffi::CStr::from_ptr(nb_simd_name()) }.to_str().unwrap_or("?")
+}
+
 /// 计算目标图中从 `top` 行开始、填满 `out` 的那些行。
 fn resize_rows(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), top: usize, out: &mut [u8]) {
-    let rows = out.chunks_exact_mut(dw * 4).enumerate().map(|(i, row)| (top + i, row));
     if dw > sw || dh > sh {
+        let rows = out.chunks_exact_mut(dw * 4).enumerate().map(|(i, row)| (top + i, row));
         // 放大：双线性
         for (y, row) in rows {
             let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).max(0.0);
@@ -51,26 +88,10 @@ fn resize_rows(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), t
         }
         return;
     }
-    let xs: Vec<(usize, usize)> = (0..dw).map(|x| (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1))).collect();
-    for (y, row) in rows {
-        let (y0, y1) = (y * sh / dh, ((y + 1) * sh / dh).max(y * sh / dh + 1));
-        for (x, &(x0, x1)) in xs.iter().enumerate() {
-            let mut sum = [0u32; 3];
-            for yy in y0..y1 {
-                for p in src[(yy * sw + x0) * 4..(yy * sw + x1) * 4].chunks_exact(4) {
-                    sum[0] += p[0] as u32;
-                    sum[1] += p[1] as u32;
-                    sum[2] += p[2] as u32;
-                }
-            }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            let o = x * 4;
-            row[o] = (sum[0] / n) as u8;
-            row[o + 1] = (sum[1] / n) as u8;
-            row[o + 2] = (sum[2] / n) as u8;
-            row[o + 3] = 255;
-        }
-    }
+    let rows = out.len() / (dw * 4).max(1);
+    // C++ 按指针读写：先在安全侧确认边界
+    assert!(src.len() >= sw * sh * 4 && top + rows <= dh, "resize out of bounds");
+    unsafe { nb_resize_area_rows(src.as_ptr(), sw, sh, dw, dh, top, rows, out.as_mut_ptr()) };
 }
 
 /// 抽样判断画面中纯黑像素的占比（DXGI 尚未填充的首帧是全黑的）。
@@ -88,14 +109,7 @@ pub fn change_ratio(a: &[u8], b: &[u8], threshold: u8) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return -1.0;
     }
-    // 屏幕大部分区域逐帧完全相同：按 64 字节整块比较（编译器用 SIMD），只有不同的块才逐像素判断
-    let differs = |(p, q): (&[u8], &[u8])| (0..3).any(|i| p[i].abs_diff(q[i]) > threshold);
-    let mut count = 0;
-    for (x, y) in a.chunks(64).zip(b.chunks(64)) {
-        if x != y {
-            count += x.chunks_exact(4).zip(y.chunks_exact(4)).filter(|&(p, q)| differs((p, q))).count();
-        }
-    }
+    let count = unsafe { nb_count_changed(a.as_ptr(), b.as_ptr(), a.len(), threshold) };
     count as f64 / (a.len() / 4) as f64
 }
 
@@ -178,6 +192,37 @@ mod resize_tests {
             b.iter_mut().step_by(step).for_each(|v| *v = v.wrapping_add(40));
             let naive = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 24)).count();
             assert_eq!(change_ratio(&a, &b, 24), naive as f64 / 1000.0, "step {step}");
+        }
+    }
+
+    #[test]
+    fn native_resize_equals_the_box_average_definition() {
+        for (sw, sh, dw, dh) in [(1600, 900, 1024, 576), (37, 23, 36, 22), (1921, 1081, 480, 270), (64, 700, 3, 2), (5, 5, 1, 1), (333, 221, 333, 100), (2, 600, 1, 1)] {
+            let src: Vec<u8> = (0..sw * sh * 4usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            let mut want = vec![255u8; dw * dh * 4];
+            for y in 0..dh {
+                let (y0, y1) = (y * sh / dh, ((y + 1) * sh / dh).max(y * sh / dh + 1));
+                for x in 0..dw {
+                    let (x0, x1) = (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1));
+                    for c in 0..3 {
+                        let sum: u64 = (y0..y1).flat_map(|yy| (x0..x1).map(move |xx| (yy, xx))).map(|(yy, xx)| u64::from(src[(yy * sw + xx) * 4 + c])).sum();
+                        want[(y * dw + x) * 4 + c] = (sum / ((y1 - y0) * (x1 - x0)) as u64) as u8;
+                    }
+                }
+            }
+            assert!(resize(&src, sw, sh, dw, dh) == want, "{sw}x{sh}->{dw}x{dh}");
+        }
+    }
+
+    #[test]
+    fn native_change_count_handles_every_tail_length_and_threshold() {
+        for len in (0..300).chain([4096, 4100]) {
+            let a: Vec<u8> = (0..len).map(|i: usize| (i * 37) as u8).collect();
+            let b: Vec<u8> = a.iter().enumerate().map(|(i, v)| if i % 5 == 0 { v.wrapping_add((i % 61) as u8) } else { *v }).collect();
+            for t in [0u8, 1, 24, 60, 255] {
+                let want = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > t)).count();
+                assert_eq!(unsafe { nb_count_changed(a.as_ptr(), b.as_ptr(), len, t) }, want, "len {len} t {t}");
+            }
         }
     }
 
