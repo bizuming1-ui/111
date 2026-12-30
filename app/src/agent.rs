@@ -867,7 +867,9 @@ fn run_loop(agent: &mut Agent, task: &str, watch: Instant, summary: &mut String,
                 observation.text += &format!("\n{}", Guard::hint(&found));
             }
         }
-        steps.push(Step { feedback: format!("{results}\n{}", observation.text), elements: observation.elements, images: observation.frames, ..Default::default() });
+        // 画面逐字节没变（等待、无反应的操作）：不再重复上传和计费，模型沿用上一张
+        let reuse_image = observation.frames.len() == 1 && steps.last().is_some_and(|s| s.images.first() == observation.frames.first());
+        steps.push(Step { feedback: format!("{results}\n{}", observation.text), elements: observation.elements, images: observation.frames, reuse_image, ..Default::default() });
     }
     if state.stopped() {
         *summary = "Task stopped".into();
