@@ -24,6 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::win::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW};
 use nimbus_core::prompt::Os;
 
+/// 连点快速通道里，复核提前多久开始。Linux 抓一小块加比较远不到 2 ms；Windows 的 DXGI 整帧增量拷贝留 4 ms。
+const CHECK_LEAD: Duration = Duration::from_millis(if cfg!(windows) { 4 } else { 2 });
+
 fn ms(n: u64) {
     sleep(Duration::from_millis(n));
 }
@@ -90,8 +93,8 @@ pub struct Desk {
     pub target: isize,
     pub last_cursor: Option<Point>,
     pub press_check: Option<(Point, Frame)>,
-    /// 连点批次最后一下的（位置, 按下前画面）；`press_check` 仍是第一下，供点击前复核使用
-    batch_last: Option<(Point, Frame)>,
+    /// 连点批次最后一下的（位置, 按下前画面, 画面在屏幕上的区域）；`press_check` 仍是第一下，供点击前复核使用
+    batch_last: Option<(Point, Frame, Rect)>,
     /// 复核刚抓到的整屏：紧接着的点击直接拿它当“点击前画面”，不必再抓一次。
     fresh: Option<(Instant, Frame)>,
     /// 本次点击需要用点击前画面做稳定判定基线。
@@ -544,24 +547,30 @@ impl Desk {
                 p
             }
         };
+        // 同一处的重复点击不做画面比对：那里的变化来自上一下点击本身
+        let repeat = self.last_press.as_ref().is_some_and(|l| (p.x - l.1.x).abs() <= 6 && (p.y - l.1.y).abs() <= 6);
+        // 可能要等过双击时限（最长约 0.4 秒）：先等完，复核才不会过期
+        let p = self.avoid_double_click(p, &button);
+        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
+        // 先睡掉间隔的大部分，复核紧贴着按下做：旧版先复核再睡十几毫秒，期间弹出的东西看不见
+        sleep(interval.saturating_sub(last.elapsed() + CHECK_LEAD));
         // 上一次点击弹出或切换了窗口：退回完整流水线，由画面复核决定能不能点
         if win::root_window_at(p) != window || self.wait_modifiers()? {
             return Ok(None);
         }
-        // 目标周围必须仍是模型看到的样子（只比一个小块，与间隔等待重叠）；
-        // 同一处的重复点击除外：那里的变化来自上一下点击本身
-        let repeat = self.last_press.as_ref().is_some_and(|l| (p.x - l.1.x).abs() <= 6 && (p.y - l.1.y).abs() <= 6);
+        // 目标周围必须仍是模型看到的样子（只抓、只比一小块，与间隔等待重叠）
         let mut before = None;
         if !repeat && let Some(seen) = &self.seen {
-            let now = vision::grab()?;
-            let at = Point { x: p.x - screen.x, y: p.y - screen.y };
-            if (seen.w, seen.h) != (now.w, now.h) || patch::check_bgra((now.w, now.h), &seen.bgra, &now.bgra, at, 0) != Verdict::Same {
+            if (seen.w, seen.h) != (screen.w, screen.h) {
                 return Ok(None);
             }
-            before = Some(now);
+            let at = Point { x: p.x - screen.x, y: p.y - screen.y };
+            let (now, area) = vision::grab_around(patch::reaction_area(at, screen.w, screen.h))?;
+            if patch::check_patch((seen.w, seen.h), &seen.bgra, &now.bgra, area, at) != Verdict::Same {
+                return Ok(None);
+            }
+            before = Some((now, area));
         }
-        let p = self.avoid_double_click(p, &button);
-        let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
         sleep(interval.saturating_sub(last.elapsed()));
         if (self.stop)() {
             return Err("Stopped by user".into());
@@ -578,8 +587,8 @@ impl Desk {
         self.chain = Some((window, at));
         // “点了有没有反应”跟着本批最后一次点击看。旧版一直盯着第一下：按键盘/计算器时第一个键的
         // 高亮消失后被误判为没反应，下一步被强制深度思考、下一次点击还会被拒绝
-        if let Some(frame) = before {
-            self.batch_last = Some((p, frame));
+        if let Some((frame, area)) = before {
+            self.batch_last = Some((p, frame, area));
         }
         self.presses.push(p);
         if self.presses.len() > 24 {
@@ -655,15 +664,20 @@ impl Desk {
         let last = self.batch_last.take();
         let first = self.press_check.take()?;
         // 连点批次：局部看最后一下，整屏再与第一下之前比较
-        let batch = last.is_some().then(|| first.1.clone());
-        let (p, before) = last.unwrap_or(first);
+        let (first_at, full) = first;
+        let p = last.as_ref().map_or(first_at, |l| l.0);
         let screen = win::screen();
         let at = Point { x: p.x - screen.x, y: p.y - screen.y };
-        let responded = |now: &Frame| (now.w, now.h) != (before.w, before.h) || patch::reacted_bgra((now.w, now.h), &before.bgra, &now.bgra, at) || nimbus_core::image::change_ratio(&before.bgra, &now.bgra, 24) > 0.01
-            // 连点批次：任何位置有变化（如计算器显示屏，远离按键且不到 1%）都说明点击生效了
-            || batch.as_ref().is_some_and(|b| nimbus_core::image::change_ratio(&b.bgra, &now.bgra, 24) > 0.0005);
+        let responded = |now: &Frame| {
+            (now.w, now.h) != (full.w, full.h)
+                || match &last {
+                    // 最后一下只保留了目标周围；任何位置有变化（如计算器显示屏，远离按键且不到 1%）都说明点击生效了
+                    Some((_, before, area)) => patch::reacted_patch((now.w, now.h), &before.bgra, *area, &now.bgra, at) || nimbus_core::image::change_ratio(&full.bgra, &now.bgra, 24) > 0.0005,
+                    None => patch::reacted_bgra((now.w, now.h), &full.bgra, &now.bgra, at) || nimbus_core::image::change_ratio(&full.bgra, &now.bgra, 24) > 0.01,
+                }
+        };
         // 本步截图里已经看到反应就不用再抓；没看到时照旧抓最新画面确认（慢程序可能刚刚才响应）
-        if self.seen.as_ref().is_some_and(|f| f.w == before.w && f.h == before.h && responded(f)) || responded(&vision::grab().ok()?) {
+        if self.seen.as_ref().is_some_and(|f| f.w == full.w && f.h == full.h && responded(f)) || responded(&vision::grab().ok()?) {
             self.stagnant.clear();
             return None;
         }
