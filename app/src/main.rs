@@ -6,8 +6,6 @@ mod agent;
 #[cfg_attr(not(windows), path = "linux/capture.rs")]
 mod capture;
 mod config;
-#[cfg(not(windows))]
-#[path = "linux/gpu.rs"]
 mod gpu;
 #[cfg_attr(not(windows), path = "linux/input_watch.rs")]
 mod input_watch;
@@ -128,6 +126,7 @@ fn launch(args: &[String]) -> Result<(), String> {
     if let Some(ready) = value("--ready-file") {
         let _ = std::fs::write(ready, "ok");
     }
+    gpu::warm();
     // 启动即预热连接并选好线路（没有 Key 时不做任何事）
     model::preconnect(&config::Config::load());
     server::serve(listener, port, token, browser);
@@ -151,14 +150,15 @@ fn main() {
             // 窗口子系统下控制台不可见，同时写入文件
             let _ = std::fs::write(data_dir().join("selftest.txt"), &report);
         }
-        #[cfg(not(windows))]
-        Some("bench") => match gpu::bench() {
-            Ok(report) => println!("{report}"),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        },
+        Some("bench") => {
+            let (ok, report) = match gpu::bench() {
+                Ok(report) => (true, report),
+                Err(e) => (false, format!("FAIL {e}")),
+            };
+            println!("{report}");
+            let _ = std::fs::write(data_dir().join("bench.txt"), &report);
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         // 把环境变量里的 百炼 Key 用 DPAPI 加密保存（安装脚本用；命令行里不出现 Key）
         Some("save-key") => {
             let key = std::env::var("DASHSCOPE_API_KEY").unwrap_or_default();
