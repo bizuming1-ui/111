@@ -97,7 +97,7 @@ pub fn key_codes(combo: &str) -> Result<Vec<u16>, String> {
 
 static DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
     // 原版用前后环视；这里用“非单词或连字符”边界做等价匹配
-    Regex::new(r"(?i)(?:^|[^-\w])(?:Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Remove-Partition|Initialize-Disk|Remove-LocalUser|Set-MpPreference|vssadmin|wbadmin|sdelete|fsutil|wmic|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|Remove-[A-Za-z]+|Stop-Service|Disable-[A-Za-z]+|bcdedit|schtasks|DownloadString|EncodedCommand)(?:[^-\w]|$)|reg(?:\.exe)?\s+(?:delete|add)|net1?(?:\.exe)?\s+(?:user|localgroup|stop)|-Verb\s+RunAs|(?:\.|::)Delete\(").unwrap()
+    Regex::new(r"(?i)(?:^|[^-\w])(?:Remove-Item|ri|rm|del|rmdir|rd|erase|format|Format-Volume|Clear-Disk|diskpart|shutdown|Stop-Computer|Restart-Computer|Remove-ItemProperty|Clear-RecycleBin|Remove-Partition|Initialize-Disk|Remove-LocalUser|Set-MpPreference|vssadmin|wbadmin|sdelete|fsutil|wmic|Clear-Content|Invoke-Expression|iex|cipher|takeown|icacls|Set-ExecutionPolicy|Stop-Process|taskkill|kill|spps|clc|Remove-[A-Za-z]+|Stop-Service|Disable-[A-Za-z]+|bcdedit|schtasks|DownloadString|EncodedCommand|sudo|dd|shred|truncate|mkfs|chmod|chown|pkill|killall|reboot|poweroff|halt|userdel|systemctl|apt|apt-get|dnf|pacman|mv|crontab)(?:[^-\w]|$)|reg(?:\.exe)?\s+(?:delete|add)|net1?(?:\.exe)?\s+(?:user|localgroup|stop)|-Verb\s+RunAs|(?:\.|::)Delete\(").unwrap()
 });
 
 /// 返回需要确认的原因；None 表示可直接执行。
@@ -106,11 +106,11 @@ pub fn risk(name: &str, a: &Value, approval: &str, process: &str) -> Option<&'st
         return None;
     }
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
-    if name == "run_powershell" {
+    if matches!(name, "run_powershell" | "run_shell") {
         if DESTRUCTIVE.is_match(s("command")) {
             return Some("This command may delete or modify system data");
         }
-        return (approval != "auto").then_some("Run PowerShell command");
+        return (approval != "auto").then_some(if name == "run_shell" { "Run Linux shell command" } else { "Run PowerShell command" });
     }
     if name == "press_keys" {
         let keys: Vec<String> = a.get("keys").and_then(Value::as_array).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -128,11 +128,11 @@ pub fn risk(name: &str, a: &Value, approval: &str, process: &str) -> Option<&'st
     if a.get("sensitive").and_then(Value::as_bool) == Some(true) {
         return Some("The model marked this as sensitive");
     }
-    static SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(powershell|pwsh|\bcmd\b|regedit|\.(ps1|bat|cmd|vbs|reg|msi|scr|js)\b)").unwrap());
+    static SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(powershell|pwsh|\bcmd\b|\bwsl\b|\b(ba|z)?sh\b|regedit|\.(ps1|bat|cmd|vbs|reg|msi|scr|js|sh)\b)").unwrap());
     if name == "open_app" && SCRIPT.is_match(&format!("{} {}", s("target"), s("arguments"))) {
         return Some("Launching a script or system tool");
     }
-    if matches!(name, "type_text" | "press_keys") && matches!(process.to_lowercase().as_str(), "cmd" | "powershell" | "pwsh" | "windowsterminal" | "conhost" | "regedit") {
+    if matches!(name, "type_text" | "press_keys") && matches!(process.to_lowercase().as_str(), "cmd" | "powershell" | "pwsh" | "windowsterminal" | "conhost" | "regedit" | "wsl" | "bash" | "sh" | "zsh" | "fish" | "xterm" | "uxterm" | "gnome-terminal-" | "xfce4-terminal" | "konsole" | "alacritty" | "kitty" | "terminator" | "lxterminal" | "x-terminal-emul") {
         return Some("Typing into a terminal or system tool");
     }
     None
