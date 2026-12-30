@@ -6,6 +6,9 @@ mod agent;
 #[cfg_attr(not(windows), path = "linux/capture.rs")]
 mod capture;
 mod config;
+#[cfg(not(windows))]
+#[path = "linux/gpu.rs"]
+mod gpu;
 #[cfg_attr(not(windows), path = "linux/input_watch.rs")]
 mod input_watch;
 mod model;
@@ -148,6 +151,14 @@ fn main() {
             // 窗口子系统下控制台不可见，同时写入文件
             let _ = std::fs::write(data_dir().join("selftest.txt"), &report);
         }
+        #[cfg(not(windows))]
+        Some("bench") => match gpu::bench() {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         // 把环境变量里的 百炼 Key 用 DPAPI 加密保存（安装脚本用；命令行里不出现 Key）
         Some("save-key") => {
             let key = std::env::var("DASHSCOPE_API_KEY").unwrap_or_default();
