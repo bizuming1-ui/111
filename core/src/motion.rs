@@ -34,15 +34,26 @@ pub fn flight_ms(from: Point, to: Point) -> u64 {
     ((distance(from, to) * 0.04) as u64).clamp(6, MAX_FLIGHT_MS)
 }
 
-/// 缓出轨迹上时间比例 `t`（0–1）处的点：起步即全速，接近时减速。
+/// 缓出轨迹上时间比例 `t`（0–1）处的点：起步即全速，接近时放缓但不停住。
 pub fn at(from: Point, to: Point, t: f64) -> Point {
     let t = t.clamp(0.0, 1.0);
-    lerp(from, to, 1.0 - (1.0 - t) * (1.0 - t))
+    // 缓出但不刹停：起步 1.5 倍均速、到终点仍有 0.5 倍均速，接着的落点按下不会先看到光标停住
+    lerp(from, to, t * (1.5 - 0.5 * t))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_moves_forward_and_never_brakes_to_a_stop() {
+        let (from, to) = (Point { x: 0, y: 0 }, Point { x: 1000, y: 0 });
+        let xs: Vec<i32> = (0..=10).map(|i| at(from, to, i as f64 / 10.0).x).collect();
+        assert_eq!((xs[0], xs[10]), (0, 1000));
+        let steps: Vec<i32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+        // 每一段都在前进、逐段放缓，但最后一段仍有均速的一半以上
+        assert!(steps.windows(2).all(|s| s[1] <= s[0]) && steps[9] >= 50, "{steps:?}");
+    }
 
     #[test]
     fn never_enters_the_check_area() {
