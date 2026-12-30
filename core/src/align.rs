@@ -44,6 +44,32 @@ fn runs(line: &[(String, Rect)], wanted: &str, out: &mut Vec<Rect>) {
     }
 }
 
+/// 屏幕上（`exclude` 之外，通常是本程序自己的面板）是否出现了这段文字。
+/// 按行拼接、忽略空白与大小写：Windows OCR 把中文逐字切开。
+pub fn visible(label: &str, lines: &[Vec<(String, Rect)>], exclude: Option<Rect>) -> bool {
+    let wanted = key(label);
+    // 单个字符太容易误认
+    wanted.chars().count() >= 2
+        && lines.iter().any(|line| {
+            let text: String = line.iter().filter(|(_, r)| exclude.is_none_or(|x| !x.contains(r.center()))).map(|w| w.0.as_str()).collect();
+            key(&text).contains(&wanted)
+        })
+}
+
+#[cfg(test)]
+mod visible_tests {
+    use super::*;
+
+    #[test]
+    fn finds_split_chinese_text_and_ignores_the_own_panel() {
+        let word = |t: &str, x| (t.to_string(), Rect::new(x, 10, 20, 20));
+        let line = vec![vec![word("给", 0), word(" DeepSeek ", 20), word("发", 40), word("消", 60), word("息", 80)]];
+        assert!(visible("给 DeepSeek 发消息", &line, None));
+        assert!(!visible("给 DeepSeek 发消息", &line, Some(Rect::new(0, 0, 200, 50))));
+        assert!(!visible("发送", &line, None) && !visible("给", &line, None));
+    }
+}
+
 /// `lines`：OCR 行，每行是 (词, 屏幕矩形)。`screen` 用于限定“附近”的范围。
 pub fn align(p: Point, label: &str, lines: &[Vec<(String, Rect)>], screen: Rect) -> Align {
     let wanted = key(label);
