@@ -265,12 +265,17 @@ fn mark_cache(messages: &mut [Value]) {
     {
         first["content"] = json!([{ "type": "text", "text": text, "cache_control": mark }]);
     }
-    if let Some(parts) = messages.iter_mut().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_array_mut())
-        && let Some(image) = parts.iter().position(|p| p["type"] == "image_url")
-    {
+    if let Some(parts) = messages.iter_mut().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_array_mut()) {
         // 第一张图之后紧跟的反馈文字下一轮仍在；放大图与控件列表只发一次，不打标记
-        let stable = parts.get(image + 1).is_some_and(|p| p["text"].as_str().is_some_and(|t| !t.starts_with("Elements:")));
-        parts[image + usize::from(stable)]["cache_control"] = mark;
+        let lasting = |p: &Value| p["text"].as_str().is_some_and(|t| !t.starts_with("Elements:"));
+        let at = match parts.iter().position(|p| p["type"] == "image_url") {
+            Some(image) => Some(image + usize::from(parts.get(image + 1).is_some_and(lasting))),
+            // 复用上一张截图的步骤没有图：标在反馈文字上，缓存不断档
+            None => parts.iter().position(lasting),
+        };
+        if let Some(at) = at {
+            parts[at]["cache_control"] = mark;
+        }
     }
 }
 
@@ -1716,5 +1721,17 @@ mod reliability_tests {
         // 窗口里的第一步必须带图
         let one = json!(messages("sys", "task", &steps[1..], 4)).to_string();
         assert_eq!(one.matches("data:image/jpeg").count(), 1);
+    }
+
+    #[test]
+    fn an_unchanged_screen_is_not_uploaded_again_and_stays_cached() {
+        let shot = |feedback: &str, reuse_image| Step { feedback: feedback.into(), images: vec!["AAAA".into()], reuse_image, elements: "1 button".into(), ..Default::default() };
+        let m = messages("sys", "task", &[shot("first", false), shot("second", true)], 3);
+        assert_eq!(m.iter().map(Value::to_string).collect::<String>().matches("image_url\":{").count(), 1);
+        let r = request(&m, &[json!({})], Options { cache: true, ..Default::default() });
+        let last = r["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
+        assert!(last[0]["text"].as_str().unwrap().contains("pixel-identical"));
+        assert_eq!(last[0]["cache_control"]["type"], "ephemeral");
+        assert!(last[1]["cache_control"].is_null(), "the element list is sent once and never marked");
     }
 }
