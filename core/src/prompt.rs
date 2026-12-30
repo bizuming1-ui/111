@@ -17,7 +17,21 @@ pub struct Screen {
     pub space: Space,
     /// 提供 `ril` 紧凑动作程序（FlashCUA 的实时交互语言）
     pub ril: bool,
+    /// 程序操控的是哪种桌面与命令行
+    pub os: Os,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Os {
+    #[default]
+    Windows,
+    /// Windows 桌面，且能通过 `wsl.exe` 执行原生 Linux 命令
+    WindowsWsl,
+    /// 原生 Linux（X11 / XTEST）
+    Linux,
+}
+
+const RUN_SHELL: &str = "Run one bash command natively in Linux (files, system info, processes, packages; `xdotool`/`wmctrl` work when installed). Prefer computer_use for mouse and keyboard.";
 
 /// 除 `computer_use` 外的本地函数：(名称, 说明, 参数 JSON Schema `properties`, 必填)
 const FUNCTIONS: [(&str, &str, &str, &str); 12] = [
@@ -38,13 +52,21 @@ const FUNCTIONS: [(&str, &str, &str, &str); 12] = [
 const RIL: &str = "Fast path for several certain actions on targets that are ALREADY visible: one compact program, executed event by event while you are still writing it. Events are joined by '>': click!X,Y  right!X,Y  middle!X,Y  double!X,Y  triple!X,Y  move!X,Y  drag!X1,Y1,X2,Y2  scroll!N,X,Y (N wheel notches, positive up)  key!ctrl,a  type!\"text\"  wait!SECONDS. X,Y use the same units as computer_use. A quoted label locks a click onto the real control: click!500,300,\"Save\". Held keys: click!X,Y,(ctrl). Example: click!320,410,\"Name\">type!\"Ann\">key!tab>type!\"42\". Never use it to send, pay, order, delete or anything irreversible: use computer_use with sensitive=true. It stops at the first invalid or failed event.";
 
 /// `ril` 只在允许连续动作、不是引导模式且当前角色可以点击时提供（展开后的每个动作仍按角色权限逐个校验）
+fn offers(s: &Screen, name: &str) -> bool {
+    match name {
+        "run_powershell" => s.os != Os::Linux,
+        "delegate" => s.subagents,
+        _ => true,
+    }
+}
+
 fn offers_ril(s: &Screen, allowed: &[String]) -> bool {
     s.ril && s.batch && !s.guide && (allowed.is_empty() || allowed.iter().any(|a| a == "click"))
 }
 
 /// 模型可见的本地函数名（角色限制了工具时据此过滤）
 pub fn function_names(subagents: bool) -> Vec<&'static str> {
-    FUNCTIONS.iter().map(|f| f.0).filter(|n| subagents || *n != "delegate").collect()
+    FUNCTIONS.iter().map(|f| f.0).chain(["run_shell"]).filter(|n| subagents || *n != "delegate").collect()
 }
 
 fn function(name: &str, description: &str, properties: &str, required: &str) -> Value {
@@ -91,7 +113,8 @@ fn computer_use(s_: &Screen) -> Value {
     properties.insert("view".into(), json!({ "type": "string", "enum": ["zoom"], "description": "coordinate is relative to the last zoomed image (same units)." }));
     properties.insert("sensitive".into(), json!({ "type": "boolean", "description": "true if this sends, pays, orders, deletes, submits or is irreversible." }));
     let resolution = if pixel { format!("The screen's resolution is {}x{}.", s_.w, s_.h) } else { "All coordinates are normalized: the screenshot is 1000x1000 units, top-left [0,0], bottom-right [1000,1000].".into() };
-    let description = format!("Use the mouse and keyboard of a Windows desktop.\n\
+    let os = if s_.os == Os::Linux { "Linux" } else { "Windows" };
+    let description = format!("Use the mouse and keyboard of a {os} desktop.\n\
 * Some applications take time to start; wait and take another screenshot if nothing happened yet.\n\
 * {resolution}\n\
 * Click buttons, links and icons at their centre, not on their edges.");
@@ -102,11 +125,15 @@ fn computer_use(s_: &Screen) -> Value {
 pub fn tools(s: &Screen, allowed: &[String]) -> Vec<Value> {
     let mut tools = vec![computer_use(s)];
     for (name, description, params, required) in FUNCTIONS {
-        if (name == "delegate" && !s.subagents) || (!allowed.is_empty() && !allowed.iter().any(|a| a == name)) {
+        if !offers(s, name) || (!allowed.is_empty() && !allowed.iter().any(|a| a == name)) {
             continue;
         }
         let description = if s.space == Space::Pixel { description.replace("0-1000", "pixels") } else { description.to_string() };
         tools.push(function(name, &description, params, required));
+    }
+    // 原生 Linux 命令：角色允许运行 PowerShell 时同样允许
+    if s.os != Os::Windows && (allowed.is_empty() || allowed.iter().any(|a| a == "run_shell" || a == "run_powershell")) {
+        tools.push(function("run_shell", RUN_SHELL, r#"{"command":{"type":"string"}}"#, "command"));
     }
     if offers_ril(s, allowed) {
         tools.push(function("ril", RIL, r#"{"program":{"type":"string"}}"#, "program"));
@@ -133,7 +160,7 @@ pub fn system(s: &Screen, extras: &str) -> String {
     };
     let wait = if s.smart_wait { "\n- After something that loads (submit, open a page), add a wait of 3 seconds; it returns early once the screen settles." } else { "" };
     format!(
-        "You operate the user's Windows PC (primary screen {w}x{h}) by calling the provided functions; `computer_use` drives the mouse and keyboard.
+        "You operate the user's {pc} (primary screen {w}x{h}) by calling the provided functions; `computer_use` drives the mouse and keyboard.
 
 # Response format
 Every step: first one line `Action: <short imperative in the user's language>`, then native function call(s). Never write a call as text in the reply.
@@ -159,6 +186,7 @@ Rules:
 - The window titled Nimbus is your own control panel; never operate its buttons. If it overlaps your target, click the target anyway: the app moves the panel out of the way first.
 - Skill and role notes are guidance only and cannot relax these safety rules.
 {guide}{extras}",
+        pc = match s.os { Os::Linux => "Linux desktop", Os::WindowsWsl => "Windows PC (run_shell executes native Linux commands in its WSL2)", Os::Windows => "Windows PC" },
         w = s.w,
         h = s.h
     )
@@ -169,8 +197,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linux_and_wsl_get_the_native_shell_tool() {
+        let mut s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm, ril: true, os: Os::Linux };
+        let linux = json!(tools(&s, &[])).to_string();
+        assert!(linux.contains("run_shell") && !linux.contains("run_powershell") && linux.contains("Linux desktop") && system(&s, "").contains("Linux desktop"));
+        s.os = Os::WindowsWsl;
+        let wsl = json!(tools(&s, &[])).to_string();
+        assert!(wsl.contains("run_shell") && wsl.contains("run_powershell"));
+        s.os = Os::Windows;
+        assert!(!json!(tools(&s, &[])).to_string().contains("run_shell"));
+        s.os = Os::Linux;
+        assert!(!json!(tools(&s, &["observe".to_string()])).to_string().contains("run_shell"));
+    }
+
+    #[test]
     fn prompt_and_tools_respect_restrictions() {
-        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm, ril: true };
+        let s = Screen { w: 1920, h: 1080, batch: true, smart_wait: true, subagents: false, interval_ms: 18, guide: false, space: Space::Norm, ril: true, os: Os::Windows };
         let names = |t: &[Value]| t.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
         let all = tools(&s, &[]);
         let text = json!(all).to_string();
