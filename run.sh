@@ -114,6 +114,7 @@ start_desktop() {
 }
 
 run_linux() {
+    if is_wsl; then say "注意：这个模式操控的是独立的 Linux 桌面窗口。要让它看到并操控你的 Windows 屏幕，请用：curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash -s -- windows"; fi
     apt_need build-essential git curl ca-certificates
     apt_need xserver-xephyr xvfb openbox tint2 xterm x11-utils dbus-x11 mousepad galculator thunar tesseract-ocr tesseract-ocr-chi-sim fonts-noto-cjk
     # 浏览器可选：Debian 用 firefox-esr，Ubuntu 用 firefox
