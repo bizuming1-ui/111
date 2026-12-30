@@ -8,6 +8,7 @@ use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use nimbus_core::geom::{Point, Rect, Separation, separate_click};
 use nimbus_core::align::{self, Align};
+use nimbus_core::motion;
 use nimbus_core::space::Space;
 use nimbus_core::patch::{self, Verdict};
 use nimbus_core::target::{How, resolve};
@@ -553,7 +554,15 @@ impl Desk {
         let p = self.avoid_double_click(p, &button);
         let interval = Duration::from_millis(nimbus_core::qwen::click_interval(c.int("clickIntervalMs", 18)));
         // 先睡掉间隔的大部分，复核紧贴着按下做：旧版先复核再睡十几毫秒，期间弹出的东西看不见
-        sleep(interval.saturating_sub(last.elapsed() + CHECK_LEAD));
+        let wait = interval.saturating_sub(last.elapsed() + CHECK_LEAD);
+        // 等待间隔的同时让光标连续飞向目标（停在复核区域之外），不够的时间最多补 24 ms
+        let flying = Instant::now();
+        if c.flag("fluidCursor") && !repeat {
+            let at = Point { x: p.x - screen.x, y: p.y - screen.y };
+            let area = patch::reaction_area(at, screen.w, screen.h);
+            self.fly(p, Rect::new(screen.x + area.x, screen.y + area.y, area.w, area.h), wait)?;
+        }
+        sleep(wait.saturating_sub(flying.elapsed()));
         // 上一次点击弹出或切换了窗口：退回完整流水线，由画面复核决定能不能点
         if win::root_window_at(p) != window || self.wait_modifiers()? {
             return Ok(None);
@@ -595,6 +604,33 @@ impl Desk {
             self.presses.remove(0);
         }
         Ok(Some(format!("Clicked at ({},{}) px (+{} ms)", p.x, p.y, last.elapsed().as_millis())))
+    }
+
+    /// 连点途中的光标飞行。用户在这期间动了鼠标就立即放手。
+    fn fly(&mut self, target: Point, keep_out: Rect, window: Duration) -> R<()> {
+        let from = win::cursor();
+        // 光标不在本程序上次放下的位置：用户正在用鼠标，不接手
+        if self.last_cursor != Some(from) {
+            return Ok(());
+        }
+        let Some(end) = motion::approach(from, target, keep_out) else { return Ok(()) };
+        let total = window.max(Duration::from_millis(motion::flight_ms(from, end)));
+        let start = Instant::now();
+        let mut expected = from;
+        loop {
+            let t = start.elapsed().as_secs_f64() / total.as_secs_f64();
+            if win::cursor() != expected || (self.stop)() {
+                return Ok(());
+            }
+            expected = motion::at(from, end, t);
+            // 同步定位（SetCursorPos 并核实）：SendInput 是异步的，紧接着读光标可能还是旧值
+            win::place_cursor(expected)?;
+            self.last_cursor = Some(expected);
+            if t >= 1.0 {
+                return Ok(());
+            }
+            ms(2);
+        }
     }
 
     fn click(&mut self, c: &Config, a: &Value) -> R<String> {
@@ -725,6 +761,8 @@ impl Desk {
         let mut last_change = Instant::now();
         self.settled = false;
         let mut changed = false;
+        // 视频、转圈这类停不下来的画面：忽略动画区域后静止即可，不必等满上限
+        let mut still = nimbus_core::stillness::Stillness::new(max * 2 / 5);
         // 约 12 ms 看一次屏幕（DXGI 没有新帧时几乎零开销）：静止时间连续计量，比固定间隔抽两帧更快也更准
         while start.elapsed() < Duration::from_millis(max) && !(self.stop)() {
             ms(12);
@@ -740,6 +778,11 @@ impl Desk {
                 changed |= nimbus_core::image::change_ratio(&b.bgra, &n.bgra, 24) > 0.01;
             }
             let elapsed = start.elapsed().as_millis() as u64;
+            let calm = still.feed(elapsed, &p.bgra, &n.bgra, n.w as usize, n.h as usize);
+            if elapsed >= max / 2 && calm >= quiet.max(100) {
+                self.settled = true;
+                return;
+            }
             if last_change.elapsed() >= Duration::from_millis(quiet) && (elapsed >= min || (changed && elapsed >= min / 2)) {
                 self.settled = true;
                 return;
@@ -912,6 +955,7 @@ impl Desk {
                 let reference = if c.flag("smartWait") && total >= 3000 { vision::small_frame() } else { None };
                 let mut last = reference.clone();
                 let mut changed_at: Option<Instant> = None;
+                let mut still = nimbus_core::stillness::Stillness::new(1500);
                 while start.elapsed() < Duration::from_millis(total) && !stop() {
                     ms(100);
                     let (Some(r), Some(l)) = (&reference, &last) else { continue };
@@ -920,8 +964,9 @@ impl Desk {
                         changed_at = Some(Instant::now());
                     }
                     let differs = nimbus_core::image::change_ratio(&r.bgra, &now.bgra, 24) > 0.01;
+                    let calm = still.feed(start.elapsed().as_millis() as u64, &l.bgra, &now.bgra, now.w as usize, now.h as usize);
                     last = Some(now);
-                    if differs && changed_at.is_some_and(|t| t.elapsed() > Duration::from_millis(2500)) {
+                    if differs && (changed_at.is_some_and(|t| t.elapsed() > Duration::from_millis(2500)) || calm >= 2500) {
                         return Ok(format!("Screen settled after {} ms", start.elapsed().as_millis()));
                     }
                 }
@@ -963,9 +1008,15 @@ impl Desk {
                 }
                 let total = a["timeout_ms"].as_u64().unwrap_or(5000).clamp(500, 15_000);
                 let start = Instant::now();
+                // 上次做过 OCR 的画面与时间：画面没变就不重复识别
+                let mut scanned: Option<(Instant, Frame)> = None;
                 loop {
                     if let Some(w) = self.target_window() && self.ui.read(&w, 400).nodes.iter().any(|n| n.el.name.to_lowercase().contains(&needle)) {
                         return Ok(format!("'{}' appeared after {} ms", s("text"), start.elapsed().as_millis()));
+                    }
+                    // 网页、微信等控件树读不到文字：用本地 OCR 看目标窗口，不必干等到超时
+                    if c.flag("localOcr") && self.seen_on_screen(&needle, &mut scanned) {
+                        return Ok(format!("'{}' appeared after {} ms (read on screen by local OCR)", s("text"), start.elapsed().as_millis()));
                     }
                     if start.elapsed() > Duration::from_millis(total) || stop() {
                         return Ok(format!("'{}' did not appear within {total} ms (the app may not expose it; check the screenshot)", s("text")));
@@ -980,6 +1031,21 @@ impl Desk {
             "invalid" => Err(format!("Could not read your tool call: {}. Correct format: {}", cut(&s("raw"), 300), nimbus_core::lenient::EXAMPLE)),
             _ => Err(format!("Unknown tool: {name}")),
         }
+    }
+
+    fn seen_on_screen(&self, needle: &str, scanned: &mut Option<(Instant, Frame)>) -> bool {
+        let Some(window) = self.target_window() else { return false };
+        if scanned.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(400)) {
+            return false;
+        }
+        let Some(now) = vision::small_frame() else { return false };
+        if scanned.as_ref().is_some_and(|(_, old)| nimbus_core::image::change_ratio(&old.bgra, &now.bgra, 24) < 0.001) {
+            return false;
+        }
+        *scanned = Some((Instant::now(), now));
+        // 本程序的面板上写着要等的文字，必须排除
+        let own = own_window().filter(|w| !w.minimized).map(|w| w.rect);
+        crate::ocr::read(window.rect.intersect(&win::screen())).is_some_and(|lines| align::visible(needle, &lines, own))
     }
 
     pub fn drain_refine_log(&self) -> Vec<String> {
