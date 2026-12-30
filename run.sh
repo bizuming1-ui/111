@@ -11,6 +11,7 @@
 #   NIMBUS_SKIP_VERIFY=1（跳过文件完整性校验）
 #   NIMBUS_KEEP_SETTINGS=1（保留界面里的速度设置；默认按“满血档”--unleashed 启动）
 #   NIMBUS_GPU=off（禁用 GPU 缩放） NIMBUS_STANDBY=off（禁用待机连接保温）
+#   NIMBUS_CAPTURE=full（Windows 版关闭增量截屏，每帧整屏拷贝）
 #   NIMBUS_PORTABLE=1（Windows 版不按本机 CPU 指令集编译；要把 exe 拷到别的电脑时用）
 set -euo pipefail
 
@@ -191,6 +192,8 @@ run_windows() {
     (cd /mnt/c && taskkill.exe /F /IM nimbus.exe >/dev/null 2>&1) && sleep 0.5 || true
     cp target/x86_64-pc-windows-gnu/release/nimbus.exe "$dest/nimbus.exe"
     cd "$dest"
+    # WSL 里的环境变量默认传不到 Windows 进程：显式转发这几个开关
+    export WSLENV="NIMBUS_GPU:NIMBUS_STANDBY:NIMBUS_CAPTURE:${WSLENV:-}"
     if ! grep -q dashscopeSecret "$(wslpath "$roaming")/Nimbus/config.json" 2>/dev/null; then
         ask_key
         if [ -n "${DASHSCOPE_API_KEY:-}" ]; then WSLENV="DASHSCOPE_API_KEY:${WSLENV:-}" ./nimbus.exe save-key && say "API Key 已用 Windows DPAPI 加密保存"; fi
