@@ -4,11 +4,13 @@
 #   curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash                 # 原生 Linux 版
 #   curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash -s -- windows   # 在 WSL2 里编译并启动 Windows 版（操控 Windows 桌面）
 #
-# 之后的参数原样传给 nimbus：selftest [次数] · probe · check（只校验并跑测试，不启动）
+# 之后的参数原样传给 nimbus：selftest [次数] · probe · bench（性能实测）· check（只校验并跑测试，不启动）
 # 环境变量：DASHSCOPE_API_KEY（不填则首次运行时提示粘贴一次）
 #   NIMBUS_DIR=~/nimbus-111   NIMBUS_SCREEN=1600x900（Linux 桌面分辨率）
 #   NIMBUS_DESKTOP=nested|current（默认：WSL / Wayland 用独立桌面，原生 X11 直接用当前桌面）
 #   NIMBUS_SKIP_VERIFY=1（跳过文件完整性校验）
+#   NIMBUS_KEEP_SETTINGS=1（保留界面里的速度设置；默认按“满血档”--unleashed 启动）
+#   NIMBUS_GPU=off（禁用 GPU 缩放）
 set -euo pipefail
 
 say() { printf '\033[36m  * %s\033[0m\n' "$*"; }
@@ -39,6 +41,15 @@ ensure_rust() {
 
 # 与网页“浏览器模拟器”一致的指纹：忽略回车符与结尾空行
 fingerprint() { printf '%s' "$(tr -d '\r' < "$1")" | sha256sum | cut -d' ' -f1; }
+
+# 启动界面时默认满血档（turbo 速度、连点、快速稳定判定；不改变确认策略）
+full_power() {
+    ARGS=("$@")
+    [ "${NIMBUS_KEEP_SETTINGS:-}" = 1 ] && return 0
+    case "${1:-}" in
+        ""|--*) ARGS+=(--unleashed) ;;
+    esac
+}
 
 verify() {
     [ "${NIMBUS_SKIP_VERIFY:-}" = 1 ] && return 0
@@ -116,6 +127,8 @@ start_desktop() {
 run_linux() {
     if is_wsl; then say "注意：这个模式操控的是独立的 Linux 桌面窗口。要让它看到并操控你的 Windows 屏幕，请用：curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash -s -- windows"; fi
     apt_need build-essential git curl ca-certificates
+    # C++ 热路径：XCB 截屏与输入、libjpeg-turbo、EGL / GLES（GPU）
+    apt_need libxcb1-dev libxcb-shm0-dev libxcb-xtest0-dev libturbojpeg0-dev libegl-dev libgles-dev libegl1 libgl1-mesa-dri
     apt_need xserver-xephyr xvfb openbox tint2 xterm x11-utils dbus-x11 mousepad galculator thunar tesseract-ocr tesseract-ocr-chi-sim fonts-noto-cjk
     # 浏览器可选：Debian 用 firefox-esr，Ubuntu 用 firefox
     command -v firefox >/dev/null || command -v firefox-esr >/dev/null || command -v chromium >/dev/null ||
@@ -134,13 +147,24 @@ run_linux() {
     fi
     start_desktop
     pkill -x nimbus 2>/dev/null && sleep 0.5 || true
-    say "启动 Nimbus（原生 Linux · XTEST 鼠标键盘）"
-    exec "$exe" "$@"
+    # WSL2 的显卡（如 Radeon 780M）经 /dev/dxg 由 Mesa D3D12 驱动访问
+    if [ -e /dev/dxg ]; then export NIMBUS_GALLIUM=d3d12; fi
+    if [ $# -eq 0 ] || [[ "${1:-}" == --* ]]; then
+        say "本机性能实测（决定是否启用 GPU）"
+        if ! timeout 60 "$exe" bench 2>/dev/null; then
+            export NIMBUS_GPU=off
+            unset NIMBUS_GALLIUM
+            say "性能实测未完成（多半是显卡驱动问题）：本次禁用 GPU，使用 CPU"
+        fi
+    fi
+    full_power "$@"
+    say "启动 Nimbus（原生 Linux · C++ 截屏与 XTEST 鼠标键盘）"
+    exec "$exe" "${ARGS[@]}"
 }
 
 run_windows() {
     is_wsl || die "windows 模式需要在 WSL2 里运行"
-    apt_need build-essential git curl ca-certificates gcc-mingw-w64-x86-64
+    apt_need build-essential git curl ca-certificates gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
     ensure_rust
     fetch_code
     cd "$DIR"
@@ -164,7 +188,7 @@ run_windows() {
     case "${1:-}" in
         selftest) ./nimbus.exe "$@"; cat "$(wslpath "$appdata")/Nimbus/selftest.txt" ;;
         probe) ./nimbus.exe probe || true; cat "$(wslpath "$appdata")/Nimbus/probe.txt" ;;
-        *) say "启动 Nimbus Windows 版"; nohup ./nimbus.exe "$@" >/dev/null 2>&1 & disown ;;
+        *) full_power "$@"; say "启动 Nimbus Windows 版"; nohup ./nimbus.exe "${ARGS[@]}" >/dev/null 2>&1 & disown ;;
     esac
 }
 
