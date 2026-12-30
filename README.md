@@ -44,6 +44,19 @@ curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash
 - 差异：没有控件编号（模型按截图坐标点击）；`workbench` 只在 Windows 版。
 - 按 Esc 停止、动鼠标接管，同 Windows 版（XInput2，只认真实设备）。
 
+## 性能与验证（Linux 版）
+
+- 截屏走 MIT-SHM 共享内存（不支持时自动回退 `GetImage`；`NIMBUS_NO_SHM=1` 强制回退）。
+- XTEST 事件合并为一次往返；点击节奏由设置里的连点间隔决定。
+- 中文等字符映射到空闲键码后保留（始终给其他程序留 4 个空位），不再“打完即撤销”。
+- OCR 按横带多核并行，像素没变的横带直接复用上次结果。
+- 图像处理用 CPU 多线程 / SIMD，按本机指令集编译；不使用 GPU。
+
+```bash
+# 真实 X 服务上的端到端检查（需要 xterm、tesseract、窗口管理器）
+DISPLAY=:7 cargo test --release -p nimbus -- --ignored --test-threads=1
+```
+
 ## 安全（本地 Rust 内核，模型无法放宽）
 
 - 直接拒绝：格式化 / 递归删除根与系统目录、覆写磁盘、读取凭据与密钥、自动操作密码管理器。
