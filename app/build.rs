@@ -16,8 +16,24 @@ fn walk(dir: &Path, root: &Path, out: &mut String) {
 }
 
 fn native() {
-    // 只给 Linux 目标编译 X11 / GPU 的 C++ 代码；Windows 版沿用原后端
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+    let target = env::var("CARGO_CFG_TARGET_OS");
+    // Windows：Direct3D 11 GPU 缩放（运行时加载系统 DLL，不增加链接依赖）；截屏与输入沿用原后端
+    if target.as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=native/d3d11.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .cpp_link_stdlib(None)
+            .std("c++17")
+            .opt_level(3)
+            .flag_if_supported("-fno-exceptions")
+            .flag_if_supported("-fno-rtti")
+            .flag_if_supported("-fno-threadsafe-statics")
+            .file("native/d3d11.cpp")
+            .compile("nimbus_gpu");
+        return;
+    }
+    // X11 / EGL 的 C++ 代码只给 Linux 目标编译
+    if target.as_deref() != Ok("linux") {
         return;
     }
     println!("cargo:rerun-if-changed=native/x11.cpp");
