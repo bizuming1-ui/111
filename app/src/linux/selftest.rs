@@ -202,16 +202,55 @@ fn pipeline_report(conn: &(impl Connection + Sync), parent: u32) -> Result<(bool
         caught += usize::from(!late.contains(&cells[15]));
     }
 
+    // 远距离往返连点：光标要连续滑过去（中途有多个移动事件），落点与按键数照样一个不差
+    const TRAVEL: usize = 40;
+    paint(0x0090_9498)?;
+    let far = conn.generate_id().map_err(|v| e(&v))?;
+    let screen = win::screen();
+    let spot = Point { x: screen.w * 3 / 4, y: screen.h * 3 / 4 };
+    let aux = xproto::CreateWindowAux::new().background_pixel(0x0090_9498).event_mask(xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE);
+    conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, far, parent, (spot.x - px(24)) as i16, (spot.y - px(10)) as i16, px(48) as u16, px(20) as u16, 0, xproto::WindowClass::INPUT_OUTPUT, 0, &aux).map_err(|v| e(&v))?;
+    conn.map_window(far).map_err(|v| e(&v))?;
+    conn.change_window_attributes(parent, &xproto::ChangeWindowAttributesAux::new().event_mask(xproto::EventMask::POINTER_MOTION | xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE | xproto::EventMask::KEY_PRESS)).map_err(|v| e(&v))?;
+    sync()?;
+    std::thread::sleep(Duration::from_millis(450));
+    desk.chain = None;
+    desk.seen = Some(crate::vision::grab()?);
+    let (x, y) = win::space().from_screen(screen, spot);
+    let far_args = json!({ "x": x, "y": y });
+    let _ = desk.invoke("click", &args(0), &c);
+    drain()?;
+    let (mut travel_refused, start) = (0, Instant::now());
+    for n in 0..TRAVEL {
+        let next = if n % 2 == 0 { far_args.clone() } else { args(0) };
+        travel_refused += usize::from(desk.invoke("click", &next, &c).is_err());
+    }
+    let travel_each = start.elapsed().as_secs_f64() * 1000.0 / TRAVEL as f64;
+    sync()?;
+    std::thread::sleep(Duration::from_millis(60));
+    let (mut motions, mut hits, mut far_released) = (0usize, 0usize, 0usize);
+    while let Some(ev) = conn.poll_for_event().map_err(|v| e(&v))? {
+        match ev {
+            Event::MotionNotify(_) => motions += 1,
+            Event::ButtonPress(b) => hits += usize::from(b.event == if hits % 2 == 0 { far } else { cells[0] }),
+            Event::ButtonRelease(_) => far_released += 1,
+            _ => {}
+        }
+    }
+    let travelled = hits == TRAVEL && far_released == TRAVEL && travel_refused == 0;
+    conn.destroy_window(far).map_err(|v| e(&v))?;
+
     for cell in cells {
         conn.destroy_window(cell).map_err(|v| e(&v))?;
     }
     sync()?;
     Ok((
-        burst && guarded && caught == LATE,
+        burst && guarded && caught == LATE && travelled,
         format!(
-            "agent burst pipeline: {correct}/{CLICKS} on the right button, {} press / {released} release events, {refused} refused{first_error}, {each:.2} ms per click\nchanged-target guard: {}\nchange during the click interval: {caught}/{LATE} refused",
+            "agent burst pipeline: {correct}/{CLICKS} on the right button, {} press / {released} release events, {refused} refused{first_error}, {each:.2} ms per click\nchanged-target guard: {}\nchange during the click interval: {caught}/{LATE} refused\nfar-apart clicks: {hits}/{TRAVEL} on target, {travel_refused} refused, {:.1} motion events per click, {travel_each:.1} ms per click",
             pressed.len(),
-            if guarded { "PASS (not clicked)" } else { "FAIL (clicked a target that had changed)" }
+            if guarded { "PASS (not clicked)" } else { "FAIL (clicked a target that had changed)" },
+            motions as f64 / TRAVEL as f64
         ),
     ))
 }
