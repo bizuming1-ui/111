@@ -3,7 +3,7 @@ use crate::win::{self, Frame, R};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use nimbus_core::geom::{Point, Rect};
 use nimbus_core::space::{Space, ZOOM_LEFT, ZOOM_TOP, zoom_scale};
-use nimbus_core::image::{change_ratio, mark_crosshair, mark_cursor, resize, upload_size};
+use nimbus_core::image::{change_ratio, mark_crosshair, mark_cursor, resize, upload_size_within, HI_RES_PIXELS, UPLOAD_PIXELS};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,10 +54,10 @@ pub fn recent(max_age: Duration) -> R<Arc<Frame>> {
 }
 
 /// 发给模型的当前画面（带光标标记与上次点击的红十字）与界面日志缩略图。缩略图从缩小后的画面再缩，整屏只扫一遍。
-/// 缩放到 DeepSeek 的上传像素预算（约 1300×1300），避免服务端二次缩放；坐标是归一化的，不受影响。
-pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Option<Point>, original: bool) -> R<(String, String)> {
+/// 缩放到 Qwen 的上传像素预算（默认约 2.6 MP，高清模式到 4K），避免服务端二次缩放；坐标是归一化的，不受影响。
+pub fn model_view(raw: &Frame, width: i32, quality: u8, grid: bool, click: Option<Point>, original: bool, hi_res: bool) -> R<(String, String)> {
     // 原图模式（像素坐标系）且无需缩小：一个像素都不改，模型坐标与图片像素一一对应
-    let (w, h) = if original && width >= raw.w { (raw.w, raw.h) } else { upload_size(raw.w, raw.h, width) };
+    let (w, h) = if original && width >= raw.w { (raw.w, raw.h) } else { upload_size_within(raw.w, raw.h, width, if hi_res { HI_RES_PIXELS } else { UPLOAD_PIXELS }) };
     let small = if (w, h) == (raw.w, raw.h) { raw.clone() } else { Frame { w, h, bgra: resize(&raw.bgra, raw.w as usize, raw.h as usize, w as usize, h as usize).into() } };
     // 缩略图与上传图并行编码，早几毫秒发出请求
     std::thread::scope(|s| {
