@@ -28,6 +28,7 @@ pub fn init() {
         windows::Win32::Media::timeBeginPeriod(1);
     }
     full_speed();
+    crate::gpu::register();
 }
 
 /// Windows 会对没有可见窗口的后台进程降频（EcoQoS），Windows 11 还会忽略它的 1 ms 计时精度，
