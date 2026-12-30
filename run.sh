@@ -124,8 +124,8 @@ run_linux() {
     cd "$DIR"
     verify
     if [ "${1:-}" = check ]; then cargo test --release -p nimbus-core -p nimbus; say "校验与测试通过"; return 0; fi
-    say "编译（首次约几分钟）"
-    cargo build --release -p nimbus
+    say "编译（首次约几分钟；按本机 CPU 指令集优化）"
+    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build --release -p nimbus
     local exe="$DIR/target/release/nimbus" config="${XDG_CONFIG_HOME:-$HOME/.config}/Nimbus/config.json"
     if ! grep -q dashscopeSecret "$config" 2>/dev/null; then
         ask_key
