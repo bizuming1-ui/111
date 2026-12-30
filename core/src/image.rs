@@ -104,6 +104,13 @@ pub fn blank_ratio(bgra: &[u8]) -> f64 {
     if total == 0 { 1.0 } else { blank as f64 / total as f64 }
 }
 
+/// 任一颜色通道差值超过 `threshold` 的像素个数（两段等长 BGRA）。
+pub fn changed_pixels(a: &[u8], b: &[u8], threshold: u8) -> usize {
+    let len = a.len().min(b.len()) / 4 * 4;
+    // SAFETY: 两个指针都至少有 len 字节
+    unsafe { nb_count_changed(a.as_ptr(), b.as_ptr(), len, threshold) }
+}
+
 /// 明显变化的像素占比（任一通道差值超过阈值）。尺寸不同返回 -1。
 pub fn change_ratio(a: &[u8], b: &[u8], threshold: u8) -> f64 {
     if a.len() != b.len() || a.is_empty() {
