@@ -3,13 +3,16 @@
 use nimbus_core::geom::{Point, Rect};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::Event;
+use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 pub type R<T> = Result<T, String>;
 
@@ -102,6 +105,81 @@ pub struct Frame {
     pub bgra: std::sync::Arc<Vec<u8>>,
 }
 
+/// MIT-SHM 共享内存段（memfd）：X 服务端直接把像素写进来，整屏不再经过套接字传输。
+struct Shm {
+    seg: shm::Seg,
+    ptr: *mut u8,
+    len: usize,
+}
+// 映射区只在持有 `SHM` 锁时访问
+unsafe impl Send for Shm {}
+
+#[derive(Default)]
+struct ShmState {
+    area: Option<Shm>,
+    /// 服务端不支持（远程显示、旧版本）：以后一直走 `GetImage`
+    unavailable: bool,
+}
+
+static SHM: LazyLock<Mutex<ShmState>> = LazyLock::new(Default::default);
+
+impl Shm {
+    fn new(x: &X, len: usize) -> Option<Shm> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        x.conn.extension_information(shm::X11_EXTENSION_NAME).ok()??;
+        let version = x.conn.shm_query_version().ok()?.reply().ok()?;
+        if (version.major_version, version.minor_version) < (1, 2) {
+            return None;
+        }
+        let raw = unsafe { libc::memfd_create(c"nimbus-frame".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return None;
+        }
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let area = Shm { seg: x.conn.generate_id().ok()?, ptr: ptr.cast(), len };
+        x.conn.shm_attach_fd(area.seg, fd, false).ok()?.check().ok()?;
+        Some(area)
+    }
+    fn release(self, x: &X) {
+        let _ = x.conn.shm_detach(self.seg);
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+/// 经共享内存截取 `r`（必须在屏幕内），按行交给 `use_pixels`。`false` = 不可用，调用方改走 `GetImage`。
+fn capture_shm(x: &X, r: Rect, use_pixels: impl FnOnce(&[u8])) -> bool {
+    let len = r.w as usize * r.h as usize * 4;
+    let mut state = SHM.lock().unwrap_or_else(|e| e.into_inner());
+    if state.unavailable || std::env::var_os("NIMBUS_NO_SHM").is_some() {
+        return false;
+    }
+    if state.area.as_ref().is_none_or(|a| a.len < len) {
+        if let Some(old) = state.area.take() {
+            old.release(x);
+        }
+        let s = screen();
+        state.area = Shm::new(x, len.max(s.w as usize * s.h as usize * 4));
+    }
+    let Some(area) = &state.area else {
+        state.unavailable = true;
+        return false;
+    };
+    let reply = x.conn.shm_get_image(x.root, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0, u8::from(xproto::ImageFormat::Z_PIXMAP), area.seg, 0).ok().and_then(|c| c.reply().ok());
+    // 只接受 32 位像素；分辨率中途变化等错误本次回退，下次再试
+    if reply.is_none_or(|i| i.size as usize != len) {
+        return false;
+    }
+    use_pixels(unsafe { std::slice::from_raw_parts(area.ptr, len) });
+    true
+}
+
 /// 按原始分辨率截取区域（超出屏幕的部分补黑）。
 pub fn capture(r: Rect) -> R<Frame> {
     if r.w <= 0 || r.h <= 0 {
@@ -109,25 +187,42 @@ pub fn capture(r: Rect) -> R<Frame> {
     }
     let x = x()?;
     let inside = r.intersect(&screen());
-    let mut out = vec![0u8; (r.w * r.h * 4) as usize];
+    let mut out = Vec::new();
     if inside.w > 0 && inside.h > 0 {
-        let image = x
-            .conn
-            .get_image(xproto::ImageFormat::Z_PIXMAP, x.root, inside.x as i16, inside.y as i16, inside.w as u16, inside.h as u16, !0)
-            .map_err(err)?
-            .reply()
-            .map_err(|e| format!("Screen capture failed: {e} (rootless XWayland cannot be captured; use the Nimbus desktop started by run.sh)"))?;
         let row = inside.w as usize * 4;
-        if image.data.len() < row * inside.h as usize {
-            return Err("Screen capture failed: this X server is not 24/32-bit".into());
+        let mut place = |data: &[u8]| {
+            if inside == r {
+                // 整块都在屏幕内：直接复制，省掉一次整屏清零
+                out = data[..row * inside.h as usize].to_vec();
+                return;
+            }
+            out = vec![0u8; (r.w * r.h * 4) as usize];
+            for y in 0..inside.h as usize {
+                let at = ((y + (inside.y - r.y) as usize) * r.w as usize + (inside.x - r.x) as usize) * 4;
+                out[at..at + row].copy_from_slice(&data[y * row..(y + 1) * row]);
+            }
+        };
+        if !capture_shm(x, inside, &mut place) {
+            let image = x
+                .conn
+                .get_image(xproto::ImageFormat::Z_PIXMAP, x.root, inside.x as i16, inside.y as i16, inside.w as u16, inside.h as u16, !0)
+                .map_err(err)?
+                .reply()
+                .map_err(|e| format!("Screen capture failed: {e} (rootless XWayland cannot be captured; use the Nimbus desktop started by run.sh)"))?;
+            if image.data.len() < row * inside.h as usize {
+                return Err("Screen capture failed: this X server is not 24/32-bit".into());
+            }
+            place(&image.data);
         }
+        // 只给屏幕内的像素补不透明度，屏幕外保持全 0
         for y in 0..inside.h as usize {
             let at = ((y + (inside.y - r.y) as usize) * r.w as usize + (inside.x - r.x) as usize) * 4;
-            out[at..at + row].copy_from_slice(&image.data[y * row..(y + 1) * row]);
+            for px in out[at..at + row].chunks_exact_mut(4) {
+                px[3] = 255;
+            }
         }
-        for px in out.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+    } else {
+        out = vec![0u8; (r.w * r.h * 4) as usize];
     }
     Ok(Frame { w: r.w, h: r.h, bgra: out.into() })
 }
@@ -182,8 +277,18 @@ const BUTTON_PRESS: u8 = 4;
 const BUTTON_RELEASE: u8 = 5;
 const MOTION: u8 = 6;
 
+/// 一组 XTEST 事件连续发出，只做一次往返确认；任何一个被拒绝都会报错。
+fn fake_all(x: &X, events: &[(u8, u8, Point)]) -> R<()> {
+    let sent = events
+        .iter()
+        .map(|&(kind, detail, p)| x.conn.xtest_fake_input(kind, detail, 0, if kind == MOTION { x.root } else { 0 }, p.x as i16, p.y as i16, 0).map_err(err))
+        .collect::<R<Vec<_>>>()?;
+    // 第一个 `check` 触发一次往返，其余随之确定，不再产生额外往返
+    sent.into_iter().try_for_each(|c| c.check().map_err(|e| format!("Input rejected by the X server: {e}")))
+}
+
 fn fake(x: &X, kind: u8, detail: u8, p: Point) -> R<()> {
-    x.conn.xtest_fake_input(kind, detail, 0, if kind == MOTION { x.root } else { 0 }, p.x as i16, p.y as i16, 0).map_err(err)?.check().map_err(|e| format!("Input rejected by the X server: {e}"))
+    fake_all(x, &[(kind, detail, p)])
 }
 
 pub fn mouse(flags: MouseFlag, data: i32) -> R<()> {
@@ -197,20 +302,16 @@ pub fn mouse(flags: MouseFlag, data: i32) -> R<()> {
             (_, true) => 7,
             _ => 6,
         };
-        fake(x, BUTTON_PRESS, button, zero)?;
-        fake(x, BUTTON_RELEASE, button, zero)?;
+        fake_all(x, &[(BUTTON_PRESS, button, zero), (BUTTON_RELEASE, button, zero)])
     } else {
-        fake(x, if flags.1 { BUTTON_PRESS } else { BUTTON_RELEASE }, flags.0, zero)?;
+        fake(x, if flags.1 { BUTTON_PRESS } else { BUTTON_RELEASE }, flags.0, zero)
     }
-    x.sync()
 }
 
 /// 移动与按键连续发出：X 服务端按请求顺序处理，按下 / 抬起一定落在 `p`。
 pub fn button_at(p: Point, flags: MouseFlag) -> R<()> {
     let x = x()?;
-    fake(x, MOTION, 0, p)?;
-    fake(x, if flags.1 { BUTTON_PRESS } else { BUTTON_RELEASE }, flags.0, p)?;
-    x.sync()
+    fake_all(x, &[(MOTION, 0, p), (if flags.1 { BUTTON_PRESS } else { BUTTON_RELEASE }, flags.0, p)])
 }
 
 /// 逻辑按键 → (按下, 抬起)。左右手互换由 X 的指针映射处理。
@@ -238,8 +339,7 @@ pub fn blocks_input(_h: isize) -> bool {
 
 pub fn move_absolute(p: Point) -> R<()> {
     let x = x()?;
-    fake(x, MOTION, 0, p)?;
-    x.sync()
+    fake(x, MOTION, 0, p)
 }
 
 pub fn cursor() -> Point {
@@ -287,11 +387,30 @@ struct Keymap {
     per_code: u8,
 }
 
-fn keymap(x: &X) -> R<Keymap> {
+static KEYMAP: Mutex<Option<Arc<Keymap>>> = Mutex::new(None);
+
+/// 永远不占用的空闲键码数
+const RESERVED: usize = 4;
+
+/// 本程序临时占用过的键码记在根窗口属性里：重启后可以安全回收，绝不动用户布局里的键。
+const OWNED: &str = "_NIMBUS_KEYCODES";
+
+/// 键盘映射带缓存：收到 `MappingNotify`（布局切换、本程序改键）才重新读取。
+fn keymap(x: &X) -> R<Arc<Keymap>> {
+    let mut slot = KEYMAP.lock().unwrap_or_else(|e| e.into_inner());
+    while let Ok(Some(event)) = x.conn.poll_for_event() {
+        if matches!(event, Event::MappingNotify(_)) {
+            *slot = None;
+        }
+    }
+    if let Some(map) = slot.as_ref() {
+        return Ok(map.clone());
+    }
     let setup = x.conn.setup();
     let (min, max) = (setup.min_keycode, setup.max_keycode);
     let reply = x.conn.get_keyboard_mapping(min, max - min + 1).map_err(err)?.reply().map_err(err)?;
     let per = reply.keysyms_per_keycode.max(1) as usize;
+    let owned = x.property32(x.root, OWNED);
     let mut by_sym = HashMap::new();
     let mut spare = Vec::new();
     for (i, syms) in reply.keysyms.chunks(per).enumerate() {
@@ -300,12 +419,39 @@ fn keymap(x: &X) -> R<Keymap> {
             spare.push(code);
             continue;
         }
+        // 以前映射上的字符：直接可用，也可以回收改作他用
+        if owned.contains(&u32::from(code)) && syms[0] >= 0x0100_0000 && syms.iter().all(|&s| s == 0 || s == syms[0]) {
+            spare.push(code);
+        }
         by_sym.entry(syms[0]).or_insert((code, false));
         if let Some(&shifted) = syms.get(1).filter(|&&s| s != 0) {
             by_sym.entry(shifted).or_insert((code, true));
         }
     }
-    Ok(Keymap { by_sym, spare, per_code: reply.keysyms_per_keycode })
+    // 始终给别的程序（输入法、其他自动化工具）留几个全空键码
+    let empty: Vec<u8> = reply.keysyms.chunks(per).enumerate().filter(|(_, syms)| syms.iter().all(|&s| s == 0)).map(|(i, _)| min + i as u8).collect();
+    let used_by_us = spare.len() - empty.len();
+    if used_by_us + empty.len() > RESERVED * 2 {
+        let keep: Vec<u8> = empty.iter().rev().take(RESERVED).copied().collect();
+        spare.retain(|c| !keep.contains(c));
+    }
+    let map = Arc::new(Keymap { by_sym, spare, per_code: reply.keysyms_per_keycode });
+    *slot = Some(map.clone());
+    Ok(map)
+}
+
+fn forget_keymap() {
+    *KEYMAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn modifier_mask(x: &X) -> u16 {
+    x.conn.query_pointer(x.root).ok().and_then(|c| c.reply().ok()).map_or(0, |r| u16::from(r.mask))
+}
+
+/// Shift / Ctrl / Alt / Super 是否有任何一个按着（左右两侧都算，一次往返）。
+pub fn modifiers_down() -> bool {
+    use xproto::KeyButMask as M;
+    x().is_ok_and(|x| modifier_mask(x) & u16::from(M::SHIFT | M::CONTROL | M::MOD1 | M::MOD4) != 0)
 }
 
 /// Windows 虚拟键码（上层沿用的键名表）→ X keysym
@@ -367,7 +513,13 @@ pub fn key(vk: u16, up: bool, _extended: bool) -> R<()> {
     x.sync()
 }
 
-/// 整串 Unicode 输入：键盘布局里没有的字符（中文等）临时映射到空闲键码，打完恢复。
+/// 临时键码 → 最近一次敲击时刻
+static USED: LazyLock<Mutex<HashMap<u8, Instant>>> = LazyLock::new(Default::default);
+/// 改掉一个刚敲过的键码之前，给目标程序留出处理旧按键的时间
+const REUSE_AFTER: Duration = Duration::from_millis(150);
+
+/// 整串 Unicode 输入：键盘布局里没有的字符（中文等）映射到空闲键码。
+/// 映射保留到键码被回收时才改写，处理慢的程序不会读到“已撤销”的映射；重复字符也无需再次等待。
 pub fn type_unicode(units: &[u16]) -> R<()> {
     let x = x()?;
     let syms: Vec<u32> = char::decode_utf16(units.iter().copied())
@@ -381,60 +533,99 @@ pub fn type_unicode(units: &[u16]) -> R<()> {
             _ => 0x0100_0000 + c as u32,
         })
         .collect();
-    let map = keymap(x)?;
-    let shift = map.by_sym.get(&0xffe1).map(|k| k.0);
+    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    // Caps Lock 会把字母大小写颠倒：打字期间关掉，打完恢复
+    let caps = modifier_mask(x) & u16::from(xproto::KeyButMask::LOCK) != 0;
+    if caps {
+        tap_caps(x)?;
+    }
+    let typed = type_syms(x, &syms, &mut used);
+    if caps {
+        tap_caps(x)?;
+    }
+    typed
+}
+
+fn tap_caps(x: &X) -> R<()> {
+    let Some(&(code, _)) = keymap(x)?.by_sym.get(&0xffe5) else { return Ok(()) };
+    let zero = Point { x: 0, y: 0 };
+    fake_all(x, &[(KEY_PRESS, code, zero), (KEY_RELEASE, code, zero)])
+}
+
+fn type_syms(x: &X, syms: &[u32], used: &mut HashMap<u8, Instant>) -> R<()> {
     let mut start = 0;
     while start < syms.len() {
-        // 本批里需要临时映射的字符不超过空闲键码数
-        let mut extra: Vec<u32> = Vec::new();
+        let map = keymap(x)?;
+        let shift = map.by_sym.get(&0xffe1).map(|k| k.0);
+        // 本批：需要新映射的字符数不能超过“本批自己没有在用”的空闲键码数
+        let mut missing: Vec<u32> = Vec::new();
+        let mut kept: Vec<u8> = Vec::new();
         let mut end = start;
         while end < syms.len() {
             let s = syms[end];
-            if !map.by_sym.contains_key(&s) && !extra.contains(&s) {
-                if extra.len() == map.spare.len() {
-                    break;
+            match map.by_sym.get(&s) {
+                Some(&(code, _)) if map.spare.contains(&code) && !kept.contains(&code) => {
+                    if missing.len() + kept.len() + 1 > map.spare.len() {
+                        break;
+                    }
+                    kept.push(code);
                 }
-                extra.push(s);
+                None if !missing.contains(&s) => {
+                    if missing.len() + kept.len() + 1 > map.spare.len() {
+                        break;
+                    }
+                    missing.push(s);
+                }
+                _ => {}
             }
             end += 1;
         }
         if end == start {
             return Err("No free keycode to type this character".into());
         }
-        for (s, &code) in extra.iter().zip(&map.spare) {
-            let row: Vec<u32> = (0..map.per_code).map(|i| if i < 2 { *s } else { 0 }).collect();
-            x.conn.change_keyboard_mapping(1, code, map.per_code, &row).map_err(err)?;
-        }
-        if !extra.is_empty() {
+        let mut assigned: HashMap<u32, u8> = HashMap::new();
+        if !missing.is_empty() {
+            // 优先用从没用过的键码，其次回收最久没敲的
+            let mut free: Vec<u8> = map.spare.iter().copied().filter(|c| !kept.contains(c)).collect();
+            free.sort_by_key(|c| used.get(c).copied());
+            free.truncate(missing.len());
+            if let Some(wait) = free.iter().filter_map(|c| used.get(c)).max().and_then(|t| REUSE_AFTER.checked_sub(t.elapsed())) {
+                sleep(wait);
+            }
+            let mut owned = x.property32(x.root, OWNED);
+            owned.extend(free.iter().map(|&c| u32::from(c)));
+            owned.sort_unstable();
+            owned.dedup();
+            x.conn.change_property32(xproto::PropMode::REPLACE, x.root, x.atom(OWNED), xproto::AtomEnum::CARDINAL, &owned).map_err(err)?;
+            for (&s, &code) in missing.iter().zip(&free) {
+                let row: Vec<u32> = (0..map.per_code).map(|i| if i < 2 { s } else { 0 }).collect();
+                x.conn.change_keyboard_mapping(1, code, map.per_code, &row).map_err(err)?;
+                assigned.insert(s, code);
+            }
             x.sync()?;
+            forget_keymap();
             // 等目标程序处理 MappingNotify 后再按键，否则会读到旧映射
             sleep(Duration::from_millis(40));
         }
-        let typed: R<()> = syms[start..end].iter().try_for_each(|s| {
-            let (code, shifted) = match extra.iter().position(|e| e == s) {
-                Some(i) => (map.spare[i], false),
-                None => map.by_sym[s],
+        let zero = Point { x: 0, y: 0 };
+        let mut events = Vec::with_capacity((end - start) * 4);
+        let mut touched = Vec::new();
+        for s in &syms[start..end] {
+            let (code, shifted) = match assigned.get(s) {
+                Some(&code) => (code, false),
+                None => *map.by_sym.get(s).ok_or("Keyboard mapping changed while typing")?,
             };
-            let zero = Point { x: 0, y: 0 };
-            if shifted && let Some(sh) = shift {
-                fake(x, KEY_PRESS, sh, zero)?;
+            if map.spare.contains(&code) {
+                touched.push(code);
             }
-            let r = fake(x, KEY_PRESS, code, zero).and_then(|_| fake(x, KEY_RELEASE, code, zero));
-            if shifted && let Some(sh) = shift {
-                fake(x, KEY_RELEASE, sh, zero)?;
-            }
-            r
-        });
-        x.sync()?;
-        if !extra.is_empty() {
-            sleep(Duration::from_millis(30));
-            let empty = vec![0u32; map.per_code as usize];
-            for &code in map.spare.iter().take(extra.len()) {
-                x.conn.change_keyboard_mapping(1, code, map.per_code, &empty).map_err(err)?;
-            }
-            x.sync()?;
+            let hold = shift.filter(|_| shifted);
+            events.extend(hold.map(|sh| (KEY_PRESS, sh, zero)));
+            events.extend([(KEY_PRESS, code, zero), (KEY_RELEASE, code, zero)]);
+            events.extend(hold.map(|sh| (KEY_RELEASE, sh, zero)));
         }
-        typed?;
+        fake_all(x, &events)?;
+        let now = Instant::now();
+        used.extend(touched.into_iter().map(|c| (c, now)));
         start = end;
     }
     Ok(())
@@ -693,4 +884,83 @@ pub fn local_time(kind: &str) -> String {
 /// 点击处的蓝色光圈
 pub fn pulse(p: Point) {
     crate::overlay::pulse(p);
+}
+
+/// 需要 X 服务器与 xterm：`DISPLAY=:99 cargo test --release -p nimbus -- --ignored --test-threads=1`
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn shared_memory_capture_equals_get_image() {
+        let x = x().unwrap();
+        let s = screen();
+        for r in [s, Rect::new(7, 11, 333, 221), Rect::new(s.w - 40, s.h - 30, 40, 30)] {
+            let mut shared = Vec::new();
+            assert!(capture_shm(x, r, |d| shared = d.to_vec()), "MIT-SHM unavailable");
+            let plain = x.conn.get_image(xproto::ImageFormat::Z_PIXMAP, x.root, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0).unwrap().reply().unwrap().data;
+            assert!(shared.chunks(4).map(|p| &p[..3]).eq(plain.chunks(4).map(|p| &p[..3])), "{r:?}");
+        }
+        // 同一个 `capture`，只切换取像素的方式
+        for (label, off) in [("MIT-SHM", false), ("GetImage", true)] {
+            if off {
+                unsafe { std::env::set_var("NIMBUS_NO_SHM", "1") };
+            }
+            let t = Instant::now();
+            for _ in 0..200 {
+                std::hint::black_box(capture(s).unwrap());
+            }
+            println!("capture {}x{} via {label}: {:?} per frame", s.w, s.h, t.elapsed() / 200);
+        }
+        unsafe { std::env::remove_var("NIMBUS_NO_SHM") };
+    }
+
+    /// 真实程序端到端：xterm 里的 `cat` 收到的字节必须与输入逐字一致
+    #[test]
+    #[ignore]
+    fn typed_text_arrives_exactly_in_a_real_program() {
+        let file = std::env::temp_dir().join(format!("nimbus-typed-{}", std::process::id()));
+        let mut term = std::process::Command::new("xterm").args(["-u8", "-title", "nimbus-typing", "-geometry", "100x30+0+0", "-e", "sh", "-c", &format!("cat > '{}'", file.display())]).env("LC_ALL", "C.UTF-8").spawn().expect("xterm");
+        sleep(Duration::from_millis(1200));
+        let window = windows_list().into_iter().find(|w| w.title.contains("nimbus-typing")).expect("xterm window");
+        focus(window.handle);
+        place_cursor(window.rect.center()).unwrap();
+        sleep(Duration::from_millis(200));
+        // 字符种类多于一批，重复出现，含大小写、符号、中文、表情
+        let many: String = (0..150).map(|i| char::from_u32(0x4E00 + i * 7).unwrap()).collect();
+        let lines = ["Hello World! ~@#$%^&*()_+{}|:\"<>?", "中文输入测试：删除、发送、支付。1284×37 ≠ é ß € 😀", &many, "中文输入测试 again AbC", "Caps Lock ON: MiXed 大小写"];
+        for (i, line) in lines.iter().enumerate() {
+            let caps = i == lines.len() - 1;
+            if caps {
+                tap_caps(x().unwrap()).unwrap();
+            }
+            let units: Vec<u16> = format!("{line}\n").encode_utf16().collect();
+            for chunk in units.chunks(12) {
+                // 与工具层一样不拆开代理对
+                type_unicode(chunk).unwrap();
+            }
+            if caps {
+                assert!(modifier_mask(x().unwrap()) & u16::from(xproto::KeyButMask::LOCK) != 0, "Caps Lock must be restored");
+                tap_caps(x().unwrap()).unwrap();
+            }
+        }
+        key(0x11, false, false).unwrap();
+        assert!(modifiers_down());
+        key(0x11, true, false).unwrap();
+        assert!(!modifiers_down());
+        key(0x44, false, false).ok();
+        sleep(Duration::from_millis(100));
+        key(0x44, true, false).ok();
+        key(0x11, false, false).unwrap();
+        key(0x44, false, false).unwrap();
+        key(0x44, true, false).unwrap();
+        key(0x11, true, false).unwrap();
+        sleep(Duration::from_millis(800));
+        let got = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = term.kill();
+        let _ = std::fs::remove_file(&file);
+        let got: Vec<&str> = got.lines().collect();
+        assert_eq!(&got[..lines.len()], &lines[..]);
+    }
 }
