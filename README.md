@@ -20,6 +20,15 @@ curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash
 > WSL2 里的 Linux 进程无法向 Windows 桌面注入输入（系统隔离），所以操控 Windows 时运行的是 Windows 版可执行文件；
 > 它通过 `run_shell` 工具在 WSL2 里执行原生 Linux 命令。
 
+## 从 pwsh7 启动（操控本机 Windows）
+
+```
+wsl
+curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash -s -- windows
+```
+
+性能实测：同一命令后加 `windows bench`。
+
 ## qwen3.8-flash 用法
 
 | 能力 | 用法 |
@@ -55,7 +64,13 @@ curl -fsSL https://raw.githubusercontent.com/bizuming1-ui/111/main/run.sh | bash
 - OCR 按横带多核并行，像素没变的横带直接复用上次结果。
 - 热路径是 C++：`app/native/x11.cpp`（XCB 截屏 + XTEST 输入）、`core/native/pixels.cpp`（缩放与变化检测，运行时选 AVX-512 / AVX2 / SSE2）、`app/native/jpeg.cpp`（libjpeg-turbo）。
 - GPU：`app/native/gpu.cpp`（OpenGL ES 3.1 计算着色器，WSL2 经 Mesa D3D12）。只有本机实测结果逐字节一致且比 CPU 快时才启用；`... | bash -s -- bench` 查看实测结论。
-- Windows 版的输入与截屏仍是 Rust（UIA / DXGI），只共享 C++ 像素内核。
+- Windows 版的输入与截屏仍是 Rust（UIA / DXGI），共享 C++ 像素内核；大图缩放可走 Direct3D 11 计算着色器（`app/native/d3d11.cpp`），同样只有实测一致且更快才启用。
+
+## 本地热路径与待机
+
+- JPEG 多核编码（`core/src/pjpeg.rs`）：条带并行 + 重启标记拼接，解码像素与单线程一致。
+- 画面逐字节未变时不重复上传截图。
+- 空闲时每 25 秒保温一次到模型服务的连接（不消耗 Token；`NIMBUS_STANDBY=off` 关闭）。
 
 ```bash
 # 真实 X 服务上的端到端检查（需要 xterm、tesseract、窗口管理器）
