@@ -97,6 +97,15 @@ pub fn warm() {
     });
 }
 
+#[cfg(windows)]
+fn capture_report() -> String {
+    format!("\nincremental capture {}", crate::capture::incremental_report())
+}
+#[cfg(not(windows))]
+fn capture_report() -> String {
+    String::new()
+}
+
 /// `nimbus bench`：在当前显示上实测截屏、缩放、比对、JPEG 与输入延迟。
 pub fn bench() -> Result<String, String> {
     use crate::win;
@@ -129,9 +138,10 @@ pub fn bench() -> Result<String, String> {
     let input = start.elapsed() / 200;
     let ms = |d: Duration| format!("{:.2} ms", d.as_secs_f64() * 1000.0);
     Ok(format!(
-        "screen            {}x{}\nCPU kernels       {} (C++)\ncapture full      {}\ncapture 320x200   {}\nresize -> 480w    {}\nchange detection  {}\nJPEG q85 full     {}\ninput round trip  {}\nGPU device        {}\nresize 1600x900 -> 1024x576: CPU {} | GPU {}{}\nGPU used for large resizes: {}",
+        "screen            {}x{}\nCPU kernels       {} (C++)\ncapture full      {}\ncapture 320x200   {}\nresize -> 480w    {}\nchange detection  {}\nJPEG q85 full     {}\ninput round trip  {}\nGPU device        {}\nresize 1600x900 -> 1024x576: CPU {} | GPU {}{}\nGPU used for large resizes: {}{}",
         screen.w, screen.h, image::simd_name(), ms(capture), ms(patch), ms(small), ms(diff), ms(jpeg), ms(input), v.name, ms(v.cpu),
         v.gpu.map_or("-".into(), ms), if v.gpu.is_some() { if v.identical { " (identical output)" } else { " (OUTPUT DIFFERS, rejected)" } } else { "" },
-        if v.used { "yes" } else { "no (CPU is faster or GPU unavailable)" }
+        if v.used { "yes" } else { "no (CPU is faster or GPU unavailable)" },
+        capture_report()
     ))
 }
